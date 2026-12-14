@@ -102,6 +102,14 @@ impl ResourcePort for Tripwire {
     ) -> BoxFuture<'a, RenderedResource> {
         tripped("produce_resource")
     }
+    fn read_statuses<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a McpCallbackRequest,
+        _: &'a [&'a str],
+    ) -> BoxFuture<'a, Vec<Result<String, String>>> {
+        tripped("read_statuses")
+    }
     fn normalize_payloads<'a>(
         &'a self,
         _: &'a Orchestrator,

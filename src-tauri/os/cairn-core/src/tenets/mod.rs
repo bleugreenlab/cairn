@@ -239,8 +239,8 @@ pub(crate) fn proposer_may_act(proposing: &str, acting: &str) -> bool {
 
 pub use read::{
     for_thread, get, list, list_counted, pending_count, proposing_thread_id, resolve_number,
-    status_filter, thread_for_home, AddedSupersession, EvidenceDismissal, TenetEvidence,
-    TenetFilter, TenetGate, TenetView,
+    rows_by_ids, status_filter, thread_for_home, AddedSupersession, EvidenceDismissal,
+    TenetEvidence, TenetFilter, TenetGate, TenetView,
 };
 pub(crate) use read::{lookup_conn, TenetLookup};
 pub use ruling_import::{import_database, import_thread_rulings, ImportReport, ProjectImport};

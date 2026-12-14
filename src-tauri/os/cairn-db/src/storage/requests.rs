@@ -141,6 +141,48 @@ async fn request_uri_conn(conn: &TrackedConnection, request: &str) -> DbResult<S
     Ok(cairn_uri::build_request_uri(number))
 }
 
+pub struct RequestStatusFact {
+    pub id: String,
+    pub kind: RequestKind,
+    pub state: RequestState,
+    pub at: i64,
+    pub exit_code: Option<i64>,
+    pub timed_out: bool,
+}
+
+/// Current state and its persisted event time, without contribution histories,
+/// runner availability or process output.
+pub async fn status_facts(
+    conn: &TrackedConnection,
+    ids: Vec<String>,
+) -> DbResult<Vec<RequestStatusFact>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT r.id, r.kind, r.state, r.updated_at,
+           CASE WHEN r.state IN ('done', 'failed') AND r.kind = 'fenced_command'
+                THEN json_extract(r.report_json, '$.evidence.exitCode') END,
+           CASE WHEN r.state IN ('done', 'failed') AND r.kind = 'fenced_command'
+                THEN json_extract(r.report_json, '$.evidence.timedOut') END
+         FROM requests r WHERE r.id IN ({binds})"
+    );
+    let mut rows = conn.query(&sql, ids).await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        out.push(RequestStatusFact {
+            id: row.text(0)?,
+            kind: word(&row.text(1)?)?,
+            state: word(&row.text(2)?)?,
+            at: row.i64(3)?,
+            exit_code: row.opt_i64(4)?,
+            timed_out: row.opt_i64(5)?.unwrap_or(0) != 0,
+        });
+    }
+    Ok(out)
+}
+
 async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<OperatorRequest>> {
     let mut rows=conn.query("SELECT r.id,r.workspace_id,r.cohort_id,r.kind,r.target,r.target_identity,r.coalescing_key,c.revision,r.state,r.created_at,r.updated_at,r.current_attempt,r.fulfilled_by_attempt,r.report_json,r.number FROM requests r JOIN request_cohorts c ON c.id=r.cohort_id WHERE r.id=?1",params![request]).await?;
     let Some(r) = rows.next().await? else {

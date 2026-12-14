@@ -448,6 +448,15 @@ fn alias_segment(row: Option<crate::turso::Row>) -> Result<Segment, DbError> {
     )))
 }
 
+/// After an issue-number miss, the former thread behind that same number.
+pub static THREAD_MIGRATED_NUMBER_ALIAS: KeyStep = KeyStep::point(
+    "thread by migrated issue number",
+    "thread_address_aliases",
+    &["project_id", "name"],
+    "SELECT thread_id FROM thread_address_aliases
+     WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL AND kind = 'migrated_number'",
+);
+
 /// The thread that migrated from issue `number` at the thread cutover, while
 /// no issue holds that number again.
 pub async fn migrated_number_thread_id_conn(

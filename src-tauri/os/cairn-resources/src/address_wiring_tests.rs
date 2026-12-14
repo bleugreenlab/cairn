@@ -89,7 +89,7 @@ fn request() -> McpCallbackRequest {
 fn expected_steps(kind: ResourceKind, path: &[&'static KeyStep]) -> Vec<&'static str> {
     let lookup = lookup(kind);
     let steps: Vec<&'static KeyStep> = match lookup {
-        Lookup::Record(steps) => steps.to_vec(),
+        Lookup::Record { chain, .. } => chain.to_vec(),
         Lookup::Thread { .. } => {
             let declared = lookup.statements();
             for step in path {
@@ -217,8 +217,10 @@ async fn record_reads_issue_their_declared_key_steps() {
     let uncovered: Vec<String> = ResourceKind::ALL
         .iter()
         .filter(|kind| {
-            matches!(lookup(**kind), Lookup::Record(_) | Lookup::Thread { .. })
-                && !covered.contains(kind)
+            matches!(
+                lookup(**kind),
+                Lookup::Record { .. } | Lookup::Thread { .. }
+            ) && !covered.contains(kind)
         })
         .map(|kind| format!("{kind:?}"))
         .collect();
@@ -227,4 +229,184 @@ async fn record_reads_issue_their_declared_key_steps() {
         uncovered.len(),
         uncovered.join(", ")
     );
+}
+
+#[tokio::test]
+async fn status_callback_batches_key_steps_and_keeps_target_order() {
+    use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
+    use cairn_core::internal::mcp::handlers::read::batch::handle_read_batch;
+
+    let orch = seeded().await;
+    orch.db.local.execute_script(
+        "UPDATE issues SET status='merged', merged_at=1700000000, updated_at=1800000000 WHERE id='i';
+         INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at,closed_at)
+           VALUES('i8','p',8,'Second','closed',1,1800000000,1700000001);"
+    ).await.unwrap();
+
+    let mut request = request();
+    request.tool = "read_batch".into();
+    request.run_id = Some("r1".into());
+    let paths = [
+        "cairn://p/proj/7?status",
+        "cairn://help?kind=issue",
+        "cairn:@/8?status",
+        "cairn://p/proj/7?status",
+        "cairn://p/proj/9?status",
+        "cairn://p/proj/7?status&format=json",
+        "cairn://p/proj/check-observations/321?status",
+    ];
+    request.payload = serde_json::json!({ "paths": paths, "include_bodies": true });
+    let (result, steps) = record_steps(handle_read_batch(&orch, &request)).await;
+    let reply: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
+    let bodies = reply.bodies.unwrap();
+    assert_eq!(
+        reply
+            .segments
+            .iter()
+            .map(|s| s.uri.as_str())
+            .collect::<Vec<_>>(),
+        paths
+    );
+    assert_eq!(bodies[0], bodies[3]);
+    let merged = cairn_core::internal::clock::stamp(1700000000).unwrap();
+    assert!(
+        bodies[0].contains(&format!("merged {merged} · read ")),
+        "{}",
+        bodies[0]
+    );
+    assert!(bodies[2].starts_with("Second · closed "), "{}", bodies[2]);
+    assert!(bodies[4].starts_with("No record at this address."));
+    assert_eq!(reply.segments[5].kind, SegmentKind::Error);
+    assert!(bodies[6].starts_with("No status:"));
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|&&step| step == "issue by number")
+            .count(),
+        1,
+        "{steps:?}"
+    );
+
+    request.payload = serde_json::json!({
+        "paths": vec!["cairn://p/proj/7?status"; 129],
+        "include_bodies": true,
+    });
+    let (result, steps) = record_steps(handle_read_batch(&orch, &request)).await;
+    let reply: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
+    assert!(steps.is_empty(), "{steps:?}");
+    assert_eq!(reply.segments.len(), 129);
+    assert!(reply.segments.iter().all(|s| s.kind == SegmentKind::Error));
+}
+
+#[tokio::test]
+async fn status_providers_use_current_versions_generations_and_event_dates() {
+    use cairn_common::identity::PrincipalRef;
+    use cairn_core::internal::clock::{stamp, stamp_millis};
+    use cairn_core::internal::mcp::handlers::read::batch::handle_read_batch;
+
+    let orch = seeded().await;
+    let proposer = serde_json::to_string(&PrincipalRef::Agent {
+        node: "cairn://p/proj/harness".into(),
+        run_id: None,
+    })
+    .unwrap();
+    orch.db.local.execute_script(format!(r#"
+        INSERT INTO artifacts(id,job_id,artifact_type,data,output_name,version,created_at,updated_at,confirmed)
+          VALUES('a1','j','plan','{{"secret":"must not render"}}','plan',1,1700000000,1700000001,1),
+                ('a2','j','plan','{{"secret":"must not render"}}','plan',2,1700000002,1800000000,0);
+        UPDATE threads SET session_job_id='tj' WHERE id='th';
+        INSERT INTO artifacts(id,job_id,artifact_type,data,output_name,version,created_at,updated_at)
+          VALUES('thread-plan','tj','plan','{{}}','plan',3,1700000007,1800000000);
+        INSERT INTO tenets(id,project_id,number,proposing_thread_id,slug,statement,status,verdict,answered_at,origin,proposer_principal_json,created_at,updated_at)
+          VALUES('t1','p',12,'th','use-keys','Use keys','approved','yes',1700000003,'standing','{proposer}',1,1800000000);
+        INSERT INTO metrics(id,project_id,name,owner_name,source_kind,unit,generation,created_by,created_at_ms,updated_at_ms)
+          VALUES(99,'p','latency','harness','push','ms',2,'fixture',1,1),
+                (100,'p','empty','harness','push',NULL,2,'fixture',1,1);
+        INSERT INTO metric_readings(metric_id,generation,status,at_ms,recorded_at_ms,value,error)
+          VALUES(99,1,'ok',1700000020000,1800000000000,77,NULL),
+                (99,2,'ok',1700000004000,1800000000000,3,NULL),
+                (99,2,'failed',1700000030000,1800000000000,NULL,'failed measurement'),
+                (100,1,'ok',1700000004000,1800000000000,88,NULL);
+        INSERT INTO check_requests(id,project_id,suite,consumer,requester_ref,priority,state,accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,number)
+          VALUES('legacy-check','p','rust-tests','requested','operator','interactive','queued',1700000002000,1700000005000,1700000005000,1800000000000,32);
+        INSERT INTO request_cohorts(id,workspace_id,kind,state,created_at,updated_at)
+          VALUES('cohort','w','fenced_command','done',1,1700000006);
+        INSERT INTO requests(id,workspace_id,kind,target_identity,cohort_id,state,created_at,updated_at,report_json,number)
+          VALUES('legacy-command','w','fenced_command','fixture','cohort','done',1,1700000006,'{{"evidence":{{"exitCode":1}}}}',18);
+    "#)).await.unwrap();
+
+    let mut request = request();
+    request.tool = "read_batch".into();
+    request.payload = serde_json::json!({ "paths": [
+        "cairn://p/proj/7/1/builder/plan?status",
+        "cairn://p/proj/7/1/builder/artifact?status",
+        "cairn://p/proj/tenets/12?status",
+        "cairn://p/proj/tenets/use-keys?status",
+        "cairn://p/proj/metrics/latency?status",
+        "cairn://p/proj/metrics/empty?status",
+        "cairn://p/proj/check-requests/32?status",
+        "cairn://p/proj/check-requests/legacy-check?status",
+        "cairn://requests/18?status",
+        "cairn://requests/legacy-command?status",
+        "cairn://p/proj/7?status",
+        "cairn://p/proj/harness/artifact?status",
+        "cairn://p/proj/formerly/artifact?status"
+    ], "include_bodies": true });
+    let result = handle_read_batch(&orch, &request).await;
+    let reply: cairn_common::read::ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
+    assert!(reply.affordances.is_empty());
+    let lines = reply.bodies.unwrap();
+    for (index, expected) in [
+        (
+            0,
+            format!("plan v2 · written {}", stamp(1700000002).unwrap()),
+        ),
+        (
+            2,
+            format!("Use keys · approved {}", stamp(1700000003).unwrap()),
+        ),
+        (
+            4,
+            format!(
+                "latency · 3 ms measured {}",
+                stamp_millis(1700000004000).unwrap()
+            ),
+        ),
+        (
+            5,
+            "empty · no successful reading for the current definition.".into(),
+        ),
+        (
+            6,
+            format!(
+                "rust-tests · queued since {}",
+                stamp_millis(1700000005000).unwrap()
+            ),
+        ),
+        (
+            8,
+            format!(
+                "fenced_command · done, exit 1 at {}",
+                stamp(1700000006).unwrap()
+            ),
+        ),
+        (
+            10,
+            "Status unavailable: no dated summary for this active issue.".into(),
+        ),
+        (
+            11,
+            format!("plan v3 · written {}", stamp(1700000007).unwrap()),
+        ),
+    ] {
+        assert!(
+            lines[index].starts_with(&expected),
+            "wanted {expected:?}, got {:?}",
+            lines[index]
+        );
+    }
+    for (a, b) in [(0, 1), (2, 3), (6, 7), (8, 9), (11, 12)] {
+        assert_eq!(lines[a], lines[b]);
+    }
+    assert!(!reply.text.contains("must not render"));
 }

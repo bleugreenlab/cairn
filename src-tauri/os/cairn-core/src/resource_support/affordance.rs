@@ -116,6 +116,9 @@ pub fn render_affordance(spec: &AffordanceSpec) -> String {
         sections.push_str(&format!("- `{}={}`\n", filter.key, filter.values));
     }
     sections.push_str(UNIVERSAL_GREP_FILTER);
+    if spec.kind != ResourceKind::Mcp.slug() {
+        sections.push_str(cairn_common::query::STATUS_PROJECTION_AFFORDANCE);
+    }
     let modifiers = cairn_common::query::READ_MODIFIERS
         .iter()
         .filter(|(key, _, file_only)| {

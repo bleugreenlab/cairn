@@ -617,11 +617,17 @@ pub async fn resolve_number(
     if let Ok(number) = key.parse::<i64>() {
         return Ok((number > 0).then_some(number));
     }
-    db.query_opt(
-        "SELECT number FROM tenets WHERE project_id = ?1 AND slug = ?2",
-        (project_id.to_string(), key.to_string()),
-        |row| row.i64(0),
-    )
+    let (project_id, slug) = (project_id.to_string(), key.to_string());
+    db.read(move |conn| {
+        Box::pin(async move {
+            use cairn_db::storage::address_lookup::TENET_BY_SLUG;
+            TENET_BY_SLUG
+                .fetch_one(conn, (project_id, slug))
+                .await?
+                .map(|row| row.i64(1))
+                .transpose()
+        })
+    })
     .await
     .map_err(|error| format!("Failed to resolve tenet {key}: {error}"))
 }
@@ -659,6 +665,24 @@ pub async fn get(db: &LocalDb, project_id: &str, number: i64) -> Result<Option<T
         .await?
         .into_iter()
         .next())
+}
+
+/// Decode the addressed rows without constructing their evidence or gate views.
+pub async fn rows_by_ids(
+    conn: &crate::storage::TrackedConnection,
+    ids: Vec<String>,
+) -> DbResult<Vec<TenetRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds = vec!["?"; ids.len()].join(", ");
+    let sql = select_sql(&format!("t.id IN ({binds})"));
+    let mut rows = conn.query(&sql, ids).await?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next().await? {
+        result.push(decode(&row)?);
+    }
+    Ok(result)
 }
 
 /// A project's tenets under `filter`.

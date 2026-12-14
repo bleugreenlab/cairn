@@ -614,6 +614,46 @@ pub(super) async fn read_requests(
         .map_err(|error| format!("Unable to read operator requests: {error}"))
 }
 
+pub(super) async fn dated_lifecycle_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    ids: Vec<String>,
+) -> cairn_db::storage::DbResult<Vec<(String, String)>> {
+    Ok(cairn_db::storage::requests::status_facts(conn, ids)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let fact = match cairn_core::internal::clock::stamp(row.at) {
+                Some(at) => {
+                    let outcome = if row.timed_out {
+                        ", timed out".into()
+                    } else {
+                        row.exit_code
+                            .map(|code| format!(", exit {code}"))
+                            .unwrap_or_default()
+                    };
+                    use cairn_common::requests::RequestState;
+                    let role = match row.state {
+                        RequestState::Open | RequestState::Accepted | RequestState::Acting => {
+                            "since"
+                        }
+                        RequestState::Done
+                        | RequestState::Failed
+                        | RequestState::Declined
+                        | RequestState::Withdrawn => "at",
+                    };
+                    format!(
+                        "{} · {}{outcome} {role} {at}",
+                        row.kind.as_str(),
+                        row.state.as_str()
+                    )
+                }
+                None => "Status unavailable: no persisted date for the request state.".into(),
+            };
+            (row.id, fact)
+        })
+        .collect())
+}
+
 pub(super) async fn read_request(
     orch: &Orchestrator,
     id: &str,

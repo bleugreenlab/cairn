@@ -10,6 +10,33 @@ use cairn_core::internal::execution::checks::requests::{self, CheckRequestRow};
 use cairn_core::internal::mcp::handlers::run_context::project_id_by_key;
 use cairn_core::internal::orchestrator::Orchestrator;
 
+pub(super) async fn dated_lifecycle_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    ids: Vec<String>,
+) -> cairn_db::storage::DbResult<Vec<(String, String)>> {
+    Ok(requests::rows_by_ids(conn, ids)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let at = match row.state.as_str() {
+                "accepted" => row.accepted_at_ms,
+                "queued" => row.queued_at_ms.unwrap_or(row.state_since_ms),
+                _ => row.state_since_ms,
+            };
+            let role = if row.is_open() { "since" } else { "at" };
+            let fact = match cairn_core::internal::clock::stamp_millis(at) {
+                Some(at) => format!(
+                    "{} · {} {role} {at}",
+                    crate::status::label(&row.suite),
+                    row.state
+                ),
+                None => "Status unavailable: no persisted date for the check request state.".into(),
+            };
+            (row.id, fact)
+        })
+        .collect())
+}
+
 /// Read one request, as Markdown or (`json`) as the object `cairn check
 /// watch` renders.
 pub(super) async fn read_check_request(

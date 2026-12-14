@@ -15,7 +15,8 @@
 //!   or YAML file by name, an in-memory facet, a live process), with the
 //!   reason written down.
 //!
-//! A step's `sql` is the statement production runs: handlers call
+//! A step's `sql` is the statement production runs directly or binds into
+//! one branch per key in a compound `UNION ALL`. Handlers call
 //! [`KeyStep::fetch_one`] (or [`KeyStep::fetch_all`] for the numbered kinds'
 //! ambiguity refusal) rather than carrying their own text. The gate test
 //! (`tests.rs`) explains every step's statement and requires
@@ -39,7 +40,7 @@ mod tests;
 
 use std::future::Future;
 
-use turso::{IntoParams, Row};
+use turso::{IntoParams, Row, Value};
 
 use super::plan_audit::KeyForm;
 use super::row::QueryConn;
@@ -48,12 +49,22 @@ use super::DbResult;
 pub use kinds::lookup;
 pub use steps::*;
 
+/// Indexed normalization steps that do not identify a canonical record.
+pub const EDGE_STEPS: &[&KeyStep] = &[
+    &ARTIFACT_LATEST_FOR_JOB,
+    &crate::lineage::THREAD_MIGRATED_NUMBER_ALIAS,
+];
+
 /// How one address kind reaches its record.
 #[derive(Debug, Clone, Copy)]
 pub enum Lookup {
     /// Each step one fetch through a unique key, in the order the address
     /// resolves them.
-    Record(&'static [&'static KeyStep]),
+    Record {
+        chain: &'static [&'static KeyStep],
+        /// Alternate keys for reaching the last record, not subsequent steps.
+        alternatives: &'static [&'static KeyStep],
+    },
     /// A thread home, resolved by `crate::lineage`: the project, then each
     /// segment of the home (the top, then an optional child) by its live row,
     /// else by its alias (tenet 1517), then the steps in `then` the read takes
@@ -71,7 +82,10 @@ impl Lookup {
     /// `then`. Empty for a collection or a computed kind.
     pub fn statements(&self) -> Vec<&'static KeyStep> {
         match self {
-            Lookup::Record(steps) => steps.to_vec(),
+            Lookup::Record {
+                chain,
+                alternatives,
+            } => chain.iter().chain(alternatives.iter()).copied().collect(),
             Lookup::Thread { then } => std::iter::once(&PROJECT_BY_KEY)
                 .chain(crate::lineage::THREAD_HOME_SEGMENT_STEPS.iter().copied())
                 .chain(then.iter().copied())
@@ -151,6 +165,65 @@ impl KeyStep {
             }
             Ok(out)
         }
+    }
+
+    /// Run the declared statement for a set of keys. Each branch keeps its own
+    /// predicates, ordering and limit; only positional bind numbers change.
+    /// Column zero is the branch ordinal, followed by the step's columns.
+    pub async fn fetch_key_set(
+        &'static self,
+        conn: &super::TrackedConnection,
+        keys: &[Vec<Value>],
+    ) -> DbResult<Vec<Vec<Row>>> {
+        use super::RowExt as _;
+
+        const CHUNK: usize = 128;
+        let mut out: Vec<_> = keys.iter().map(|_| Vec::new()).collect();
+        // Stay below the engine's compound SELECT and bind-count limits.
+        for (chunk_number, chunk) in keys.chunks(CHUNK).enumerate() {
+            let sql = self.key_set_statement(chunk.iter().map(Vec::len));
+            let values: Vec<_> = chunk.iter().flatten().cloned().collect();
+            issued(self);
+            let mut rows = conn.query(&sql, values).await?;
+            while let Some(row) = rows.next().await? {
+                let ordinal = row.i64(0)? as usize;
+                out[chunk_number * CHUNK + ordinal].push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    fn key_set_statement(&self, widths: impl IntoIterator<Item = usize>) -> String {
+        use std::fmt::Write as _;
+
+        let mut sql = String::new();
+        let mut offset = 0;
+        for (ordinal, width) in widths.into_iter().enumerate() {
+            if ordinal > 0 {
+                sql.push_str(" UNION ALL ");
+            }
+            let statement = self.rebind(offset);
+            write!(
+                sql,
+                "SELECT {ordinal}, matched.* FROM ({statement}) AS matched"
+            )
+            .expect("writing SQL into a string cannot fail");
+            offset += width;
+        }
+        sql
+    }
+
+    fn rebind(&self, offset: usize) -> String {
+        let mut parts = self.sql.split('?');
+        let mut statement = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+            let number: usize = part[..digits].parse().expect("numbered key-step bind");
+            use std::fmt::Write as _;
+            write!(statement, "?{}{}", offset + number, &part[digits..])
+                .expect("writing SQL into a string cannot fail");
+        }
+        statement
     }
 }
 

@@ -713,12 +713,10 @@ mod tests {
         let native = resolve_capabilities(&profile, None);
         assert_eq!(native.verbs, chat.verbs);
         assert_eq!(native.modalities.output.len(), 2);
-        assert!(
-            native
-                .modalities
-                .output
-                .contains(&Modality::from("decisions"))
-        );
+        assert!(native
+            .modalities
+            .output
+            .contains(&Modality::from("decisions")));
         assert_eq!(native.conflicting_output, Some(vec![Modality::Text]));
     }
 

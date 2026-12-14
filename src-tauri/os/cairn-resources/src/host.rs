@@ -45,6 +45,15 @@ impl ResourcePort for ResourcesHost {
         Box::pin(crate::produce_cairn_resource(orch, request, uri))
     }
 
+    fn read_statuses<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        request: &'a McpCallbackRequest,
+        identities: &'a [&'a str],
+    ) -> BoxFuture<'a, Vec<Result<String, String>>> {
+        Box::pin(crate::status::read_statuses(orch, request, identities))
+    }
+
     fn plan_file_changes<'a>(
         &'a self,
         orch: &'a Orchestrator,

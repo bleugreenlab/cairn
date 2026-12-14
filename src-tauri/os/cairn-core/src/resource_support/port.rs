@@ -51,6 +51,15 @@ pub trait ResourcePort: Send + Sync {
         uri: &'a str,
     ) -> BoxFuture<'a, RenderedResource>;
 
+    /// Read status projections without dispatching ordinary resource bodies.
+    /// The results correspond one-to-one to the input identities.
+    fn read_statuses<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        request: &'a McpCallbackRequest,
+        identities: &'a [&'a str],
+    ) -> BoxFuture<'a, Vec<Result<String, String>>>;
+
     // ── writes ─────────────────────────────────────────────
     /// Plan file-backed resource writes without persisting anything. The engine
     /// publishes the returned relative file edits through its normal transaction.

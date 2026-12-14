@@ -235,6 +235,34 @@ pub async fn read_entity(
     entity(db, project_key, key, params).await
 }
 
+pub(super) async fn dated_verdict_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    ids: Vec<String>,
+) -> cairn_db::storage::DbResult<Vec<(String, String)>> {
+    use cairn_core::internal::clock::stamp;
+    use cairn_core::tenets::TenetStatus;
+    Ok(cairn_core::tenets::rows_by_ids(conn, ids)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let at = match row.status {
+                TenetStatus::Proposed => Some(row.created_at),
+                TenetStatus::Approved | TenetStatus::Declined => row.answered_at,
+                TenetStatus::Withdrawn | TenetStatus::Superseded => None,
+            };
+            let fact = match at.and_then(stamp) {
+                Some(at) => format!(
+                    "{} · {} {at}",
+                    crate::status::label(&row.statement),
+                    row.status.as_str()
+                ),
+                None => "Status unavailable: no persisted date for the current tenet state.".into(),
+            };
+            (row.id, fact)
+        })
+        .collect())
+}
+
 async fn entity(
     db: &LocalDb,
     project_key: &str,

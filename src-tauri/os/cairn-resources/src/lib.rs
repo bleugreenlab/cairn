@@ -111,6 +111,7 @@ pub mod host;
 mod inference;
 mod inference_generate;
 mod inference_run;
+mod status;
 pub(crate) use inference_run::stage_said as inference_run_stage_said;
 mod issue;
 mod labels;

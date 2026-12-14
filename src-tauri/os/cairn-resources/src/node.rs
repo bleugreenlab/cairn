@@ -4571,6 +4571,80 @@ pub(super) struct ArtifactCoordinates<'a> {
     pub node_name: &'a str,
 }
 
+/// Read only the metadata of the selected versions. Review work follows the
+/// exact artifact id, not the last confirmation somewhere on its chain.
+pub(super) async fn dated_artifact_rows(
+    conn: &TrackedConnection,
+    ids: Vec<String>,
+) -> cairn_db::storage::DbResult<Vec<(String, String)>> {
+    use cairn_core::internal::clock::stamp;
+    use cairn_core::internal::execution::approvals::{pending_approvals_conn, ApprovalScope};
+
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds = cairn_db::sql::placeholders(ids.len());
+    let sql = format!(
+        "SELECT a.id, a.job_id, a.output_name, a.version, a.created_at, a.confirmed,
+                a.updated_at, m.status, m.opened_at, m.merged_at, m.closed_at, m.github_fetched_at
+           FROM artifacts a LEFT JOIN merge_requests m ON a.output_name = 'create-pr' AND m.job_id = a.job_id
+          WHERE a.id IN ({binds})"
+    );
+    let mut rows = conn.query(&sql, ids).await?;
+    let mut versions = Vec::new();
+    let mut jobs = std::collections::BTreeSet::new();
+    while let Some(row) = rows.next().await? {
+        jobs.insert(row.text(1)?);
+        versions.push(row);
+    }
+    drop(rows);
+    let pending: std::collections::BTreeMap<_, _> =
+        pending_approvals_conn(conn, &ApprovalScope::Jobs(jobs.into_iter().collect()))
+            .await?
+            .into_iter()
+            .map(|approval| (approval.artifact_id.clone(), approval))
+            .collect();
+    let mut out = Vec::new();
+    for row in versions {
+        let id = row.text(0)?;
+        let name = row.opt_text(2)?.unwrap_or_else(|| "artifact".into());
+        let version = row.i64(3)?;
+        let status = if let Some(status) = row.opt_text(7)? {
+            let (role, at) = match status.as_str() {
+                "open" => ("opened", row.opt_i64(8)?),
+                "merged" => ("merged", row.opt_i64(9)?),
+                "closed" => ("closed", row.opt_i64(10)?),
+                _ => ("observed", row.opt_i64(11)?),
+            };
+            at.and_then(stamp).map(|at| {
+                if role == "observed" {
+                    format!("{status}, observed {at}")
+                } else {
+                    format!("{role} {at}")
+                }
+            })
+        } else if row.i64(5)? != 0 {
+            stamp(row.i64(6)?).map(|at| format!("confirmed {at}"))
+        } else if let Some(approval) = pending.get(&id) {
+            match &approval.deferral {
+                Some(deferral) => {
+                    stamp(deferral.created_at).map(|at| format!("deferred since {at}"))
+                }
+                None => stamp(approval.pending_since)
+                    .map(|at| format!("awaiting confirmation since {at}")),
+            }
+        } else {
+            stamp(row.i64(4)?).map(|at| format!("written {at}"))
+        };
+        let fact = match status {
+            Some(status) => format!("{} v{version} · {status}", crate::status::label(&name)),
+            None => "Status unavailable: no persisted date for the artifact state.".into(),
+        };
+        out.push((id, fact));
+    }
+    Ok(out)
+}
+
 /// `reader` is the agent run reading, whose read of the artifact's version is
 /// recorded (`artifact_reads`) so a later confirmation applies to the version
 /// it read.

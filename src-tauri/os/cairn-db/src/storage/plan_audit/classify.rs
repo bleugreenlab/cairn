@@ -292,6 +292,10 @@ pub enum KeyForm {
     /// the head of a chain whose last key column counts versions. One reverse
     /// seek that reads one entry and never steps.
     ChainHead,
+    /// An edge alias selects the highest entry under an indexed prefix, with
+    /// rowid as the final tiebreaker. Unlike a canonical version chain, the
+    /// ordering columns themselves need not be unique.
+    EdgeLatest { index: &'static str },
 }
 
 /// The verdict on one address step's statement: how its row is reached, and
@@ -300,6 +304,8 @@ pub enum KeyForm {
 pub struct PointLookup {
     /// The unique index the statement seeks, or `rowid`.
     pub via: Option<String>,
+    /// How many independently bounded seeks the statement issues.
+    pub seeks: usize,
     /// Each shape that disqualifies the statement, in bytecode order.
     pub problems: Vec<String>,
 }
@@ -380,26 +386,40 @@ pub fn point_lookup(
                         .push(format!("seeks a rowid range on {table} ({})", instr.opcode));
                     continue;
                 };
-                let Some(columns) = schema.unique_columns.get(name) else {
-                    out.problems
-                        .push(format!("seeks {name}, which is not unique"));
-                    continue;
+                let columns = match form {
+                    KeyForm::EdgeLatest { index } if name == index => unique_key.len(),
+                    KeyForm::EdgeLatest { index } => {
+                        out.problems
+                            .push(format!("seeks {name}, not edge index {index}"));
+                        continue;
+                    }
+                    _ => {
+                        let Some(columns) = schema.unique_columns.get(name) else {
+                            out.problems
+                                .push(format!("seeks {name}, which is not unique"));
+                            continue;
+                        };
+                        let mut sorted: Vec<&str> = columns.iter().map(String::as_str).collect();
+                        sorted.sort_unstable();
+                        if sorted != declared {
+                            out.problems.push(format!(
+                                "seeks {name} ({}), not the declared key ({})",
+                                columns.join(", "),
+                                unique_key.join(", ")
+                            ));
+                            continue;
+                        }
+                        columns.len()
+                    }
                 };
-                let mut columns_sorted: Vec<&str> = columns.iter().map(String::as_str).collect();
-                columns_sorted.sort_unstable();
-                if columns_sorted != declared {
-                    out.problems.push(format!(
-                        "seeks {name} ({}), not the declared key ({})",
-                        columns.join(", "),
-                        unique_key.join(", ")
-                    ));
-                    continue;
-                }
                 let shaped = match form {
                     KeyForm::Point => is_point_seek(cursor, program, at, schema),
-                    KeyForm::ChainHead => is_chain_head_seek(program, at, columns.len()),
+                    KeyForm::ChainHead | KeyForm::EdgeLatest { .. } => {
+                        is_chain_head_seek(program, at, columns)
+                    }
                 };
                 if shaped {
+                    out.seeks += 1;
                     out.via = Some(name.clone());
                 } else {
                     out.problems
@@ -421,6 +441,7 @@ pub fn point_lookup(
                     continue;
                 }
                 if key_is_rowid {
+                    out.seeks += 1;
                     out.via = Some("rowid".to_string());
                 } else {
                     out.problems
@@ -448,11 +469,20 @@ fn is_chain_head_seek(program: &[Instr], at: usize, columns: usize) -> bool {
     if !matches!(seek.opcode.as_str(), "SeekLE" | "SeekLT") || !prefix {
         return false;
     }
-    let limits: Vec<&Instr> = program
+    // The limiter must guard this cursor's own reverse step, not a
+    // different branch of a compound statement.
+    let branch = &program[at + 1..];
+    let Some(step) = branch
         .iter()
-        .filter(|instr| instr.opcode == "DecrJumpZero")
-        .collect();
-    let [limit] = limits.as_slice() else {
+        .find(|instr| instr.opcode == "Prev" && instr.p1 == seek.p1)
+    else {
+        return false;
+    };
+    let Some(limit) = branch
+        .iter()
+        .take_while(|instr| instr.addr < step.addr)
+        .find(|instr| instr.opcode == "DecrJumpZero" && instr.p2 > step.addr)
+    else {
         return false;
     };
     let set_to_one = program
@@ -461,14 +491,7 @@ fn is_chain_head_seek(program: &[Instr], at: usize, columns: usize) -> bool {
     let set_otherwise = program
         .iter()
         .any(|instr| instr.opcode == "Integer" && instr.p2 == limit.p1 && instr.p1 != 1);
-    let step_back = program[at + 1..]
-        .iter()
-        .find(|instr| instr.opcode == "Prev" && instr.p1 == seek.p1);
-    let bounds_this_walk = match step_back {
-        Some(step) => limit.addr < step.addr && limit.p2 > step.addr,
-        None => true,
-    };
-    set_to_one && !set_otherwise && bounds_this_walk
+    set_to_one && !set_otherwise
 }
 
 /// The rules, in the order a reader should care about them.

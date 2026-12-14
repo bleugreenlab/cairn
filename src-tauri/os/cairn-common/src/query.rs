@@ -41,6 +41,61 @@ pub fn split_target_query(target: &str) -> Result<SplitTargetQuery, String> {
     })
 }
 
+pub const STATUS_PROJECTION_AFFORDANCE: &str =
+    "- `?status` reads a dated, store-backed status instead of the body. Use it by itself.\n";
+
+const STATUS_PROJECTION_CONFLICT: &str =
+    "Use `?status` by itself; it cannot be combined with other query keys.";
+
+/// Select the status projection before ordinary normalization can discard a
+/// conflicting query. The bare flag shares a key with valued collection
+/// filters; those filters remain ordinary reads.
+pub fn status_projection(target: &str) -> Result<Option<&str>, String> {
+    let Some((identity, query)) = target.split_once('?') else {
+        return Ok(None);
+    };
+    if !(identity.starts_with("cairn://")
+        || identity.starts_with("cairn:~")
+        || identity.starts_with("cairn:@"))
+        || identity.starts_with("cairn://mcp/")
+        || identity == "cairn://mcp"
+    {
+        return Ok(None);
+    }
+    let segments = cairn_uri::query::split_query_segments(query, is_query_key);
+    if segments
+        .iter()
+        .any(|part| part.starts_with("status&") || part.starts_with("status=&"))
+    {
+        return Err(STATUS_PROJECTION_CONFLICT.into());
+    }
+    let raw_flag = segments.contains(&"status") || segments.contains(&"status=");
+    let params = match parse_query_params(query) {
+        Ok(params) => params,
+        Err(error) if raw_flag => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    if !params
+        .iter()
+        .any(|p| p.key == "status" && p.value.is_empty())
+    {
+        return Ok(None);
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    if !params.iter().all(|param| {
+        keys.insert(param.key.as_str())
+            && match param.key.as_str() {
+                "status" => param.value.is_empty(),
+                // The batch view can emit these when even one line won't fit.
+                "offset" | "limit" | "char_offset" => param.value.parse::<usize>().is_ok(),
+                _ => false,
+            }
+    }) {
+        return Err(STATUS_PROJECTION_CONFLICT.into());
+    }
+    Ok(Some(identity))
+}
+
 /// Query keys no resource contract can own: the filesystem-target projections
 /// and the universal read-view modifiers every target shares. Every other split
 /// key comes from a contract's `read_projections` (see [`is_query_key`]), so a
@@ -1046,6 +1101,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn status_projection_preserves_valued_filters_and_mcp_queries() {
+        assert_eq!(
+            status_projection("cairn:@/123?status"),
+            Ok(Some("cairn:@/123"))
+        );
+        assert_eq!(status_projection("cairn:@/issues?status=active"), Ok(None));
+        assert_eq!(
+            status_projection("cairn://mcp/server/tool?status"),
+            Ok(None)
+        );
+        assert!(status_projection("cairn://db/issues/123?status&format=json").is_err());
+        assert!(status_projection("cairn://requests/12?status&grep=%xx").is_err());
+        assert!(status_projection("cairn://requests/12?status&unknown=x").is_err());
+        assert_eq!(
+            status_projection("cairn://requests/12?status=&offset=0&char_offset=5"),
+            Ok(Some("cairn://requests/12"))
+        );
+        assert_eq!(
+            status_projection("cairn://db?sql=SELECT 'a&status'"),
+            Ok(None)
+        );
     }
 
     #[test]

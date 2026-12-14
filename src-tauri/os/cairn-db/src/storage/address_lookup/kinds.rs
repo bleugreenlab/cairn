@@ -9,9 +9,10 @@ use super::{KeyStep, Lookup};
 /// A step chain, held in a static: a static's address can be borrowed for
 /// `'static`, which a temporary in a match arm cannot.
 macro_rules! rec {
-    ($($step:ident),+ $(,)?) => {{
+    ($($step:ident),+ $(; $($alternative:ident),+)? $(,)?) => {{
         static CHAIN: &[&KeyStep] = &[$(&$step),+];
-        Lookup::Record(CHAIN)
+        static ALTERNATIVES: &[&KeyStep] = &[$($(&$alternative),+)?];
+        Lookup::Record { chain: CHAIN, alternatives: ALTERNATIVES }
     }};
 }
 
@@ -96,12 +97,12 @@ pub fn lookup(kind: K) -> Lookup {
         K::ThreadService => thread_then!(THREAD_SERVICE_HEAD, THREAD_SERVICE_BY_VERSION),
         K::ProjectMessage => rec!(MESSAGE_BY_NUMBER),
         K::OperatorMessage => rec!(OPERATOR_MESSAGE_BY_NUMBER),
-        K::Request => rec!(OPERATOR_REQUEST_BY_NUMBER),
-        K::ProjectCheckRequest => rec!(PROJECT_BY_KEY, CHECK_REQUEST_BY_NUMBER),
+        K::Request => rec!(OPERATOR_REQUEST_BY_NUMBER; OPERATOR_REQUEST_BY_ID),
+        K::ProjectCheckRequest => rec!(PROJECT_BY_KEY, CHECK_REQUEST_BY_NUMBER; CHECK_REQUEST_BY_ID),
         K::ProjectCheckObservation => {
             rec!(PROJECT_BY_KEY, CHECK_OBSERVATION_BY_NUMBER)
         }
-        K::ProjectTenet => rec!(PROJECT_BY_KEY, TENET_BY_NUMBER),
+        K::ProjectTenet => rec!(PROJECT_BY_KEY, TENET_BY_NUMBER; TENET_BY_SLUG),
         K::ProjectCamp => rec!(PROJECT_BY_KEY, CAMP_BY_SLUG),
         K::ProjectMetric => rec!(PROJECT_BY_KEY, METRIC_BY_NAME),
         K::ProjectImage => rec!(PROJECT_BY_KEY, IMAGE_BY_ORDINAL),

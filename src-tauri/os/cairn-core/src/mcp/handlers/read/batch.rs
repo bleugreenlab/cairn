@@ -128,7 +128,12 @@ pub(crate) async fn mark_opened_results(
     }
     let mut home: Option<Option<String>> = None;
     for segment in segments {
-        if segment.meta.kind == SegmentKind::Error {
+        if segment.meta.kind == SegmentKind::Error
+            || matches!(
+                cairn_common::query::status_projection(&segment.meta.uri),
+                Ok(Some(_))
+            )
+        {
             continue;
         }
         let mut uri = segment.meta.uri.clone();
@@ -170,12 +175,58 @@ pub async fn compose_read(
     // Produce every segment first. A fence suspension aborts the whole batch
     // before affordance bookkeeping, so a permission re-dispatch still gets
     // the full reference blocks. A decline aborts it the same way.
-    let mut segments: Vec<ReadSegment> = Vec::with_capacity(paths.len());
+    let mut projections = Vec::with_capacity(paths.len());
     for path in paths {
+        let projection = cairn_common::query::status_projection(path);
+        projections.push(match projection {
+            Ok(Some(identity)) => {
+                let routed = cairn_uri::legacy::translate(identity);
+                let target = routed.as_ref().map_or(identity, |r| r.uri.as_str());
+                match read_admission_refusal(orch, request, target).await {
+                    Some(refusal) => Err(refusal),
+                    None => Ok(Some(identity)),
+                }
+            }
+            other => other,
+        });
+    }
+    let identities: Vec<_> = projections
+        .iter()
+        .filter_map(|projection| projection.as_ref().ok().copied().flatten())
+        .collect();
+    const MAX_STATUS_INPUTS: usize = 128;
+    let mut statuses = if identities.len() > MAX_STATUS_INPUTS {
+        vec![
+            Err(format!(
+                "A read accepts at most {MAX_STATUS_INPUTS} status targets."
+            ));
+            identities.len()
+        ]
+    } else if identities.is_empty() {
+        Vec::new()
+    } else {
+        let started = std::time::Instant::now();
+        let statuses = orch
+            .resources()
+            .read_statuses(orch, request, &identities)
+            .await;
+        crate::mcp::answer_timeline::record_phase("status_batch", started.elapsed());
+        statuses
+    }
+    .into_iter();
+    let mut segments: Vec<ReadSegment> = Vec::with_capacity(paths.len());
+    for (path, projection) in paths.iter().zip(projections) {
         // Each target's production time goes on the callback's answered log
         // line, in input order, named by family.
         let started = std::time::Instant::now();
-        let produced = produce_segment(orch, request, path, options.fence_ask).await;
+        let produced = match projection {
+            Ok(Some(_)) => Produced::Segment(status_segment(
+                path,
+                statuses.next().expect("one status result per status input"),
+            )),
+            Err(error) => Produced::Segment(error_segment(path, error)),
+            Ok(None) => produce_segment(orch, request, path, options.fence_ask).await,
+        };
         crate::mcp::answer_timeline::record_phase(target_family(path), started.elapsed());
         match produced {
             Produced::Segment(segment) => segments.push(segment),
@@ -184,7 +235,7 @@ pub async fn compose_read(
                 return Composed::Declined {
                     target: path.clone(),
                     reason,
-                }
+                };
             }
         }
     }
@@ -427,12 +478,11 @@ async fn produce_segment(
     produce_translated_segment(orch, request, target, fence_ask).await
 }
 
-async fn produce_translated_segment(
+async fn read_admission_refusal(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     target: &str,
-    fence_ask: FenceAsk,
-) -> Produced {
+) -> Option<String> {
     if let Some(origin) = request.api_client() {
         if let Some(refusal) = crate::mcp::api_client::read_target_refusal(request, target) {
             crate::mcp::api_client::journal_refusal(
@@ -452,14 +502,23 @@ async fn produce_translated_segment(
                 false,
             )
             .await;
-            return Produced::Segment(error_segment(target, refusal));
+            return Some(refusal);
         }
     }
     if request.speaks_for_no_run() && !is_run_less_readable(target) {
-        return Produced::Segment(error_segment(
-            target,
-            RUN_LESS_HOST_READ_REFUSAL.to_string(),
-        ));
+        return Some(RUN_LESS_HOST_READ_REFUSAL.to_string());
+    }
+    None
+}
+
+async fn produce_translated_segment(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    target: &str,
+    fence_ask: FenceAsk,
+) -> Produced {
+    if let Some(refusal) = read_admission_refusal(orch, request, target).await {
+        return Produced::Segment(error_segment(target, refusal));
     }
     if is_web_target(target) {
         return Produced::Segment(produce_web_segment(orch, request, target).await);
@@ -543,7 +602,7 @@ async fn produce_translated_segment(
                         return Produced::Segment(error_segment(
                             requested_target,
                             missing_bare_path_refusal(requested_target, &segment.body),
-                        ))
+                        ));
                     }
                 }
             } else if lookup == target {
@@ -891,7 +950,7 @@ fn take_affordance_form(target: &str) -> Result<(String, bool), String> {
         other => {
             return Err(format!(
                 "`affordance` takes `full` (the whole contract: every key's meaning and an example) or `short` (the default), not `{other}`"
-            ))
+            ));
         }
     };
     Ok((strip_query_keys(target, &["affordance"]), full))
@@ -1284,6 +1343,49 @@ async fn produce_resource_segment_at(
     segment.meta.elapsed_ms = elapsed_ms;
     segment.meta.notes = notes;
     segment
+}
+
+fn status_segment(target: &str, result: Result<String, String>) -> ReadSegment {
+    let body = match result {
+        Ok(body) => body,
+        Err(error) => return error_segment(target, error),
+    };
+    let mut meta = SegmentMeta::new(
+        target,
+        SegmentKind::Resource,
+        NaturalUnit::Line,
+        cairn_common::read::BodyFormat::Markdown,
+    );
+    let (_, offset, limit) = split_line_scope(target, true);
+    let window = view::window_text_lines(&body, offset, limit);
+    let skip_chars = split_target_query(target)
+        .ok()
+        .and_then(|split| {
+            split
+                .params
+                .iter()
+                .find(|param| param.key == "char_offset")?
+                .value
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or(0);
+    let start = window
+        .body
+        .char_indices()
+        .nth(skip_chars)
+        .map_or(window.body.len(), |(index, _)| index);
+    meta.shown_units = window.shown;
+    meta.total_units = Some(window.total);
+    meta.offset = window.offset;
+    meta.limit = limit;
+    ReadSegment {
+        body: window.body[start..].to_string(),
+        affordance: None,
+        images: Vec::new(),
+        history: None,
+        meta,
+    }
 }
 
 /// A terminal resource segment. The terminal handler returns a structured

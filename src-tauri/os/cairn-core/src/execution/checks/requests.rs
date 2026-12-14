@@ -452,6 +452,23 @@ fn is_open_state(state: &str) -> bool {
     matches!(state, "accepted" | "queued" | "granted" | "running")
 }
 
+pub async fn rows_by_ids(
+    conn: &crate::storage::TrackedConnection,
+    ids: Vec<String>,
+) -> crate::storage::DbResult<Vec<CheckRequestRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds = vec!["?"; ids.len()].join(", ");
+    let sql = format!("SELECT {ROW_COLUMNS} FROM check_requests WHERE id IN ({binds})");
+    let mut rows = conn.query(&sql, ids).await?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next().await? {
+        result.push(CheckRequestRow::from_row(&row)?);
+    }
+    Ok(result)
+}
+
 pub async fn load_request(
     db: &LocalDb,
     project_id: &str,

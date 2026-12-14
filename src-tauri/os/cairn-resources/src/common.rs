@@ -602,15 +602,8 @@ pub(super) async fn get_direct_artifact_for_job(
     // Most recently written name wins. `version` is per-name, so ordering by it
     // would compare versions across unrelated output names; order by write
     // recency (`created_at`, then `rowid` as the insertion-order tiebreaker).
-    let sql = format!(
-        "
-        SELECT {ARTIFACT_COLUMNS}
-        FROM artifacts
-        WHERE job_id = ?1
-        ORDER BY created_at DESC, rowid DESC
-        LIMIT 1
-        "
-    );
+    let head = cairn_db::storage::address_lookup::ARTIFACT_LATEST_FOR_JOB.sql;
+    let sql = format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE id = ({head})");
     let mut rows = conn.query(sql.as_str(), (job_id,)).await.ok()?;
     rows.next()
         .await
@@ -629,15 +622,8 @@ pub(super) async fn get_named_artifact_for_job(
     job_id: &str,
     output_name: &str,
 ) -> Option<ResourceArtifact> {
-    let sql = format!(
-        "
-        SELECT {ARTIFACT_COLUMNS}
-        FROM artifacts
-        WHERE job_id = ?1 AND output_name = ?2
-        ORDER BY version DESC
-        LIMIT 1
-        "
-    );
+    let head = cairn_db::storage::address_lookup::ARTIFACT_HEAD.sql;
+    let sql = format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE id = ({head})");
     let mut rows = conn
         .query(sql.as_str(), params![job_id, output_name])
         .await

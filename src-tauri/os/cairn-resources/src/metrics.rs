@@ -490,6 +490,50 @@ fn history_page(params: &[QueryParam]) -> Result<HistoryPage, String> {
     })
 }
 
+/// The newest successful reading of the current definition, not the newest
+/// attempt or a success retained from an older definition.
+pub(super) async fn dated_reading_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    ids: Vec<i64>,
+) -> cairn_db::storage::DbResult<Vec<(i64, String)>> {
+    use cairn_core::internal::clock::stamp_millis;
+    use cairn_db::storage::RowExt;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT m.id, m.name, m.unit, r.value, r.at_ms FROM metrics m
+         LEFT JOIN metric_readings r ON r.id = (
+             SELECT id FROM metric_readings
+             WHERE metric_id = m.id AND generation = m.generation AND status = 'ok'
+             ORDER BY at_ms DESC, id DESC LIMIT 1
+         ) WHERE m.id IN ({binds})"
+    );
+    let values: Vec<cairn_db::turso::Value> = ids.into_iter().map(Into::into).collect();
+    let mut rows = conn.query(&sql, values).await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let id = row.i64(0)?;
+        let name = crate::status::label(&row.text(1)?);
+        let fact = match (row.opt_f64(3)?, row.opt_i64(4)?) {
+            (Some(value), Some(at)) => match stamp_millis(at) {
+                Some(at) => {
+                    let unit = row
+                        .opt_text(2)?
+                        .map(|unit| format!(" {}", crate::status::label(&unit)))
+                        .unwrap_or_default();
+                    format!("{name} · {}{unit} measured {at}", format_value(value))
+                }
+                None => "Status unavailable: invalid measurement date.".into(),
+            },
+            _ => format!("{name} · no successful reading for the current definition."),
+        };
+        out.push((id, fact));
+    }
+    Ok(out)
+}
+
 /// `cairn:@/metrics/<name>`.
 pub(crate) async fn read_metric(
     orch: &Orchestrator,

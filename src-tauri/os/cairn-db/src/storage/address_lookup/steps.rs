@@ -107,6 +107,19 @@ pub static TURN_BY_SEQUENCE: KeyStep = KeyStep::point(
     "SELECT id FROM turns WHERE session_id = ?1 AND sequence = ?2",
 );
 
+/// The generic artifact alias selects by physical publication order, not by
+/// version (which is local to a name). This is an edge selection, not the
+/// canonical named address's identity.
+pub static ARTIFACT_LATEST_FOR_JOB: KeyStep = KeyStep {
+    name: "artifact alias by latest write",
+    table: "artifacts",
+    unique_key: &["job_id", "created_at"],
+    form: KeyForm::EdgeLatest {
+        index: "idx_artifacts_job_id",
+    },
+    sql: "SELECT id FROM artifacts WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+};
+
 /// A named artifact's newest version.
 pub static ARTIFACT_HEAD: KeyStep = KeyStep {
     name: "artifact by name",
@@ -218,6 +231,20 @@ pub static CHECK_REQUEST_BY_NUMBER: KeyStep = KeyStep::point(
     "SELECT id FROM check_requests WHERE number = ?1 AND project_id = ?2 LIMIT 6",
 );
 
+pub static OPERATOR_REQUEST_BY_ID: KeyStep = KeyStep::point(
+    "operator request by legacy id",
+    "requests",
+    &["id"],
+    "SELECT id, number FROM requests WHERE id = ?1",
+);
+
+pub static CHECK_REQUEST_BY_ID: KeyStep = KeyStep::point(
+    "check request by legacy id",
+    "check_requests",
+    &["id"],
+    "SELECT id, number FROM check_requests WHERE id = ?1 AND project_id = ?2",
+);
+
 pub static CHECK_OBSERVATION_BY_NUMBER: KeyStep = KeyStep::point(
     "check observation by number",
     "check_result_observations",
@@ -239,6 +266,13 @@ pub static TENET_BY_NUMBER: KeyStep = KeyStep::point(
     "tenets",
     &["project_id", "number"],
     "SELECT id FROM tenets WHERE project_id = ?1 AND number = ?2",
+);
+
+pub static TENET_BY_SLUG: KeyStep = KeyStep::point(
+    "tenet by slug",
+    "tenets",
+    &["project_id", "slug"],
+    "SELECT id, number FROM tenets WHERE project_id = ?1 AND slug = ?2",
 );
 
 pub static CAMP_BY_SLUG: KeyStep = KeyStep::point(

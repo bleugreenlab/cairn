@@ -13,6 +13,146 @@ use cairn_core::issues::relations;
 use cairn_core::models::{ExecutionSnapshot, RecipeNodeType};
 use cairn_uri::{build_issue_comment_uri, build_issue_uri, build_node_uri};
 
+/// Project the issue's stored resolution or a named current facet with its
+/// own date, never the date of an unrelated issue edit.
+pub(super) async fn dated_lifecycle_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    ids: Vec<String>,
+) -> DbResult<Vec<(String, String)>> {
+    use cairn_core::internal::clock::stamp;
+    use cairn_core::internal::execution::approvals::{pending_approvals_conn, ApprovalScope};
+    use cairn_core::models::IssueStatus;
+    use std::collections::BTreeMap;
+
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds = cairn_db::sql::placeholders(ids.len());
+    let sql = format!(
+        "SELECT i.id, i.title, i.status, i.merged_at, i.closed_at, i.done_at, i.completed_at,
+                m.status, m.opened_at, m.github_pr_number,
+                (SELECT MAX(j.activity_at) FROM jobs j
+                  WHERE j.execution_id = e.id AND j.head_turn = 'running')
+           FROM issues i
+           LEFT JOIN executions e ON e.issue_id = i.id AND e.lifecycle = 'canonical'
+               AND i.status IN ('active', 'waiting')
+           LEFT JOIN merge_requests m ON m.id = e.current_pr_id
+          WHERE i.id IN ({binds})"
+    );
+    let mut rows = conn.query(&sql, ids).await?;
+    let mut stored = Vec::new();
+    let mut waiting = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let status = row
+            .text(2)?
+            .parse::<IssueStatus>()
+            .map_err(cairn_db::storage::DbError::Row)?;
+        if matches!(status, IssueStatus::Active | IssueStatus::Waiting) {
+            waiting.push(row.text(0)?);
+        }
+        stored.push((row, status));
+    }
+    drop(rows);
+    let mut pending = BTreeMap::new();
+    let mut missing = BTreeMap::new();
+    if !waiting.is_empty() {
+        let scope = ApprovalScope::Issues(waiting);
+        for output in
+            cairn_core::internal::execution::missing_output::blocked_on_output_conn(conn, &scope)
+                .await?
+        {
+            let at = output.unhanded_since.unwrap_or(output.since);
+            let entry = missing
+                .entry(output.issue_id.clone())
+                .or_insert_with(|| output.clone());
+            if (at, &output.job_id) > (entry.unhanded_since.unwrap_or(entry.since), &entry.job_id) {
+                *entry = output;
+            }
+        }
+        for approval in pending_approvals_conn(conn, &scope).await? {
+            // The Children census also prefers an actionable approval over a
+            // deferral, and keeps pending approvals in publication order.
+            let entry = pending
+                .entry(approval.issue_id.clone())
+                .or_insert_with(|| approval.clone());
+            if entry.deferral.is_some() && approval.deferral.is_none() {
+                *entry = approval;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (row, status) in stored {
+        let id = row.text(0)?;
+        let simple_date = match status {
+            IssueStatus::Merged => row.opt_i64(3)?,
+            IssueStatus::Closed => row.opt_i64(4)?,
+            IssueStatus::Done => row.opt_i64(5)?,
+            IssueStatus::Complete | IssueStatus::Failed => row.opt_i64(6)?,
+            IssueStatus::Backlog
+            | IssueStatus::Queued
+            | IssueStatus::Parked
+            | IssueStatus::Active
+            | IssueStatus::Waiting => None,
+        };
+        let evidence = match simple_date.and_then(stamp) {
+            Some(at) => Some(format!("{status} {at}")),
+            None if matches!(status, IssueStatus::Active | IssueStatus::Waiting) => {
+                if let Some(approval) = pending.get(&id) {
+                    let what = crate::status::label(approval.what());
+                    match &approval.deferral {
+                        Some(deferral) => stamp(deferral.created_at).map(|at| {
+                            format!(
+                                "{status} · {what} v{} deferred since {at}",
+                                approval.version
+                            )
+                        }),
+                        None => stamp(approval.pending_since).map(|at| {
+                            format!(
+                                "{status} · {what} v{} awaiting confirmation since {at}",
+                                approval.version
+                            )
+                        }),
+                    }
+                } else if let Some(output) = missing.get(&id) {
+                    let what = crate::status::label(output.what());
+                    if let Some(at) = output.unhanded_since {
+                        stamp(at).map(|at| {
+                            format!("{status} · idle without handoff: no {what} since {at}")
+                        })
+                    } else {
+                        stamp(output.since)
+                            .map(|at| format!("{status} · blocked: no {what} since {at}"))
+                    }
+                } else if row.opt_text(7)?.as_deref() == Some("open") {
+                    let pr = row
+                        .opt_i64(9)?
+                        .filter(|n| *n > 0)
+                        .map(|n| format!("PR #{n}"))
+                        .unwrap_or_else(|| "PR".into());
+                    row.opt_i64(8)?
+                        .and_then(stamp)
+                        .map(|at| format!("{status} · {pr} opened {at}"))
+                } else {
+                    row.opt_i64(10)?
+                        .and_then(stamp)
+                        .map(|at| format!("{status} · agent running since {at}"))
+                }
+            }
+            None => None,
+        };
+        let fact = match evidence {
+            Some(evidence) => format!("{} · {evidence}", crate::status::label(&row.text(1)?)),
+            None if !status.is_terminal() => {
+                format!("Status unavailable: no dated summary for this {status} issue.")
+            }
+            None => "Status unavailable: no persisted date for the current issue state.".into(),
+        };
+        out.push((id, fact));
+    }
+    Ok(out)
+}
+
 struct IssuePrSummary {
     number: Option<i32>,
     url: Option<String>,
@@ -1207,7 +1347,7 @@ async fn execution_snapshot_row(
                     return Err(format!(
                         "Execution {}/{}/{} has no snapshot",
                         project_key, number, exec_seq
-                    ))
+                    ));
                 }
                 Err(e) => return Err(storage_error("Failed to decode snapshot", e)),
             },
@@ -1215,7 +1355,7 @@ async fn execution_snapshot_row(
                 return Err(format!(
                     "Execution {}/{}/{} not found",
                     project_key, number, exec_seq
-                ))
+                ));
             }
             Err(e) => return Err(storage_error("Failed to load execution", e.into())),
         },
