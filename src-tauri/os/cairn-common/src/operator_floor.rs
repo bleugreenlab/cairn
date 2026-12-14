@@ -104,6 +104,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Stops an accepted act where the consumer permits cancellation",
     ),
     fixed(
+        "proceed_operator_request",
+        OperatorCredential,
+        Evidence::Any,
+        "Ends an accepted act early so a waiting rebuild relaunches",
+    ),
+    fixed(
         "supply_secret_slot",
         LocalUserVerification,
         Evidence::Any,
