@@ -550,12 +550,12 @@ impl ChecksSnapshot {
             Some(annotation) => format!("- {} [{state}] {annotation}{citation}", status.name),
             None => format!("- {} [{state}]{citation}", status.name),
         };
-        // The buckets themselves are on `/checks`; the resume carries only the
-        // headline of what the base's rows observed.
+        // The buckets themselves are on `/checks`; the resume carries the row
+        // they were compared against and the headline of what it observed.
         match &status.base_attribution {
             Some(attribution) => format!(
-                "{line}; against base `{}`: {}",
-                attribution.base.get(..12).unwrap_or(&attribution.base),
+                "{line}; against {}: {}",
+                attribution.compared(),
                 attribution.headline()
             ),
             None => line,
@@ -1148,6 +1148,48 @@ mod tests {
             wave_state: None,
             retired: None,
             platform_gaps: Vec::new(),
+        }
+    }
+
+    /// The resume names the row a lane's reds were compared against: its own
+    /// commit, platform and observation, or the base and platform that had
+    /// none.
+    #[test]
+    fn an_attributed_lane_names_the_row_it_was_compared_against() {
+        use crate::execution::checks_base::partition;
+        use crate::execution::checks_base::tests::{failures, main_row};
+        use crate::execution::checks_main::BaseMatch;
+        let base = "887889f3c6440000";
+        let row = main_row(base, &[("a", "failed")]);
+        let mut linux = lane("rust-tests", NodeCheckState::Failed);
+        linux.base_attribution = Some(partition(
+            base,
+            "linux",
+            "rust-tests",
+            &failures(&["a"]),
+            Ok(Some((&row, BaseMatch::Commit))),
+        ));
+        let mut macos = lane("frontend-tests", NodeCheckState::Failed);
+        macos.base_attribution = Some(partition(
+            base,
+            "macos",
+            "frontend-tests",
+            &failures(&["a"]),
+            Ok(None),
+        ));
+        let lines = snapshot(vec![linux, macos], HeadTurn::Idle, false)
+            .lane_account(None)
+            .lines;
+        for expected in [
+            "; against main `887889f3c644` on linux \
+             (cairn://p/cairn/check-observations/e884003b): 1 red at base on linux",
+            "; against base `887889f3c644` on macos, no qualifying row: 1 unknown at base \
+             (no complete run at base on macos)",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.ends_with(expected)),
+                "{expected}: {lines:?}"
+            );
         }
     }
 

@@ -114,6 +114,13 @@ pub enum MainOwn {
         /// The main row's observation the attribution read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observation: Option<String>,
+        /// The platform that row ran on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform: Option<String>,
+        /// The row's own commit, when it answered for the base by having the
+        /// base's tree rather than being the base.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
     },
 }
 
@@ -1430,19 +1437,22 @@ pub(crate) fn classify_lane(
     if status.state == NodeCheckState::Failed {
         // A lane with no failure the attribution placed on main is not
         // accounted for by it, however empty its branch-side buckets are.
-        let accounted = status.base_attribution.as_ref().filter(|attribution| {
-            attribution.accounted_by_base()
+        // Only a row that answers for the base accounts for anything.
+        let accounted = status.base_attribution.as_ref().and_then(|attribution| {
+            let row = attribution.base_row.found()?;
+            (attribution.accounted_by_base()
                 && !(attribution.red_at_base.is_empty()
                     && attribution.failing_differently.is_empty()
-                    && attribution.intermittent_on_main.is_empty())
+                    && attribution.intermittent_on_main.is_empty()))
+            .then_some((attribution, row))
         });
-        if let Some(attribution) = accounted {
+        if let Some((attribution, row)) = accounted {
             let main_own = MainOwn::RedAtBase {
                 base: attribution.base.clone(),
-                observation: attribution
-                    .main_row
-                    .as_ref()
-                    .map(|row| row.observation.clone()),
+                observation: Some(row.observation.clone()),
+                platform: Some(row.platform.clone()),
+                commit: (row.matched == crate::execution::checks_main::BaseMatch::Tree)
+                    .then(|| row.commit.clone()),
             };
             return (None, Some(main_own));
         }
@@ -4964,7 +4974,8 @@ mod tests {
     /// hold that is main's own is never the branch's missing verdict.
     #[test]
     fn a_lane_without_a_verdict_says_why_and_mains_own_is_set_apart() {
-        use crate::execution::checks_base::{partition, MainRow};
+        use crate::execution::checks_base::{partition, tests::main_row};
+        use crate::execution::checks_main::BaseMatch;
         use crate::execution::checks_status::{test_status, NodeCheckState};
         let classify = |status: &crate::execution::checks_status::NodeCheckStatus, planned| {
             classify_lane(status, planned)
@@ -5014,17 +5025,15 @@ mod tests {
         );
 
         let mut red = test_status("rust-tests", "advisory", "review", NodeCheckState::Failed);
-        let mut attribution = partition("base0123456789", "macos", &[], None, None);
+        let mut row = main_row("base0123456789", &[]);
+        row.reference = "cairn://p/cairn/check-observations/7".to_string();
+        row.platform = "macos".to_string();
+        let found = Ok(Some((&row, BaseMatch::Commit)));
+        let mut attribution = partition("base0123456789", "macos", "rust-tests", &[], found);
         // An attribution that placed no failure on main accounts for none.
         red.base_attribution = Some(attribution.clone());
         assert_eq!(classify(&red, false), (None, None));
         attribution.red_at_base.push("a::test".to_string());
-        attribution.main_row = Some(MainRow {
-            commit: "base0123456789".to_string(),
-            observation: "cairn://p/cairn/check-observations/7".to_string(),
-            at_base: true,
-            commits_before_base: Some(0),
-        });
         red.base_attribution = Some(attribution.clone());
         assert_eq!(
             classify(&red, false),
@@ -5033,9 +5042,40 @@ mod tests {
                 Some(MainOwn::RedAtBase {
                     base: "base0123456789".to_string(),
                     observation: Some("cairn://p/cairn/check-observations/7".to_string()),
+                    platform: Some("macos".to_string()),
+                    commit: None,
                 })
             )
         );
+        // A row of another commit on the base's tree is named by its commit.
+        let mut tree = main_row("same0tree0commit", &[]);
+        tree.reference = row.reference.clone();
+        let mut by_tree = partition(
+            "base0123456789",
+            "linux",
+            "rust-tests",
+            &[],
+            Ok(Some((&tree, BaseMatch::Tree))),
+        );
+        by_tree.red_at_base.push("a::test".to_string());
+        red.base_attribution = Some(by_tree);
+        assert_eq!(
+            classify(&red, false),
+            (
+                None,
+                Some(MainOwn::RedAtBase {
+                    base: "base0123456789".to_string(),
+                    observation: Some("cairn://p/cairn/check-observations/7".to_string()),
+                    platform: Some("linux".to_string()),
+                    commit: Some("same0tree0commit".to_string()),
+                })
+            )
+        );
+        // With no row at the base nothing is main's, whatever the buckets say.
+        let mut absent = partition("base0123456789", "macos", "rust-tests", &[], Ok(None));
+        absent.red_at_base.push("a::test".to_string());
+        red.base_attribution = Some(absent);
+        assert_eq!(classify(&red, false), (None, None));
         attribution.green_at_base.push("b::test".to_string());
         red.base_attribution = Some(attribution);
         assert_eq!(

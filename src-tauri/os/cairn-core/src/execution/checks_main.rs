@@ -5329,7 +5329,7 @@ static CANDIDATE_READS: tokio::sync::Semaphore =
 
 /// [`CANDIDATE_SCAN`] for a chain read from a branch's base: every main row
 /// recorded since the base is newer than the rows that can answer it.
-const BASE_CANDIDATE_SCAN: i64 = 256;
+pub(crate) const BASE_CANDIDATE_SCAN: i64 = 256;
 
 /// A per-test row observed the whole suite: a fast, filtered, or empty
 /// selection is not the suite (tenet 695), and a tiered run's deferred tests
@@ -5370,6 +5370,38 @@ async fn latest_complete_row(
     filter: RowFilter<'_>,
     names: ExecutorNames<'_>,
 ) -> Result<Option<CadenceRow>, String> {
+    match candidate_row(db, project_id, project_key, lane, filter, names).await? {
+        Candidate::Found(row) => Ok(Some(*row)),
+        Candidate::Exhausted => Ok(None),
+        Candidate::Saturated { scan } => Err(format!(
+            "a read of the {scan} newest candidates held no complete whole-suite row, and older rows were not read"
+        )),
+    }
+}
+
+/// What [`candidate_row`] found.
+enum Candidate {
+    Found(Box<CadenceRow>),
+    /// Every candidate was read and none qualified.
+    Exhausted,
+    /// None qualified, but a read returned its full bound of `scan` rows, so
+    /// older candidates went unread.
+    Saturated {
+        scan: i64,
+    },
+}
+
+/// [`latest_complete_row`], with a read that filled its bound without a
+/// qualifying row typed rather than an error, for a caller that tries other
+/// lanes before concluding.
+async fn candidate_row(
+    db: &LocalDb,
+    project_id: &str,
+    project_key: &str,
+    lane: &CadenceLane,
+    filter: RowFilter<'_>,
+    names: ExecutorNames<'_>,
+) -> Result<Candidate, String> {
     use cairn_db::sql::placeholders;
     use cairn_db::turso::Value as SqlValue;
 
@@ -5455,15 +5487,13 @@ async fn latest_complete_row(
             .await
             .map_err(|error| format!("candidate {id} could not be read: {error}"))?;
         if let CadenceVerdict::Complete(row) = lane.verdict.classify(row) {
-            return Ok(Some(row));
+            return Ok(Candidate::Found(Box::new(row)));
         }
     }
-    if saturated {
-        return Err(format!(
-            "a read of the {scan} newest candidates held no complete whole-suite row, and older rows were not read"
-        ));
-    }
-    Ok(None)
+    Ok(match saturated {
+        true => Candidate::Saturated { scan },
+        false => Candidate::Exhausted,
+    })
 }
 
 /// The statement [`latest_complete_row`] reads its candidates with: the lane's
@@ -5607,38 +5637,132 @@ impl CandidateRead {
     }
 }
 
-/// The nearest complete whole-suite row of the per-test `check` on `platform`
-/// whose tree is on `chain`, in [`tree_order`]. With `chain` read from a
-/// branch's base, this is the main row the base is judged by: the nearest at or
-/// before it, whoever armed it, and never one recorded on a later main tree.
-pub(crate) async fn nearest_row_on_chain(
+/// Why a row answers for a branch's base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum BaseMatch {
+    /// The row's own commit is the base.
+    Commit,
+    /// The row is of another commit whose Git tree is the base's.
+    Tree,
+}
+
+/// How many complete rows on the base's tree [`row_at_base`] reads per
+/// platform, newest first.
+pub(crate) const TREE_CANDIDATE_SCAN: i64 = 16;
+
+/// What [`row_at_base`] found for a branch's base.
+#[derive(Debug)]
+pub(crate) enum BaseRowRead {
+    /// This row answers for the base, matched this way.
+    Found(Box<CadenceRow>, BaseMatch),
+    /// No row answers: every read was exhaustive.
+    Absent,
+    /// No row answered, but a read on these platforms (at the base commit or
+    /// on its tree) returned its full bound of rows, none complete, so an
+    /// older run went unread. Not a finding that none exists.
+    Inconclusive { platforms: Vec<String> },
+}
+
+/// The complete whole-suite row of the per-test `check` that answers for
+/// `base`, on one of `platforms`: the check's verdict trust set
+/// ([`crate::execution::check_identity::verdict_platforms`], the set reuse
+/// reads by), tried in the order given. A row whose own commit is `base`, any
+/// cadence, answers first; else, with `base_tree`, one of another commit that
+/// observed the same Git tree. Nothing else answers for a base: not the
+/// nearest older row, which observed a tree the base has since changed, and
+/// not a cached alias at the base, which names an observation of whatever
+/// tree its source ran (cairn/5883). `own_job`'s rows never answer by tree,
+/// so a branch whose tree is its base's cannot corroborate itself. An empty
+/// trust set answers nothing. A tree read that fills its bound with rows that
+/// are not complete verdicts leaves the answer [`BaseRowRead::Inconclusive`]
+/// unless another platform answers, as the commit read's saturation does.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn row_at_base(
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
     check: &str,
-    platform: &str,
-    chain: &MainChain,
+    platforms: &[String],
+    base: &str,
+    base_tree: Option<&str>,
+    own_job: &str,
     names: ExecutorNames<'_>,
-) -> Result<Option<CadenceRow>, String> {
-    let lane = CadenceLane {
+) -> Result<BaseRowRead, String> {
+    let lane = |platform: &str| CadenceLane {
         check: check.to_string(),
         platform: platform.to_string(),
         notify: String::new(),
         verdict: LaneVerdict::PerTest,
     };
-    latest_complete_row(
-        db,
-        project_id,
-        project_key,
-        &lane,
-        RowFilter {
-            main_chain: Some(chain),
-            chain_only: true,
-            ..RowFilter::default()
+    let chain = MainChain::from_log(base);
+    let mut truncated: Vec<String> = Vec::new();
+    for platform in platforms {
+        let at_commit = candidate_row(
+            db,
+            project_id,
+            project_key,
+            &lane(platform),
+            RowFilter {
+                commit: Some(base),
+                main_chain: Some(&chain),
+                chain_only: true,
+                ..RowFilter::default()
+            },
+            names,
+        )
+        .await?;
+        match at_commit {
+            Candidate::Found(row) => return Ok(BaseRowRead::Found(row, BaseMatch::Commit)),
+            Candidate::Saturated { .. } => truncated.push(platform.clone()),
+            Candidate::Exhausted => {}
+        }
+    }
+    for platform in base_tree.map_or(&[][..], |_| platforms) {
+        let tree = base_tree.unwrap_or_default();
+        // One equality per platform: Turso does not seek an `IN` list on a
+        // non-leading column. `complete = 1 AND failure_kind IS NULL` is the
+        // index's partial predicate, spelled identically so Turso can use it.
+        let candidates = db
+            .query_all(
+                format!(
+                    "SELECT id FROM check_result_observations
+                       INDEXED BY idx_check_observations_tree_candidates
+                      WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
+                        AND tree_hash = ?4 AND complete = 1 AND failure_kind IS NULL
+                        AND {PER_TEST_WHOLE_SUITE} AND COALESCE(job_id, '') != ?5
+                      ORDER BY ran_at DESC LIMIT {TREE_CANDIDATE_SCAN}"
+                ),
+                (
+                    project_id.to_string(),
+                    check.to_string(),
+                    platform.clone(),
+                    tree.to_string(),
+                    own_job.to_string(),
+                ),
+                |row| row.text(0),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let full = candidates.len() as i64 >= TREE_CANDIDATE_SCAN;
+        for id in candidates {
+            let row = load_row(db, project_key, &id, names)
+                .await
+                .map_err(|error| format!("candidate {id} could not be read: {error}"))?;
+            if let CadenceVerdict::Complete(row) = LaneVerdict::PerTest.classify(row) {
+                return Ok(BaseRowRead::Found(Box::new(row), BaseMatch::Tree));
+            }
+        }
+        if full && !truncated.contains(platform) {
+            truncated.push(platform.clone());
+        }
+    }
+    Ok(match truncated.is_empty() {
+        true => BaseRowRead::Absent,
+        false => BaseRowRead::Inconclusive {
+            platforms: truncated,
         },
-        names,
-    )
-    .await
+    })
 }
 
 /// How many of main's rows at or before a branch's base a failure's rate on
@@ -10304,61 +10428,6 @@ mod tests {
             text.contains("Compared with: cairn://p/cairn/check-observations/8, the previous manual row on `fedora`"),
             "{text}"
         );
-    }
-
-    /// A base is judged by the nearest whole-suite row at or before it: a main
-    /// cadence row on a later tip is off the base's chain and never answers,
-    /// and a row on an agent branch never observed main.
-    #[tokio::test]
-    async fn a_base_is_judged_by_the_nearest_row_at_or_before_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = cadence_db(&temp).await;
-        let names = |executor: &str| executor.to_string();
-        let red: &[(&str, &str)] = &[("a", "failed")];
-        let green: &[(&str, &str)] = &[("a", "passed")];
-        for (id, ran_at, cadence, commit, tests) in [
-            ("cad-old", 1, "main", "old", red),
-            ("man-q", 2, "manual", "q", red),
-            // Main moved on and the test went green there after the base.
-            ("cad-tip", 5, "main", "tip", green),
-            ("side", 6, "review", "side", green),
-        ] {
-            store(
-                &db,
-                Stored {
-                    id,
-                    executor: "bbs",
-                    ran_at,
-                    cadence,
-                    commit,
-                    selection: "full",
-                    failure_kind: None,
-                    tests,
-                },
-            )
-            .await;
-        }
-        // Main's first-parent chain read from the base, which no row observed.
-        let chain = MainChain::from_log("base\nq\nold\n");
-        let row = nearest_row_on_chain(&db, "p", "cairn", "rust-tests", "linux", &chain, &names)
-            .await
-            .unwrap()
-            .expect("a row behind the base");
-        assert_eq!(row.id, "man-q");
-        assert!(matches!(row.tests.get("a"), Some(TestOutcome::Failed(_))));
-
-        let none = nearest_row_on_chain(
-            &db,
-            "p",
-            "cairn",
-            "rust-tests",
-            "linux",
-            &MainChain::from_log("base\n"),
-            &names,
-        )
-        .await
-        .unwrap();
-        assert!(none.is_none(), "no row at or before the base: {none:?}");
     }
 
     /// A test's rate on main is read over the newest ten whole-suite rows on

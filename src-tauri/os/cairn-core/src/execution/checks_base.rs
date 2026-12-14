@@ -9,35 +9,35 @@
 //! same ledger on the branch's behalf, and reports what it observed, never what
 //! caused it.
 //!
-//! Each failure a branch's test lane names is read against the nearest complete
-//! whole-suite row at or before the base on the lane's own verdict platform.
-//! Only a row whose own commit IS the base speaks for the base. A row on an
-//! older commit observed a tree the base has since changed, and a cached alias
-//! at the base names a reusable observation of another tree under a key that
-//! does not yet fold every input its command reads (cairn/5883), so neither
-//! answers for the base. Each failure lands in exactly one bucket:
+//! Each failure a branch's test lane names is read against the one row that
+//! answers for the base ([`row_at_base`]): a complete whole-suite row on the
+//! lane's own verdict platform whose commit is the base or, failing that, a row
+//! of another commit that observed the base's Git tree (never one of the
+//! branch's own job). Nothing else answers for the base. An older row observed
+//! a tree the base has since changed, another platform's row ran on another
+//! host, and a cached alias at the base names an observation of whatever tree
+//! its source ran (cairn/5883). Each failure lands in exactly one bucket:
 //!
-//! - **red at base**: the exact base's row failed it too.
-//! - **failing differently**: the exact base's row failed it, with a different
+//! - **red at base**: the base's row failed it too.
+//! - **failing differently**: the base's row failed it, with a different
 //!   failure signature than the branch's.
-//! - **intermittent on main**: the exact base's row passed it, but another of
-//!   main's recent rows at or before the base failed it.
-//! - **passed at base**: the exact base's row and every recent main row that ran
-//!   it passed it. This is an observed difference between the base and the
+//! - **intermittent on main**: the base's row passed it, but another of main's
+//!   recent rows at or before the base failed it.
+//! - **passed at base**: the base's row and every recent main row that ran it
+//!   passed it. This is an observed difference between the base and the
 //!   branch, not proof the branch caused it: the test may be flaky off main, or
 //!   depend on the host.
-//! - **base unobserved**: the nearest row is older than the base. What it said,
-//!   passed or red, is kept, but nothing is charged on its word.
-//! - **uncovered**: the row did not observe the test (it is new, or main
-//!   skipped it), or no row exists at or before the base.
+//! - **unknown at base**: no row answers for the base ([`BaseRow::Absent`]),
+//!   the bounded tree read was full without a verdict
+//!   ([`BaseRow::Inconclusive`]), no run at the base could answer
+//!   ([`BaseRow::NotAtBase`], [`BaseRow::Untrusted`]), the read for one failed
+//!   ([`BaseRow::Unread`]), or the base's row did not run the test (it is new,
+//!   or skipped there). The reason is always said.
 //!
-//! Three reads qualify the buckets without moving a failure between them. An
-//! exact-base row on another platform that failed an unanswered test is cited
-//! as corroboration from that platform, never as this platform's verdict, and
-//! its green is never reused. The nearest whole-suite main-chain row on each
-//! other configured platform also supplies its verdict and distance for
-//! unanswered tests, explicitly as context and never as this platform's verdict.
-//! A test that passed at base and failed on other
+//! Two reads qualify the buckets without moving a failure between them. An
+//! exact-base row on another platform that failed a test unknown at base is
+//! cited as corroboration from that platform, never as this platform's verdict,
+//! and its green is never reused. A test that passed at base and failed on other
 //! jobs' recent rows of the same suite is named with those rows, so a reader can
 //! tell a test that fails elsewhere from one that fails only here. A read that
 //! fails leaves its answer unknown, and says so; it never reads as absence.
@@ -45,8 +45,11 @@
 //! A lane is attributed wherever its red is reported: from its stored row on
 //! the wake, `/checks` and the settle resume, and from the outcome a write
 //! wave just recorded on the inline summary of the committing tool result.
-//! Every surface renders [`BaseAttribution::headline`] and
-//! [`BaseAttribution::lines`], and the serialized form carries both.
+//! Every surface renders [`BaseAttribution::headline`]. The operator's checks
+//! panel renders [`BaseAttribution::lines`], each linking the observation it
+//! compared; agent surfaces render [`BaseAttribution::line_texts`], the same
+//! lines with the compared row ([`BaseAttribution::compared`]) named once and
+//! each line's remedy appended.
 //!
 //! Only a branch cut from the project's default branch is attributed, and only
 //! a test runner's lane (`nextest`, `vitest`, `bun-test`): a lint already
@@ -64,8 +67,8 @@ use crate::execution::check_parsers::{
 };
 use crate::execution::checks::CheckOutcome;
 use crate::execution::checks_main::{
-    failure_signature, first_parent_ancestry, nearest_row_on_chain, rates_on_chain, CadenceRow,
-    ExecutorNames, MainChain, TestOutcome, TestRate, PER_TEST_WHOLE_SUITE,
+    failure_signature, first_parent_ancestry, rates_on_chain, row_at_base, BaseMatch, BaseRowRead,
+    CadenceRow, ExecutorNames, MainChain, TestOutcome, TestRate, PER_TEST_WHOLE_SUITE,
 };
 use crate::execution::checks_status::{row_existence, LaneExistence};
 use crate::execution::checks_turn_end::JobCoords;
@@ -84,38 +87,44 @@ pub(crate) struct BranchFailure {
 /// One branch lane's failing tests, partitioned against main at its base.
 ///
 /// Every name the lane failed is in exactly one of `red_at_base`,
-/// `failing_differently`, `green_at_base`, `intermittent_on_main`,
-/// `base_unobserved` and `uncovered`. The rest qualifies those buckets.
+/// `failing_differently`, `green_at_base`, `intermittent_on_main` and
+/// `unknown_at_base`. The rest qualifies those buckets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseAttribution {
     /// The branch's fork point on main.
     pub(crate) base: String,
-    /// The lane's verdict platform, which every same-platform bucket is about.
+    /// The lane's verdict platform, the only platform whose row answers for
+    /// the base.
     pub(crate) platform: String,
-    /// The nearest complete whole-suite row at or before `base` on `platform`.
-    /// `None` when main has none, and every failure is then uncovered.
-    pub(crate) main_row: Option<MainRow>,
-    /// Failed on the exact base's row too.
+    /// The lane's suite.
+    pub(crate) check: String,
+    /// The suite's verdict trust set: the platforms whose row may answer for
+    /// the base, the lane's own first.
+    pub(crate) trusted: Vec<String>,
+    /// The row that answers for the base on `platform`, or why there is none.
+    pub(crate) base_row: BaseRow,
+    /// The base's Git tree could not be read, so only a row at the base commit
+    /// itself was looked for.
+    pub(crate) base_tree_unread: bool,
+    /// Failed on the base's row too.
     pub(crate) red_at_base: Vec<String>,
-    /// Failed on the exact base's row, with another signature than here.
+    /// Failed on the base's row, with another signature than here.
     pub(crate) failing_differently: Vec<FailingDifferently>,
-    /// Passed on the exact base's row and on every recent main row that ran
-    /// it: red here, green there, which shows where the red appeared and not
+    /// Passed on the base's row and on every recent main row that ran it:
+    /// red here, green there, which shows where the red appeared and not
     /// what caused it.
     pub(crate) green_at_base: Vec<String>,
-    /// Passed on the exact base's row but failed on another of main's recent
-    /// rows at or before the base.
+    /// Passed on the base's row but failed on another of main's recent rows
+    /// at or before the base.
     pub(crate) intermittent_on_main: Vec<RateOnMain>,
     /// Why main's recent rows could not be read for `green_at_base`: their
     /// intermittence is unknown.
     pub(crate) main_rate_unread: Option<String>,
-    /// Observed only by a row older than the base: the base itself is
-    /// unobserved on `platform`.
-    pub(crate) base_unobserved: Vec<OlderStanding>,
-    /// Not observed by `main_row`, or there is no `main_row`.
-    pub(crate) uncovered: Vec<String>,
-    /// Exact-base rows on other platforms that failed one of the tests this
-    /// platform's row could not answer for the base.
+    /// Not answered for the base: no row answers for it, the read for one
+    /// failed, or its row did not run the test. `base_row` says which.
+    pub(crate) unknown_at_base: Vec<String>,
+    /// Exact-base rows on other platforms that failed one of
+    /// `unknown_at_base`.
     pub(crate) red_at_base_elsewhere: Vec<ElsewhereAtBase>,
     /// Why those rows could not be read.
     pub(crate) elsewhere_unread: Option<String>,
@@ -124,9 +133,38 @@ pub struct BaseAttribution {
     pub(crate) other_jobs: Vec<OtherJobFailure>,
     /// Why those rows could not be read.
     pub(crate) other_jobs_unread: Option<String>,
-    /// Nearest other-platform rows, qualifying unanswered tests without reuse.
-    pub(crate) nearest_elsewhere: Vec<NearestElsewhere>,
-    pub(crate) nearest_elsewhere_unread: Option<String>,
+}
+
+/// The row a [`BaseAttribution`] was read against, or why there is none.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub(crate) enum BaseRow {
+    /// A complete whole-suite row on the lane's platform answers for the base.
+    Found(MainRow),
+    /// No complete whole-suite row on a trusted platform is at the base's
+    /// commit or tree.
+    Absent,
+    /// No row answered, but the bounded read of the base's tree on these
+    /// platforms was full of rows that are not complete verdicts, so an older
+    /// run of that tree went unread.
+    Inconclusive { platforms: Vec<String> },
+    /// The checks contract at the base does not define the suite, so no run
+    /// at the base can answer for it. Nothing was looked for.
+    NotAtBase,
+    /// The suite's `verdictPlatforms` is empty: no platform's run is its
+    /// verdict, at the base or anywhere. Nothing was looked for.
+    Untrusted,
+    /// The read for one failed.
+    Unread { error: String },
+}
+
+impl BaseRow {
+    pub(crate) fn found(&self) -> Option<&MainRow> {
+        match self {
+            BaseRow::Found(row) => Some(row),
+            _ => None,
+        }
+    }
 }
 
 /// One test's rate of failure on main's recent rows at or before the base.
@@ -140,24 +178,20 @@ pub(crate) struct RateOnMain {
     pub(crate) ran: usize,
 }
 
-/// The main row a [`BaseAttribution`] was read against.
+/// The row that answers for a base.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MainRow {
-    /// The commit the row's observation itself recorded: its actual source,
-    /// whatever revision a reader asked for.
+    /// The commit the row's observation itself recorded: the base, or under a
+    /// tree match another commit with the base's tree.
     pub(crate) commit: String,
     /// The row's canonical `check-observations` URI.
     pub(crate) observation: String,
-    /// Whether `commit` is the base, the only row that speaks for it.
-    pub(crate) at_base: bool,
-    /// How many first-parent commits `commit` sits behind the base: 0 at the
-    /// base. `None` when the base's chain does not place it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) commits_before_base: Option<usize>,
+    pub(crate) platform: String,
+    pub(crate) matched: BaseMatch,
 }
 
-/// A test red at the exact base that fails another way here.
+/// A test red at the base that fails another way here.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FailingDifferently {
@@ -166,39 +200,14 @@ pub(crate) struct FailingDifferently {
     pub(crate) at_base: String,
 }
 
-/// What a row older than the base recorded for a test.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum OlderOutcome {
-    Passed,
-    Failed,
-}
-
-/// A failure the base is unobserved for, with what the older row said.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct OlderStanding {
-    pub(crate) name: String,
-    pub(crate) older_row: OlderOutcome,
-}
-
-/// The exact base's row on another platform, and which unanswered tests it
-/// failed.
+/// The exact base's row on another platform, and which tests unknown at base
+/// it failed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ElsewhereAtBase {
     pub(crate) platform: String,
     pub(crate) observation: String,
     pub(crate) red: Vec<String>,
-}
-
-/// A nearest whole-suite main-chain row on another configured platform.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct NearestElsewhere {
-    pub(crate) platform: String,
-    pub(crate) row: MainRow,
-    pub(crate) tests: Vec<OlderStanding>,
 }
 
 /// Another job's row of the same suite that failed a test that passed at base.
@@ -227,8 +236,7 @@ pub(crate) struct OtherJobFailure {
 pub(crate) enum LineKind {
     GreenAtBase,
     FailingDifferently,
-    BaseUnobserved,
-    Uncovered,
+    UnknownAtBase,
     RedAtBase,
     Intermittent,
     Elsewhere,
@@ -239,7 +247,17 @@ pub(crate) enum LineKind {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttributionLine {
     pub(crate) kind: LineKind,
+    /// What the line found, naming no commit or observation: the operator's
+    /// panel links `observation` instead, and agent surfaces name the
+    /// compared row once ([`BaseAttribution::line_texts`]).
     pub(crate) text: String,
+    /// The observation the line read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) observation: Option<String>,
+    /// What an agent can do to get an answer. Agent surfaces append it; the
+    /// operator's panel does not, since an operator files no check requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) remedy: Option<String>,
 }
 
 impl serde::Serialize for BaseAttribution {
@@ -249,47 +267,48 @@ impl serde::Serialize for BaseAttribution {
         struct View<'a> {
             base: &'a str,
             platform: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            main_row: Option<&'a MainRow>,
+            check: &'a str,
+            trusted_platforms: &'a [String],
+            base_row: &'a BaseRow,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            base_tree_unread: bool,
             red_at_base: &'a [String],
             failing_differently: &'a [FailingDifferently],
             green_at_base: &'a [String],
             intermittent_on_main: &'a [RateOnMain],
             #[serde(skip_serializing_if = "Option::is_none")]
             main_rate_unread: Option<&'a str>,
-            base_unobserved: &'a [OlderStanding],
-            uncovered: &'a [String],
+            unknown_at_base: &'a [String],
             red_at_base_elsewhere: &'a [ElsewhereAtBase],
             #[serde(skip_serializing_if = "Option::is_none")]
             elsewhere_unread: Option<&'a str>,
             other_jobs: &'a [OtherJobFailure],
             #[serde(skip_serializing_if = "Option::is_none")]
             other_jobs_unread: Option<&'a str>,
-            nearest_elsewhere: &'a [NearestElsewhere],
-            #[serde(skip_serializing_if = "Option::is_none")]
-            nearest_elsewhere_unread: Option<&'a str>,
             accounted_by_base: bool,
+            compared: String,
             headline: String,
             lines: Vec<AttributionLine>,
         }
         View {
             base: &self.base,
             platform: &self.platform,
-            main_row: self.main_row.as_ref(),
+            check: &self.check,
+            trusted_platforms: &self.trusted,
+            base_row: &self.base_row,
+            base_tree_unread: self.base_tree_unread,
             red_at_base: &self.red_at_base,
             failing_differently: &self.failing_differently,
             green_at_base: &self.green_at_base,
             intermittent_on_main: &self.intermittent_on_main,
             main_rate_unread: self.main_rate_unread.as_deref(),
-            base_unobserved: &self.base_unobserved,
-            uncovered: &self.uncovered,
+            unknown_at_base: &self.unknown_at_base,
             red_at_base_elsewhere: &self.red_at_base_elsewhere,
             elsewhere_unread: self.elsewhere_unread.as_deref(),
             other_jobs: &self.other_jobs,
             other_jobs_unread: self.other_jobs_unread.as_deref(),
-            nearest_elsewhere: &self.nearest_elsewhere,
-            nearest_elsewhere_unread: self.nearest_elsewhere_unread.as_deref(),
             accounted_by_base: self.accounted_by_base(),
+            compared: self.compared(),
             headline: self.headline(),
             lines: self.lines(),
         }
@@ -297,59 +316,60 @@ impl serde::Serialize for BaseAttribution {
     }
 }
 
-/// What main's row recorded for one failure a branch names.
+/// What the base's row recorded for one failure a branch names.
 enum Observed {
     Red(Option<String>),
     Green,
 }
 
-/// Sort `failures` by what `main_row` recorded for each.
-///
-/// `commits_before_base` places `main_row` on the base's first-parent chain,
-/// for display. Whether the row speaks for the base is not read from it: only
-/// a row whose own commit is `base` does.
+/// Sort `failures` by what the base's row recorded for each. `read` is the
+/// row [`row_at_base`] found with how it matched, `Ok(None)` when no row
+/// answers for the base, or why the read failed; without a row every failure
+/// is unknown at base.
 pub(crate) fn partition(
     base: &str,
     platform: &str,
+    check: &str,
     failures: &[BranchFailure],
-    main_row: Option<&CadenceRow>,
-    commits_before_base: Option<usize>,
+    read: Result<Option<(&CadenceRow, BaseMatch)>, String>,
 ) -> BaseAttribution {
-    let at_base = main_row.is_some_and(|row| row.commit == base);
+    let (base_row, row) = match read {
+        Ok(Some((row, matched))) => (
+            BaseRow::Found(MainRow {
+                commit: row.commit.clone(),
+                observation: row.reference.clone(),
+                platform: row.platform.clone(),
+                matched,
+            }),
+            Some(row),
+        ),
+        Ok(None) => (BaseRow::Absent, None),
+        Err(error) => (BaseRow::Unread { error }, None),
+    };
     let mut attribution = BaseAttribution {
         base: base.to_string(),
         platform: platform.to_string(),
-        main_row: main_row.map(|row| MainRow {
-            commit: row.commit.clone(),
-            observation: row.reference.clone(),
-            at_base,
-            commits_before_base: if at_base {
-                Some(0)
-            } else {
-                commits_before_base
-            },
-        }),
+        check: check.to_string(),
+        trusted: vec![platform.to_string()],
+        base_row,
+        base_tree_unread: false,
         red_at_base: Vec::new(),
         failing_differently: Vec::new(),
         green_at_base: Vec::new(),
         intermittent_on_main: Vec::new(),
         main_rate_unread: None,
-        base_unobserved: Vec::new(),
-        uncovered: Vec::new(),
+        unknown_at_base: Vec::new(),
         red_at_base_elsewhere: Vec::new(),
         elsewhere_unread: None,
         other_jobs: Vec::new(),
         other_jobs_unread: None,
-        nearest_elsewhere: Vec::new(),
-        nearest_elsewhere_unread: None,
     };
     for failure in failures {
         let name = failure.name.clone();
-        let observed = main_row.and_then(|row| observed(row, &name));
-        match (at_base, observed) {
-            (_, None) => attribution.uncovered.push(name),
-            (true, Some(Observed::Green)) => attribution.green_at_base.push(name),
-            (true, Some(Observed::Red(at_base_signature))) => {
+        match row.and_then(|row| observed(row, &name)) {
+            None => attribution.unknown_at_base.push(name),
+            Some(Observed::Green) => attribution.green_at_base.push(name),
+            Some(Observed::Red(at_base_signature)) => {
                 match differing(failure.signature.as_deref(), at_base_signature.as_deref()) {
                     Some((here, there)) => {
                         attribution.failing_differently.push(FailingDifferently {
@@ -361,13 +381,6 @@ pub(crate) fn partition(
                     None => attribution.red_at_base.push(name),
                 }
             }
-            (false, Some(observed)) => attribution.base_unobserved.push(OlderStanding {
-                name,
-                older_row: match observed {
-                    Observed::Green => OlderOutcome::Passed,
-                    Observed::Red(_) => OlderOutcome::Failed,
-                },
-            }),
         }
     }
     attribution
@@ -476,14 +489,6 @@ impl BaseAttribution {
         self
     }
 
-    fn with_nearest_elsewhere(mut self, rows: Result<Vec<NearestElsewhere>, String>) -> Self {
-        match rows {
-            Ok(rows) => self.nearest_elsewhere = rows,
-            Err(error) => self.nearest_elsewhere_unread = Some(error),
-        }
-        self
-    }
-
     /// Cite other jobs' failures of the tests that passed at base, or why
     /// they were not read.
     pub(crate) fn with_other_jobs(mut self, other: Result<Vec<OtherJobFailure>, String>) -> Self {
@@ -494,87 +499,144 @@ impl BaseAttribution {
         self
     }
 
-    /// The failures this platform's row could not answer for the base itself.
+    /// The failures this platform's row could not answer for the base.
     pub(crate) fn unanswered_at_base(&self) -> Vec<String> {
-        self.base_unobserved
-            .iter()
-            .map(|standing| standing.name.clone())
-            .chain(self.uncovered.iter().cloned())
-            .collect()
+        self.unknown_at_base.clone()
     }
 
-    /// Whether the exact base's row accounts for every failure: each was red
-    /// there too, or is intermittent on main. A lane accounted for by its base
-    /// is still red; a surface just does not count it as failing the branch.
+    /// Whether the base's row accounts for every failure: each was red there
+    /// too, or is intermittent on main. A lane accounted for by its base is
+    /// still red; a surface just does not count it as failing the branch.
     pub(crate) fn accounted_by_base(&self) -> bool {
-        self.green_at_base.is_empty()
-            && self.base_unobserved.is_empty()
-            && self.uncovered.is_empty()
+        self.green_at_base.is_empty() && self.unknown_at_base.is_empty()
     }
 
     /// What the comparison found, as a clause that follows the lane's own
-    /// tally (`3 of 900 failed; 1 passed at base and failed here, 2 red at base
-    /// too`). Every bucket that holds a failure is counted, so a count that was
-    /// not checked is never folded into one that was.
+    /// tally (`3 of 900 failed; 1 failed here, passed at base on linux; 2 red
+    /// at base`). Every bucket that holds a failure is counted, so a count
+    /// that was not checked is never folded into one that was. The platform
+    /// is said once, and no commit or observation: [`Self::compared`] names
+    /// those.
     pub(crate) fn headline(&self) -> String {
-        let mut parts = Vec::new();
-        let count = |parts: &mut Vec<String>, n: usize, text: String| {
-            if n > 0 {
-                parts.push(format!("{n} {text}"));
+        let unknown = format!("unknown at base ({})", self.unknown_reason());
+        let clauses = [
+            (
+                self.green_at_base.len(),
+                match self.main_rate_unread {
+                    Some(_) => "failed here, passed at base (main's recent rate unread)",
+                    None => "failed here, passed at base",
+                },
+            ),
+            (
+                self.failing_differently.len(),
+                "red at base but failing differently",
+            ),
+            (self.unknown_at_base.len(), unknown.as_str()),
+            (self.red_at_base.len(), "red at base"),
+            (self.intermittent_on_main.len(), "intermittent on main"),
+        ];
+        let headline = clauses
+            .iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, text)| format!("{count} {text}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        // A missing or unread row's reason already names the platform.
+        match &self.base_row {
+            BaseRow::Found(row) if headline.contains("at base") => {
+                headline.replacen("at base", &format!("at base on {}", row.platform), 1)
             }
-        };
-        count(
-            &mut parts,
-            self.green_at_base.len(),
-            match self.main_rate_unread {
-                Some(_) => "passed at base and failed here (main's recent rate unread)".to_string(),
-                None => "passed at base and failed here".to_string(),
-            },
-        );
-        count(
-            &mut parts,
-            self.failing_differently.len(),
-            "red at base but failing differently".to_string(),
-        );
-        count(
-            &mut parts,
-            self.base_unobserved.len(),
-            format!("unattributed (base unobserved on {})", self.platform),
-        );
-        count(
-            &mut parts,
-            self.uncovered.len(),
-            "not observed on main".to_string(),
-        );
-        count(
-            &mut parts,
-            self.red_at_base.len(),
-            "red at base too".to_string(),
-        );
-        count(
-            &mut parts,
-            self.intermittent_on_main.len(),
-            "intermittent on main".to_string(),
-        );
-        parts.join(", ")
+            BaseRow::Found(row) if !headline.is_empty() => {
+                format!("{headline} on {}", row.platform)
+            }
+            _ => headline,
+        }
     }
 
-    /// Where the row sits, said once per line.
-    fn row_at(&self, row: &MainRow) -> String {
-        if row.at_base {
+    /// The platforms a row at the base was looked for on, as a reader says
+    /// them: `linux or macos`.
+    fn trusted_said(&self) -> String {
+        match self.trusted.as_slice() {
+            [] => self.platform.clone(),
+            trusted => trusted.join(" or "),
+        }
+    }
+
+    /// Why the failures in `unknown_at_base` are unknown, in a few words.
+    fn unknown_reason(&self) -> String {
+        let on = self.trusted_said();
+        match &self.base_row {
+            BaseRow::Found(_) => "not run at base".to_string(),
+            BaseRow::Absent if self.base_tree_unread => {
+                format!("no complete run at base on {on}; base tree unread")
+            }
+            BaseRow::Absent => format!("no complete run at base on {on}"),
+            BaseRow::Inconclusive { platforms } => format!(
+                "inconclusive: no complete run within the bounded reads at base on {}",
+                platforms.join(" or ")
+            ),
+            BaseRow::NotAtBase => format!("{} is not a check at base", self.check),
+            BaseRow::Untrusted => format!("{} trusts no platform's verdict", self.check),
+            BaseRow::Unread { .. } => format!("main's runs at base on {on} could not be read"),
+        }
+    }
+
+    /// The check request that would record a run at the base, for a base no
+    /// row answered on a trusted platform. A suite the base does not define,
+    /// or one that trusts no platform, gets none: no run could answer.
+    fn base_request(&self) -> Option<String> {
+        matches!(
+            self.base_row,
+            BaseRow::Absent | BaseRow::Inconclusive { .. }
+        )
+        .then(|| {
             format!(
-                "base `{}` on {} ({})",
+                "For an answer, request the suite at the base: write cairn:~/checks \
+                 {{suite:\"{}\", revision:\"{}\"}}",
+                self.check, self.base
+            )
+        })
+    }
+
+    /// The row the failures were read against, for an agent: its own commit,
+    /// platform and observation, and the base it stands for when it matched by
+    /// tree. Without one, the base and platform that had none.
+    pub(crate) fn compared(&self) -> String {
+        match &self.base_row {
+            BaseRow::Found(row) => {
+                let at = format!(
+                    "main `{}` on {} ({})",
+                    short(&row.commit),
+                    row.platform,
+                    row.observation
+                );
+                match row.matched {
+                    BaseMatch::Commit => at,
+                    BaseMatch::Tree => {
+                        format!("{at}, same tree as base `{}`", short(&self.base))
+                    }
+                }
+            }
+            BaseRow::Absent | BaseRow::Unread { .. } => format!(
+                "base `{}` on {}, no qualifying row",
                 short(&self.base),
-                self.platform,
-                row.observation
-            )
-        } else {
-            format!(
-                "`{}` on {} ({})",
-                short(&row.commit),
-                self.platform,
-                row.observation
-            )
+                self.trusted_said()
+            ),
+            BaseRow::Inconclusive { .. } => format!(
+                "base `{}` on {}, no qualifying row found within the read's bound",
+                short(&self.base),
+                self.trusted_said()
+            ),
+            BaseRow::NotAtBase => format!(
+                "base `{}`, which does not define {}",
+                short(&self.base),
+                self.check
+            ),
+            BaseRow::Untrusted => format!(
+                "base `{}`, no trusted platform for {}",
+                short(&self.base),
+                self.check
+            ),
         }
     }
 
@@ -582,222 +644,221 @@ impl BaseAttribution {
     /// tests, then each read that failed.
     ///
     /// Every name the reader may have to act on is listed. Only the base's
-    /// reds are capped, and their remainder points at the main row, which
+    /// reds are capped, and their remainder points at the base's row, which
     /// holds every one of them by name. A capped list is never an unmarked
     /// prefix.
     pub(crate) fn lines(&self) -> Vec<AttributionLine> {
         let mut lines = Vec::new();
-        let mut push = |kind, text| lines.push(AttributionLine { kind, text });
+        let compared = self.base_row.found().map(|row| row.observation.clone());
+        let mut push = |kind, text, observation, remedy| {
+            lines.push(AttributionLine {
+                kind,
+                text,
+                observation,
+                remedy,
+            })
+        };
         let names = |tests: &[String]| tests.join(", ");
-        match &self.main_row {
-            Some(row) if row.at_base => {
-                let at = self.row_at(row);
-                if !self.green_at_base.is_empty() {
-                    let named: Vec<String> = self
-                        .green_at_base
-                        .iter()
-                        .map(|name| self.with_other_jobs_named(name))
-                        .collect();
-                    push(
-                        LineKind::GreenAtBase,
-                        format!(
-                            "{} passed at {at} and failed here, an observed difference and not \
-                             proof of cause: {}",
-                            self.green_at_base.len(),
-                            named.join(", ")
-                        ),
-                    );
-                }
-                if !self.failing_differently.is_empty() {
-                    let named: Vec<String> = self
-                        .failing_differently
-                        .iter()
-                        .map(|test| {
-                            format!(
-                                "{} (here: `{}`; at base: `{}`)",
-                                test.name, test.here, test.at_base
-                            )
-                        })
-                        .collect();
-                    push(
-                        LineKind::FailingDifferently,
-                        format!(
-                            "{} red at {at} but failing differently here: {}",
-                            self.failing_differently.len(),
-                            named.join(", ")
-                        ),
-                    );
-                }
-                if !self.red_at_base.is_empty() {
-                    let (shown, capped) = shown_failure_names(&self.red_at_base);
-                    let more = match capped {
-                        0 => String::new(),
-                        more => format!(", +{more} more, every one red on {}", row.observation),
+        if !self.green_at_base.is_empty() {
+            let named: Vec<String> = self
+                .green_at_base
+                .iter()
+                .map(|name| self.with_other_jobs_named(name))
+                .collect();
+            push(
+                LineKind::GreenAtBase,
+                format!(
+                    "{} failed here, passed at base, an observed difference and not proof of \
+                     cause: {}",
+                    self.green_at_base.len(),
+                    named.join(", ")
+                ),
+                compared.clone(),
+                None,
+            );
+        }
+        if !self.failing_differently.is_empty() {
+            let named: Vec<String> = self
+                .failing_differently
+                .iter()
+                .map(|test| {
+                    format!(
+                        "{} (here: `{}`; at base: `{}`)",
+                        test.name, test.here, test.at_base
+                    )
+                })
+                .collect();
+            push(
+                LineKind::FailingDifferently,
+                format!(
+                    "{} red at base but failing differently here: {}",
+                    self.failing_differently.len(),
+                    named.join(", ")
+                ),
+                compared.clone(),
+                None,
+            );
+        }
+        if !self.red_at_base.is_empty() {
+            let (shown, capped) = shown_failure_names(&self.red_at_base);
+            let more = match capped {
+                0 => String::new(),
+                more => format!(", +{more} more, every one red in the run at base"),
+            };
+            push(
+                LineKind::RedAtBase,
+                format!(
+                    "{} red at base: {}{more}",
+                    self.red_at_base.len(),
+                    shown.join(", ")
+                ),
+                compared.clone(),
+                None,
+            );
+        }
+        if !self.intermittent_on_main.is_empty() {
+            let rated: Vec<String> = self
+                .intermittent_on_main
+                .iter()
+                .map(|rate| {
+                    format!(
+                        "{} (red on {} of the last {} main runs that ran it)",
+                        rate.name, rate.red, rate.ran
+                    )
+                })
+                .collect();
+            push(
+                LineKind::Intermittent,
+                format!(
+                    "{} passed at base but red on recent main runs (intermittent on main): {}",
+                    self.intermittent_on_main.len(),
+                    rated.join(", ")
+                ),
+                compared.clone(),
+                None,
+            );
+        }
+        if !self.unknown_at_base.is_empty() {
+            let count = self.unknown_at_base.len();
+            let tests = names(&self.unknown_at_base);
+            match &self.base_row {
+                BaseRow::Found(row) => push(
+                    LineKind::UnknownAtBase,
+                    format!(
+                        "{count} unknown at base: the run at base did not run {} (new on this \
+                         branch, or skipped there): {tests}",
+                        plural(count, "it", "them")
+                    ),
+                    Some(row.observation.clone()),
+                    None,
+                ),
+                BaseRow::Absent => {
+                    let tree = if self.base_tree_unread {
+                        " (the base's tree could not be read, so only a run at the base commit \
+                         was looked for)"
+                    } else {
+                        ""
                     };
                     push(
-                        LineKind::RedAtBase,
+                        LineKind::UnknownAtBase,
                         format!(
-                            "{} also red at {at}: {}{more}",
-                            self.red_at_base.len(),
-                            shown.join(", ")
+                            "{count} unknown at base: no complete {} run at base on {}{tree}: \
+                             {tests}",
+                            self.check,
+                            self.trusted_said()
                         ),
+                        None,
+                        self.base_request(),
                     );
                 }
-                if !self.intermittent_on_main.is_empty() {
-                    let rated: Vec<String> = self
-                        .intermittent_on_main
-                        .iter()
-                        .map(|rate| {
-                            format!(
-                                "{} (red on {} of the last {} main rows that ran it)",
-                                rate.name, rate.red, rate.ran
-                            )
-                        })
-                        .collect();
-                    push(
-                        LineKind::Intermittent,
-                        format!(
-                            "{} passed at {at} but red on recent main rows (intermittent on \
-                             main): {}",
-                            self.intermittent_on_main.len(),
-                            rated.join(", ")
-                        ),
-                    );
-                }
-                if !self.uncovered.is_empty() {
-                    push(
-                        LineKind::Uncovered,
-                        format!(
-                            "{} not observed by the row at {at} (new, or skipped there): {}",
-                            self.uncovered.len(),
-                            names(&self.uncovered)
-                        ),
-                    );
-                }
-            }
-            Some(row) => {
-                if !self.base_unobserved.is_empty() {
-                    let distance = match row.commits_before_base {
-                        Some(1) => "1 commit older".to_string(),
-                        Some(commits) => format!("{commits} commits older"),
-                        None => "older".to_string(),
-                    };
-                    let said = |outcome: OlderOutcome| -> Vec<String> {
-                        self.base_unobserved
-                            .iter()
-                            .filter(|standing| standing.older_row == outcome)
-                            .map(|standing| standing.name.clone())
-                            .collect()
-                    };
-                    let mut there = Vec::new();
-                    for (outcome, label) in [
-                        (OlderOutcome::Passed, "passed there"),
-                        (OlderOutcome::Failed, "red there"),
-                    ] {
-                        let tests = said(outcome);
-                        if !tests.is_empty() {
-                            there.push(format!("{label}: {}", names(&tests)));
-                        }
-                    }
-                    push(
-                        LineKind::BaseUnobserved,
-                        format!(
-                            "{} unattributed: no complete row observed base `{}` on {}; the \
-                             nearest, {}, is {distance} and says nothing about the changes \
-                             since; {}",
-                            self.base_unobserved.len(),
-                            short(&self.base),
-                            self.platform,
-                            self.row_at(row),
-                            there.join("; ")
-                        ),
-                    );
-                }
-                if !self.uncovered.is_empty() {
-                    push(
-                        LineKind::Uncovered,
-                        format!(
-                            "{} not observed by the nearest row, {} (new, or skipped there): {}",
-                            self.uncovered.len(),
-                            self.row_at(row),
-                            names(&self.uncovered)
-                        ),
-                    );
-                }
-            }
-            None => {
-                if !self.uncovered.is_empty() {
-                    push(
-                        LineKind::Uncovered,
-                        format!(
-                            "{} with no main row at or before base `{}` on {}: {}",
-                            self.uncovered.len(),
-                            short(&self.base),
-                            self.platform,
-                            names(&self.uncovered)
-                        ),
-                    );
-                }
+                BaseRow::Inconclusive { platforms } => push(
+                    LineKind::UnknownAtBase,
+                    format!(
+                        "{count} unknown at base: no complete {} run was found at base on {}, \
+                         but the bounded reads at the base commit or of its tree on {} came back \
+                         full, so older runs were not read: {tests}",
+                        self.check,
+                        self.trusted_said(),
+                        platforms.join(" or ")
+                    ),
+                    None,
+                    self.base_request(),
+                ),
+                BaseRow::NotAtBase => push(
+                    LineKind::UnknownAtBase,
+                    format!(
+                        "{count} unknown at base: the checks contract at base does not define {}, \
+                         so no run at the base answers for it: {tests}",
+                        self.check
+                    ),
+                    None,
+                    None,
+                ),
+                BaseRow::Untrusted => push(
+                    LineKind::UnknownAtBase,
+                    format!(
+                        "{count} unknown at base: {} declares an empty verdictPlatforms, so no \
+                         platform's run is its verdict: {tests}",
+                        self.check
+                    ),
+                    None,
+                    None,
+                ),
+                BaseRow::Unread { error } => push(
+                    LineKind::UnknownAtBase,
+                    format!(
+                        "{count} unknown at base: main's runs at base on {} could not be read \
+                         ({error}): {tests}",
+                        self.trusted_said()
+                    ),
+                    None,
+                    None,
+                ),
             }
         }
         for elsewhere in &self.red_at_base_elsewhere {
             push(
                 LineKind::Elsewhere,
                 format!(
-                    "{} red at exact base `{}` on {} ({}), another platform's row and not a {} \
-                     verdict: {}",
+                    "{} red at base on {}, another platform's run and not a {} verdict: {}",
                     elsewhere.red.len(),
-                    short(&self.base),
                     elsewhere.platform,
-                    elsewhere.observation,
                     self.platform,
                     names(&elsewhere.red)
                 ),
+                Some(elsewhere.observation.clone()),
+                None,
             );
-        }
-        for elsewhere in &self.nearest_elsewhere {
-            let distance = elsewhere.row.commits_before_base.unwrap_or(0);
-            for test in &elsewhere.tests {
-                let verdict = match test.older_row {
-                    OlderOutcome::Passed => "passed it",
-                    OlderOutcome::Failed => "failed it",
-                };
-                push(LineKind::Elsewhere, format!(
-                    "nearest {} row `{}` {distance} {} before base ({}): {} {verdict}, another platform's row and not a {} verdict",
-                    elsewhere.platform, short(&elsewhere.row.commit),
-                    plural(distance, "commit", "commits"), elsewhere.row.observation,
-                    test.name, self.platform,
-                ));
-            }
-        }
-        if let Some(error) = &self.nearest_elsewhere_unread {
-            push(LineKind::Unread, format!(
-                "nearest rows on other platforms could not be read, so corroboration is unknown: {error}"
-            ));
         }
         if let Some(error) = &self.main_rate_unread {
             push(
                 LineKind::Unread,
                 format!(
-                    "main's recent rows could not be read for the {} that passed at base, so \
+                    "main's recent runs could not be read for the {} that passed at base, so \
                      whether main fails them now and then is unknown: {error}",
                     self.green_at_base.len()
                 ),
+                None,
+                None,
             );
         }
         if let Some(error) = &self.elsewhere_unread {
             push(
                 LineKind::Unread,
-                format!("exact-base rows on other platforms could not be read: {error}"),
+                format!("runs at base on other platforms could not be read: {error}"),
+                None,
+                None,
             );
         }
         if let Some(error) = &self.other_jobs_unread {
             push(
                 LineKind::Unread,
                 format!(
-                    "other jobs' recent rows could not be read, so whether the tests that passed \
+                    "other jobs' recent runs could not be read, so whether the tests that passed \
                      at base fail elsewhere is unknown: {error}"
                 ),
+                None,
+                None,
             );
         }
         lines
@@ -849,9 +910,30 @@ impl BaseAttribution {
         )
     }
 
-    /// [`Self::lines`] as text, for a surface that renders no kinds.
+    /// [`Self::lines`] as an agent reads them: the compared row named once,
+    /// then each line with any other observation it cites and its remedy.
     pub(crate) fn line_texts(&self) -> Vec<String> {
-        self.lines().into_iter().map(|line| line.text).collect()
+        let lines = self.lines();
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let compared = self.base_row.found().map(|row| row.observation.as_str());
+        std::iter::once(format!("compared against {}", self.compared()))
+            .chain(lines.into_iter().map(|line| {
+                let mut text = line.text;
+                if let Some(observation) = line
+                    .observation
+                    .as_deref()
+                    .filter(|observation| Some(*observation) != compared)
+                {
+                    text.push_str(&format!(" ({observation})"));
+                }
+                if let Some(remedy) = line.remedy {
+                    text.push_str(&format!(". {remedy}"));
+                }
+                text
+            }))
+            .collect()
     }
 }
 
@@ -1047,23 +1129,44 @@ async fn attribute_failing(
             return attributions;
         }
     };
+    let base_tree = match base_tree(orch, &coords.repository_path, base).await {
+        Ok(tree) => Some(tree),
+        Err(error) => {
+            log::debug!("base attribution: the tree of {base} is unreadable: {error}");
+            None
+        }
+    };
+    // Each check's verdict trust set, from the checks contract at the base.
+    let contract = crate::execution::checks::load_checks_contract_at_commit_detailed(
+        db,
+        &orch.config_dir,
+        &coords.project_id,
+        Path::new(&coords.repository_path),
+        base,
+    )
+    .await
+    .map_err(|error| log::debug!("base attribution: checks contract at {base}: {error:?}"))
+    .ok();
     let chain_elapsed = started.elapsed();
     let lanes = failing.len();
     let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
+    let at = BaseAt {
+        commit: base,
+        tree: base_tree.as_deref(),
+        chain: &chain,
+    };
     for lane in failing {
         let check = lane.check.to_string();
-        match attribute_lane(
-            db,
-            &orch.config_dir,
-            coords,
-            job_id,
-            base,
-            &chain,
-            lane,
-            &names,
-        )
-        .await
-        {
+        let trust = match &contract {
+            None => BaseTrust::Unread,
+            Some(contract) => match contract.contract.checks.get(&check) {
+                Some(suite) => {
+                    BaseTrust::Trusted(crate::execution::check_identity::verdict_platforms(suite))
+                }
+                None => BaseTrust::NotAtBase,
+            },
+        };
+        match attribute_lane(db, coords, job_id, at, lane, trust, &names).await {
             Ok(Some(attribution)) => {
                 attributions.insert(check, attribution);
             }
@@ -1087,15 +1190,33 @@ async fn attribute_failing(
 /// status projection's own slow line, which it is a phase of.
 const SLOW_ATTRIBUTION_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 
-#[allow(clippy::too_many_arguments)]
+/// The branch's base: its commit, its Git tree when that could be read, and
+/// main's first-parent chain at it.
+#[derive(Clone, Copy)]
+struct BaseAt<'a> {
+    commit: &'a str,
+    tree: Option<&'a str>,
+    chain: &'a MainChain,
+}
+
+/// What the checks contract at the base says about one suite.
+enum BaseTrust {
+    /// The suite's verdict trust set, possibly empty.
+    Trusted(Vec<String>),
+    /// The contract was read and does not define the suite.
+    NotAtBase,
+    /// The contract could not be read. The lane's own platform stands in,
+    /// which any trust set recording the lane's verdict includes.
+    Unread,
+}
+
 async fn attribute_lane(
     db: &LocalDb,
-    home: &Path,
     coords: &JobCoords,
     job_id: &str,
-    base: &str,
-    chain: &MainChain,
+    base: BaseAt<'_>,
     lane: FailingLane<'_>,
+    trust: BaseTrust,
     names: ExecutorNames<'_>,
 ) -> Result<Option<BaseAttribution>, String> {
     let Some(platform) =
@@ -1103,11 +1224,22 @@ async fn attribute_lane(
     else {
         return Ok(None);
     };
+    // The lane's own platform is tried first: any trusted platform's row is
+    // the same verdict, but the reader expects its own.
+    let trusted = match trust {
+        BaseTrust::Trusted(trusted) => Some(trusted),
+        BaseTrust::NotAtBase => None,
+        BaseTrust::Unread => Some(vec![platform.clone()]),
+    }
+    .map(|mut trusted| {
+        trusted.sort_by_key(|trusted| *trusted != platform);
+        trusted
+    });
     let key = (
         coords.project_id.clone(),
         lane.check.to_string(),
         platform.clone(),
-        base.to_string(),
+        base.commit.to_string(),
         job_id.to_string(),
         lane.failures,
     );
@@ -1126,48 +1258,11 @@ async fn attribute_lane(
             platform: &platform,
         },
         base,
-        chain,
+        trusted.as_deref(),
         &key.5,
         names,
     )
-    .await?;
-    let mut attribution = attribution;
-    let unanswered = attribution.unanswered_at_base();
-    if !unanswered.is_empty() {
-        let platforms = crate::execution::checks::load_checks_contract_at_commit_detailed(
-            db,
-            home,
-            &coords.project_id,
-            Path::new(&coords.repository_path),
-            base,
-        )
-        .await
-        .map_err(|error| format!("{error:?}"));
-        let nearest = match platforms {
-            Ok(contract) => match contract.contract.checks.get(&key.1) {
-                Some(check) => {
-                    nearest_elsewhere(
-                        db,
-                        Ledger {
-                            project_id: &coords.project_id,
-                            project_key: &coords.project_key,
-                            job_id,
-                            check: &key.1,
-                            platform: &platform,
-                        },
-                        base,
-                        chain,
-                        &crate::execution::check_identity::verdict_platforms(check),
-                        &unanswered,
-                    )
-                    .await
-                }
-                None => Err("suite absent from base check contract".to_string()),
-            },
-            Err(error) => Err(error),
-        };
-        attribution = attribution.with_nearest_elsewhere(nearest);
-    }
+    .await;
     let attribution = Some(attribution);
     remember(&ATTRIBUTIONS, key, (Instant::now(), attribution.clone()));
     Ok(attribution)
@@ -1184,47 +1279,77 @@ struct Ledger<'a> {
     platform: &'a str,
 }
 
-/// Every read one lane's attribution makes, each bounded: the nearest row
-/// (whose candidate read is capped), the rate window, the newest exact-base row
-/// per other platform, and other jobs' newest failed rows, each probed by
-/// `(observation_id, test_id)` for the named tests only. The nearest row's
-/// read failing leaves the lane unattributed; any later read failing leaves
-/// its own answer unknown.
+/// Every read one lane's attribution makes, each bounded: the row at the base
+/// (one commit seek, then a capped read of the base's tree), the rate window,
+/// the newest exact-base row per other platform, and other jobs' newest failed
+/// rows, each probed by `(observation_id, test_id)` for the named tests only.
+/// The base row's read failing leaves every failure unknown at base and says
+/// why; any later read failing leaves its own answer unknown. `trusted` is the
+/// check's verdict trust set, the platforms whose row may answer for the base,
+/// or `None` when the base does not define the check. Neither that nor an
+/// empty set is looked up: no run could answer.
 async fn attribute_on_chain(
     db: &LocalDb,
     ledger: Ledger<'_>,
-    base: &str,
-    chain: &MainChain,
+    base: BaseAt<'_>,
+    trusted: Option<&[String]>,
     failures: &[BranchFailure],
     names: ExecutorNames<'_>,
-) -> Result<BaseAttribution, String> {
-    let main_row = nearest_row_on_chain(
-        db,
-        ledger.project_id,
-        ledger.project_key,
-        ledger.check,
-        ledger.platform,
-        chain,
-        names,
-    )
-    .await?;
-    let depth = main_row.as_ref().and_then(|row| chain.depth(&row.commit));
-    let mut attribution = partition(base, ledger.platform, failures, main_row.as_ref(), depth);
-    if !attribution.green_at_base.is_empty() {
+) -> BaseAttribution {
+    let partitioned = |read| partition(base.commit, ledger.platform, ledger.check, failures, read);
+    let without_row = |base_row| {
+        let mut attribution = partitioned(Ok(None));
+        attribution.base_row = base_row;
+        attribution
+    };
+    let mut attribution = match trusted {
+        None => without_row(BaseRow::NotAtBase),
+        Some([]) => without_row(BaseRow::Untrusted),
+        Some(trusted) => match row_at_base(
+            db,
+            ledger.project_id,
+            ledger.project_key,
+            ledger.check,
+            trusted,
+            base.commit,
+            base.tree,
+            ledger.job_id,
+            names,
+        )
+        .await
+        {
+            Ok(BaseRowRead::Found(row, matched)) => partitioned(Ok(Some((&*row, matched)))),
+            Ok(BaseRowRead::Absent) => partitioned(Ok(None)),
+            Ok(BaseRowRead::Inconclusive { platforms }) => {
+                without_row(BaseRow::Inconclusive { platforms })
+            }
+            Err(error) => partitioned(Err(error)),
+        },
+    };
+    attribution.base_tree_unread = base.tree.is_none();
+    attribution.trusted = trusted.unwrap_or_default().to_vec();
+    // Main's rate is read on the platform whose row answered for the base.
+    if let Some(row) = attribution
+        .base_row
+        .found()
+        .cloned()
+        .filter(|_| !attribution.green_at_base.is_empty())
+    {
         let rates = rates_on_chain(
             db,
             ledger.project_id,
             ledger.check,
-            ledger.platform,
-            chain,
+            &row.platform,
+            base.chain,
             &attribution.green_at_base,
         )
         .await;
         attribution = attribution.with_main_rates(rates);
     }
+    // Exact-base rows of a suite the base does not define are not its rows.
     let unanswered = attribution.unanswered_at_base();
-    if !unanswered.is_empty() {
-        let elsewhere = red_at_base_elsewhere(db, ledger, base, &unanswered).await;
+    if !unanswered.is_empty() && attribution.base_row != BaseRow::NotAtBase {
+        let elsewhere = red_at_base_elsewhere(db, ledger, base.commit, &unanswered).await;
         attribution = attribution.with_elsewhere(elsewhere);
     }
     if !attribution.green_at_base.is_empty() {
@@ -1232,138 +1357,17 @@ async fn attribute_on_chain(
             .iter()
             .filter_map(|failure| Some((failure.name.as_str(), failure.signature.as_deref()?)))
             .collect();
-        let other =
-            failures_on_other_jobs(db, ledger, chain, &attribution.green_at_base, &signatures)
-                .await;
+        let other = failures_on_other_jobs(
+            db,
+            ledger,
+            base.chain,
+            &attribution.green_at_base,
+            &signatures,
+        )
+        .await;
         attribution = attribution.with_other_jobs(other);
     }
-    Ok(attribution)
-}
-
-/// One bounded candidate read per configured other platform. Only the chosen
-/// row's named tests are probed; plain passes may live in compact pass sets.
-async fn nearest_elsewhere(
-    db: &LocalDb,
-    ledger: Ledger<'_>,
-    base: &str,
-    chain: &MainChain,
-    platforms: &[String],
-    tests: &[String],
-) -> Result<Vec<NearestElsewhere>, String> {
-    use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
-    use cairn_db::turso::Value as SqlValue;
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
-    for platform in platforms {
-        if platform == ledger.platform || !seen.insert(platform) {
-            continue;
-        }
-        let candidates = db
-            .query_all(
-                format!(
-                    "SELECT o.id, CAST(o.number AS TEXT), o.commit_sha
-                   FROM check_result_observations o
-                  WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
-                    AND o.complete = 1 AND o.failure_kind IS NULL AND {PER_TEST_WHOLE_SUITE}
-                    AND (EXISTS (SELECT 1 FROM check_test_results t
-                         WHERE t.observation_id = o.id AND t.status =
-                           CASE WHEN o.verdict = 'passed' THEN 'passed' ELSE 'failed' END)
-                      OR (o.verdict = 'passed' AND EXISTS
-                         (SELECT 1 FROM check_observation_passes p
-                           WHERE p.observation_id = o.id AND p.passed > 0)))
-                  ORDER BY o.ran_at DESC LIMIT 256"
-                ),
-                (
-                    ledger.project_id.to_string(),
-                    ledger.check.to_string(),
-                    platform.clone(),
-                ),
-                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
-            )
-            .await
-            .map_err(|error| format!("{platform}: {error}"))?;
-        let saturated = candidates.len() == 256;
-        let nearest = candidates
-            .into_iter()
-            .filter_map(|(id, handle, commit)| {
-                chain
-                    .depth(&commit)
-                    .map(|depth| (depth, id, handle, commit))
-            })
-            .min_by_key(|(depth, ..)| *depth);
-        let Some((depth, id, handle, commit)) = nearest else {
-            if saturated {
-                return Err(format!(
-                    "{platform}: bounded candidate scan exhausted; older rows unread"
-                ));
-            }
-            continue;
-        };
-        let mut observed = HashMap::new();
-        for chunk in tests.chunks(IN_LIST_CHUNK - 1) {
-            let params: Vec<SqlValue> = std::iter::once(id.clone())
-                .chain(chunk.iter().cloned())
-                .map(SqlValue::Text)
-                .collect();
-            let rows = db
-                .query_all(
-                    format!(
-                        "SELECT test_id, status FROM check_test_results
-                    WHERE observation_id = ? AND test_id IN ({})
-                      AND status IN ('passed', 'failed')",
-                        placeholders(chunk.len())
-                    ),
-                    params,
-                    |row| Ok((row.text(0)?, row.text(1)?)),
-                )
-                .await
-                .map_err(|error| format!("{platform}: {error}"))?;
-            for (name, status) in rows {
-                observed.insert(
-                    name,
-                    if status == "passed" {
-                        OlderOutcome::Passed
-                    } else {
-                        OlderOutcome::Failed
-                    },
-                );
-            }
-            let passes = crate::execution::checks_main::plain_passes_among(
-                db,
-                ledger.project_id,
-                ledger.check,
-                vec![id.clone()],
-                chunk.to_vec(),
-            )
-            .await
-            .map_err(|error| format!("{platform}: {error}"))?;
-            for (_, name) in passes {
-                observed.insert(name, OlderOutcome::Passed);
-            }
-        }
-        let tests: Vec<OlderStanding> = tests
-            .iter()
-            .filter_map(|name| {
-                observed.get(name).map(|outcome| OlderStanding {
-                    name: name.clone(),
-                    older_row: *outcome,
-                })
-            })
-            .collect();
-        if !tests.is_empty() {
-            result.push(NearestElsewhere {
-                platform: platform.clone(),
-                row: MainRow {
-                    at_base: commit == base,
-                    commit,
-                    observation: observation_uri(ledger.project_key, &handle),
-                    commits_before_base: Some(depth),
-                },
-                tests,
-            });
-        }
-    }
-    Ok(result)
+    attribution
 }
 
 /// How many exact-base rows on other platforms are read, newest first; the
@@ -1663,6 +1667,51 @@ async fn base_chain(
     Ok((chain, false))
 }
 
+/// Repository path and base commit, to the base's Git tree.
+type TreeMemo = Mutex<HashMap<ChainKey, String>>;
+
+/// A commit's tree never changes, so a base's is read once.
+static TREES: LazyLock<TreeMemo> = LazyLock::new(Default::default);
+
+/// The Git tree of `base`, read from the project store's backing Git
+/// directory: the id a row's `tree_hash` records for the commit it observed.
+async fn base_tree(
+    orch: &Orchestrator,
+    repository_path: &str,
+    base: &str,
+) -> Result<String, String> {
+    let key = (repository_path.to_string(), base.to_string());
+    if let Some(tree) = TREES.lock().unwrap().get(&key) {
+        return Ok(tree.clone());
+    }
+    let jj_binary_path = orch.jj_binary_path.clone();
+    let config_dir = orch.config_dir.clone();
+    let (project_repo, commit) = key.clone();
+    let tree = tokio::task::spawn_blocking(move || {
+        let jj = crate::jj::environment(&jj_binary_path, &config_dir);
+        let store = crate::jj::coordinate_repository(&jj, &config_dir, Path::new(&project_repo))?;
+        let git_dir = crate::jj::store_git_dir(&store)
+            .ok_or_else(|| format!("no backing Git directory for {}", store.display()))?;
+        let output = crate::env::git()
+            .arg("--git-dir")
+            .arg(&git_dir)
+            .args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "read the tree of {commit}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok::<_, String>(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    })
+    .await
+    .map_err(|error| format!("tree read task failed: {error}"))??;
+    remember(&TREES, key, tree.clone());
+    Ok(tree)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1728,11 +1777,15 @@ pub(crate) mod tests {
 
     const BASE: &str = "4a52d52e0000";
 
-    /// At the exact base each failure lands by what the base's row recorded:
-    /// red there is red at base, green there passed at base, and a test the
-    /// row skipped or never had is uncovered. Nothing is "the branch's".
+    fn found(row: &CadenceRow) -> Result<Option<(&CadenceRow, BaseMatch)>, String> {
+        Ok(Some((row, BaseMatch::Commit)))
+    }
+
+    /// At the base each failure lands by what the base's row recorded: red
+    /// there is red at base, green there passed at base, and a test the row
+    /// skipped or never had is unknown at base. Nothing is "the branch's".
     #[test]
-    fn at_the_exact_base_each_failure_lands_by_what_the_row_recorded() {
+    fn at_the_base_each_failure_lands_by_what_the_row_recorded() {
         let row = main_row(
             BASE,
             &[
@@ -1744,69 +1797,135 @@ pub(crate) mod tests {
         let attribution = partition(
             BASE,
             "linux",
+            "rust-tests",
             &failures(&["core red", "core b", "core skipped", "core new"]),
-            Some(&row),
-            Some(0),
+            found(&row),
         );
         assert_eq!(attribution.red_at_base, names(&["core red"]));
         assert_eq!(attribution.green_at_base, names(&["core b"]));
-        assert_eq!(attribution.uncovered, names(&["core skipped", "core new"]));
-        assert!(attribution.base_unobserved.is_empty());
+        assert_eq!(
+            attribution.unknown_at_base,
+            names(&["core skipped", "core new"])
+        );
         assert!(!attribution.accounted_by_base());
 
-        let only_reds = partition(BASE, "linux", &failures(&["core red"]), Some(&row), Some(0));
+        let only_reds = partition(
+            BASE,
+            "linux",
+            "rust-tests",
+            &failures(&["core red"]),
+            found(&row),
+        );
         assert!(only_reds.accounted_by_base());
     }
 
-    /// cairn/6168: a row 256 commits before the base passed (or failed) a test.
-    /// That says nothing about the commits since, so neither result is charged
-    /// to anyone: each is unattributed, the base named as unobserved on this
-    /// platform, with the older row, its commit and the gap, and what it said.
+    /// With no row at the base, or a read for one that failed, every failure
+    /// is unknown at base and none is charged to anyone.
     #[test]
-    fn a_row_older_than_the_base_charges_nothing_and_names_the_gap() {
-        let row = main_row(
-            "79401a191cd5aaaa",
-            &[("core passed", "passed"), ("core red", "failed")],
-        );
-        let attribution = partition(
-            "7b8e6c41f471bbbb",
-            "macos",
-            &failures(&["core passed", "core red", "core new"]),
-            Some(&row),
-            Some(256),
-        );
-        assert!(attribution.green_at_base.is_empty());
-        assert!(attribution.red_at_base.is_empty());
-        assert!(attribution.intermittent_on_main.is_empty());
-        assert_eq!(
-            attribution.base_unobserved,
-            vec![
-                OlderStanding {
-                    name: "core passed".to_string(),
-                    older_row: OlderOutcome::Passed
-                },
-                OlderStanding {
-                    name: "core red".to_string(),
-                    older_row: OlderOutcome::Failed
-                },
-            ]
-        );
-        let row = attribution.main_row.as_ref().unwrap();
-        assert!(!row.at_base);
-        assert_eq!(row.commits_before_base, Some(256));
-        assert!(!attribution.accounted_by_base());
-        assert_eq!(
-            attribution.unanswered_at_base(),
-            names(&["core passed", "core red", "core new"])
-        );
+    fn without_a_row_at_the_base_every_failure_is_unknown() {
+        for read in [Ok(None), Err("database is locked".to_string())] {
+            let attribution = partition(
+                BASE,
+                "macos",
+                "rust-tests",
+                &failures(&["core a", "core b"]),
+                read,
+            );
+            assert!(attribution.red_at_base.is_empty() && attribution.green_at_base.is_empty());
+            assert_eq!(attribution.unknown_at_base, names(&["core a", "core b"]));
+            assert!(!attribution.accounted_by_base());
+        }
     }
 
-    /// With no main row every failure is uncovered, and the line names the
-    /// base it looked behind and the platform.
+    /// Each state of the base's row says what was compared and why a failure
+    /// is unknown, and none reads as "the branch's" or names an older row.
+    /// The remedy rides beside the operator's text, appended only for agents.
     #[test]
-    fn without_a_main_row_every_failure_is_uncovered() {
-        let attribution = partition(BASE, "linux", &failures(&["core a", "core b"]), None, None);
-        assert!(attribution.red_at_base.is_empty() && attribution.green_at_base.is_empty());
+    fn every_base_row_state_says_what_it_compared() {
+        let row = main_row(BASE, &[("core red", "failed"), ("core green", "passed")]);
+        let lane = failures(&["core red", "core green", "core new"]);
+        let commit = partition(BASE, "linux", "rust-tests", &lane, found(&row));
+        assert_eq!(
+            commit.headline(),
+            "1 failed here, passed at base on linux; 1 unknown at base (not run at base); \
+             1 red at base"
+        );
+        assert_eq!(
+            commit.compared(),
+            "main `4a52d52e0000` on linux (cairn://p/cairn/check-observations/e884003b)"
+        );
+        assert_eq!(
+            commit.line_texts()[0],
+            "compared against main `4a52d52e0000` on linux \
+             (cairn://p/cairn/check-observations/e884003b)"
+        );
+        assert!(commit
+            .lines()
+            .iter()
+            .all(|line| line.observation.as_deref() == Some(row.reference.as_str())));
+
+        let other = main_row("6bfe8619aaaabbbb", &[("core red", "failed")]);
+        let tree = partition(
+            BASE,
+            "linux",
+            "rust-tests",
+            &lane,
+            Ok(Some((&other, BaseMatch::Tree))),
+        );
+        assert_eq!(
+            tree.compared(),
+            "main `6bfe8619aaaa` on linux (cairn://p/cairn/check-observations/e884003b), \
+             same tree as base `4a52d52e0000`"
+        );
+
+        let absent = partition(BASE, "macos", "frontend-tests", &lane, Ok(None));
+        assert_eq!(
+            absent.headline(),
+            "3 unknown at base (no complete run at base on macos)"
+        );
+        assert_eq!(
+            absent.compared(),
+            "base `4a52d52e0000` on macos, no qualifying row"
+        );
+        let remedy = "For an answer, request the suite at the base: write cairn:~/checks \
+                      {suite:\"frontend-tests\", revision:\"4a52d52e0000\"}";
+        let line = &absent.lines()[0];
+        assert_eq!(line.remedy.as_deref(), Some(remedy));
+        assert!(line.observation.is_none());
+        assert!(!line.text.contains("cairn:~/checks"), "{}", line.text);
+        assert!(absent.line_texts()[1].ends_with(remedy));
+
+        let mut tree_unread = partition(BASE, "macos", "frontend-tests", &lane, Ok(None));
+        tree_unread.base_tree_unread = true;
+        assert_eq!(
+            tree_unread.headline(),
+            "3 unknown at base (no complete run at base on macos; base tree unread)"
+        );
+
+        let unread = partition(
+            BASE,
+            "macos",
+            "rust-tests",
+            &lane,
+            Err("no such table: check_test_results".to_string()),
+        );
+        assert_eq!(
+            unread.headline(),
+            "3 unknown at base (main's runs at base on macos could not be read)"
+        );
+        assert!(unread.line_texts()[1].contains("no such table"));
+
+        for attribution in [&commit, &tree, &absent, &tree_unread, &unread] {
+            let rendered = format!(
+                "{}\n{}\n{}",
+                attribution.headline(),
+                attribution.line_texts().join("\n"),
+                serde_json::to_string(attribution).unwrap()
+            );
+            for stale in ["not observed", "unattributed", "base unobserved", "nearest"] {
+                assert!(!rendered.contains(stale), "{stale}: {rendered}");
+            }
+        }
     }
 
     /// A test main fails now and then can pass on the base's row by chance:
@@ -1829,9 +1948,9 @@ pub(crate) mod tests {
         let attribution = partition(
             BASE,
             "linux",
+            "rust-tests",
             &failures(&["core flaky", "core mine", "core unrated"]),
-            Some(&row),
-            Some(0),
+            found(&row),
         )
         .with_main_rates(Ok(rates.clone()));
 
@@ -1852,9 +1971,9 @@ pub(crate) mod tests {
         let all_intermittent = partition(
             BASE,
             "linux",
+            "rust-tests",
             &failures(&["core flaky"]),
-            Some(&row),
-            Some(0),
+            found(&row),
         )
         .with_main_rates(Ok(rates));
         assert!(all_intermittent.accounted_by_base());
@@ -1864,8 +1983,14 @@ pub(crate) mod tests {
     #[test]
     fn an_unread_rate_leaves_intermittence_unknown() {
         let row = main_row(BASE, &[("core a", "passed")]);
-        let attribution = partition(BASE, "linux", &failures(&["core a"]), Some(&row), Some(0))
-            .with_main_rates(Err("database is locked".to_string()));
+        let attribution = partition(
+            BASE,
+            "linux",
+            "rust-tests",
+            &failures(&["core a"]),
+            found(&row),
+        )
+        .with_main_rates(Err("database is locked".to_string()));
         assert_eq!(attribution.green_at_base, names(&["core a"]));
         assert_eq!(
             attribution.main_rate_unread.as_deref(),
@@ -1874,8 +1999,14 @@ pub(crate) mod tests {
 
         // With nothing passed at base there is no rate to be unknown.
         let red = main_row(BASE, &[("core a", "failed")]);
-        let attribution = partition(BASE, "linux", &failures(&["core a"]), Some(&red), Some(0))
-            .with_main_rates(Err("database is locked".to_string()));
+        let attribution = partition(
+            BASE,
+            "linux",
+            "rust-tests",
+            &failures(&["core a"]),
+            found(&red),
+        )
+        .with_main_rates(Err("database is locked".to_string()));
         assert!(attribution.main_rate_unread.is_none());
     }
 
@@ -1943,7 +2074,7 @@ pub(crate) mod tests {
                 signature: None,
             },
         ];
-        let attribution = partition(BASE, "linux", &lane, Some(&row), Some(0));
+        let attribution = partition(BASE, "linux", "rust-tests", &lane, found(&row));
         assert_eq!(
             attribution.failing_differently,
             vec![
@@ -2009,7 +2140,8 @@ pub(crate) mod tests {
             "t",
         ]);
 
-        let attribution = partition(BASE, "linux", &lane, Some(&audited(true)), Some(0));
+        let audited_row = audited(true);
+        let attribution = partition(BASE, "linux", "rust-tests", &lane, found(&audited_row));
         assert_eq!(
             attribution.red_at_base,
             names(&["plan-audit red", "plan-audit expired"])
@@ -2018,13 +2150,13 @@ pub(crate) mod tests {
             attribution.green_at_base,
             names(&["plan-audit known", "plan-audit new", "t"])
         );
-        assert!(attribution.uncovered.is_empty());
+        assert!(attribution.unknown_at_base.is_empty());
 
         for row in [audited(false), main_row(BASE, &[("t", "passed")])] {
-            let attribution = partition(BASE, "linux", &lane, Some(&row), Some(0));
+            let attribution = partition(BASE, "linux", "rust-tests", &lane, found(&row));
             assert!(attribution.red_at_base.is_empty());
             assert_eq!(attribution.green_at_base, names(&["t"]));
-            assert_eq!(attribution.uncovered.len(), 4);
+            assert_eq!(attribution.unknown_at_base.len(), 4);
         }
     }
 
@@ -2061,31 +2193,42 @@ pub(crate) mod tests {
     #[test]
     fn the_structured_result_carries_the_rendered_headline_and_lines() {
         let row = main_row(BASE, &[("core a", "passed")]);
-        let attribution = partition(BASE, "linux", &failures(&["core a"]), Some(&row), Some(0))
-            .with_other_jobs(Ok(vec![OtherJobFailure {
-                name: "core a".to_string(),
-                observation: "cairn://p/cairn/check-observations/other".to_string(),
-                commit: "6bfe8619aaaabbbb".to_string(),
-                platform: "linux".to_string(),
-                cadence: "review".to_string(),
-                signature: "left: 2 right: 1".to_string(),
-                same_failure: None,
-                job: "job-secret".to_string(),
-            }]))
-            .with_elsewhere(Err("no such table".to_string()));
+        let attribution = partition(
+            BASE,
+            "linux",
+            "rust-tests",
+            &failures(&["core a"]),
+            found(&row),
+        )
+        .with_other_jobs(Ok(vec![OtherJobFailure {
+            name: "core a".to_string(),
+            observation: "cairn://p/cairn/check-observations/other".to_string(),
+            commit: "6bfe8619aaaabbbb".to_string(),
+            platform: "linux".to_string(),
+            cadence: "review".to_string(),
+            signature: "left: 2 right: 1".to_string(),
+            same_failure: None,
+            job: "job-secret".to_string(),
+        }]))
+        .with_elsewhere(Err("no such table".to_string()));
         let json = serde_json::to_value(&attribution).unwrap();
         assert_eq!(json["greenAtBase"], serde_json::json!(["core a"]));
-        assert_eq!(json["mainRow"]["atBase"], true);
-        assert_eq!(json["mainRow"]["commitsBeforeBase"], 0);
+        assert_eq!(json["check"], "rust-tests");
+        assert_eq!(json["baseRow"]["state"], "found");
+        assert_eq!(json["baseRow"]["matched"], "commit");
+        assert_eq!(json["baseRow"]["observation"], row.reference.as_str());
+        assert_eq!(json["compared"], attribution.compared());
         assert_eq!(json["accountedByBase"], false);
         assert_eq!(json["elsewhereUnread"], "no such table");
         assert_eq!(json["lines"][0]["kind"], "greenAtBase");
+        assert_eq!(json["lines"][0]["observation"], row.reference.as_str());
         assert_eq!(json["lines"][1]["kind"], "unread");
+        // The compared row is named once, on the line before.
         assert_eq!(
             json["lines"][0]["text"],
-            serde_json::Value::String(texts(&attribution)[0].clone())
+            serde_json::Value::String(texts(&attribution)[1].clone())
         );
-        assert!(texts(&attribution)[0].ends_with(
+        assert!(texts(&attribution)[1].ends_with(
             "core a (also red on 1 row of 1 other job: cairn://p/cairn/check-observations/other \
              at `6bfe8619aaaa` on linux, a review row, `left: 2 right: 1`)"
         ));
@@ -2174,6 +2317,11 @@ pub(crate) mod tests {
     }
 
     async fn observe(db: &LocalDb, row: Observation<'_>) {
+        observe_tree(db, row, None).await
+    }
+
+    /// [`observe`], with the row's `tree_hash` set (else `t-{id}`).
+    async fn observe_tree(db: &LocalDb, row: Observation<'_>, tree: Option<&str>) {
         let Observation {
             id,
             commit,
@@ -2188,13 +2336,14 @@ pub(crate) mod tests {
         } else {
             (0, "passed")
         };
+        let tree = tree.map_or_else(|| format!("t-{id}"), str::to_string);
         let mut script = format!(
             "INSERT INTO check_result_observations
                (id, project_id, commit_sha, tree_hash, check_name, input_hash,
                 environment_fingerprint, exit_code, verdict, complete, reusable,
                 parser_version, result_schema_version, ran_at, duration_ms, job_id,
                 cadence, output_tail, executor_id, verdict_platform, public_handle, selection)
-             VALUES('{id}','p','{commit}','t-{id}','rust-tests','i-{id}','env',{exit_code},
+             VALUES('{id}','p','{commit}','{tree}','rust-tests','i-{id}','env',{exit_code},
                     '{verdict}',1,1,1,1,{ran_at},5,'{job}','{cadence}','','host','{platform}',
                     'h-{id}','full');"
         );
@@ -2225,174 +2374,70 @@ pub(crate) mod tests {
         MainChain::from_log(&commits.join("\n"))
     }
 
+    /// The base's Git tree in these fixtures. A row `observe` records has its
+    /// own tree, `t-{id}`, unless `observe_tree` sets this one.
+    const BASE_TREE: &str = "tree-of-base";
+
+    async fn attribute_at(
+        db: &LocalDb,
+        platform: &str,
+        chain: &MainChain,
+        tree: Option<&str>,
+        lane: &[BranchFailure],
+    ) -> BaseAttribution {
+        attribute_trusting(db, platform, &[platform], chain, tree, lane).await
+    }
+
+    async fn attribute_trusting(
+        db: &LocalDb,
+        platform: &str,
+        trusted: &[&str],
+        chain: &MainChain,
+        tree: Option<&str>,
+        lane: &[BranchFailure],
+    ) -> BaseAttribution {
+        let names = |executor: &str| executor.to_string();
+        let base = BaseAt {
+            commit: "base",
+            tree,
+            chain,
+        };
+        let trusted: Vec<String> = trusted
+            .iter()
+            .map(|platform| platform.to_string())
+            .collect();
+        attribute_on_chain(db, ledger(platform), base, Some(&trusted), lane, &names).await
+    }
+
     async fn attribute(
         db: &LocalDb,
         platform: &str,
         chain: &MainChain,
         lane: &[BranchFailure],
     ) -> BaseAttribution {
-        let names = |executor: &str| executor.to_string();
-        attribute_on_chain(db, ledger(platform), "base", chain, lane, &names)
-            .await
-            .unwrap()
+        attribute_at(db, platform, chain, Some(BASE_TREE), lane).await
     }
 
-    /// A nearby other-platform pass or red adds context, never attribution.
-    /// Missing rows are absence; failed reads are explicitly unknown.
-    #[tokio::test]
-    async fn nearest_other_platform_rows_qualify_unanswered_tests_without_reuse() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = ledger_db(&temp).await;
-        observe(
-            &db,
-            Observation {
-                id: "mac-stale",
-                commit: "c58",
-                platform: "macos",
-                job: "main:p",
-                cadence: "main",
-                ran_at: 1,
-                tests: &[("pass", "passed", ""), ("red", "passed", "")],
-            },
-        )
-        .await;
-        observe(
-            &db,
-            Observation {
-                id: "linux-near",
-                commit: "c1",
-                platform: "linux",
-                job: "main:p",
-                cadence: "main",
-                ran_at: 2,
-                tests: &[
-                    ("pass", "passed", ""),
-                    ("red", "failed", "boom"),
-                    ("unrequested", "failed", "boom"),
-                ],
-            },
-        )
-        .await;
-        // A newer timestamp on an older tree must not win; nor may a row
-        // after the base, or a platform outside the configured list.
-        for (id, commit, platform, ran_at) in [
-            ("linux-old", "c2", "linux", 3),
-            ("linux-tip", "tip", "linux", 4),
-            ("windows-base", "base", "windows", 5),
-        ] {
-            observe(
-                &db,
-                Observation {
-                    id,
-                    commit,
-                    platform,
-                    job: "main:p",
-                    cadence: "main",
-                    ran_at,
-                    tests: &[("pass", "failed", "boom")],
-                },
-            )
-            .await;
-        }
-        let chain = chain(58);
-        let lane = failures(&["pass", "red"]);
-        let attribution = attribute(&db, "macos", &chain, &lane).await;
-        let platforms = names(&["macos", "linux", "freebsd"]);
-        let nearest = nearest_elsewhere(
-            &db,
-            ledger("macos"),
-            "base",
-            &chain,
-            &platforms,
-            &attribution.unanswered_at_base(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(nearest.len(), 1);
-        assert_eq!(nearest[0].row.commit, "c1");
-        assert_eq!(nearest[0].row.commits_before_base, Some(1));
-        let attribution = attribution.with_nearest_elsewhere(Ok(nearest));
-        assert_eq!(
-            attribution.headline(),
-            "2 unattributed (base unobserved on macos)"
-        );
-        assert!(!attribution.accounted_by_base());
-        assert!(attribution.green_at_base.is_empty() && attribution.red_at_base.is_empty());
-        let lines = texts(&attribution);
-        assert!(lines[0].contains("58 commits older"));
-        for (name, verdict) in [("pass", "passed it"), ("red", "failed it")] {
-            assert!(lines.iter().any(|line| line == &format!(
-                "nearest linux row `c1` 1 commit before base (cairn://p/cairn/check-observations/2): {name} {verdict}, another platform's row and not a macos verdict"
-            )), "{lines:?}");
-        }
-        let json = serde_json::to_value(&attribution).unwrap();
-        assert_eq!(json["nearestElsewhere"][0]["row"]["commitsBeforeBase"], 1);
-        assert_eq!(
-            json["nearestElsewhere"][0]["tests"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(json["lines"].as_array().unwrap().len(), lines.len());
+    const NOTIFICATION_TESTS: [&str; 4] = [
+        "notification_center::tests::badge_counts_unread",
+        "notification_center::tests::dismiss_clears_badge",
+        "notification_center::tests::groups_by_thread",
+        "notification_center::tests::mutes_hide_rows",
+    ];
 
-        let absent = nearest_elsewhere(
-            &db,
-            ledger("macos"),
-            "base",
-            &chain,
-            &names(&["freebsd"]),
-            &names(&["pass"]),
-        )
-        .await
-        .unwrap();
-        assert!(absent.is_empty());
-        // The same database still exists, but the ledger read now fails.
-        db.execute_script("DROP TABLE check_test_results;")
-            .await
-            .unwrap();
-        let unread = nearest_elsewhere(
-            &db,
-            ledger("macos"),
-            "base",
-            &chain,
-            &platforms,
-            &names(&["pass"]),
-        )
-        .await;
-        assert!(unread.is_err());
-        let unknown = attribution.with_nearest_elsewhere(unread);
-        assert!(texts(&unknown)
-            .iter()
-            .any(|line| line.contains("corroboration is unknown")));
-        assert_eq!(
-            unknown.headline(),
-            "2 unattributed (base unobserved on macos)"
-        );
+    fn red_rows(tests: &[&'static str]) -> Vec<(&'static str, &'static str, &'static str)> {
+        tests.iter().map(|test| (*test, "failed", "boom")).collect()
     }
 
-    /// The cairn/6168 specimen: macOS's newest row is 256 commits before the
-    /// base and passed both tests; Linux observed the exact base and failed
-    /// one. Nothing is charged: both are unattributed on macOS, and Linux's
-    /// exact-base red is cited as another platform's row, its green unused.
+    /// The 887889f3 specimen. Linux observed the exact base and failed the
+    /// four tests; macOS's newest row is an older commit's. On Linux the four
+    /// are red at base, compared against that row. On macOS they are unknown
+    /// at base, the base named with the platform that had no row, Linux's red
+    /// cited only as another platform's, and the older row never mentioned.
     #[tokio::test]
-    async fn a_stale_pass_is_unattributed_and_an_exact_base_red_elsewhere_corroborates() {
+    async fn the_887889f3_pair_reads_red_at_base_on_linux_and_unknown_on_macos() {
         let temp = tempfile::tempdir().unwrap();
         let db = ledger_db(&temp).await;
-        let both_green: &[(&str, &str, &str)] = &[("a", "passed", ""), ("b", "passed", "")];
-        observe(
-            &db,
-            Observation {
-                id: "mac-old",
-                commit: "c256",
-                platform: "macos",
-                job: "main:p",
-                cadence: "main",
-                ran_at: 1,
-                tests: both_green,
-            },
-        )
-        .await;
         observe(
             &db,
             Observation {
@@ -2402,40 +2447,288 @@ pub(crate) mod tests {
                 job: "main:p",
                 cadence: "main",
                 ran_at: 2,
-                tests: &[("a", "failed", "boom"), ("b", "passed", "")],
+                tests: &red_rows(&NOTIFICATION_TESTS),
             },
         )
         .await;
+        observe(
+            &db,
+            Observation {
+                id: "mac-old",
+                commit: "c1",
+                platform: "macos",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 1,
+                tests: &[("other", "passed", "")],
+            },
+        )
+        .await;
+        let lane = failures(&NOTIFICATION_TESTS);
 
-        let attribution = attribute(&db, "macos", &chain(256), &failures(&["a", "b"])).await;
-
-        assert!(attribution.green_at_base.is_empty() && attribution.red_at_base.is_empty());
-        assert_eq!(attribution.base_unobserved.len(), 2);
-        let row = attribution.main_row.as_ref().unwrap();
-        assert_eq!((row.commit.as_str(), row.at_base), ("c256", false));
-        assert_eq!(row.commits_before_base, Some(256));
-        assert_eq!(row.observation, "cairn://p/cairn/check-observations/1");
+        let linux = attribute(&db, "linux", &chain(1), &lane).await;
+        assert_eq!(linux.red_at_base, names(&NOTIFICATION_TESTS));
+        assert_eq!(linux.headline(), "4 red at base on linux");
+        assert!(linux.accounted_by_base());
         assert_eq!(
-            attribution.red_at_base_elsewhere,
-            vec![ElsewhereAtBase {
-                platform: "linux".to_string(),
-                observation: "cairn://p/cairn/check-observations/2".to_string(),
-                red: names(&["a"]),
-            }]
+            linux.compared(),
+            "main `base` on linux (cairn://p/cairn/check-observations/1)"
         );
+
+        let macos = attribute(&db, "macos", &chain(1), &lane).await;
+        assert_eq!(macos.base_row, BaseRow::Absent);
+        assert_eq!(macos.unknown_at_base, names(&NOTIFICATION_TESTS));
+        assert!(!macos.accounted_by_base());
+        assert_eq!(
+            macos.headline(),
+            "4 unknown at base (no complete run at base on macos)"
+        );
+        let tests = NOTIFICATION_TESTS.join(", ");
+        assert_eq!(
+            texts(&macos),
+            vec![
+                "compared against base `base` on macos, no qualifying row".to_string(),
+                format!(
+                    "4 unknown at base: no complete rust-tests run at base on macos: {tests}. \
+                     For an answer, request the suite at the base: write cairn:~/checks \
+                     {{suite:\"rust-tests\", revision:\"base\"}}"
+                ),
+                format!(
+                    "4 red at base on linux, another platform's run and not a macos verdict: \
+                     {tests} (cairn://p/cairn/check-observations/1)"
+                ),
+            ]
+        );
+        let rendered = format!(
+            "{}\n{}\n{}",
+            macos.headline(),
+            texts(&macos).join("\n"),
+            serde_json::to_string(&macos).unwrap()
+        );
+        for stale in ["c1", "check-observations/2", "not observed", "unattributed"] {
+            assert!(!rendered.contains(stale), "{stale}: {rendered}");
+        }
+    }
+
+    /// A check whose verdict trust set names both platforms treats a run on
+    /// either as one verdict, so a macOS lane's base is answered by Linux's
+    /// row at the exact base, and the comparison names Linux. A check trusted
+    /// on macOS alone stays unknown at base, the reason naming what it
+    /// looked on.
+    #[tokio::test]
+    async fn a_trusted_platforms_row_at_the_base_answers_for_another_platforms_lane() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        observe(
+            &db,
+            Observation {
+                id: "linux-base",
+                commit: "base",
+                platform: "linux",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 1,
+                tests: &red_rows(&NOTIFICATION_TESTS),
+            },
+        )
+        .await;
+        let lane = failures(&NOTIFICATION_TESTS);
+        let either = attribute_trusting(
+            &db,
+            "macos",
+            &["macos", "linux"],
+            &chain(1),
+            Some(BASE_TREE),
+            &lane,
+        )
+        .await;
+        assert_eq!(either.red_at_base, names(&NOTIFICATION_TESTS));
+        assert_eq!(either.headline(), "4 red at base on linux");
+        assert_eq!(
+            either.compared(),
+            "main `base` on linux (cairn://p/cairn/check-observations/1)"
+        );
+        assert!(either.red_at_base_elsewhere.is_empty());
+
+        let scoped = attribute(&db, "macos", &chain(1), &lane).await;
+        assert_eq!(scoped.base_row, BaseRow::Absent);
+        assert_eq!(
+            scoped.headline(),
+            "4 unknown at base (no complete run at base on macos)"
+        );
+
+        // Trusting both, with neither at the base, the reason names both.
+        let empty = tempfile::tempdir().unwrap();
+        let empty = ledger_db(&empty).await;
+        let neither = attribute_trusting(
+            &empty,
+            "macos",
+            &["macos", "linux"],
+            &chain(1),
+            Some(BASE_TREE),
+            &lane,
+        )
+        .await;
+        assert_eq!(
+            neither.headline(),
+            "4 unknown at base (no complete run at base on macos or linux)"
+        );
+        assert_eq!(
+            neither.compared(),
+            "base `base` on macos or linux, no qualifying row"
+        );
+    }
+
+    /// An older row that failed the very tests the branch fails still never
+    /// answers for the base: they stay unknown at base, and the older red is
+    /// not cited.
+    #[tokio::test]
+    async fn an_older_row_that_failed_the_same_tests_is_never_the_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        observe(
+            &db,
+            Observation {
+                id: "mac-old",
+                commit: "c1",
+                platform: "macos",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 3,
+                tests: &red_rows(&NOTIFICATION_TESTS),
+            },
+        )
+        .await;
+        let attribution = attribute(&db, "macos", &chain(1), &failures(&NOTIFICATION_TESTS)).await;
+        assert_eq!(attribution.base_row, BaseRow::Absent);
+        assert_eq!(attribution.unknown_at_base, names(&NOTIFICATION_TESTS));
+        assert!(attribution.red_at_base.is_empty());
+        assert!(attribution.red_at_base_elsewhere.is_empty());
+        assert!(!texts(&attribution)
+            .join("\n")
+            .contains("check-observations/1"));
+    }
+
+    /// A row of another commit that observed the base's Git tree answers for
+    /// the base, and says it matched by tree. The branch's own row on that
+    /// tree never does, however new.
+    #[tokio::test]
+    async fn a_tree_matched_row_answers_for_the_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        for (id, commit, job, cadence, ran_at, status) in [
+            ("other", "other", "main:p", "main", 1, "failed"),
+            ("mine", "head", "job-branch", "review", 2, "passed"),
+        ] {
+            observe_tree(
+                &db,
+                Observation {
+                    id,
+                    commit,
+                    platform: "linux",
+                    job,
+                    cadence,
+                    ran_at,
+                    tests: &[("a", status, "boom")],
+                },
+                Some(BASE_TREE),
+            )
+            .await;
+        }
+        let lane = failures(&["a"]);
+        let attribution = attribute(&db, "linux", &chain(1), &lane).await;
+        assert_eq!(attribution.red_at_base, names(&["a"]));
+        let row = attribution.base_row.found().expect("a tree-matched row");
+        assert_eq!(
+            (row.commit.as_str(), row.matched),
+            ("other", BaseMatch::Tree)
+        );
+        assert_eq!(
+            texts(&attribution)[0],
+            "compared against main `other` on linux (cairn://p/cairn/check-observations/1), \
+             same tree as base `base`"
+        );
+
+        // Without the base's tree only its commit is looked for, and the
+        // reason says so.
+        let unread = attribute_at(&db, "linux", &chain(1), None, &lane).await;
+        assert_eq!(unread.base_row, BaseRow::Absent);
+        assert_eq!(
+            unread.headline(),
+            "1 unknown at base (no complete run at base on linux; base tree unread)"
+        );
+    }
+
+    /// A test the base's row skipped, or never had, was not run there: it is
+    /// unknown at base, never passed at base.
+    #[tokio::test]
+    async fn a_test_the_base_row_did_not_run_is_unknown_not_passed() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        observe(
+            &db,
+            Observation {
+                id: "linux-base",
+                commit: "base",
+                platform: "linux",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 1,
+                tests: &[("a", "skipped", ""), ("z", "passed", "")],
+            },
+        )
+        .await;
+        let attribution = attribute(&db, "linux", &chain(1), &failures(&["a", "new"])).await;
+        assert!(attribution.green_at_base.is_empty());
+        assert_eq!(attribution.unknown_at_base, names(&["a", "new"]));
         assert_eq!(
             attribution.headline(),
-            "2 unattributed (base unobserved on macos)"
+            "2 unknown at base on linux (not run at base)"
         );
-        let lines = texts(&attribution);
-        assert!(lines[0].contains("is 256 commits older"), "{lines:?}");
         assert_eq!(
-            lines[1],
-            "1 red at exact base `base` on linux \
-             (cairn://p/cairn/check-observations/2), another platform's row and not a \
-             macos verdict: a"
+            texts(&attribution)[1],
+            "2 unknown at base: the run at base did not run them (new on this branch, or \
+             skipped there): a, new"
         );
-        assert!(attribution.elsewhere_unread.is_none());
+    }
+
+    /// A read of the base's row that fails leaves every failure unknown at
+    /// base and says why, rather than leaving the lane unattributed.
+    #[tokio::test]
+    async fn an_unread_base_row_is_unknown_and_says_why() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        observe(
+            &db,
+            Observation {
+                id: "linux-base",
+                commit: "base",
+                platform: "linux",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 1,
+                tests: &[("a", "failed", "boom")],
+            },
+        )
+        .await;
+        db.execute_script("DROP TABLE check_test_results;")
+            .await
+            .unwrap();
+        let attribution = attribute(&db, "linux", &chain(1), &failures(&["a"])).await;
+        assert!(
+            matches!(attribution.base_row, BaseRow::Unread { .. }),
+            "{attribution:?}"
+        );
+        assert_eq!(attribution.unknown_at_base, names(&["a"]));
+        assert_eq!(
+            attribution.headline(),
+            "1 unknown at base (main's runs at base on linux could not be read)"
+        );
+        assert!(
+            texts(&attribution)[1].contains("check_test_results"),
+            "{:?}",
+            texts(&attribution)
+        );
     }
 
     /// The exact base observed on the lane's own platform answers by itself,
@@ -2474,15 +2767,17 @@ pub(crate) mod tests {
         let attribution = attribute(&db, "linux", &chain(2), &failures(&["red", "green"])).await;
         assert_eq!(attribution.red_at_base, names(&["red"]));
         assert_eq!(attribution.green_at_base, names(&["green"]));
-        assert!(attribution.main_row.as_ref().unwrap().at_base);
+        assert_eq!(
+            attribution.base_row.found().map(|row| row.matched),
+            Some(BaseMatch::Commit)
+        );
         assert!(attribution.red_at_base_elsewhere.is_empty());
         assert!(attribution.main_rate_unread.is_none());
     }
 
     /// A cached alias at the base names an observation of an older commit
-    /// under a key that does not fold every input (cairn/5883). The row the
-    /// base is read against is that observation's own commit, so the base
-    /// stays unobserved and the row names its actual source.
+    /// under a key that does not fold every input (cairn/5883). That source
+    /// observed another tree, so no row answers for the base.
     #[tokio::test]
     async fn an_alias_at_the_base_does_not_make_an_older_row_the_base() {
         let temp = tempfile::tempdir().unwrap();
@@ -2511,13 +2806,198 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let attribution = attribute(&db, "linux", &chain(1), &failures(&["a"])).await;
-        let row = attribution.main_row.as_ref().unwrap();
-        assert_eq!(
-            row.commit, "c1",
-            "the actual source, not the requested revision"
-        );
-        assert!(!row.at_base);
+        assert_eq!(attribution.base_row, BaseRow::Absent);
         assert!(attribution.green_at_base.is_empty());
+        assert_eq!(attribution.unknown_at_base, names(&["a"]));
+    }
+
+    /// A suite the base's contract does not define, or one that trusts no
+    /// platform, is never looked up: a complete row at the base does not
+    /// answer, every failure is unknown at base with that reason, and no check
+    /// request is offered, since no run could answer.
+    #[tokio::test]
+    async fn a_suite_no_run_at_base_can_answer_is_unknown_without_a_remedy() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        observe(
+            &db,
+            Observation {
+                id: "linux-base",
+                commit: "base",
+                platform: "linux",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 1,
+                tests: &[("a", "failed", "boom")],
+            },
+        )
+        .await;
+        let names_of = |executor: &str| executor.to_string();
+        let base = BaseAt {
+            commit: "base",
+            tree: Some(BASE_TREE),
+            chain: &chain(1),
+        };
+        let lane = failures(&["a"]);
+        let not_at_base =
+            attribute_on_chain(&db, ledger("linux"), base, None, &lane, &names_of).await;
+        let untrusted =
+            attribute_on_chain(&db, ledger("linux"), base, Some(&[]), &lane, &names_of).await;
+        for (attribution, state, headline, line) in [
+            (
+                &not_at_base,
+                BaseRow::NotAtBase,
+                "1 unknown at base (rust-tests is not a check at base)",
+                "1 unknown at base: the checks contract at base does not define rust-tests, so \
+                 no run at the base answers for it: a",
+            ),
+            (
+                &untrusted,
+                BaseRow::Untrusted,
+                "1 unknown at base (rust-tests trusts no platform's verdict)",
+                "1 unknown at base: rust-tests declares an empty verdictPlatforms, so no \
+                 platform's run is its verdict: a",
+            ),
+        ] {
+            assert_eq!(attribution.base_row, state);
+            assert_eq!(attribution.unknown_at_base, names(&["a"]));
+            assert!(attribution.red_at_base.is_empty());
+            assert_eq!(attribution.headline(), headline);
+            let lines = attribution.lines();
+            assert_eq!(lines[0].text, line);
+            assert!(lines.iter().all(|line| line.remedy.is_none()), "{lines:?}");
+            assert!(!texts(attribution).join("\n").contains("cairn:~/checks"));
+        }
+    }
+
+    /// A tree read that fills its bound with rows that are not verdicts (here
+    /// rows where no test ran) can hide a complete row past it. That is
+    /// inconclusive, never absence: the reason says the read was bounded. One
+    /// row fewer, and the complete row past them answers.
+    #[tokio::test]
+    async fn a_full_tree_read_without_a_verdict_is_inconclusive_not_absent() {
+        use crate::execution::checks_main::TREE_CANDIDATE_SCAN;
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        let empty_ids: Vec<String> = (0..TREE_CANDIDATE_SCAN)
+            .map(|n| format!("empty-{n}"))
+            .collect();
+        for (n, id) in empty_ids.iter().enumerate() {
+            observe_tree(
+                &db,
+                Observation {
+                    id,
+                    commit: id,
+                    platform: "linux",
+                    job: "main:p",
+                    cadence: "manual",
+                    ran_at: 10 + n as i64,
+                    tests: &[],
+                },
+                Some(BASE_TREE),
+            )
+            .await;
+        }
+        observe_tree(
+            &db,
+            Observation {
+                id: "past",
+                commit: "past",
+                platform: "linux",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 1,
+                tests: &[("a", "failed", "boom")],
+            },
+            Some(BASE_TREE),
+        )
+        .await;
+        let lane = failures(&["a"]);
+        let bounded = attribute(&db, "linux", &chain(1), &lane).await;
+        assert_eq!(
+            bounded.base_row,
+            BaseRow::Inconclusive {
+                platforms: vec!["linux".to_string()]
+            }
+        );
+        assert_eq!(bounded.unknown_at_base, names(&["a"]));
+        assert_eq!(
+            bounded.headline(),
+            "1 unknown at base (inconclusive: no complete run within the bounded reads at base \
+             on linux)"
+        );
+        assert!(bounded.lines()[0].text.contains("older runs were not read"));
+        assert!(bounded.lines()[0].remedy.is_some());
+
+        db.execute_script("DELETE FROM check_result_observations WHERE id = 'empty-0';")
+            .await
+            .unwrap();
+        let answered = attribute(&db, "linux", &chain(1), &lane).await;
+        assert_eq!(answered.red_at_base, names(&["a"]));
+        assert_eq!(
+            answered.base_row.found().map(|row| row.commit.as_str()),
+            Some("past")
+        );
+    }
+
+    /// A base-commit seek on the lane's own platform that fills its bound with
+    /// rows that are not verdicts does not end the lookup: the next trusted
+    /// platform's complete row at the base answers. With no such row the
+    /// answer is inconclusive, never absent.
+    #[tokio::test]
+    async fn a_full_commit_seek_moves_on_to_the_next_trusted_platform() {
+        use crate::execution::checks_main::BASE_CANDIDATE_SCAN;
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        let mut script = String::new();
+        for n in 0..BASE_CANDIDATE_SCAN {
+            script.push_str(&format!(
+                "INSERT INTO check_result_observations
+                   (id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                    environment_fingerprint, exit_code, verdict, complete, reusable,
+                    parser_version, result_schema_version, ran_at, duration_ms, job_id,
+                    cadence, output_tail, executor_id, verdict_platform, public_handle,
+                    selection)
+                 VALUES('mac-{n}','p','base','t-mac-{n}','rust-tests','i-mac-{n}','env',0,
+                        'passed',1,1,1,1,{},5,'main:p','manual','','host','macos',
+                        'h-mac-{n}','full');",
+                10 + n
+            ));
+        }
+        db.execute_script(&script).await.unwrap();
+        let lane = failures(&["a"]);
+        let trusting = ["macos", "linux"];
+        let inconclusive =
+            attribute_trusting(&db, "macos", &trusting, &chain(1), Some(BASE_TREE), &lane).await;
+        assert_eq!(
+            inconclusive.base_row,
+            BaseRow::Inconclusive {
+                platforms: vec!["macos".to_string()]
+            }
+        );
+        assert_eq!(inconclusive.unknown_at_base, names(&["a"]));
+
+        observe(
+            &db,
+            Observation {
+                id: "linux-base",
+                commit: "base",
+                platform: "linux",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 1,
+                tests: &[("a", "failed", "boom")],
+            },
+        )
+        .await;
+        let answered =
+            attribute_trusting(&db, "macos", &trusting, &chain(1), Some(BASE_TREE), &lane).await;
+        assert_eq!(answered.red_at_base, names(&["a"]));
+        let row = answered.base_row.found().expect("linux's row at the base");
+        assert_eq!(
+            (row.platform.as_str(), row.matched),
+            ("linux", BaseMatch::Commit)
+        );
     }
 
     /// Main green at the exact base beside recent failures on other jobs: the
@@ -2577,7 +3057,7 @@ pub(crate) mod tests {
                 ("cairn://p/cairn/check-observations/3", Some(false)),
             ]
         );
-        let line = &texts(&attribution)[0];
+        let line = &texts(&attribution)[1];
         assert!(
             line.contains("a (also red on 2 rows of 2 other jobs: "),
             "{line}"
@@ -2590,6 +3070,9 @@ pub(crate) mod tests {
             line.contains("at `x2` on macos, a write row, `other failure`"),
             "{line}"
         );
-        assert_eq!(attribution.headline(), "1 passed at base and failed here");
+        assert_eq!(
+            attribution.headline(),
+            "1 failed here, passed at base on linux"
+        );
     }
 }

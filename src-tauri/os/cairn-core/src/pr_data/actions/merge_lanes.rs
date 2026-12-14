@@ -316,13 +316,27 @@ fn main_own_clause(name: &str, own: &MainOwn) -> String {
         MainOwn::BaseCompileHold { detail: None } => {
             format!("{name} is held by a main compile break")
         }
-        MainOwn::RedAtBase { base, observation } => {
+        MainOwn::RedAtBase {
+            base,
+            observation,
+            platform,
+            commit,
+        } => {
             let mut clause = format!(
                 "{name} failed only tests red on main at the base `{}`",
                 short_head(base)
             );
+            if let Some(platform) = platform {
+                clause.push_str(&format!(" on {platform}"));
+            }
             if let Some(observation) = observation {
                 clause.push_str(&format!(" ({observation})"));
+            }
+            if let Some(commit) = commit {
+                clause.push_str(&format!(
+                    ", read from `{}`, which has the base's tree",
+                    short_head(commit)
+                ));
             }
             clause
         }
@@ -602,6 +616,8 @@ mod tests {
         red.main_own = Some(MainOwn::RedAtBase {
             base: "feedfacecafe0123".to_string(),
             observation: Some("cairn://p/cairn/check-observations/7".to_string()),
+            platform: Some("linux".to_string()),
+            commit: None,
         });
         let lanes = snapshot(vec![held, red, lane("typecheck", "review", "passed", None)]);
         assert_eq!(lanes.unverified, Some(Vec::new()));
@@ -609,7 +625,7 @@ mod tests {
             merge_lanes_paragraph(Ok(&lanes), &AGENT),
             "Branch lanes on the merged head `060f1aee6d16`: 0 of 3 that apply to this change had no verdict.\n\
              Main's own: rust-lint is held by a main compile break (main does not compile at `abc`; repair cairn://p/cairn/9024); \
-             rust-tests failed only tests red on main at the base `feedfacecafe` (cairn://p/cairn/check-observations/7)."
+             rust-tests failed only tests red on main at the base `feedfacecafe` on linux (cairn://p/cairn/check-observations/7)."
         );
     }
 
