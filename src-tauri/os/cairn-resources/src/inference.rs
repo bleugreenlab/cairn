@@ -1481,8 +1481,13 @@ machines:
         use cairn_models::types::catalog::{Modality, VerbKind};
 
         let mut view = view();
-        let raw = view.inventory.to_yaml();
         let id = "dsv4f-tp2";
+        view.inventory
+            .profiles
+            .get_mut(&id.into())
+            .unwrap()
+            .decide_wire = Some(cairn_inference::profile::DecideWire::SystemOne);
+        let raw = view.inventory.to_yaml();
         let mut declarations = BTreeMap::from([(
             id.to_string(),
             InferenceProfileDeclaration {
