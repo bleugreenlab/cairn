@@ -486,7 +486,7 @@ async fn only_a_sign_in_start_crosses_the_accounts_boundary() {
     let crossings = |payload: Value, target: &str, mode: ChangeMode| {
         let item = change_item(target, mode, Some(payload));
         let f = &f;
-        async move { prepare_batch(&f.orch, &as_run(&f.run_id), &[item]).await }
+        async move { prepare_batch(&f.orch, &as_run(&f.run_id), &[item], &[]).await }
     };
 
     for (target, mode, payload) in [
@@ -563,7 +563,7 @@ async fn an_agent_can_set_the_agy_plan_choice_without_a_grant() {
     let callback = as_run(&f.run_id);
     let actor = resolve_actor(&f.orch, &callback).await.unwrap();
     let item = change_item(target, ChangeMode::Patch, Some(payload.clone()));
-    let prepared = prepare_batch(&f.orch, &callback, &[item]).await;
+    let prepared = prepare_batch(&f.orch, &callback, &[item], &[]).await;
     let [(0, Prepared::Authority(request))] = prepared.as_slice() else {
         panic!("expected one settings authority request, got {prepared:?}");
     };
@@ -1068,7 +1068,7 @@ async fn an_agent_spends_a_usage_reset_only_with_the_operators_approval() {
     let crossings = |payload: Value, target: &str| {
         let item = change_item(target, ChangeMode::Patch, Some(payload));
         let f = &f;
-        async move { prepare_batch(&f.orch, &as_run(&f.run_id), &[item]).await }
+        async move { prepare_batch(&f.orch, &as_run(&f.run_id), &[item], &[]).await }
     };
 
     let prepared = crossings(use_reset(&second), "cairn://models/accounts").await;

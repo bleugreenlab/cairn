@@ -1842,6 +1842,17 @@ pub async fn render_push_resolved_item(
         push.wake.as_str(),
         push.content_ref
     );
+    if push.key.starts_with("permission:") {
+        let pointer = pointer_update(&header, push);
+        return match runtime
+            .host
+            .render_content(ContentRequest::PendingPermission(&push.content_ref))
+            .await
+        {
+            Some(notice) => format!("{pointer}\n\n{notice}").into(),
+            None => pointer.into(),
+        };
+    }
     // A schedule wake's content is the reason its recipient wrote for itself.
     // Name that reason in the headline: naming only the referent tells the reader
     // nothing they did not already know.

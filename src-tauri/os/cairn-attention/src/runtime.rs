@@ -168,6 +168,7 @@ impl AttentionRuntime {
 
 /// Application-owned content included in an attention card.
 pub enum ContentRequest<'a> {
+    PendingPermission(&'a str),
     Checks(&'a str),
     ChildStall {
         recipient: &'a str,

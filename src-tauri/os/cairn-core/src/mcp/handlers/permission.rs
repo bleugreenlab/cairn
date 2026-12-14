@@ -2502,6 +2502,53 @@ fn parse_crossing_detail(tool_input: &str) -> Option<CrossingDetail> {
     serde_json::from_str::<CrossingDetail>(tool_input).ok()
 }
 
+enum Approval<'a> {
+    Authority,
+    ToolPrompt,
+    NoPath(&'a CrossingDetail),
+    SensitiveRead,
+    CairnState(std::path::PathBuf),
+    Delegable(&'a CrossingDetail),
+}
+
+/// Classifies what an allow would do, not who may answer. Ancestry and the
+/// answering run's effective grants are checked separately.
+fn classify_approval<'a>(
+    is_authority: bool,
+    crossing: Option<&'a CrossingDetail>,
+    deny_read: &[std::path::PathBuf],
+) -> Approval<'a> {
+    if is_authority {
+        return Approval::Authority;
+    }
+    let Some(detail) = crossing else {
+        return Approval::ToolPrompt;
+    };
+    if detail.names_no_path() {
+        Approval::NoPath(detail)
+    } else if detail.opens_sensitive_read(deny_read) {
+        Approval::SensitiveRead
+    } else if let Some(state) = detail.cairn_state_reached() {
+        Approval::CairnState(state)
+    } else {
+        Approval::Delegable(detail)
+    }
+}
+
+/// Agent-facing guidance for a stored, pending request.
+pub fn operator_only_approval_notice(
+    tool_input: &str,
+    deny_read: &[std::path::PathBuf],
+) -> Option<&'static str> {
+    let authority = super::authority::parse_authority_detail(tool_input);
+    let crossing = parse_crossing_detail(tool_input);
+    (!matches!(
+        classify_approval(authority.is_some(), crossing.as_ref(), deny_read),
+        Approval::Delegable(_)
+    ))
+    .then_some("Only the operator can allow this request. An authorized parent can deny it and include a reason or workaround.")
+}
+
 /// Test-visible probe proving the fence and authority stored shapes stay
 /// mutually exclusive.
 #[cfg(test)]
@@ -2925,46 +2972,28 @@ async fn resolve_permission_request_impl(
     let crossing = parse_crossing_detail(&record.tool_input);
     let authority = super::authority::parse_authority_detail(&record.tool_input);
 
-    // Authority issuance is an operator capability, decided here from the
-    // STORED prompt type rather than from anything the answerer said about
-    // itself. The requester cannot approve its own escalation: allowing an
-    // authority request is what mints a workspace-wide grant, so an answer that
-    // carries no operator capability is refused before the row is touched.
-    //
-    // Refusing here, ahead of `record_permission_response`, is the whole point.
-    // A rejected self-approval must leave the request pending for the operator:
-    // it resolves nothing, mints nothing, wakes nothing, and re-dispatches
-    // nothing. An authenticated ancestor may still deny without holding the
-    // requested capability. Containment delegation is checked separately.
-    if let Some(detail) = authority.as_ref() {
-        if matches!(decision, PermissionDecision::Allow) && answer.operator_approval().is_none() {
-            journal_permission_authority_refusal(orch, &record, detail, &answer).await;
-            return Err(format!(
-                "{OPERATOR_PENDING_REFUSAL} allowing this request mints a workspace authority \
+    if matches!(decision, PermissionDecision::Allow) && answer.operator_approval().is_none() {
+        match classify_approval(
+            authority.is_some(),
+            crossing.as_ref(),
+            &orch.sandbox_deny_read(),
+        ) {
+            Approval::Authority => {
+                let detail = authority
+                    .as_ref()
+                    .expect("classified as an authority prompt");
+                journal_permission_authority_refusal(orch, &record, detail, &answer).await;
+                return Err(format!(
+                    "{OPERATOR_PENDING_REFUSAL} allowing this request mints a workspace authority \
                  grant, which only an authenticated operator can do. This answer came from '{}', \
                  which may deny or cancel the request but cannot approve it. The request is still \
                  pending for the operator (scope: {}).",
-                answer.issuer(),
-                detail.scope_shorthand(),
-            ));
-        }
-    }
-
-    // A stored prompt that names no path. No approval reruns anything with no
-    // sandbox any more, so an allow here re-dispatches the item under the same
-    // fence and it is refused again. It stays an operator's to answer because
-    // the kind is what is not understood: a tag this build does not recognize
-    // says nothing about what its author meant an allow to do, and this is the
-    // gate that fails closed on it.
-    //
-    // An ancestor may delegate a path-scoped crossing only within its own
-    // effective grants; the sandbox remains around the re-execution.
-    if let Some(detail) = crossing.as_ref() {
-        if detail.names_no_path()
-            && matches!(decision, PermissionDecision::Allow)
-            && answer.operator_approval().is_none()
-        {
-            return Err(format!(
+                    answer.issuer(),
+                    detail.scope_shorthand(),
+                ));
+            }
+            Approval::NoPath(detail) => {
+                return Err(format!(
                 "{OPERATOR_PENDING_REFUSAL} this prompt names no host path to widen -- either the \
                  sandbox blocked a command without reporting which path it touched, or the \
                  prompt was recorded by a \
@@ -2976,27 +3005,17 @@ async fn resolve_permission_request_impl(
                 detail.kind,
                 answer.issuer(),
             ));
-        }
-        // The denylist is what stands between an agent and a credential store.
-        // An agent that could approve its own crossing could deny-read its way
-        // to a private key and then read it, which would make the list advisory.
-        if matches!(decision, PermissionDecision::Allow)
-            && answer.operator_approval().is_none()
-            && detail.opens_sensitive_read(&orch.sandbox_deny_read())
-        {
-            return Err(format!(
-                "{OPERATOR_PENDING_REFUSAL} this crossing opens a path on the sensitive-read \
+            }
+            Approval::SensitiveRead => {
+                return Err(format!(
+                    "{OPERATOR_PENDING_REFUSAL} this crossing opens a path on the sensitive-read \
                  denylist, which holds credential stores and private keys, so only an operator \
                  may allow it. This answer came from '{}', which may deny it. The request is \
                  still pending for the operator.",
-                answer.issuer(),
-            ));
-        }
-        // An operator may have a reason to touch Cairn's own state. An agent
-        // approving its own way into a home or another job's cell does not, and
-        // which verb carried the crossing makes no difference to that.
-        if matches!(decision, PermissionDecision::Allow) && answer.operator_approval().is_none() {
-            if let Some(state) = detail.cairn_state_reached() {
+                    answer.issuer(),
+                ));
+            }
+            Approval::CairnState(state) => {
                 return Err(format!(
                     "{OPERATOR_PENDING_REFUSAL} this crossing reaches {}, which is Cairn's own \
                      state: its settings, databases and credentials, or the cells other work runs \
@@ -3006,6 +3025,9 @@ async fn resolve_permission_request_impl(
                     answer.issuer(),
                 ));
             }
+            // Tool prompts receive the existing journaled effective-grants
+            // refusal below. A delegable crossing still needs an effective grant.
+            Approval::ToolPrompt | Approval::Delegable(_) => {}
         }
     }
 
@@ -3579,7 +3601,7 @@ pub async fn answer_node_permission(
     answer: PermissionAnswer,
 ) -> Result<ResolveOutcome, String> {
     let request_id = lookup_permission_request_for_node(
-        orch,
+        &orch.db.local,
         project_key,
         number,
         exec_seq,
@@ -3592,7 +3614,7 @@ pub async fn answer_node_permission(
 }
 
 async fn lookup_permission_request_for_node(
-    orch: &Orchestrator,
+    db: &LocalDb,
     project_key: &str,
     number: i32,
     exec_seq: i32,
@@ -3604,54 +3626,52 @@ async fn lookup_permission_request_for_node(
     let node_segment = node_segment.to_string();
     let task_name = task_name.map(str::to_string);
     let perm_segment = perm_segment.to_string();
-    orch.db
-        .local
-        .read(|conn| {
-            let project_key = project_key.clone();
-            let node_segment = node_segment.clone();
-            let task_name = task_name.clone();
-            let perm_segment = perm_segment.clone();
-            Box::pin(async move {
-                let owner = match task_name.as_deref() {
-                    None => format!("{project_key}/{number}/{exec_seq}/{node_segment}"),
-                    Some(task) => {
-                        format!("{project_key}/{number}/{exec_seq}/{node_segment}/task/{task}")
-                    }
-                };
-                let mut project_rows = conn
-                    .query(
-                        "SELECT id FROM projects WHERE key = ?1 COLLATE NOCASE LIMIT 2",
-                        params![project_key.as_str()],
-                    )
-                    .await?;
-                let _project_id = project_rows
-                    .next()
-                    .await?
-                    .map(|row| row.text(0))
-                    .transpose()?
-                    .ok_or_else(|| DbError::Row(format!("project {project_key} not found")))?;
-                if project_rows.next().await?.is_some() {
-                    return Err(DbError::Row(format!(
-                        "project key {project_key} is ambiguous"
-                    )));
+    db.read(|conn| {
+        let project_key = project_key.clone();
+        let node_segment = node_segment.clone();
+        let task_name = task_name.clone();
+        let perm_segment = perm_segment.clone();
+        Box::pin(async move {
+            let owner = match task_name.as_deref() {
+                None => format!("{project_key}/{number}/{exec_seq}/{node_segment}"),
+                Some(task) => {
+                    format!("{project_key}/{number}/{exec_seq}/{node_segment}/task/{task}")
                 }
-
-                let job_id = crate::jobs::queries::job_id_for_node_coordinate_conn(
-                    conn,
-                    &project_key,
-                    number,
-                    exec_seq,
-                    &node_segment,
-                    task_name.as_deref(),
+            };
+            let mut project_rows = conn
+                .query(
+                    "SELECT id FROM projects WHERE key = ?1 COLLATE NOCASE LIMIT 2",
+                    params![project_key.as_str()],
                 )
+                .await?;
+            let _project_id = project_rows
+                .next()
                 .await?
-                .ok_or_else(|| {
-                    let kind = if task_name.is_some() { "task" } else { "node" };
-                    DbError::Row(format!("{kind} {owner} not found"))
-                })?;
-                let mut rows = conn
-                    .query(
-                        "
+                .map(|row| row.text(0))
+                .transpose()?
+                .ok_or_else(|| DbError::Row(format!("project {project_key} not found")))?;
+            if project_rows.next().await?.is_some() {
+                return Err(DbError::Row(format!(
+                    "project key {project_key} is ambiguous"
+                )));
+            }
+
+            let job_id = crate::jobs::queries::job_id_for_node_coordinate_conn(
+                conn,
+                &project_key,
+                number,
+                exec_seq,
+                &node_segment,
+                task_name.as_deref(),
+            )
+            .await?
+            .ok_or_else(|| {
+                let kind = if task_name.is_some() { "task" } else { "node" };
+                DbError::Row(format!("{kind} {owner} not found"))
+            })?;
+            let mut rows = conn
+                .query(
+                    "
                         SELECT pr.id
                         FROM permission_requests pr
                         JOIN runs r ON pr.run_id = r.id
@@ -3660,20 +3680,63 @@ async fn lookup_permission_request_for_node(
                           AND pr.uri_segment = ?2
                         LIMIT 1
                         ",
-                        params![job_id.as_str(), perm_segment.as_str()],
-                    )
-                    .await?;
-                rows.next()
-                    .await?
-                    .map(|row| row.text(0))
-                    .transpose()?
-                    .ok_or_else(|| {
-                        DbError::Row(format!("permission {perm_segment} not found for {owner}"))
-                    })
-            })
+                    params![job_id.as_str(), perm_segment.as_str()],
+                )
+                .await?;
+            rows.next()
+                .await?
+                .map(|row| row.text(0))
+                .transpose()?
+                .ok_or_else(|| {
+                    DbError::Row(format!("permission {perm_segment} not found for {owner}"))
+                })
         })
-        .await
-        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Re-read the pending card at delivery so old pushes do not advertise actions
+/// on a request that has since been answered or withdrawn.
+pub(crate) async fn pending_approval_notice_for_uri(
+    orch: &Orchestrator,
+    reference: &str,
+) -> Option<&'static str> {
+    let (project, number, exec_seq, node, task, segment) = match cairn_uri::parse_uri(reference)? {
+        cairn_uri::CairnResource::NodePermission {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            segment,
+        } => (project, number, exec_seq, node_id, None, segment),
+        cairn_uri::CairnResource::TaskPermission {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            task_name,
+            segment,
+        } => (project, number, exec_seq, node_id, Some(task_name), segment),
+        _ => return None,
+    };
+    let db = orch.db.for_project(&project).await;
+    let request_id = lookup_permission_request_for_node(
+        &db,
+        &project,
+        number,
+        exec_seq,
+        &node,
+        task.as_deref(),
+        &segment,
+    )
+    .await
+    .ok()?;
+    let record = get_permission_request_record(&db, &request_id).await.ok()?;
+    if record.status != "pending" {
+        return None;
+    }
+    operator_only_approval_notice(&record.tool_input, &orch.sandbox_deny_read())
 }
 
 /// Build the response JSON for a resolved request. A fence crossing or
@@ -6248,6 +6311,29 @@ pub(crate) mod tests {
             seed_allow_all_permission(&orch).await;
             store_crossing(&orch, crossing.clone()).await;
 
+            let reference = "cairn://p/prj/1/1/parent/task/agent/permissions/perm-1";
+            let push = crate::orchestrator::attention_push::Push {
+                id: "permission-push".into(),
+                recipient: "job-parent".into(),
+                content_ref: reference.into(),
+                wake: crate::orchestrator::attention_push::Wake::Wake,
+                boundary: crate::orchestrator::attention_push::Boundary::Event,
+                key: format!("permission:{reference}"),
+                created_at: 1,
+                delivered_event_id: None,
+                generation: 1,
+            };
+            let notice =
+                crate::orchestrator::attention_delivery::render_push_resolved(&orch, &push).await;
+            assert!(
+                notice.contains("Only the operator can allow this request."),
+                "{notice}"
+            );
+            assert!(
+                notice.contains("deny it and include a reason or workaround"),
+                "{notice}"
+            );
+
             resolve_permission_request(
                 &orch,
                 "perm-request-1",
@@ -6277,6 +6363,13 @@ pub(crate) mod tests {
                 perm_status(&orch).await.as_deref(),
                 Some("allowed"),
                 "{case}"
+            );
+            let notice =
+                crate::orchestrator::attention_delivery::render_push_resolved(&orch, &push).await;
+            assert!(notice.contains(reference), "{notice}");
+            assert!(
+                !notice.contains("Only the operator can allow this request."),
+                "{notice}"
             );
 
             let orch = test_orchestrator().await;

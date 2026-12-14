@@ -1514,7 +1514,7 @@ pub async fn produce_cairn_resource(
     // A raw artifact read returns the stored JSON and nothing else, so a caller
     // can parse the read result directly: guidance belongs in the Markdown
     // affordance, not appended to a machine channel.
-    let affordance = if raw_artifact {
+    let mut affordance = if raw_artifact {
         None
     } else {
         // Node/task artifacts derive their affordance example from the schema the
@@ -1675,6 +1675,32 @@ pub async fn produce_cairn_resource(
                 }
                 Err(error) => Some(Err(error)),
             }
+        }
+        CairnResource::NodePermission { .. } | CairnResource::TaskPermission { .. } => {
+            let mut params = strip_params(&split.params, GREP_FAMILY_KEYS);
+            params.retain(|param| param.key != "char_offset");
+            let card = off_frame(|| read_permission_card(orch, &resource, &params)).await;
+            Some(card.map(|card| {
+                if card.operator_only && request.run_id.is_some() {
+                    if let Some(mut spec) = affordance.as_mut().and_then(|a| a.spec.take()) {
+                        for action in &mut spec.actions {
+                            action.label = "deny permission".into();
+                            for mut key in std::mem::take(&mut action.optional) {
+                                match key.key.as_str() {
+                                    "decision" => {
+                                        key.note = "deny".into();
+                                        action.required.push(key);
+                                    }
+                                    "message" => action.optional.push(key),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        affordance = Some(affordance_from_spec(spec, &identity));
+                    }
+                }
+                card.body
+            }))
         }
         CairnResource::Reporters => Some(Ok(super::reporters::collection())),
         CairnResource::Reporter { name } => Some(super::reporters::member(name)),
@@ -2641,6 +2667,61 @@ async fn grep_chat_transcript(
         _ => return None,
     };
     Some(found)
+}
+
+async fn read_permission_card(
+    orch: &Orchestrator,
+    resource: &CairnResource,
+    params: &[QueryParam],
+) -> Result<super::node::PermissionCard, String> {
+    let (project, number, exec_seq, node, task, segment) = match resource {
+        CairnResource::NodePermission {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            segment,
+        } => (project, *number, *exec_seq, node_id, None, segment),
+        CairnResource::TaskPermission {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            task_name,
+            segment,
+        } => (
+            project,
+            *number,
+            *exec_seq,
+            node_id,
+            Some(task_name),
+            segment,
+        ),
+        _ => unreachable!("only permission details are materialized here"),
+    };
+    if let Some(error) = reject_query_params(
+        if task.is_some() {
+            "task permission"
+        } else {
+            "node permission"
+        },
+        params,
+    ) {
+        return Err(error);
+    }
+    let db = orch.db.for_project(project).await;
+    let deny_read = orch.sandbox_deny_read();
+    match task {
+        Some(task) => {
+            read_task_permission(
+                &db, &deny_read, project, number, exec_seq, node, task, segment,
+            )
+            .await
+        }
+        None => {
+            read_node_permission(&db, &deny_read, project, number, exec_seq, node, segment).await
+        }
+    }
 }
 
 /// Render one resource's body, or the failure that stopped it: the dispatcher
@@ -3946,20 +4027,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("node permissions", &params) {
                 Err(error)
             } else {
-                read_node_permissions(db, &project, number, exec_seq, &node_id).await
-            }
-        }).await?,
-        CairnResource::NodePermission {
-            project,
-            number,
-            exec_seq,
-            node_id,
-            segment,
-        } => off_frame(|| async move {
-            if let Some(error) = reject_query_params("node permission", &params) {
-                Err(error)
-            } else {
-                read_node_permission(db, &project, number, exec_seq, &node_id, &segment).await
+                read_node_permissions(db, &orch.sandbox_deny_read(), &project, number, exec_seq, &node_id).await
             }
         }).await?,
         CairnResource::TaskPermissions {
@@ -3972,24 +4040,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("task permissions", &params) {
                 Err(error)
             } else {
-                read_task_permissions(db, &project, number, exec_seq, &node_id, &task_name).await
-            }
-        }).await?,
-        CairnResource::TaskPermission {
-            project,
-            number,
-            exec_seq,
-            node_id,
-            task_name,
-            segment,
-        } => off_frame(|| async move {
-            if let Some(error) = reject_query_params("task permission", &params) {
-                Err(error)
-            } else {
-                read_task_permission(
-                    db, &project, number, exec_seq, &node_id, &task_name, &segment,
-                )
-                .await
+                read_task_permissions(db, &orch.sandbox_deny_read(), &project, number, exec_seq, &node_id, &task_name).await
             }
         }).await?,
         CairnResource::Changed { project, number } => off_frame(|| async move {
@@ -4507,6 +4558,9 @@ async fn render_resource_body(
             )
             .await
         }).await?,
+        CairnResource::NodePermission { .. } | CairnResource::TaskPermission { .. } => {
+            unreachable!("permission details are materialized with their affordance")
+        }
         CairnResource::Reporters | CairnResource::Reporter { .. } => {
             unreachable!("reporter bodies are materialized before grep and window projections")
         }

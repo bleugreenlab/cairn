@@ -76,6 +76,7 @@ mod multi_recipient_messages;
 mod node_scratch_acceptance;
 #[path = "../../../cairn-core/tests/main/node_scratch_acceptance_fixtures.rs"]
 mod node_scratch_acceptance_fixtures;
+mod node_scratch_write;
 mod operator_compact;
 mod pr_actions;
 #[path = "../../../cairn-core/tests/main/pr_actions_fixtures.rs"]

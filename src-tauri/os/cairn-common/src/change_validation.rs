@@ -112,7 +112,7 @@ const JOURNAL_KINDS: &[&str] = &[
 const MODE_MAPPED: &str = "the one mode that spelling means";
 const JOURNAL_KIND_MODE: &str =
     "a journal kind names the row to append, not a mode, so it is the row's `kind`";
-const COMMIT_MSG_DERIVED: &str = "file edits are always committed, so the message was written from the targets; pass commit_msg to word it yourself";
+const COMMIT_MSG_DERIVED: &str = "project file edits are committed; the message was derived from the targets; pass commit_msg to word it yourself";
 
 fn is_journal_collection(target: &str) -> bool {
     let path = target.split('?').next().unwrap_or(target);

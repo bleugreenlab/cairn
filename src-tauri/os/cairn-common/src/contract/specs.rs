@@ -605,7 +605,7 @@ pub(crate) const QUESTION_WITHDRAW: KeySpec = KeySpec::new(
     "true: the asker takes its own question back; only a run of the asking job may",
 );
 pub(crate) const PERMISSION_DECISION: KeySpec =
-    KeySpec::new("decision", KeyType::Str, "allow|deny");
+    KeySpec::new("decision", KeyType::Str, "deny; allow requires the operator or an authorized ancestor delegating a crossing within its own effective grants");
 pub(crate) const PERMISSION_SCOPE: KeySpec =
     KeySpec::new("scope", KeyType::Str, "once|session (default once)");
 pub(crate) const PERMISSION_LIFETIME: KeySpec = KeySpec::new(

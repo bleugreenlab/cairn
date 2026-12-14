@@ -1889,6 +1889,10 @@ impl ResourceWriteProgress {
         true
     }
 
+    pub(super) fn exclude_branch_items(&mut self, indices: &[usize]) {
+        self.file_items.retain(|index| !indices.contains(index));
+    }
+
     /// The item in flight has settled into `applied` or `failures`: record
     /// it, and checkpoint the row behind its pending marker.
     pub(super) async fn settled(

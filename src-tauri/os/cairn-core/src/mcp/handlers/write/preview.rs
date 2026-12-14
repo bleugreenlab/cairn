@@ -510,6 +510,7 @@ pub(super) async fn preview_change(
     payload: &ChangePayload,
     effects: &super::file_mutations::ItemFileEffects,
     store: Option<&crate::resource_support::values::ResourceStorePlan>,
+    scratch: &super::scratch::Plan,
 ) -> String {
     if payload
         .changes
@@ -522,11 +523,10 @@ pub(super) async fn preview_change(
     let worktree = std::path::Path::new(&request.cwd);
     // Resolve only the immutable read coordinate: preview never reserves a write
     // or prepares/replays the branch, even while a batch owns its projection.
-    let initial_snapshot = if payload
-        .changes
-        .iter()
-        .any(|change| matches!(target_family(&change.target), Ok(TargetFamily::File)))
-    {
+    let initial_snapshot = if payload.changes.iter().enumerate().any(|(index, change)| {
+        !scratch.items.contains_key(&index)
+            && matches!(target_family(&change.target), Ok(TargetFamily::File))
+    }) {
         let resolution = match super::super::branch::resolve_current_for_read(orch, request).await {
             Ok(resolution) => resolution,
             Err(error) => return format!("Read authoritative logical head for preview: {error}"),
@@ -542,6 +542,40 @@ pub(super) async fn preview_change(
 
     let mut applied = Vec::new();
     let mut target_hashes = Vec::new();
+    if !scratch.items.is_empty() {
+        let indices: Vec<_> = scratch.items.keys().copied().collect();
+        let batch = match scratch
+            .publish(
+                orch,
+                &indices,
+                crate::node_scratch::put::PutOptions {
+                    atomic: payload.atomic.unwrap_or(false),
+                    dry_run: true,
+                    expected_head_seq: None,
+                },
+            )
+            .await
+        {
+            Ok(batch) => batch,
+            Err(error) => return super::deny_change(&payload.changes, indices[0], error),
+        };
+        let failures: Vec<_> = indices
+            .into_iter()
+            .zip(batch.results)
+            .filter_map(|(index, result)| {
+                result
+                    .err()
+                    .map(|error| build_failure(index, &payload.changes[index], error).failure)
+            })
+            .collect();
+        if !failures.is_empty() {
+            let mut report = empty_change_report(Vec::new(), failures, None, false, true);
+            report.preview = true;
+            return serde_json::to_string(&report)
+                .unwrap_or_else(|error| format!("Failed to serialize change report: {error}"));
+        }
+        target_hashes.extend(scratch.hash(Some(batch.head_seq)));
+    }
     if payload.changes.iter().any(|item| {
         item.mode == ChangeMode::Rename
             && matches!(target_family(&item.target), Ok(TargetFamily::File))
@@ -562,6 +596,11 @@ pub(super) async fn preview_change(
 
     while index < payload.changes.len() {
         let item = &payload.changes[index];
+        if scratch.items.contains_key(&index) {
+            applied.push(super::scratch::report(index, item, true));
+            index += 1;
+            continue;
+        }
 
         // Rename preview: compute the edit set read-only and report one entry per
         // edited file, pushing a target hash for every edited/moved path so the
@@ -725,6 +764,7 @@ pub(super) async fn preview_change(
 
         let start = index;
         while index < payload.changes.len()
+            && !scratch.items.contains_key(&index)
             && matches!(
                 target_family(&payload.changes[index].target),
                 Ok(TargetFamily::File)
@@ -978,7 +1018,7 @@ pub(super) async fn handle_apply_change(
                 "commit_msg",
                 "absent",
                 format!("\"{message}\""),
-                "file edits are always committed, so the message was written from the previewed targets; pass commit_msg to word it yourself",
+                "project file edits are committed; the message was derived from the previewed targets; pass commit_msg to word it yourself",
             )
         });
 
@@ -1058,7 +1098,15 @@ pub(super) async fn handle_apply_change(
 
     let mut stale = Vec::new();
     for expected in &preview_report.target_hashes {
-        let actual = if expected.kind == "logical-tree" {
+        let actual = if expected.kind == super::scratch::HASH_KIND {
+            super::scratch::Plan::resolve(orch, request, &lowered_payload.changes)
+                .await
+                .map_err(|(_, error)| error)
+                .and_then(|plan| {
+                    plan.hash(None)
+                        .ok_or_else(|| "no owned node scratch target remains".into())
+                })
+        } else if expected.kind == "logical-tree" {
             Ok(logical_snapshot::hash_namespace(&snapshot))
         } else if expected.kind == "resource-effects" {
             effects_hash

@@ -48,9 +48,14 @@ pub async fn prepare_batch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     changes: &[ChangeItem],
+    scratch_indices: &[usize],
 ) -> Vec<(usize, Prepared)> {
     let mut prepared = Vec::new();
     for (index, item) in changes.iter().enumerate() {
+        // A routed scratch address's prefix is an alias, not a host path.
+        if scratch_indices.contains(&index) {
+            continue;
+        }
         // A structured file write that reaches the workspace configuration
         // document is refused before anything else is considered: there is no
         // scope to name for it, so there is nothing to prompt about.

@@ -189,6 +189,109 @@ pub fn is_scratch_tree_name(kind: ScratchTreeKind, name: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The replica directory for a full node scratch ID, below the executor's
+/// scratch trees directory.
+pub fn node_scratch_replica_name(scratch_id: &str) -> String {
+    scratch_tree_name(ScratchTreeKind::Node, scratch_id.as_bytes())
+}
+
+/// Interpret an absolute executor path as an address in the caller's scratch.
+/// Pass the full scratch ID from authenticated ownership, not from the path.
+/// The prefix locates no filesystem: even a fabricated prefix or a name
+/// collision can only address this scratch, not a host path or another ID.
+///
+/// The first replica/tree pair takes precedence, including when it names a
+/// different scratch. A recognized own address with invalid syntax returns an
+/// error; callers must not fall back to writing it as a host path.
+pub fn parse_node_scratch_target(
+    path: &str,
+    scratch_id: &str,
+) -> Result<Option<String>, &'static str> {
+    let windows_separator = |c| matches!(c, '\\' | '/');
+    let bytes = path.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && windows_separator(char::from(bytes[2]));
+    let unc = path.starts_with(r"\\");
+    let windows = drive_absolute || unc;
+    let tail = if drive_absolute {
+        &path[3..]
+    } else if unc {
+        &path[2..]
+    } else if let Some(tail) = path.strip_prefix('/') {
+        tail
+    } else {
+        return Ok(None);
+    };
+    let parts: Vec<_> = tail.split(|c| c == '/' || (windows && c == '\\')).collect();
+    // A UNC server and share are the root, not candidate replica components.
+    let Some(components) = parts.get(if unc { 2.. } else { 0.. }) else {
+        return Ok(None);
+    };
+    let Some(index) = components.windows(2).position(|pair| {
+        is_scratch_tree_name(ScratchTreeKind::Node, pair[0]) && pair[1] == NODE_SCRATCH_TREE_DIR
+    }) else {
+        return Ok(None);
+    };
+    if components[index] != node_scratch_replica_name(scratch_id) {
+        return Ok(None);
+    }
+    let (prefix, suffix) = parts.split_at(parts.len() - components.len() + index + 2);
+    if prefix.iter().any(|part| {
+        matches!(*part, "" | "." | "..")
+            || part.contains('\0')
+            || (windows && !is_portable_scratch_component(part))
+    }) {
+        return Err("invalid absolute node scratch address");
+    }
+    let relative = suffix.join("/");
+    if !is_portable_node_scratch_path(&relative) {
+        return Err("invalid node scratch file path");
+    }
+    Ok(Some(relative))
+}
+
+/// Whether a slash-separated relative path can safely name a node scratch file.
+/// Scratch travels between platforms: this rejects Windows devices, streams
+/// and trailing aliases, as well as Git metadata and traversal.
+pub fn is_portable_node_scratch_path(path: &str) -> bool {
+    path.split('/').all(|part| {
+        is_portable_scratch_component(part)
+            && !part.eq_ignore_ascii_case(".git")
+            && !part.eq_ignore_ascii_case("git~1")
+    })
+}
+
+fn is_portable_scratch_component(part: &str) -> bool {
+    if part.is_empty()
+        || part.ends_with(['.', ' '])
+        || part.chars().any(|c| {
+            c.is_ascii_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return false;
+    }
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
 /// A cell's scratch, from where its authority lives: `<root>/tmp/c<hex>`,
 /// where `<root>` holds the `build-slots` directory the authority is under (the
 /// build root for a project's cells, the home for the machine authority's), and
@@ -613,6 +716,80 @@ impl ExecutorPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_scratch_addresses_are_aliases_across_native_roots() {
+        let name = node_scratch_replica_name("own-id");
+        for target in [
+            format!("/home/bleu/.cairn-exec/tmp/{name}/tree/scripts/café.py"),
+            format!("/Volumes/Other Root/{name}/tree/scripts/café.py"),
+            format!(r"C:\executor\{name}\tree\scripts\café.py"),
+            format!(r"D:/executor/{name}\tree/scripts\café.py"),
+            format!(r"\\server\share\{name}\tree\scripts\café.py"),
+        ] {
+            assert_eq!(
+                parse_node_scratch_target(&target, "own-id"),
+                Ok(Some("scripts/café.py".into())),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_scratch_addresses_use_the_first_replica_tree_pair() {
+        let own = node_scratch_replica_name("own-id");
+        let other = node_scratch_replica_name("other-id");
+        for target in [
+            format!("/tmp/{other}/tree/nested/{own}/tree/file"),
+            format!("/tmp/{own}/Tree/file"),
+            format!("/tmp/{own}/cache.git/file"),
+            "/tmp/own-id/tree/file".to_string(),
+            format!("tmp/{own}/tree/file"),
+            format!(r"C:tmp\{own}\tree\file"),
+            format!(r"\tmp\{own}\tree\file"),
+        ] {
+            assert_eq!(
+                parse_node_scratch_target(&target, "own-id"),
+                Ok(None),
+                "{target}"
+            );
+        }
+        let nested = format!("/tmp/{own}/tree/{other}/tree/file");
+        assert_eq!(
+            parse_node_scratch_target(&nested, "own-id"),
+            Ok(Some(format!("{other}/tree/file")))
+        );
+    }
+
+    #[test]
+    fn node_scratch_addresses_refuse_invalid_owned_paths() {
+        let own = node_scratch_replica_name("own-id");
+        let root = format!("/tmp/{own}/tree");
+        for target in [
+            root.clone(),
+            format!("{root}/"),
+            format!("{root}/file/"),
+            format!("{root}/dir//file"),
+            format!("{root}/dir/../file"),
+            format!("{root}/./file"),
+            format!("{root}/file\0"),
+            format!("{root}/.GiT/config"),
+            format!("{root}/git~1/config"),
+            format!("{root}/script:stream"),
+            format!("{root}/dir./file"),
+            format!(r"{root}/dir\file"),
+            format!("/tmp/../{own}/tree/file"),
+            format!(r"C:\tmp\{own}\tree\NuL.txt"),
+            format!(r"C:\tmp\{own}\tree\LPT².txt"),
+            format!(r"\\?\C:\tmp\{own}\tree\file"),
+            format!(r"\\.\pipe\{own}\tree\file"),
+        ] {
+            assert!(
+                parse_node_scratch_target(&target, "own-id").is_err(),
+                "{target:?}"
+            );
+        }
+    }
 
     #[test]
     fn the_default_layout_is_the_home_layout() {

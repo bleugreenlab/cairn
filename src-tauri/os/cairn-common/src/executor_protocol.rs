@@ -11829,6 +11829,11 @@ pub struct LearnedResourceEstimate {
 /// as other, so a runner gets nothing wrong from an older executor or a newer
 /// one.
 ///
+/// cairn/9315 shares the name and tree layout for node scratch replicas.
+/// Older executors already prepare replicas with the same names and tree
+/// location, which the runner interprets without asking the executor. Grants
+/// and scratch synchronization messages are unchanged.
+///
 /// Version 204 (cairn/9344) adds an opt-in exact scratch head requirement to
 /// [`NodeScratchGrant`] and a typed pre-shell refusal if the requirement cannot
 /// be met. An older executor would ignore the requirement and could run with

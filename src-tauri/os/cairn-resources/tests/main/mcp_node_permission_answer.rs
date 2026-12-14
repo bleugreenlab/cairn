@@ -352,6 +352,16 @@ async fn task_permission_patch_allow_resolves_the_tasks_request() {
     let db = Arc::new(db);
     insert_task_permission_fixture(&db).await;
     let orch = orchestrator(&temp, db.clone());
+    let mut read = change_request(json!({}));
+    read.tool = "read".into();
+    let uri = "cairn://p/tpa/1/1/builder/task/write-scripts/permissions/perm-1";
+    let card = orch.resources().read_resource(&orch, &read, uri).await;
+    assert!(card.contains("[answer permission]"), "{card}");
+    assert!(
+        !card.contains("Only the operator can allow this request."),
+        "{card}"
+    );
+
     // The answering builder's own session holds the crossing it delegates.
     orch.containment_grants
         .grant_crossing("session-1", "/etc/hosts");
@@ -360,7 +370,7 @@ async fn task_permission_patch_allow_resolves_the_tasks_request() {
         &orch,
         &change_request(json!({
             "changes": [{
-                "target": "cairn://p/tpa/1/1/builder/task/write-scripts/permissions/perm-1",
+                "target": uri,
                 "mode": "patch",
                 "payload": {"decision": "allow", "scope": "session"}
             }]
@@ -1666,6 +1676,21 @@ async fn check_ancestor_cannot_allow_a_tool_prompt(mcp_prompt: bool) {
             })
         }).await.unwrap();
     let orch = orchestrator(&temp, db.clone());
+    let uri = "cairn://p/tpa/1/1/builder/permissions/perm-1";
+    let mut read = change_request_as("run-other", json!({}));
+    read.tool = "read".into();
+    let card = orch.resources().read_resource(&orch, &read, uri).await;
+    assert!(
+        card.contains("Only the operator can allow this request."),
+        "{card}"
+    );
+    assert!(
+        card.contains("deny it and include a reason or workaround"),
+        "{card}"
+    );
+    assert!(card.contains("[deny permission]"), "{card}");
+    assert!(!card.contains("allow requires"), "{card}");
+
     let result = handle_write(
         &orch,
         &change_request_as(
@@ -1683,6 +1708,27 @@ async fn check_ancestor_cannot_allow_a_tool_prompt(mcp_prompt: bool) {
     );
     assert_pending_without_resolution(&db, "perm-row-1").await;
     assert_eq!(refusal_journal_count(&db, "perm-row-1").await, 1);
+    let result = handle_write(
+        &orch,
+        &change_request_as(
+            "run-other",
+            permission_patch(
+                uri,
+                json!({"decision": "deny", "message": "Use run instead."}),
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(
+        perm_status(&db).await.as_deref(),
+        Some("denied"),
+        "{result}"
+    );
+    let card = orch.resources().read_resource(&orch, &read, uri).await;
+    assert!(
+        !card.contains("Only the operator can allow this request."),
+        "{card}"
+    );
 }
 
 #[tokio::test]

@@ -2818,6 +2818,7 @@ pub(super) async fn wait_for_question(
 }
 
 struct NodePermissionRow {
+    tool_input: String,
     segment: String,
     /// Crossing summary (fence) or the tool name (legacy prompt).
     summary: String,
@@ -2921,6 +2922,7 @@ async fn load_permission_rows(
                 })
                 .unwrap_or(tool_name);
             requests.push(NodePermissionRow {
+                tool_input,
                 segment: segment.unwrap_or_else(|| format!("perm-{}", fallback_ordinal)),
                 summary,
                 status,
@@ -2946,8 +2948,49 @@ async fn load_permission_rows(
     requests
 }
 
+fn pending_permission_notice(
+    request: &NodePermissionRow,
+    deny_read: &[std::path::PathBuf],
+) -> Option<&'static str> {
+    if request.status != "pending" {
+        return None;
+    }
+    cairn_core::internal::mcp::handlers::permission::operator_only_approval_notice(
+        &request.tool_input,
+        deny_read,
+    )
+}
+
+pub(super) struct PermissionCard {
+    pub body: String,
+    pub operator_only: bool,
+}
+
+fn render_permission_card(
+    title: &str,
+    request: &NodePermissionRow,
+    deny_read: &[std::path::PathBuf],
+) -> PermissionCard {
+    let notice = pending_permission_notice(request, deny_read);
+    let mut body = format!("# {title}\n\nStatus: {}\n\n", request.status);
+    if let Some(notice) = notice {
+        body.push_str(notice);
+        body.push_str("\n\n");
+    }
+    body.push_str(&format!("## Request\n\n{}\n\n", request.summary));
+    push_permission_resolution(&mut body, &request.status, request.response.as_deref());
+    if let Some(line) = resume_refusal_line(request.resume_error.as_deref()) {
+        body.push_str(&format!("## Resume\n\n{line}\n\n"));
+    }
+    PermissionCard {
+        body,
+        operator_only: notice.is_some(),
+    }
+}
+
 pub(super) async fn read_node_permissions(
     db: &LocalDb,
+    deny_read: &[std::path::PathBuf],
     project_key: &str,
     number: i32,
     exec_seq: i32,
@@ -2985,7 +3028,9 @@ pub(super) async fn read_node_permissions(
                 icon,
                 request.summary,
             ));
-            if request.status != "pending" {
+            if let Some(notice) = pending_permission_notice(request, deny_read) {
+                output.push_str(&format!("  {notice}\n"));
+            } else if request.status != "pending" {
                 output.push_str(&format!(
                     "  → {}\n",
                     permission_status_text(&request.status, request.response.as_deref())
@@ -3005,12 +3050,13 @@ pub(super) async fn read_node_permissions(
 
 pub(super) async fn read_node_permission(
     db: &LocalDb,
+    deny_read: &[std::path::PathBuf],
     project_key: &str,
     number: i32,
     exec_seq: i32,
     node_name: &str,
     segment: &str,
-) -> Result<String, String> {
+) -> Result<PermissionCard, String> {
     let wanted = segment.to_string();
     let read = read_node_rows(
         db,
@@ -3034,15 +3080,11 @@ pub(super) async fn read_node_permission(
         ));
     };
 
-    let mut output = format!("# Permission {} — {}\n\n", segment, node_name);
-    output.push_str(&format!("Status: {}\n\n", request.status));
-    output.push_str(&format!("## Request\n\n{}\n\n", request.summary));
-    push_permission_resolution(&mut output, &request.status, request.response.as_deref());
-    if let Some(line) = resume_refusal_line(request.resume_error.as_deref()) {
-        output.push_str(&format!("## Resume\n\n{line}\n\n"));
-    }
-
-    Ok(output)
+    Ok(render_permission_card(
+        &format!("Permission {segment} — {node_name}"),
+        &request,
+        deny_read,
+    ))
 }
 
 /// A permission's status as a reader should see it: a withdrawn request says
@@ -3079,6 +3121,7 @@ fn push_permission_resolution(output: &mut String, status: &str, response: Optio
 /// instead of an unresolvable top-level-node URI (issue #143).
 pub(super) async fn read_task_permissions(
     db: &LocalDb,
+    deny_read: &[std::path::PathBuf],
     project_key: &str,
     number: i32,
     exec_seq: i32,
@@ -3126,7 +3169,9 @@ pub(super) async fn read_task_permissions(
                 icon,
                 request.summary,
             ));
-            if request.status != "pending" {
+            if let Some(notice) = pending_permission_notice(request, deny_read) {
+                output.push_str(&format!("  {notice}\n"));
+            } else if request.status != "pending" {
                 output.push_str(&format!(
                     "  → {}\n",
                     permission_status_text(&request.status, request.response.as_deref())
@@ -3141,15 +3186,20 @@ pub(super) async fn read_task_permissions(
     Ok(output)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "task coordinate and card policy are independent"
+)]
 pub(super) async fn read_task_permission(
     db: &LocalDb,
+    deny_read: &[std::path::PathBuf],
     project_key: &str,
     number: i32,
     exec_seq: i32,
     node_name: &str,
     task_name: &str,
     segment: &str,
-) -> Result<String, String> {
+) -> Result<PermissionCard, String> {
     let wanted = segment.to_string();
     let read = read_task_rows(
         db,
@@ -3174,15 +3224,11 @@ pub(super) async fn read_task_permission(
         ));
     };
 
-    let mut output = format!("# Permission {} — {}/{}\n\n", segment, node_name, task_name);
-    output.push_str(&format!("Status: {}\n\n", request.status));
-    output.push_str(&format!("## Request\n\n{}\n\n", request.summary));
-    push_permission_resolution(&mut output, &request.status, request.response.as_deref());
-    if let Some(line) = resume_refusal_line(request.resume_error.as_deref()) {
-        output.push_str(&format!("## Resume\n\n{line}\n\n"));
-    }
-
-    Ok(output)
+    Ok(render_permission_card(
+        &format!("Permission {segment} — {node_name}/{task_name}"),
+        &request,
+        deny_read,
+    ))
 }
 
 /// Everything a node summary reads from the database, owned, so the network,
@@ -5537,13 +5583,28 @@ mod task_permission_tests {
         let db = test_db().await;
         seed(&db).await;
 
-        let resolved = read_task_permission(&db, "prj", 2, 1, "builder", "review", "perm-1")
+        let resolved = read_task_permission(&db, &[], "prj", 2, 1, "builder", "review", "perm-1")
             .await
             .unwrap();
         assert!(
-            resolved.contains("Permission perm-1") && resolved.contains("cross the fence"),
-            "task permission should resolve: {resolved}"
+            resolved.body.contains("Permission perm-1")
+                && resolved.body.contains("cross the fence"),
+            "task permission should resolve: {}",
+            resolved.body
         );
+        let list = read_task_permissions(&db, &[], "prj", 2, 1, "builder", "review")
+            .await
+            .unwrap();
+        for card in [&resolved.body, &list] {
+            assert!(
+                card.contains("Only the operator can allow this request."),
+                "{card}"
+            );
+            assert!(
+                card.contains("deny it and include a reason or workaround"),
+                "{card}"
+            );
+        }
     }
 
     /// A sub-task's question resolves at the same nested shape as its
@@ -5584,19 +5645,20 @@ mod task_permission_tests {
         .await
         .unwrap();
 
-        let list = read_task_permissions(&db, "prj", 2, 1, "builder", "review")
+        let list = read_task_permissions(&db, &[], "prj", 2, 1, "builder", "review")
             .await
             .unwrap();
         assert!(
             list.contains("answered, but the resume was refused: session closed"),
             "{list}"
         );
-        let single = read_task_permission(&db, "prj", 2, 1, "builder", "review", "perm-1")
+        let single = read_task_permission(&db, &[], "prj", 2, 1, "builder", "review", "perm-1")
             .await
             .unwrap();
         assert!(
-            single.contains("## Resume") && single.contains("session closed"),
-            "{single}"
+            single.body.contains("## Resume") && single.body.contains("session closed"),
+            "{}",
+            single.body
         );
     }
 

@@ -8,6 +8,7 @@ pub(crate) mod outcome;
 mod preview;
 #[cfg_attr(feature = "test-utils", doc(hidden))]
 pub mod replay;
+mod scratch;
 mod types;
 mod workspace_store;
 
@@ -1566,10 +1567,31 @@ async fn handle_write_attempt(
         }
     }
 
-    let has_file_targets = payload
-        .changes
-        .iter()
-        .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
+    let scratch = match scratch::Plan::resolve(orch, request, &payload.changes).await {
+        Ok(plan) => plan,
+        Err((index, error)) => return deny_change(&payload.changes, index, error),
+    };
+    let scratch_indices: Vec<_> = scratch.items.keys().copied().collect();
+    let has_scratch = !scratch_indices.is_empty();
+    if has_scratch
+        && payload.atomic.unwrap_or(false)
+        && scratch_indices.len() != payload.changes.len()
+    {
+        return deny_change(
+            &payload.changes,
+            scratch_indices[0],
+            "An atomic write cannot mix node scratch with other publication stores. Send separate writes.".into(),
+        );
+    }
+    if has_scratch && payload.atomic.unwrap_or(false) {
+        if let Some(failure) = refused.first() {
+            return deny_change(&payload.changes, failure.index, failure.error.clone());
+        }
+    }
+    let has_file_targets = payload.changes.iter().enumerate().any(|(index, item)| {
+        !scratch.items.contains_key(&index)
+            && matches!(target_family(&item.target), Ok(TargetFamily::File))
+    });
     // A file-bearing batch holds the store lock from head resolution through the
     // seal, and dispatches its resource items inside that hold. A rebase action
     // dispatched there would queue on the lock its own batch holds and never be
@@ -1598,7 +1620,7 @@ async fn handle_write_attempt(
         payload.commit_msg.is_some(),
         payload.preview.unwrap_or(false),
         has_file_targets,
-        store_plan.is_some(),
+        store_plan.is_some() || has_scratch,
     ) {
         if let Some(refusal) =
             crate::mcp::handlers::run_context::commit_posture_refusal(&orch.db, request).await
@@ -1624,14 +1646,28 @@ async fn handle_write_attempt(
             .any(|item| item.mode == ChangeMode::Rename)
     {
         return off_frame(|| {
-            preview_change(orch, request, &payload, &file_effects, store_plan.as_ref())
+            preview_change(
+                orch,
+                request,
+                &payload,
+                &file_effects,
+                store_plan.as_ref(),
+                &scratch,
+            )
         })
         .await;
     }
 
     if payload.preview.unwrap_or(false) {
         return off_frame(|| {
-            preview_change(orch, request, &payload, &file_effects, store_plan.as_ref())
+            preview_change(
+                orch,
+                request,
+                &payload,
+                &file_effects,
+                store_plan.as_ref(),
+                &scratch,
+            )
         })
         .await;
     }
@@ -1667,8 +1703,13 @@ async fn handle_write_attempt(
         // of first being prompted about a host path it was never going to be
         // allowed to write. It also means `fence: allow` skips nothing: containment
         // policy relaxes containment, never authority.
-        let prepared =
-            crate::authorization::prepare::prepare_batch(orch, request, &payload.changes).await;
+        let prepared = crate::authorization::prepare::prepare_batch(
+            orch,
+            request,
+            &payload.changes,
+            &scratch_indices,
+        )
+        .await;
         // Every item's refusal is answered before any card is raised for another:
         // a batch that cannot succeed must not spend an approval on its way to
         // failing.
@@ -1701,11 +1742,7 @@ async fn handle_write_attempt(
             use crate::models::Fence;
             // Resource-only changes (cairn:// mutations, todos, return, messages)
             // never reach the filesystem, so they never touch the fence path.
-            let has_file_target = payload
-                .changes
-                .iter()
-                .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
-            if !has_file_target {
+            if !has_file_targets {
                 false
             } else {
                 match fence::resolve_run_fence(orch, request).await {
@@ -1720,7 +1757,9 @@ async fn handle_write_attempt(
                         let in_sandbox = in_sandbox_write_roots(residence);
                         let mut any_escape = false;
                         for (index, item) in payload.changes.iter().enumerate() {
-                            if !matches!(target_family(&item.target), Ok(TargetFamily::File)) {
+                            if scratch.items.contains_key(&index)
+                                || !matches!(target_family(&item.target), Ok(TargetFamily::File))
+                            {
                                 continue;
                             }
                             if crate::mcp::file_targets::resolve_logical_file_target(&item.target)
@@ -1945,10 +1984,6 @@ async fn handle_write_attempt(
         }
         }
 
-        let has_file_targets = payload
-            .changes
-            .iter()
-            .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
         if let Some(delivery) = crate::dispatch::current_delivery() {
             delivery.note_items(payload.changes.len());
         }
@@ -1988,6 +2023,7 @@ async fn handle_write_attempt(
         // authority prompt that a second run would raise again.
         let optimistic = locking == WriteLocking::Optimistic
             && has_file_targets
+            && !has_scratch
             && !allow_escape
             && !had_authority_request
             && payload
@@ -2592,7 +2628,7 @@ async fn handle_write_attempt(
         let mut resource_progress: Option<replay::ResourceWriteProgress> = None;
         if let Some(call) = write_call
             .as_ref()
-            .filter(|_| !has_file_targets || has_resource_items)
+            .filter(|_| !has_file_targets || has_resource_items || has_scratch)
         {
             // The claim is this write's first effect: from here a dropped
             // callback lets it reach its next boundary instead of aborting it.
@@ -2662,6 +2698,23 @@ async fn handle_write_attempt(
                 }
             }
         }
+        if let Some(progress) = resource_progress.as_mut() {
+            progress.exclude_branch_items(&scratch_indices);
+        }
+        let mut expected_scratch_seq = None;
+        if let Some(expected) = expected_hashes
+            .iter()
+            .find(|hash| hash.kind == scratch::HASH_KIND)
+        {
+            if scratch.hash(None).as_ref() != Some(expected) {
+                let report = preparation_failure(
+                    &payload,
+                    "Preview is stale; node scratch changed before interpretation".into(),
+                );
+                return settle_claim(&mut resource_progress, report).await;
+            }
+            expected_scratch_seq = scratch.head_seq();
+        }
         let mut applied: Vec<AppliedChange> = Vec::new();
         let mut failures: Vec<ChangeFailure> = Vec::new();
         let mut commit: Option<CommitReport> = None;
@@ -2717,6 +2770,69 @@ async fn handle_write_attempt(
                 }
                 failures.push(failure.clone());
                 index += 1;
+                continue;
+            }
+
+            if scratch.items.contains_key(&index) {
+                let start = index;
+                while scratch.items.contains_key(&index)
+                    && !refused.iter().any(|failure| failure.index == index)
+                {
+                    index += 1;
+                }
+                let admitted: Vec<_> = (start..index).collect();
+                if let Some(progress) = resource_progress.as_mut() {
+                    if !progress.begin(start, &admitted, &applied, &failures) {
+                        return seal_stopped_before_commit(
+                            progress,
+                            &deferred_pr_syncs,
+                            &mut applied,
+                            &failures,
+                        )
+                        .await;
+                    }
+                } else if !crate::dispatch::admit_effect(&admitted) {
+                    return stop_unclaimed(
+                        &payload,
+                        &deferred_pr_syncs,
+                        &mut applied,
+                        &failures,
+                        atomic,
+                    )
+                    .await;
+                }
+                let results = match scratch
+                    .publish(
+                        orch,
+                        &admitted,
+                        crate::node_scratch::put::PutOptions {
+                            atomic,
+                            dry_run: false,
+                            expected_head_seq: expected_scratch_seq,
+                        },
+                    )
+                    .await
+                {
+                    Ok(batch) => {
+                        if expected_scratch_seq.is_some() {
+                            expected_scratch_seq = Some(batch.resulting_head_seq);
+                        }
+                        batch.results
+                    }
+                    Err(error) => vec![Err(error); admitted.len()],
+                };
+                for (item_index, result) in admitted.iter().copied().zip(results) {
+                    let item = &payload.changes[item_index];
+                    match result {
+                        Ok(()) => applied.push(scratch::report(item_index, item, false)),
+                        Err(error) => failures.push(build_failure(item_index, item, error).failure),
+                    }
+                }
+                if let Some(progress) = resource_progress.as_mut() {
+                    progress.settled(&applied, &failures).await;
+                } else {
+                    note_unclaimed_settled(&admitted, &applied, &failures);
+                }
                 continue;
             }
 
@@ -3010,6 +3126,7 @@ async fn handle_write_attempt(
 
             let start = index;
             while index < payload.changes.len()
+                && !scratch.items.contains_key(&index)
                 && matches!(
                     target_family(&payload.changes[index].target),
                     Ok(TargetFamily::File)
@@ -3230,6 +3347,7 @@ async fn handle_write_attempt(
             } else if !crate::dispatch::admit_effect(&file_commit_indices(
                 &payload.changes,
                 &failures,
+                &scratch_indices,
             )) {
                 // Unclaimed: no row is recorded, so a file-only write stays freely
                 // retryable, exactly as one that published nothing always was.
@@ -3967,12 +4085,14 @@ fn note_unclaimed_settled(
 fn file_commit_indices(
     changes: &[crate::mcp::types::ChangeItem],
     failures: &[ChangeFailure],
+    scratch_indices: &[usize],
 ) -> Vec<usize> {
     changes
         .iter()
         .enumerate()
         .filter(|(index, item)| {
             matches!(target_family(&item.target), Ok(TargetFamily::File))
+                && !scratch_indices.contains(index)
                 && !failures.iter().any(|failure| failure.index == *index)
         })
         .map(|(index, _)| index)

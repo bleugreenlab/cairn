@@ -273,7 +273,7 @@ impl Orchestrator {
     /// remove by editing settings would be one an agent could remove by
     /// getting one settings write approved, which is the reverse of the
     /// dependency this credential is supposed to have.
-    pub(crate) fn sandbox_deny_read(&self) -> Vec<std::path::PathBuf> {
+    pub fn sandbox_deny_read(&self) -> Vec<std::path::PathBuf> {
         sandbox_deny_read_paths(&self.config_dir)
     }
 

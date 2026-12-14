@@ -130,8 +130,8 @@ pub async fn owner_for_job(db: &LocalDb, job_id: &str) -> Result<Option<ScratchO
     ))
 }
 
-/// The open scratch of `owner`, created on first use.
-#[cfg(test)]
+/// Open scratch for a test fixture without seeding an issue generation.
+#[cfg(any(test, feature = "test-utils"))]
 pub async fn open_for_owner(local: &LocalDb, owner: &ScratchOwner) -> DbResult<NodeScratch> {
     open_for_generation(local, owner, None).await
 }

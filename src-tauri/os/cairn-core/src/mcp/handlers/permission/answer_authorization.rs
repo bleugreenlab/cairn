@@ -234,14 +234,15 @@ async fn owns_effect(
     record: &PermissionRequestRecord,
     run_id: &str,
 ) -> Result<bool, String> {
-    let Some(detail) = parse_crossing_detail(&record.tool_input) else {
+    let crossing = parse_crossing_detail(&record.tool_input);
+    let authority = super::super::authority::parse_authority_detail(&record.tool_input);
+    let Approval::Delegable(detail) = classify_approval(
+        authority.is_some(),
+        crossing.as_ref(),
+        &orch.sandbox_deny_read(),
+    ) else {
         return Ok(false);
     };
-    // The operator-only stored-prompt checks run before this check. A parent
-    // cannot manufacture a grant by answering its child's prompt.
-    if detail.names_no_path() {
-        return Ok(false);
-    }
     match fence_policy_for_run(orch, run_id).await? {
         Fence::Allow => Ok(true),
         Fence::Deny => Ok(false),

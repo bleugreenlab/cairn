@@ -150,6 +150,13 @@ impl AttentionHost for CoreAttentionHost {
         Box::pin(async move {
             use cairn_attention::runtime::ContentRequest;
             match request {
+                ContentRequest::PendingPermission(reference) => {
+                    crate::mcp::handlers::permission::pending_approval_notice_for_uri(
+                        &self.0, reference,
+                    )
+                    .await
+                    .map(str::to_owned)
+                }
                 ContentRequest::Checks(job_id) => {
                     crate::execution::checks_status::check_wake_body(&self.0, job_id).await
                 }
