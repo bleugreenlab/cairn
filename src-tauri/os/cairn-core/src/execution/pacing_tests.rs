@@ -285,17 +285,35 @@ fn reset_jitter_is_the_same_week_and_a_replacement_is_not() {
     assert!(!same_window(Some(reset), Some(reset + 2 * 24 * HOUR)));
 }
 
+// Persist caps without scheduling the production settlement: fixture tests
+// decide when to read the queue or run its effects.
+fn set_queue_caps(orch: &Orchestrator, seats: Option<i32>, paced: Option<i32>) {
+    crate::config::settings::update_settings(
+        &orch.config_dir,
+        crate::models::UpdateSettings {
+            max_concurrent_executions: seats,
+            max_paced_executions: paced,
+            ..Default::default()
+        },
+        &orch.provider_names(),
+    )
+    .unwrap();
+    let settings = orch.get_settings();
+    if let Some(seats) = seats {
+        assert_eq!(settings.max_concurrent_executions, seats);
+    }
+    if let Some(paced) = paced {
+        assert_eq!(settings.max_paced_executions, paced);
+    }
+}
+
 /// A one-seat queue held by running work, a report execution behind it with a
 /// queued launch on a session pinned to `account`, and `account` measured at
 /// the clock's now with `used` percent of a week half gone.
 async fn paced_fixture(used: f64) -> (Orchestrator, String) {
     use crate::execution::queue::testing::{seed_project, seed_stored_status};
     let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-    orch.update_settings(crate::models::UpdateSettings {
-        max_concurrent_executions: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
+    set_queue_caps(&orch, Some(1), None);
     let account = orch
         .add_account(
             crate::credentials::ApiProvider::Anthropic,
@@ -433,7 +451,7 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
         .await
         .unwrap();
     crate::execution::queue::read(&orch).await.unwrap();
-    crate::execution::queue::paced_delivery_fence(
+    let admitted = crate::execution::queue::paced_delivery_fence(
         &orch,
         "report",
         "j-report",
@@ -442,6 +460,7 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
     )
     .await
     .unwrap();
+    assert_eq!(admitted, Admitted::Paced);
     assert!(run_paced_origin(&orch, "r-report").await.unwrap());
     // The paced run may not publish; the operator (no run) and an ordinary
     // run acting on the same job may.
@@ -492,11 +511,7 @@ async fn a_new_task_start_is_held_once_its_parents_grant_is_out_of_bound() {
         admitted, None,
         "a bound grant within the bound admits its task"
     );
-    orch.update_settings(crate::models::UpdateSettings {
-        max_paced_executions: Some(0),
-        ..Default::default()
-    })
-    .unwrap();
+    set_queue_caps(&orch, None, Some(0));
     let held = crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-task")
         .await
         .unwrap();
@@ -507,46 +522,84 @@ async fn a_new_task_start_is_held_once_its_parents_grant_is_out_of_bound() {
     );
 }
 
+// Check the persisted row without a queue read, which would itself rejudge
+// the grant before the delivery fence sees it.
+async fn assert_report_granted_without_seat(orch: &Orchestrator) {
+    let unseated = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT seat_place = 0 AND parked_at IS NULL AND paced_grant IS NOT NULL
+               FROM run_queue WHERE execution_id = 'report'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unseated, Some(1), "the listed report needs its grant");
+}
+
 /// A delivery waits out a lane, then meets an aged reading or a bound of
-/// zero: it is refused and the grant revoked, never started on the old
-/// decision.
+/// zero: the fence refuses and revokes the still-present grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_paced_delivery_is_refused_when_its_reading_ages_or_pacing_stops() {
-    let (orch, account) = paced_fixture(10.0).await;
-    crate::execution::queue::read(&orch).await.unwrap();
-    assert!(grant_of(&orch, "report").await.is_some());
-    measure(&orch, &account, 10.0, SAMPLE_MAX_AGE_SECS + 60);
-    assert!(crate::execution::queue::paced_delivery_fence(
-        &orch,
-        "report",
-        "j-report",
-        Some("t-report"),
-        Some(&account),
-    )
-    .await
-    .is_err());
-    assert_eq!(grant_of(&orch, "report").await, None);
+    for stop_pacing in [false, true] {
+        let (orch, account) = paced_fixture(10.0).await;
+        crate::execution::queue::read(&orch).await.unwrap();
+        if stop_pacing {
+            set_queue_caps(&orch, None, Some(0));
+        } else {
+            measure(&orch, &account, 10.0, SAMPLE_MAX_AGE_SECS + 60);
+        }
+        assert_report_granted_without_seat(&orch).await;
+        let refusal = crate::execution::queue::paced_delivery_fence(
+            &orch,
+            "report",
+            "j-report",
+            Some("t-report"),
+            Some(&account),
+        )
+        .await
+        .unwrap_err();
+        if stop_pacing {
+            assert_eq!(
+                refusal,
+                "Queued: not paced, the paced bound no longer admits it"
+            );
+        } else {
+            assert!(
+                refusal.starts_with("Queued: not paced, the account's usage reading is ")
+                    && refusal.ends_with(" minutes old"),
+                "{refusal}"
+            );
+        }
+        assert_eq!(grant_of(&orch, "report").await, None);
+        assert_eq!(stamp_of(&orch, "t-report").await, None);
+    }
+}
 
-    // Turning pacing off settles at once and revokes the waiting grant; the
-    // fence may run before or after that pass, and refuses either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settlement_revokes_a_stale_grant_before_the_delivery_fence() {
     let (orch, account) = paced_fixture(10.0).await;
     crate::execution::queue::read(&orch).await.unwrap();
-    assert!(grant_of(&orch, "report").await.is_some());
-    orch.update_settings(crate::models::UpdateSettings {
-        max_paced_executions: Some(0),
-        ..Default::default()
-    })
-    .unwrap();
-    let _ = crate::execution::queue::paced_delivery_fence(
-        &orch,
-        "report",
-        "j-report",
-        Some("t-report"),
-        Some(&account),
-    )
-    .await;
+    measure(&orch, &account, 10.0, SAMPLE_MAX_AGE_SECS + 60);
+    assert_report_granted_without_seat(&orch).await;
+
+    let state = crate::execution::queue::settle(&orch).await.unwrap();
+    let report = state.item("report").unwrap();
+    assert!(!report.runs && !report.paced && !report.parked);
     assert_eq!(grant_of(&orch, "report").await, None);
-    assert!(!run_paced_origin(&orch, "r-report").await.unwrap());
+    assert_eq!(
+        crate::execution::queue::paced_delivery_fence(
+            &orch,
+            "report",
+            "j-report",
+            Some("t-report"),
+            Some(&account),
+        )
+        .await,
+        Ok(Admitted::Unseated)
+    );
+    assert_eq!(stamp_of(&orch, "t-report").await, None);
 }
 
 /// An account on pace grants nothing, and the report waits for a seat like
@@ -816,7 +869,7 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
     )
     .await
     .unwrap();
-    crate::execution::queue::paced_delivery_fence(
+    let admitted = crate::execution::queue::paced_delivery_fence(
         &orch,
         "report",
         "j-report",
@@ -825,6 +878,7 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
     )
     .await
     .unwrap();
+    assert_eq!(admitted, Admitted::Paced);
     // A second report behind it, on the same account.
     db.execute_script(format!(
         "UPDATE turns SET state = 'running' WHERE id = 't-live';
