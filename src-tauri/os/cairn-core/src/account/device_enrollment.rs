@@ -302,8 +302,9 @@ pub async fn executor_name_for_token(db: &LocalDb, kind: DeviceKind, raw: &str) 
 
 /// Mint a recovery grant only while the exact runner-owned machine remains
 /// actively enrolled. The authority check and grant insertion share one write
-/// transaction; `revoke` invalidates any grant inserted before its own write, so
-/// revocation wins regardless of which operation reaches the database first.
+/// transaction; `revoke` deletes every unconsumed grant inserted before its own
+/// write, so revocation wins regardless of which operation reaches the database
+/// first.
 pub async fn create_recovery_grant(
     db: &LocalDb,
     kind: DeviceKind,
@@ -810,6 +811,13 @@ pub async fn rename(
     }
 }
 
+/// Revoke the machine's enrollment and delete every unconsumed grant bound to
+/// the same runner, endpoint and device.
+///
+/// The grants go whether or not an enrollment row exists: an initial add that
+/// fails before the executor ever dials in leaves only its grant behind, and
+/// that grant must die with the rollback. The returned bool reports only
+/// whether an active enrollment row was revoked.
 pub async fn revoke(
     db: &LocalDb,
     kind: DeviceKind,
@@ -828,12 +836,10 @@ pub async fn revoke(
         let runner = runner.clone();
         Box::pin(async move {
             let changed = conn.execute("UPDATE executor_enrollments SET revoked_at=?1,updated_at=?1 WHERE device_kind=?5 AND enrolled_endpoint_id=?2 AND device_id=?3 AND runner_device_id=?4 AND revoked_at IS NULL", params![now,endpoint.clone(),device.clone(),runner.clone(),kind]).await?;
-            if changed == 1 {
-                conn.execute(
-                    "DELETE FROM executor_enrollment_grants WHERE device_kind=?4 AND runner_device_id=?1 AND expected_enrolled_endpoint_id=?2 AND expected_device_id=?3 AND consumed_at IS NULL",
-                    params![runner, endpoint, device, kind],
-                ).await?;
-            }
+            conn.execute(
+                "DELETE FROM executor_enrollment_grants WHERE device_kind=?4 AND runner_device_id=?1 AND expected_enrolled_endpoint_id=?2 AND expected_device_id=?3 AND consumed_at IS NULL",
+                params![runner, endpoint, device, kind],
+            ).await?;
             Ok(changed == 1)
         })
     }).await.map_err(|error| error.to_string())
@@ -1691,6 +1697,87 @@ mod tests {
         .await
         .unwrap()
         .is_none());
+    }
+
+    /// An initial add that fails before the executor dials in has no enrollment
+    /// row to revoke; its rollback must still kill the grant it minted, and only
+    /// that grant.
+    #[tokio::test]
+    async fn revoking_with_no_enrollment_still_kills_an_outstanding_grant() {
+        let db = db().await;
+        let grant = create_grant(
+            &db,
+            DeviceKind::Executor,
+            "runner",
+            Some("executor"),
+            Some("device"),
+            600,
+        )
+        .await
+        .unwrap();
+        let other_device = create_grant(
+            &db,
+            DeviceKind::Executor,
+            "runner",
+            Some("executor"),
+            Some("other-device"),
+            600,
+        )
+        .await
+        .unwrap();
+        let other_endpoint = create_grant(
+            &db,
+            DeviceKind::Executor,
+            "runner",
+            Some("other-executor"),
+            Some("device"),
+            600,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !revoke(&db, DeviceKind::Executor, "executor", "device", "runner")
+                .await
+                .unwrap(),
+            "no enrollment row existed to revoke"
+        );
+        assert!(!token_is_known(&db, DeviceKind::Executor, &grant)
+            .await
+            .unwrap());
+        assert!(!token_may_open_handshake(&db, DeviceKind::Executor, &grant)
+            .await
+            .unwrap());
+        let identity = ExecutorIdentity {
+            device_id: "device".into(),
+            executor_id: "executor".into(),
+            display_name: "Executor".into(),
+        };
+        assert_eq!(
+            accept(
+                &db,
+                DeviceKind::Executor,
+                &grant,
+                &ExecutorEnrollmentIdentity::Grant {
+                    token: grant.clone(),
+                    expected_runner_device_id: "runner".into(),
+                },
+                &identity,
+                "runner",
+            )
+            .await,
+            Err(EnrollmentRejectionReason::Unenrolled)
+        );
+        assert_eq!(enrollment_count(&db, "executor").await, 0);
+
+        for untouched in [&other_device, &other_endpoint] {
+            assert!(
+                token_is_known(&db, DeviceKind::Executor, untouched)
+                    .await
+                    .unwrap(),
+                "a grant bound to another device or endpoint survives"
+            );
+        }
     }
 
     /// A revoked machine releases its address for whatever replaces it, which is

@@ -1370,6 +1370,21 @@ impl Fleet {
         self.enrollment_gate_changed.clone()
     }
 
+    /// Hold while either publishing a remote connection or revoking an
+    /// enrollment.
+    ///
+    /// A Hello's enrollment is decided before its connection is inserted, with
+    /// awaits in between, so a revocation can land in that gap. The Hello path
+    /// re-checks its credential and inserts the connection under this guard;
+    /// a revoker revokes and drops any live link under it. Whichever holds it
+    /// first, the other sees the result: the late Hello finds its credential
+    /// revoked, or the late revoker finds the link to drop. Without it a link
+    /// could attach after its machine's settings and role were gone, and be
+    /// placed as a general machine.
+    pub async fn enrollment_admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.enrollment_admission.clone().lock_owned().await
+    }
+
     /// Every enrolled machine that is not attached right now, by name.
     ///
     /// An attached machine is deliberately absent: it is already described in

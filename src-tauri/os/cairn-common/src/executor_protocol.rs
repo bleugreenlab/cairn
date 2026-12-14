@@ -11793,6 +11793,13 @@ pub struct LearnedResourceEstimate {
 /// device ID and connection generation on telemetry, not its own enrolled
 /// display name. Older executors already send these IDs and can keep sending
 /// their local name. No frame or field changes.
+///
+/// cairn/9416 does not move the number. The runner refuses an enrollment
+/// grant whose machine its fleet settings no longer hold, before redeeming it,
+/// with the [`ExecutorMessage::EnrollmentRejected`] frame and
+/// [`EnrollmentRejectionReason::Unenrolled`] reason (no uninstall) that every
+/// peer already reads. An older executor handles that refusal as it handles an
+/// unknown grant today, so a runner gets nothing wrong from either peer.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 203;
 
 /// The version `build.rs` derived from the paragraphs above

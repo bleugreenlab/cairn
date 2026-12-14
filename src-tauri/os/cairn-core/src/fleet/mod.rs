@@ -1628,6 +1628,9 @@ pub struct Fleet {
     /// rotation policy; Fleet only publishes that its authoritative membership
     /// projection moved.
     enrollment_gate_changed: Arc<tokio::sync::Notify>,
+    /// Orders publishing a remote connection against revoking an enrollment;
+    /// see [`Fleet::enrollment_admission`].
+    enrollment_admission: Arc<tokio::sync::Mutex<()>>,
     /// Who manages this fleet and what enrollments are in flight. Held here
     /// because management is fleet state: the same projection that answers what
     /// machines exist has to answer what is currently becoming one.
