@@ -11742,7 +11742,6 @@ pub struct LearnedResourceEstimate {
 /// falls back to the OS hostname, so a runner gets nothing wrong from either
 /// peer.
 ///
-///
 /// Version 202 (cairn/9281) adds [`PreviewSandbox::temp`], the directory a
 /// preview process uses as its `$TMPDIR`. The executor refuses a preview
 /// batch or resident that names none, validates it beneath its previews root
@@ -11833,6 +11832,13 @@ pub struct LearnedResourceEstimate {
 /// Older executors already prepare replicas with the same names and tree
 /// location, which the runner interprets without asking the executor. Grants
 /// and scratch synchronization messages are unchanged.
+///
+/// cairn/9195 does not move the number. An executor that refuses an offer for
+/// disk now words the [`DeclineReason::Disk`] detail by the admission rule that
+/// held it (a reservation shortfall, a recovery latch, or a physical breach)
+/// instead of as a runtime protective stop. The detail is free text no runner
+/// parses, and no frame, field or decline reason changes, so a runner gets
+/// nothing wrong from an older executor or a newer one.
 ///
 /// Version 204 (cairn/9344) adds an opt-in exact scratch head requirement to
 /// [`NodeScratchGrant`] and a typed pre-shell refusal if the requirement cannot
