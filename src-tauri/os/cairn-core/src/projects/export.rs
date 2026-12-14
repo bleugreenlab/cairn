@@ -191,6 +191,8 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("queue_placement_jobs", "runner-local leases and throttle state; durable results are in placements"),
     ("queue_position_locks", "runner-local membership protection, not portable ordering authority"),
     ("queue_seat_losses", "this runner's seat-loss evidence, keyed to its own queue_decisions, which do not travel"),
+    ("check_in_risk_evaluations", "shadow Check-In risk evaluation and localization telemetry bound to local store commit IDs"),
+    ("check_in_risk_outcomes", "append-only Check-In outcome witnesses bound to local observation IDs"),
     ("queue_thread_pressure", "this runner's per-thread seat pressure, keyed to its own queue_decisions, which do not travel"),
     ("queue_unseated_wakes", "this runner's wait cycles for unseated wakes, keyed to its own queue_decisions, which do not travel"),
     ("queue_turn_stop_outbox", "this runner's undelivered turn-stop evidence, bound for its own private ledger"),

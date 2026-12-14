@@ -17,7 +17,10 @@ grep-regex = "0.1"
 log = "0.4"
 # tsconfig `paths` and workspace `package.json` names are layout facts the
 # import-graph resolver reads directly (see symbols::dependency).
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
+regex = "1"
 
 # In-process structural code intelligence (tree-sitter via ast-grep). Replaces
 # the external Language Server adapter: parses on demand, ships ~25 grammars

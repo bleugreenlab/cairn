@@ -28,6 +28,7 @@ pub mod nav;
 pub mod outline;
 pub mod rename;
 pub mod render;
+pub mod rust_arm0;
 pub mod search;
 pub mod walk;
 

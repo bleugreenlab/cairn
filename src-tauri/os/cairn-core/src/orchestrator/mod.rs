@@ -3527,6 +3527,17 @@ impl Orchestrator {
         crate::config::settings::load_archive_settings(&self.config_dir).db_budget_bytes()
     }
 
+    /// Workspace configuration directory holding `settings.yaml`.
+    pub(crate) fn config_dir_path(&self) -> &std::path::Path {
+        &self.config_dir
+    }
+
+    /// Shadow Check-In risk evaluation, localization, and structural coupling
+    /// service (`judgment::check_in_risk`, tenet #1547).
+    pub fn check_in_risk(&self) -> crate::judgment::check_in_risk::CheckInRiskService {
+        crate::judgment::check_in_risk::CheckInRiskService::new(self.clone())
+    }
+
     /// Run one retention evictor pass over the private database: delete what
     /// the `Evict` rules in `cairn_db::storage::retention` name, a page at a
     /// time, folding the logical log when the pass has grown it. Team replicas

@@ -220,6 +220,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("preview_events", "projects"),
     // One capture pass per branch: recording a pass deletes the branch's older ones.
     owned("preview_captures", "projects"),
+    // Phase 1 Check-In risk shadow evaluations and append-only outcome witnesses.
+    owned("check_in_risk_evaluations", "projects"),
+    owned("check_in_risk_outcomes", "projects"),
     // Skeleton: small rows that make URIs resolve.
     keep("projects", SKELETON),
     keep("issues", SKELETON),
@@ -700,6 +703,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep(
         "token_forecast_spend",
         "the backfill's spend ledger: one small row per model call, bounded by the issues there are to label",
+    )
+    .budget(16),
+    keep(
+        "check_in_risk_calibrators",
+        "Check-In risk joint calibrator specs: one small row per fitted calibrator version",
     )
     .budget(16),
     keep(

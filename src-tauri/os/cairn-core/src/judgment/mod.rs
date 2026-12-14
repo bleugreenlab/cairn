@@ -4,4 +4,5 @@
 //! consumers through a trait so the answerer behind it can be swapped without
 //! changing what they receive.
 
+pub mod check_in_risk;
 pub mod token_forecast;

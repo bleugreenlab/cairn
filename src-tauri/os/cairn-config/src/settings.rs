@@ -621,6 +621,10 @@ pub struct SettingsFile {
     /// The dedicated storage loader validates this section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     storage: Option<serde_yaml::Value>,
+    /// In-place judgment configuration (e.g. shadow Check-In risk scoring).
+    /// Config-only (YAML, not in the Settings DTO); preserved across saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judgment: Option<JudgmentSettings>,
 }
 
 /// `archive` in `settings.yaml`.
@@ -696,6 +700,125 @@ pub fn load_archive_settings(config_dir: &std::path::Path) -> ArchiveSettings {
     load_settings_file(config_dir)
         .ok()
         .and_then(|file| file.archive)
+        .unwrap_or_default()
+}
+
+/// Which Rep S units Check-In risk scoring sends to `decide`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CheckInScoringMode {
+    /// Score only files with >= 1 Arm-0 finding (with optional small-PR fallback).
+    #[default]
+    FlaggedFilesOnly,
+    /// Score all edited Rust files and all flagged untouched reverse-importer files.
+    AllEditedAndFlagged,
+}
+
+impl CheckInScoringMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FlaggedFilesOnly => "flagged-files-only",
+            Self::AllEditedAndFlagged => "all-edited-and-flagged",
+        }
+    }
+}
+
+/// File-to-patch score aggregation rule across scored Rep S units.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScoreAggregation {
+    #[default]
+    Max,
+    NoisyOr,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_check_in_answerer_model() -> Option<String> {
+    Some("openrouter/liquid/d1.3-ultra".to_string())
+}
+
+fn default_small_pr_fallback_max_files() -> Option<usize> {
+    Some(4)
+}
+
+fn default_max_untouched_reverse_importers() -> usize {
+    12
+}
+
+fn default_calibrator_version() -> String {
+    "uncalibrated".to_string()
+}
+
+fn default_per_unit_timeout_ms() -> u64 {
+    60_000
+}
+
+fn default_eval_timeout_ms() -> u64 {
+    120_000
+}
+
+/// `judgment.checkInRisk` in `settings.yaml`.
+///
+/// Phase 1 always runs in shadow mode (`shadow_only = true`); these controls
+/// select the answerer model, scoring scope, calibrator, and timeouts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CheckInRiskSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_check_in_answerer_model")]
+    pub answerer_model: Option<String>,
+    #[serde(default)]
+    pub scoring_mode: CheckInScoringMode,
+    #[serde(default = "default_small_pr_fallback_max_files")]
+    pub small_pr_fallback_max_files: Option<usize>,
+    #[serde(default)]
+    pub aggregation: ScoreAggregation,
+    #[serde(default = "default_max_untouched_reverse_importers")]
+    pub max_untouched_reverse_importers: usize,
+    #[serde(default = "default_calibrator_version")]
+    pub calibrator_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrator_spec_path: Option<String>,
+    #[serde(default = "default_per_unit_timeout_ms")]
+    pub per_unit_timeout_ms: u64,
+    #[serde(default = "default_eval_timeout_ms")]
+    pub eval_timeout_ms: u64,
+}
+
+impl Default for CheckInRiskSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            answerer_model: default_check_in_answerer_model(),
+            scoring_mode: CheckInScoringMode::default(),
+            small_pr_fallback_max_files: default_small_pr_fallback_max_files(),
+            aggregation: ScoreAggregation::default(),
+            max_untouched_reverse_importers: default_max_untouched_reverse_importers(),
+            calibrator_version: default_calibrator_version(),
+            calibrator_spec_path: None,
+            per_unit_timeout_ms: default_per_unit_timeout_ms(),
+            eval_timeout_ms: default_eval_timeout_ms(),
+        }
+    }
+}
+
+/// `judgment` in `settings.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JudgmentSettings {
+    #[serde(default)]
+    pub check_in_risk: CheckInRiskSettings,
+}
+
+/// The workspace's `judgment` section, or defaults when unset.
+pub fn load_judgment_settings(config_dir: &std::path::Path) -> JudgmentSettings {
+    load_settings_file(config_dir)
+        .ok()
+        .and_then(|file| file.judgment)
         .unwrap_or_default()
 }
 
@@ -1100,6 +1223,7 @@ impl SettingsFile {
             event_log: None,
             archive: None,
             storage: None,
+            judgment: None,
             web_fetch: None,
             active_web_fetch: None,
             search: None,
@@ -2861,6 +2985,7 @@ mod tests {
         ("eventLog", "hand-edited YAML (load_event_log_settings)"),
         ("archive", "hand-edited YAML (load_archive_settings)"),
         ("storage", "set_storage_settings"),
+        ("judgment", "hand-edited YAML (load_judgment_settings)"),
     ];
 
     /// The top-level keys `SettingsFile` reads, as serde names them (renames

@@ -1678,8 +1678,11 @@ dependencies = [
  "grep-regex",
  "ignore",
  "log",
+ "regex",
+ "serde",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

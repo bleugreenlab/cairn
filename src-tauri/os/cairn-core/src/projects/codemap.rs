@@ -167,6 +167,21 @@ pub(crate) async fn load_at_commit(
     .map_err(|error| format!("Failed to load code map: {error}"))
 }
 
+/// Commit-keyed `(from, to)` import edges from `codemap_cache` for
+/// `(project_id, base_commit_sha)`, without checking out a worktree.
+pub(crate) async fn imports_at_commit(
+    db: &LocalDb,
+    project_id: &str,
+    base_commit_sha: &str,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let Some(cached) = load_at_commit(db, project_id, base_commit_sha).await? else {
+        return Ok(None);
+    };
+    let projection: TreeProjection = serde_json::from_str(&cached.codemap_json)
+        .map_err(|error| format!("Failed to deserialize cached code map: {error}"))?;
+    Ok(Some(projection.imports))
+}
+
 /// The newest map this project has at any base, which is what a read falls back
 /// to while the map for the current base is still being computed.
 pub(crate) async fn load_newest(

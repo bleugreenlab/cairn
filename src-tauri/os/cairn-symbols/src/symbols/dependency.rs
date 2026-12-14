@@ -367,6 +367,28 @@ impl Alias {
 }
 
 impl Layout {
+    /// Construct a layout entirely in memory from `(path, Cargo.toml text)` and
+    /// `(path, Rust source)` slices — no filesystem walk.
+    pub fn from_rust_sources(cargo_manifests: &[(&str, &str)], rust_paths: &[&str]) -> Self {
+        let file_set: HashSet<String> = rust_paths.iter().map(|p| (*p).to_string()).collect();
+        let mut crates: Vec<RustCrate> = Vec::new();
+        for (manifest_path, text) in cargo_manifests {
+            let dir = parent_dir(manifest_path).unwrap_or_default();
+            if let Some(crate_name) = cargo_package_name(text) {
+                crates.push(RustCrate {
+                    name: crate_name,
+                    src_dir: join_rel(&dir, "src"),
+                });
+            }
+        }
+        crates.sort_by_key(|item| std::cmp::Reverse(item.src_dir.len()));
+        Self {
+            files: file_set,
+            crates,
+            scopes: Vec::new(),
+        }
+    }
+
     /// Discover the layout of `root` given the walked source files.
     ///
     /// The config walk is separate from the source walk because `Cargo.toml`,
@@ -822,6 +844,27 @@ pub fn import_graph(root: &Path) -> ImportGraph {
     let walked = super::walk::source_files(root, root, None);
     let (files, edges) = collect(root, &walked);
     ImportGraph { files, edges }
+}
+
+/// Compute deduplicated, sorted `(from, to)` Rust import edges entirely in
+/// memory from `(path, Cargo.toml text)` manifests and `(path, source)` pairs.
+/// Reuses the exact same `rust_specifiers` + `Layout::resolve` machinery as
+/// `import_graph`, without requiring a filesystem checkout.
+pub fn import_edges_from_sources(
+    cargo_manifests: &[(&str, &str)],
+    rust_sources: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let rust_paths: Vec<&str> = rust_sources.iter().map(|(p, _)| *p).collect();
+    let layout = Layout::from_rust_sources(cargo_manifests, &rust_paths);
+    let mut graph = BTreeSet::new();
+    for (from, source) in rust_sources {
+        for specifier in specifiers(source, SupportLang::Rust) {
+            if let Some(to) = layout.resolve(from, &specifier) {
+                graph.insert(((*from).to_string(), to));
+            }
+        }
+    }
+    graph.into_iter().collect()
 }
 
 /// Every import edge among `files`, as `(from, to)` worktree-relative pairs.
