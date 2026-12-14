@@ -11608,6 +11608,12 @@ pub struct LearnedResourceEstimate {
 /// and gain [`SandboxDenialEvidence::describe`], which only the runner calls.
 /// No frame or field changes, so a runner gets nothing wrong talking to an
 /// older executor.
+///
+/// cairn/9357 does not move the number. A batch whose cell retires at release
+/// now has its result sent once the cell's checkout is renamed aside, with the
+/// staged tree deleted afterwards on the executor alone. The result frame and
+/// its outcome are unchanged; an older executor sends the same result later,
+/// so a runner gets nothing wrong from either peer.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 202;
 
 /// The version `build.rs` derived from the paragraphs above
