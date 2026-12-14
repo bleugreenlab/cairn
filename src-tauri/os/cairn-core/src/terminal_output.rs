@@ -944,58 +944,64 @@ pub async fn finalize(
 /// Stamp the resolution of the issue that owns `job_ids` on their records and
 /// move each deadline to seven days past the later of exit and resolution,
 /// never earlier than it already was. Idempotent: a repeated teardown can only
-/// extend.
+/// extend. One transaction for all of `job_ids`, which reads their records in
+/// bound lists, so an issue with many jobs is not one write per job.
 pub async fn record_resolution(
     db: &LocalDb,
     job_ids: &[String],
     resolved_at: i64,
 ) -> DbResult<usize> {
-    let mut updated = 0;
-    for job_id in job_ids {
-        let job_id = job_id.clone();
-        updated += db
-            .write(move |conn| {
-                let job_id = job_id.clone();
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            format!(
-                                "SELECT {RECORD_COLUMNS} FROM terminal_outputs
-                                  WHERE job_id = ?1 AND expiry_basis = 'resolution'"
-                            ),
-                            params![job_id.as_str()],
-                        )
-                        .await?;
-                    let mut records = Vec::new();
-                    while let Some(row) = rows.next().await? {
-                        records.push(record_from_row(&row)?);
-                    }
-                    drop(rows);
-                    let mut updated = 0;
-                    for record in records {
-                        let resolved = extend(record.resolved_at, Some(resolved_at));
-                        let expires = extend(
-                            record.expires_at,
-                            deadline(record.basis, record.exited_at, resolved),
-                        );
-                        if resolved == record.resolved_at && expires == record.expires_at {
-                            continue;
-                        }
-                        conn.execute(
-                            "UPDATE terminal_outputs SET resolved_at = ?2, expires_at = ?3,
-                                    updated_at = ?4
-                              WHERE id = ?1",
-                            params![record.id.as_str(), resolved, expires, resolved_at],
-                        )
-                        .await?;
-                        updated += 1;
-                    }
-                    Ok(updated)
-                })
-            })
-            .await?;
+    if job_ids.is_empty() {
+        return Ok(0);
     }
-    Ok(updated)
+    let job_ids = job_ids.to_vec();
+    db.write(move |conn| {
+        let job_ids = job_ids.clone();
+        Box::pin(async move {
+            let mut records = Vec::new();
+            for chunk in job_ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
+                let binds: Vec<cairn_db::turso::Value> = chunk
+                    .iter()
+                    .cloned()
+                    .map(cairn_db::turso::Value::Text)
+                    .collect();
+                let mut rows = conn
+                    .query(
+                        format!(
+                            "SELECT {RECORD_COLUMNS} FROM terminal_outputs
+                              WHERE job_id IN ({}) AND expiry_basis = 'resolution'",
+                            cairn_db::sql::placeholders(chunk.len())
+                        ),
+                        binds,
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    records.push(record_from_row(&row)?);
+                }
+            }
+            let mut updated = 0;
+            for record in records {
+                let resolved = extend(record.resolved_at, Some(resolved_at));
+                let expires = extend(
+                    record.expires_at,
+                    deadline(record.basis, record.exited_at, resolved),
+                );
+                if resolved == record.resolved_at && expires == record.expires_at {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE terminal_outputs SET resolved_at = ?2, expires_at = ?3,
+                            updated_at = ?4
+                      WHERE id = ?1",
+                    params![record.id.as_str(), resolved, expires, resolved_at],
+                )
+                .await?;
+                updated += 1;
+            }
+            Ok(updated)
+        })
+    })
+    .await
 }
 
 /// Expire every record of `job_ids` now: their issue is being deleted.

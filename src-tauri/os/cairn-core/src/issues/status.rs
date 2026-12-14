@@ -262,20 +262,6 @@ pub async fn update_status(
     update_status_under(orch, id, status, actor, None, None, requested_at_ms).await
 }
 
-/// [`update_status`] for a caller acting on an earlier fact, at
-/// `requested_at_ms`: a report's confirmation, which the report drain turns
-/// into the resolution once the report's execution finishes. A resolution
-/// records it as when it was asked for.
-pub async fn update_status_requested_at(
-    orch: &Orchestrator,
-    id: &str,
-    status: &str,
-    actor: ResolutionActor,
-    requested_at_ms: i64,
-) -> Result<StatusUpdate, ResolutionRefusal> {
-    update_status_under(orch, id, status, actor, None, None, requested_at_ms).await
-}
-
 /// Close the issue as a duplicate of `owner_id`, an issue of its own project:
 /// [`update_status`] to `closed`, with the owner recorded by the same write
 /// that closes it ([`super::duplicates`]). Any refusal leaves the issue open.
@@ -308,10 +294,25 @@ pub(crate) async fn resolve_status_held(
     actor: ResolutionActor,
     guard: &crud::IssueResolutionGuard,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
+    let requested_at_ms = chrono::Utc::now().timestamp_millis();
+    resolve_status_held_requested_at(orch, id, status, actor, guard, requested_at_ms).await
+}
+
+/// [`resolve_status_held`] for a caller acting on an earlier fact, at
+/// `requested_at_ms`: a report's confirmation, which the report drain turns
+/// into the resolution once the report's execution finishes. A resolution
+/// records it as when it was asked for.
+pub(crate) async fn resolve_status_held_requested_at(
+    orch: &Orchestrator,
+    id: &str,
+    status: &str,
+    actor: ResolutionActor,
+    guard: &crud::IssueResolutionGuard,
+    requested_at_ms: i64,
+) -> Result<StatusUpdate, ResolutionRefusal> {
     if !matches!(status, "merged" | "closed" | "done") {
         return Err(unsettable_status_refusal(status));
     }
-    let requested_at_ms = chrono::Utc::now().timestamp_millis();
     update_status_under(orch, id, status, actor, Some(guard), None, requested_at_ms).await
 }
 
@@ -342,6 +343,7 @@ async fn update_status_under(
         .map_err(|e| e.to_string())?;
 
     let mut update = StatusUpdate::default();
+    let mut resolved_generation = None;
     match status {
         // A resolution runs the cascade, which stops the live work before the
         // rows move — and only proceeds if that succeeded, so a failed stop
@@ -353,7 +355,7 @@ async fn update_status_under(
                 "closed" => Resolution::Closed,
                 _ => Resolution::Done,
             };
-            update.settled = match held {
+            let report = match held {
                 Some(guard) => {
                     if !guard.covers(&owning_db, id) {
                         return Err(format!(
@@ -407,8 +409,14 @@ async fn update_status_under(
                     )
                     .await?
                 }
+            };
+            // The issue already read this resolution. What it still owed is
+            // settled; its readers, watchers and teardown heard the first time.
+            if report.repeat {
+                return Ok(update);
             }
-            .settled;
+            resolved_generation = report.generation;
+            update.settled = report.settled;
         }
         "backlog" => {
             crud::unresolve(&owning_db, &*orch.services.clock, id)
@@ -475,7 +483,7 @@ async fn update_status_under(
         orch.wake_for_issue(id).await;
     }
 
-    if is_terminal_state {
+    if let (true, Some(generation)) = (is_terminal_state, resolved_generation) {
         let orch_clone = orch.clone();
         let issue_id = id.to_string();
         let status_label = status.to_string();
@@ -509,7 +517,10 @@ async fn update_status_under(
 
             if let Err(error) = crate::execution::teardown::cleanup_issue_jobs(
                 &orch_clone,
-                crate::execution::teardown::TeardownScope::Issue(issue_id),
+                crate::execution::teardown::TeardownScope::Issue {
+                    issue_id,
+                    generation,
+                },
                 reason,
             )
             .await
@@ -553,6 +564,16 @@ pub(crate) struct SettlementReport {
     /// reply names. Never part of the report's own rendering.
     #[serde(skip)]
     pub lanes: Option<crate::pr_data::actions::resolution::LaneSnapshot>,
+    /// The issue already read this resolution: only what its
+    /// `resolution_cleanups` entry still owed was settled, and nothing was
+    /// recorded or announced.
+    #[serde(skip)]
+    pub repeat: bool,
+    /// The resolution generation the issue read when this settlement ended:
+    /// what a teardown handed off after it runs for. `None` when no row was
+    /// recorded.
+    #[serde(skip)]
+    pub generation: Option<i64>,
 }
 
 impl SettlementReport {
@@ -562,6 +583,8 @@ impl SettlementReport {
             resources: Vec::new(),
             settled: Vec::new(),
             lanes: None,
+            repeat: false,
+            generation: None,
         }
     }
 
@@ -579,6 +602,8 @@ impl SettlementReport {
             }],
             settled: Vec::new(),
             lanes: None,
+            repeat: false,
+            generation: None,
         }
     }
 
@@ -791,16 +816,19 @@ pub(crate) fn resolve_terminal_locked<'a>(
                 return Err(ResolutionRefusal::Rejected(refusal));
             }
         }
-        let issue_uri = owning_db
-            .query_opt_text(
-                "SELECT 'cairn://p/' || p.key || '/' || i.number FROM issues i
-         JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
-                params![issue_id],
-            )
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "cairn://".to_string());
+        // A repeat: the issue already reads this resolution. What it still
+        // owes is in `resolution_cleanups`, and that is all a repeat settles.
+        // A duplicate closure takes the full path, which records its owner.
+        if duplicate_of.is_none() {
+            let status = owning_db
+                .query_opt_text("SELECT status FROM issues WHERE id = ?1", params![issue_id])
+                .await
+                .map_err(|error| error.to_string())?;
+            if status.as_deref() == Some(resolution.status()) {
+                return Ok(settle_repeat(orch, owning_db, issue_id, resolution, guard).await);
+            }
+        }
+        let issue_uri = issue_uri_of(owning_db, issue_id).await;
         let mut report = SettlementReport::new(resolution);
         let mut steps = SettlementTimings::default();
         let live_work = match steps
@@ -946,6 +974,10 @@ pub(crate) fn resolve_terminal_locked<'a>(
                 };
             }
         };
+        #[cfg(test)]
+        if tail_cut::take(issue_id) {
+            return Ok(report);
+        }
 
         // A reader of the issue sees the resolution as soon as its row reads
         // it, not after the settlement below, which ends processes and
@@ -964,16 +996,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
         // reads; the settlement below can take minutes on an issue with many
         // sessions, and its waiters need not wait for it.
         crate::execution::gates::sweep::notify_gate_evidence_changed();
-        if resolution == Resolution::Merged {
-            // A freeze may leave starts for the scheduler to resolve, moves
-            // the next criterion deadline, and may have answered one, which a
-            // `criterion` gate reads.
-            crate::orchestrator::wakes::metrics::wake_scheduler();
-        } else if let Err(error) =
-            crate::orchestrator::wakes::measures::settle_closed_issue(orch, &issue_uri).await
-        {
-            log::warn!("Could not settle pending measurements for {issue_uri}: {error}");
-        }
+        settle_measures(orch, resolution, &issue_uri).await;
         // Everything left to end can no longer write: its job is cancelled,
         // its session closed and its runs' writes stopped. Ending it still
         // runs under the resolution guard, so a reopen waits for it; a failure
@@ -1015,51 +1038,9 @@ pub(crate) fn resolve_terminal_locked<'a>(
             });
         }
 
-        // The issue is resolved — quit any in-flight turn-end review suite so it does
-        // not keep running against a merged/closed issue (CAIRN-2648).
-        settlement_step(issue_id, "cancel turn-end checks", || {
-            crate::execution::checks_turn_end::cancel_turn_end_checks_for_issue(
-                orch, owning_db, issue_id,
-            )
-        })
-        .await;
-        // And its handoff-cadence lanes, which run as check requests.
-        settlement_step(issue_id, "cancel handoff checks", || {
-            crate::execution::checks::handoff::cancel_for_issue(orch, owning_db, issue_id)
-        })
-        .await;
-        if let Ok(Some(project)) = owning_db
-            .query_opt_text(
-                "SELECT project_id FROM main_incidents WHERE issue_id=?1 LIMIT 1",
-                (issue_id.to_string(),),
-            )
-            .await
-        {
-            let orch = orch.clone();
-            cairn_common::task::spawn(async move {
-                crate::execution::checks_base_compile::recheck_compile_holds(
-                    &orch,
-                    Some(&project),
-                    None,
-                )
-                .await;
-            });
-        }
-        // Retirement settles every node's lanes for good. A node whose wave
-        // was just cancelled announces it when that wave releases; the rest
-        // have no wave to announce anything, so the edge is routed for them.
-        {
-            let edge_orch = orch.clone();
-            let issue_id = issue_id.to_string();
-            orch.spawn_detached(async move {
-                crate::orchestrator::wakes::route_checks_settled_edges_for_issue(
-                    &edge_orch, &issue_id,
-                )
-                .await;
-            });
-        }
+        let check_followups = cancel_resolved_checks(orch, owning_db, issue_id).await;
 
-        report.resources.extend(
+        let left_on_closed_sessions =
             settlement_step(issue_id, "work left on closed sessions", || {
                 settle_work_left_on_closed_sessions(
                     orch,
@@ -1070,10 +1051,12 @@ pub(crate) fn resolve_terminal_locked<'a>(
                     response_run_id,
                 )
             })
-            .await,
-        );
+            .await;
+        let closed_sessions_settled =
+            still_pending(&left_on_closed_sessions, "work left on closed sessions");
+        report.resources.extend(left_on_closed_sessions);
 
-        steps
+        let projected = steps
             .time(
                 "job projection",
                 settlement_step(issue_id, "job projection", || {
@@ -1081,47 +1064,48 @@ pub(crate) fn resolve_terminal_locked<'a>(
                 }),
             )
             .await;
+        let generations_ended = end_profile_generations(orch, issue_id).await;
 
-        // A profile generation on the issue ends with it, keeping its draft only
-        // if verification already passed it.
-        if let Err(error) = settlement_step(issue_id, "profile generations", || {
-            crate::orchestrator::inference_generate::issue_resolved(orch, issue_id)
-        })
-        .await
-        {
-            log::warn!(
-                "Ending the profile generations of resolved issue {issue_id} failed: {error}"
-            );
+        let resources = steps
+            .time(
+                "issue resources",
+                settlement_step(issue_id, "issue resources", || {
+                    crate::execution::teardown::settle_issue_resources_timed(
+                        orch, owning_db, issue_id, resolution,
+                    )
+                }),
+            )
+            .await;
+        for (step, ms) in resources.steps {
+            steps.steps.push((format!("issue resources: {step}"), ms));
         }
-
-        report.resources.extend(
-            steps
-                .time(
-                    "issue resources",
-                    settlement_step(issue_id, "issue resources", || {
-                        crate::execution::teardown::settle_issue_resources(
-                            orch, owning_db, issue_id, resolution,
-                        )
-                    }),
-                )
-                .await,
-        );
-        if became_terminal {
-            announce_resolution(orch, owning_db, issue_id, &report).await;
+        report.resources.extend(resources.resources);
+        let announced = if became_terminal {
+            announce_resolution(orch, owning_db, issue_id, &report).await
+        } else {
+            Ok(())
+        };
+        nudge_after_settlement(orch, issue_id).await;
+        let followed_up = check_followups.finish().await;
+        report.generation = current_generation(owning_db, issue_id).await;
+        // The tail is marked only once everything it started has finished,
+        // so a restart before then leaves it owed to the reconcile pass.
+        match (
+            all_settled([
+                closed_sessions_settled,
+                projected,
+                generations_ended,
+                announced,
+                followed_up,
+            ]),
+            report.generation,
+        ) {
+            (Ok(()), Some(generation)) => mark_tail_settled(owning_db, issue_id, generation).await,
+            (Ok(()), None) => {}
+            (Err(error), _) => log::warn!(
+                "The settlement tail of issue {issue_id} is left to the reconcile pass: {error}"
+            ),
         }
-
-        // Every terminal resolution comes through here — the status patch, a PR
-        // merge or close, the recipe action. Its waiters heard when the row
-        // recorded; this hint covers what the settlement itself moved.
-        crate::execution::gates::sweep::notify_gate_evidence_changed();
-        if let Err(error) = settlement_step(issue_id, "queue settlement", || {
-            crate::execution::queue::settle(orch)
-        })
-        .await
-        {
-            log::warn!("Queue settlement after issue resolution failed: {error}");
-        }
-        orch.notify_tenet_evidence();
 
         record_resolution_settled(
             orch,
@@ -1139,11 +1123,340 @@ pub(crate) fn resolve_terminal_locked<'a>(
     })
 }
 
+/// A resolution of an issue that already reads it settles only what its
+/// `resolution_cleanups` entry still owes ([`crate::execution::teardown::settle_owed`]),
+/// and records nothing: no census, no row write, no reader or gate
+/// notification, no settlement event, no announcement. The deliberate retry
+/// of a resolution whose settlement was left pending is such a repeat.
+async fn settle_repeat(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+    resolution: Resolution,
+    guard: &crud::IssueResolutionGuard,
+) -> SettlementReport {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let owed = crate::execution::teardown::settle_owed(orch, db, issue_id, now_ms, guard).await;
+    log::debug!(
+        "repeat resolution of issue {issue_id} ({}) owed={} pending={:?}",
+        resolution.status(),
+        owed.owed,
+        owed.pending
+    );
+    let mut report = SettlementReport::new(resolution);
+    report.resources = owed.resources;
+    // What is still owed beyond the resources is pending too: a retry that
+    // could not end a process must not read as settled.
+    if !owed.unsettled.is_empty() {
+        report.resources.extend(
+            SettlementReport::pending(
+                issue_uri_of(db, issue_id).await,
+                resolution,
+                owed.unsettled.join("; "),
+            )
+            .resources,
+        );
+    }
+    report.repeat = true;
+    report.generation = current_generation(db, issue_id).await;
+    report
+}
+
+async fn current_generation(db: &LocalDb, issue_id: &str) -> Option<i64> {
+    db.query_opt_i64(
+        "SELECT resolution_generation FROM issues WHERE id = ?1",
+        params![issue_id],
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn issue_uri_of(db: &LocalDb, issue_id: &str) -> String {
+    db.query_opt_text(
+        "SELECT 'cairn://p/' || p.key || '/' || i.number FROM issues i
+         JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
+        params![issue_id],
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "cairn://".to_string())
+}
+
+/// A merge may leave starts for the scheduler to resolve, moves the next
+/// criterion deadline, and may have answered one, which a `criterion` gate
+/// reads; any other resolution settles the issue's pending measurements.
+async fn settle_measures(orch: &Orchestrator, resolution: Resolution, issue_uri: &str) {
+    if resolution == Resolution::Merged {
+        crate::orchestrator::wakes::metrics::wake_scheduler();
+    } else if let Err(error) =
+        crate::orchestrator::wakes::measures::settle_closed_issue(orch, issue_uri).await
+    {
+        log::warn!("Could not settle pending measurements for {issue_uri}: {error}");
+    }
+}
+
+/// What [`cancel_resolved_checks`] left: why a cancellation failed, and the
+/// follow-ups it started, which run beside the rest of the tail and report
+/// whether they completed. All must be settled before the tail is marked.
+struct CheckFollowups {
+    failed: Vec<String>,
+    running: Vec<tokio::task::JoinHandle<Result<(), String>>>,
+}
+
+impl CheckFollowups {
+    async fn finish(self) -> Result<(), String> {
+        let mut failed = self.failed;
+        for handle in self.running {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failed.push(error),
+                Err(error) => failed.push(format!("a check follow-up did not finish: {error}")),
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
+        }
+    }
+}
+
+/// Quit the resolved issue's in-flight turn-end review suites, so none keeps
+/// running against a merged or closed issue (CAIRN-2648), and its
+/// handoff-cadence lanes, which run as check requests. Then start the recheck
+/// of the compile holds its main incidents placed, and the routing of the
+/// checks-settled edge for the nodes whose lanes retirement settles for good.
+async fn cancel_resolved_checks(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+) -> CheckFollowups {
+    let mut followups = Vec::new();
+    let mut failed = Vec::new();
+    if let Err(error) = settlement_step(issue_id, "cancel turn-end checks", || {
+        crate::execution::checks_turn_end::cancel_turn_end_checks_for_issue(orch, db, issue_id)
+    })
+    .await
+    {
+        failed.push(error);
+    }
+    if let Err(error) = settlement_step(issue_id, "cancel handoff checks", || {
+        crate::execution::checks::handoff::cancel_for_issue(orch, db, issue_id)
+    })
+    .await
+    {
+        failed.push(error);
+    }
+    match db
+        .query_opt_text(
+            "SELECT project_id FROM main_incidents WHERE issue_id=?1 LIMIT 1",
+            (issue_id.to_string(),),
+        )
+        .await
+    {
+        Ok(Some(project)) => {
+            let orch = orch.clone();
+            followups.push(cairn_common::task::spawn(async move {
+                crate::execution::checks_base_compile::recheck_compile_holds(
+                    &orch,
+                    Some(&project),
+                    None,
+                )
+                .await
+            }));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            failed.push(format!(
+                "the issue's main incidents are unreadable, so its compile holds were not rechecked: {error}"
+            ));
+        }
+    }
+    // A node whose wave was just cancelled announces it when that wave
+    // releases; the rest have no wave to announce anything, so the edge is
+    // routed for them.
+    let edge_orch = orch.clone();
+    let issue_id = issue_id.to_string();
+    followups.push(cairn_common::task::spawn(async move {
+        crate::orchestrator::wakes::route_checks_settled_edges_for_issue(&edge_orch, &issue_id)
+            .await
+    }));
+    CheckFollowups {
+        failed,
+        running: followups,
+    }
+}
+
+/// A profile generation on the issue ends with it, keeping its draft only if
+/// verification already passed it. An error leaves it owed.
+async fn end_profile_generations(orch: &Orchestrator, issue_id: &str) -> Result<(), String> {
+    settlement_step(issue_id, "profile generations", || {
+        crate::orchestrator::inference_generate::issue_resolved(orch, issue_id)
+    })
+    .await
+    .map(|_| ())
+    .map_err(|error| {
+        log::warn!("Ending the profile generations of resolved issue {issue_id} failed: {error}");
+        format!("the profile generations did not end: {error}")
+    })
+}
+
+/// `Ok` when every step settled; otherwise every step's error, joined.
+fn all_settled<const N: usize>(steps: [Result<(), String>; N]) -> Result<(), String> {
+    let failed: Vec<String> = steps.into_iter().filter_map(Result::err).collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
+/// The nudges that close a settlement. Every terminal resolution comes
+/// through here; its gate waiters heard when the row recorded, and this hint
+/// covers what the settlement itself moved.
+async fn nudge_after_settlement(orch: &Orchestrator, issue_id: &str) {
+    crate::execution::gates::sweep::notify_gate_evidence_changed();
+    if let Err(error) = settlement_step(issue_id, "queue settlement", || {
+        crate::execution::queue::settle(orch)
+    })
+    .await
+    {
+        log::warn!("Queue settlement after issue resolution failed: {error}");
+    }
+    orch.notify_tenet_evidence();
+}
+
+/// Mark the steps after the row settled in the issue's `resolution_cleanups`
+/// entry, for `generation`.
+async fn mark_tail_settled(db: &LocalDb, issue_id: &str, generation: i64) {
+    if let Err(error) =
+        crate::execution::resolution_cleanups::mark_tail_settled(db, issue_id, generation).await
+    {
+        log::warn!(
+            "Could not mark the settlement tail of issue {issue_id} settled; the reconcile pass \
+             runs it again: {error}"
+        );
+    }
+}
+
+/// Finish the steps after a resolution's row that a restart cut short, as
+/// [`crate::execution::teardown::settle_owed`] finds them owed. Each is
+/// idempotent. Ending processes and settling resources are `settle_owed`'s
+/// own; the announcement is made only if the resolution has none yet. An
+/// error leaves the tail owed: the announcement failed, or a follow-up did
+/// not finish.
+pub(crate) async fn finish_owed_tail(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+    resolution: Resolution,
+) -> Result<(), String> {
+    let issue_uri = issue_uri_of(db, issue_id).await;
+    crate::execution::gates::sweep::notify_gate_evidence_changed();
+    settle_measures(orch, resolution, &issue_uri).await;
+    let check_followups = cancel_resolved_checks(orch, db, issue_id).await;
+    let closed_sessions = match jobs_left_on_closed_sessions(db, issue_id).await {
+        Ok(jobs) => {
+            let stopped = stop_jobs_left_on_closed_sessions(orch, db, jobs, resolution, None).await;
+            still_pending(&stopped, "work left on closed sessions")
+        }
+        Err(error) => {
+            log::warn!(
+                "Closed-session live-work census of resolved issue {issue_id} failed: {error}"
+            );
+            Err(format!("the closed-session census failed: {error}"))
+        }
+    };
+    let projected = settle_job_projection_for_issue(orch, db, issue_id).await;
+    let generations_ended = end_profile_generations(orch, issue_id).await;
+    let announced = if resolution_announced(db, issue_id, &issue_uri, resolution).await {
+        Ok(())
+    } else {
+        announce_resolution(orch, db, issue_id, &SettlementReport::new(resolution)).await
+    };
+    nudge_after_settlement(orch, issue_id).await;
+    let followed_up = check_followups.finish().await;
+    all_settled([
+        closed_sessions,
+        projected,
+        generations_ended,
+        announced,
+        followed_up,
+    ])
+}
+
+/// `Err` naming what `resources` left pending, when anything is.
+fn still_pending(resources: &[SettlementResource], what: &str) -> Result<(), String> {
+    let pending: Vec<String> = resources
+        .iter()
+        .filter(|resource| resource.outcome == SettlementOutcome::CleanupPending)
+        .map(|resource| match &resource.diagnostic {
+            Some(diagnostic) => format!("{}: {diagnostic}", resource.uri),
+            None => resource.uri.clone(),
+        })
+        .collect();
+    if pending.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{what} is still pending: {}", pending.join(", ")))
+    }
+}
+
+/// Whether the resolution the issue reads was already announced: a
+/// `resolved:{uri}` push carries its status and generation
+/// (`cairn_attention::delivery::create_resolved_push`).
+async fn resolution_announced(
+    db: &LocalDb,
+    issue_id: &str,
+    issue_uri: &str,
+    resolution: Resolution,
+) -> bool {
+    let Ok(Some(generation)) = db
+        .query_opt_i64(
+            "SELECT resolution_generation FROM issues WHERE id = ?1",
+            params![issue_id],
+        )
+        .await
+    else {
+        return false;
+    };
+    db.query_opt_i64(
+        "SELECT 1 FROM attention_pushes WHERE \"key\" = ?1 AND fingerprint LIKE ?2 LIMIT 1",
+        params![
+            format!("resolved:{issue_uri}"),
+            format!("status:{}:%:{generation}", resolution.status())
+        ],
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// Jobs whose resources settle under the issue holding a live turn on a
+/// closed session: the postcondition [`settle_work_left_on_closed_sessions`]
+/// checks, read from the sessions themselves for a tail that no longer knows
+/// which sessions its resolution closed.
+async fn jobs_left_on_closed_sessions(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, String> {
+    let job_ids = crate::execution::teardown::issue_resource_jobs(db, issue_id).await?;
+    crate::execution::teardown::rows_for_jobs(
+        db,
+        "SELECT DISTINCT t.job_id FROM turns t JOIN sessions s ON s.id = t.session_id
+          WHERE t.job_id IN ({jobs}) AND s.status = 'closed'
+            AND t.state IN ('pending', 'running', 'yielded')",
+        &job_ids,
+        |row| row.text(0),
+    )
+    .await
+}
+
 /// Each timed phase of one resolution's settlement, for the
 /// `issue_resolution_settled` runner event.
 #[derive(Default)]
 struct SettlementTimings {
-    steps: Vec<(&'static str, u64)>,
+    steps: Vec<(String, u64)>,
 }
 
 impl SettlementTimings {
@@ -1155,8 +1468,31 @@ impl SettlementTimings {
         let started = std::time::Instant::now();
         let output = work.await;
         self.steps
-            .push((step, started.elapsed().as_millis() as u64));
+            .push((step.to_string(), started.elapsed().as_millis() as u64));
         output
+    }
+}
+
+/// Stops the steps after a resolution's row, as a restart would: the row and
+/// its `resolution_cleanups` entry are written, and nothing after them runs.
+#[cfg(test)]
+pub(crate) mod tail_cut {
+    static ARMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// The next resolution of `issue_id` returns right after its row.
+    pub(crate) fn arm(issue_id: &str) {
+        ARMED.lock().unwrap().push(issue_id.to_string());
+    }
+
+    pub(super) fn take(issue_id: &str) -> bool {
+        let mut armed = ARMED.lock().unwrap();
+        match armed.iter().position(|armed| armed == issue_id) {
+            Some(at) => {
+                armed.remove(at);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -1499,23 +1835,24 @@ where
 /// through this door crosses the edge in `crud::resolve`, before any recompute
 /// runs, which leaves the sweep nothing to announce: the door that crossed the
 /// edge has to. Runs after the job projection settles, so a watcher roused by
-/// it reads the issue's work already at rest.
+/// it reads the issue's work already at rest. An error means the announcement
+/// was not recorded and is still owed.
 async fn announce_resolution(
     orch: &Orchestrator,
     db: &LocalDb,
     issue_id: &str,
     report: &SettlementReport,
-) {
+) -> Result<(), String> {
     let ctx = match crate::orchestrator::attention::read_issue_for_attention(db, issue_id).await {
         Ok(ctx) => ctx,
         Err(error) => {
             log::warn!("Could not announce the resolution of issue {issue_id}: {error}");
-            return;
+            return Err(format!("the announcement: {error}"));
         }
     };
     // Reopened in between: there is no resolution left to announce.
     if !ctx.status.is_terminal() {
-        return;
+        return Ok(());
     }
     // A done issue's watchers learn what its work produced: the report, by
     // title and address, ahead of what the resolution stopped.
@@ -1534,7 +1871,7 @@ async fn announce_resolution(
             };
         }
     }
-    orch.emit_attention_event(crate::orchestrator::AttentionEvent {
+    orch.emit_attention_event_recorded(crate::orchestrator::AttentionEvent {
         issue_id: issue_id.to_string(),
         issue_uri: ctx.issue_uri(),
         fact: crate::orchestrator::AttentionFact::Resolved {
@@ -1545,7 +1882,9 @@ async fn announce_resolution(
         status: ctx.status,
         updated_at: ctx.updated_at,
         route_provenance: None,
-    });
+    })
+    .map(|_| ())
+    .map_err(|error| format!("the announcement's push: {error}"))
 }
 
 /// Re-derive every job on a just-resolved issue, so none rests Running,
@@ -1559,7 +1898,11 @@ async fn announce_resolution(
 /// quietly (`ChangeCause::IssueResolved`). Failures are logged and do not
 /// refuse, like the postcondition sweep: the resolution has been recorded, and
 /// the boot repair settles whatever this misses.
-async fn settle_job_projection_for_issue(orch: &Orchestrator, db: &LocalDb, issue_id: &str) {
+async fn settle_job_projection_for_issue(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+) -> Result<(), String> {
     let found = db
         .read(|conn| {
             let issue_id = issue_id.to_string();
@@ -1594,9 +1937,10 @@ async fn settle_job_projection_for_issue(orch: &Orchestrator, db: &LocalDb, issu
         Ok(found) => found,
         Err(error) => {
             log::warn!("Failed to list jobs to settle on resolved issue {issue_id}: {error}");
-            return;
+            return Err(format!("the job projection's census failed: {error}"));
         }
     };
+    let mut failed = Vec::new();
     for execution_id in &executions {
         if let Err(error) =
             crate::execution::advancement::recompute_execution_jobs(orch, execution_id)
@@ -1604,12 +1948,22 @@ async fn settle_job_projection_for_issue(orch: &Orchestrator, db: &LocalDb, issu
             log::warn!(
                 "Failed to settle jobs of execution {execution_id} on resolved issue {issue_id}: {error}"
             );
+            failed.push(format!("execution {execution_id}: {error}"));
         }
     }
     for job_id in &execution_less {
         if let Err(error) = crate::execution::advancement::recompute_job(orch, job_id) {
             log::warn!("Failed to settle job {job_id} on resolved issue {issue_id}: {error}");
+            failed.push(format!("job {job_id}: {error}"));
         }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the job projection did not settle: {}",
+            failed.join(", ")
+        ))
     }
 }
 
@@ -1649,6 +2003,23 @@ async fn settle_work_left_on_closed_sessions(
             }),
         }
     }
+    resources.extend(
+        stop_jobs_left_on_closed_sessions(orch, db, jobs, resolution, response_run_id).await,
+    );
+    resources
+}
+
+/// Stop each of `jobs`, found holding a turn in flight on a session a
+/// resolution closed, through the canonical stop, and cancel its routed
+/// batches.
+async fn stop_jobs_left_on_closed_sessions(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    jobs: Vec<String>,
+    resolution: Resolution,
+    response_run_id: Option<&str>,
+) -> Vec<SettlementResource> {
+    let mut resources = Vec::new();
     for job_id in jobs {
         log::warn!(
             "Job {job_id} still held a turn in flight after a terminal resolution closed its session; stopping it now"

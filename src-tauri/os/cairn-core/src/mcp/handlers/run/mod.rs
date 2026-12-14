@@ -93,14 +93,20 @@ pub(crate) const RUN_FAILURE_OPENINGS: &[&str] = &[
     RUN_CANCELLED,
 ];
 
-/// The sha a run's commit barrier reported (`✓ Committed changes (<sha>)`).
+/// The sha a run's commit barrier reported (`✓ Committed changes (<sha>)`, or
+/// its `⚠️` form when an item failed).
 ///
 /// The barrier line follows the batch's command output, which can itself
-/// contain the marker (a grep over this very code, say), so the last
-/// occurrence wins and only a hex sha is accepted.
+/// contain either marker (a grep over this very code, say), so the last
+/// occurrence of any marker wins and only a hex sha is accepted.
 pub(crate) fn run_commit_sha(tool_result: &str) -> Option<String> {
-    const MARKER: &str = "\u{2713} Committed changes (";
-    let start = tool_result.rfind(MARKER)? + MARKER.len();
+    let start = [
+        commit_barrier::COMMITTED_MARKER,
+        commit_barrier::COMMITTED_DESPITE_FAILURE_MARKER,
+    ]
+    .iter()
+    .filter_map(|marker| tool_result.rfind(marker).map(|at| at + marker.len()))
+    .max()?;
     let rest = &tool_result[start..];
     let sha = &rest[..rest.find(')')?];
     let is_sha = (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit());
@@ -3809,7 +3815,7 @@ pub mod slot_publication_testing {
         pub attempt: String,
         /// The head it was bound to at grant.
         pub base: String,
-        persisted: PersistedSettlement,
+        pub(super) persisted: PersistedSettlement,
     }
 
     /// Record and grant a committing batch of `run`'s `job` at the branch's
@@ -5546,6 +5552,150 @@ pub(crate) mod slot_publication_tests {
             .unwrap()
             .is_none()
         );
+    }
+    /// `commit_msg` commits what a batch left whatever its items' exit codes.
+    /// A failed committing batch publishes exactly one commit carrying its
+    /// edits, and its reply leads with the failure and names that commit under
+    /// a warning, never the success mark; the parked row records the same id.
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn a_failed_committing_batch_publishes_its_edits_and_reports_both() {
+        let item = |header: &str, exit_code: i32| {
+            serde_json::json!({
+                "header": header, "body": "", "succeeded": exit_code == 0, "suspended": false,
+                "exitCode": exit_code, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1
+            })
+        };
+        // An item killed at its bound after editing: the cell still seals and
+        // uploads its delta, which must not read as success or skip publication.
+        let timed_out = serde_json::json!({
+            "header": "edit && sleep 99", "body": "", "succeeded": false, "suspended": false,
+            "timedOut": true, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1
+        });
+        let cases = [
+            (
+                "one item that edits then exits 1",
+                vec![item("edit && exit 1", 1)],
+                1,
+                Some(1),
+                "1 of 1 item failed: item 1 exited 1.",
+                None,
+            ),
+            (
+                "an edit, then a failing gate, then an item never started",
+                vec![item("edit", 0), item("gate", 1)],
+                3,
+                Some(1),
+                "1 of 3 items failed: item 2 exited 1",
+                Some("item 3 did not run"),
+            ),
+            (
+                "one item that edits then times out",
+                vec![timed_out],
+                1,
+                None,
+                "1 of 1 item failed: item 1 ",
+                Some("timed out"),
+            ),
+        ];
+        for (label, items, item_count, exit_code, opening, also) in cases {
+            let Some(fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+                eprintln!("skipping a_failed_committing_batch_publishes: jj not resolvable");
+                return;
+            };
+            let orch = orchestrator(&fx).await;
+            seed_publisher_agent(&orch).await;
+            let batch = bind_adoptable_batch(
+                &orch,
+                &fx,
+                "run-feature",
+                FEATURE_JOB,
+                "12345678-1234-1234-1234-123456789abc",
+            )
+            .await;
+            let (mut settlement, residence) =
+                RunBatchSettlement::reconstruct(&orch, &batch.persisted, 0).await;
+            settlement.item_count = item_count;
+            let handle = detached::handle_for(&orch, &batch.id).await;
+            let settled = settle_routed_run_batch(
+                &orch,
+                &handle,
+                &settlement,
+                residence,
+                CellOutcome::Completed {
+                    request_id: batch.id.clone(),
+                    attempt_id: batch.attempt.clone(),
+                    exit_code,
+                    output: serde_json::to_string(&items).unwrap(),
+                    timed_out: false,
+                    metadata: serde_json::from_value(serde_json::json!({
+                        "slotId": "home", "cellEpoch": 7, "startedAtUnixMs": 1, "finishedAtUnixMs": 2
+                    }))
+                    .unwrap(),
+                    mutation_delta: Some(Box::new(crate::fleet::MutationDelta {
+                        base_commit: batch.base.clone(),
+                        delta_commit: fx.delta.delta_commit.clone(),
+                        upload_receipt: None,
+                    })),
+                    sandbox_denials: Vec::new(),
+                    tracked_modifications: None,
+                    node_scratch: None,
+                },
+                None,
+                None,
+                PlacementNotes::default(),
+            )
+            .await;
+            let verdict = settled.verdict.clone();
+            assert_ne!(verdict, detached::SUCCEEDED_VERDICT, "{label}");
+            let envelope: cairn_common::read::RunBatchEnvelope =
+                serde_json::from_str(&settled_envelope(settled)).unwrap();
+            assert!(envelope.is_error(), "{label}");
+            let text = envelope.text.clone();
+            assert!(text.starts_with(opening), "{label}: {text}");
+            if let Some(also) = also {
+                let headline = text.lines().next().unwrap_or_default();
+                assert!(headline.contains(also), "{label}: {text}");
+            }
+
+            let landed = fx.bookmark();
+            assert_eq!(
+                git_stdout(&fx.repository, &["rev-parse", &format!("{landed}^")]),
+                fx.base,
+                "{label}: exactly one commit landed on the base"
+            );
+            assert_eq!(
+                git_stdout(&fx.repository, &["diff", "--name-only", &fx.base, &landed]),
+                "mine.rs",
+                "{label}"
+            );
+            assert_eq!(fx.blob(&landed, "mine.rs"), "the batch's work", "{label}");
+            assert!(
+                text.contains(&format!(
+                    "\u{26a0}\u{fe0f} Committed changes ({landed}) +1/-1 — despite item failure"
+                )),
+                "{label}: {text}"
+            );
+            assert!(!text.contains("\u{2713} Committed"), "{label}: {text}");
+            assert_eq!(run_commit_sha(&text).as_deref(), Some(landed.as_str()));
+
+            detached::settle_answered_inline(&orch, &orch.db.local, &batch.id, &verdict, &text)
+                .await;
+            let row = detached::load(&orch.db.local, &batch.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.commit_id.as_deref(), Some(landed.as_str()), "{label}");
+            assert_eq!(
+                row.verdict.as_deref(),
+                Some(verdict.as_str()),
+                "{label}: the persisted verdict stays a failure"
+            );
+            assert!(
+                BatchAnswer::from_envelope(serde_json::to_string(&envelope).unwrap()).is_error,
+                "{label}"
+            );
+        }
     }
     /// `commit_msg: "^"` rewrites the commit the bookmark holds, which after a
     /// move is not the one this batch built on. It becomes a child of the moved
@@ -16035,8 +16185,15 @@ async fn settle_run_batch(
                                     "⚠️ {}",
                                     super::unpublished_commit_message(&head, &error)
                                 ),
-                                Ok(()) => format!(
-                                    "✓ Committed changes ({head}) — an earlier Cairn process published this batch before it ended, so it was not published again"
+                                Ok(()) => commit_barrier::committed_changes_line(
+                                    commit_barrier::CommittedChanges {
+                                        sha: &head,
+                                        stat: None,
+                                        item_failed: !all_ok,
+                                        notes: vec![
+                                            "an earlier Cairn process published this batch before it ended, so it was not published again".into(),
+                                        ],
+                                    },
                                 ),
                             };
                             message.push_str(&rungs.warnings);
@@ -16079,37 +16236,32 @@ async fn settle_run_batch(
                                     super::unpublished_commit_message(&landed.head, &error)
                                 ),
                                 Ok(()) => {
-                                    let mut message =
-                                        format!("✓ Committed changes ({})", landed.head);
-                                    let (additions, deletions) = crate::jj::parse_git_patch(&patch)
-                                        .iter()
-                                        .fold((0, 0), |(add, del), change| {
-                                            (add + change.additions, del + change.deletions)
-                                        });
-                                    if additions > 0 || deletions > 0 {
-                                        message.push_str(&format!(" +{additions}/-{deletions}"));
-                                    }
+                                    let mut notes = Vec::new();
                                     if let Some(error) = patch_unavailable.as_deref() {
-                                        message.push_str(&format!(
-                                            " — line counts unavailable: {error}"
-                                        ));
+                                        notes.push(format!("line counts unavailable: {error}"));
                                     }
-                                    if let Some(note) = landed.amend_note.as_deref() {
-                                        message.push_str(&format!(" — {note}"));
-                                    }
+                                    notes.extend(landed.amend_note.clone());
                                     if let Some(note) = integration.as_ref() {
-                                        message.push_str(&format!(
-                                            " — the branch moved to {} while this batch ran; these changes were merged onto it",
+                                        let mut moved = format!(
+                                            "the branch moved to {} while this batch ran; these changes were merged onto it",
                                             note.head
-                                        ));
+                                        );
                                         if note.amend_converted {
-                                            message.push_str(
+                                            moved.push_str(
                                                 ", and the amend was recorded as a new commit because the \
                                                  branch's own commit is no longer the one this batch built on",
                                             );
                                         }
+                                        notes.push(moved);
                                     }
-                                    message
+                                    commit_barrier::committed_changes_line(
+                                        commit_barrier::CommittedChanges {
+                                            sha: &landed.head,
+                                            stat: Some(commit_barrier::aggregate_diff_stat(&patch)),
+                                            item_failed: !all_ok,
+                                            notes,
+                                        },
+                                    )
                                 }
                             };
                             message.push_str(&rungs.warnings);

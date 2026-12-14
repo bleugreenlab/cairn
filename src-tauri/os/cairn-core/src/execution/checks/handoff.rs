@@ -486,22 +486,36 @@ pub(crate) async fn file_wave(
     })
 }
 
-/// The handoff cadence's own lanes on a resolved PR end with it.
-pub(crate) async fn cancel_for_issue(orch: &Orchestrator, db: &LocalDb, issue_id: &str) {
-    let rows = match requests::open_cadence_requests_of_issue(db, issue_id).await {
-        Ok(rows) => rows,
-        Err(error) => {
+/// The handoff cadence's own lanes on a resolved PR end with it. Why any is
+/// still open, when one is: the census failed, or a cancellation did.
+pub(crate) async fn cancel_for_issue(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+) -> Result<(), String> {
+    let rows = requests::open_cadence_requests_of_issue(db, issue_id)
+        .await
+        .map_err(|error| {
             log::warn!("resolution of issue {issue_id}: {error}");
-            return;
-        }
-    };
+            format!("open handoff checks are unreadable: {error}")
+        })?;
+    let mut failed = Vec::new();
     for row in rows {
         if let Err(error) =
             requests::cancel_check_request(orch, db, &row, "the resolution of its pull request")
                 .await
         {
             log::debug!("resolution of issue {issue_id}: {error}");
+            failed.push(format!("{}: {error}", row.id));
         }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "handoff checks not cancelled: {}",
+            failed.join(", ")
+        ))
     }
 }
 

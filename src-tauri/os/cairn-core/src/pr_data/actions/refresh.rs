@@ -29,7 +29,7 @@ use super::context::{
     try_resolve_mr_context_for_job, MrContext, PrNodeResolution,
 };
 use super::resolution::{
-    provenance_links, render_resolution_provenance, resolve_observed_pr_node, resolve_pr_node,
+    provenance_links, render_resolution_provenance, resolve_observed_pr_node,
     resolve_recorded_pr_node,
 };
 
@@ -1031,7 +1031,20 @@ pub async fn pr_snapshot_for_job(
                     PrState::Closed if snapshot.unbound.is_some() => Some(PrNodeResolution::Close),
                     _ => None,
                 };
-                if let Some(resolution) = resolution {
+                // Only while the resolution still owes something: a settled
+                // merged pull request's read writes and emits nothing.
+                let owed = match resolution {
+                    Some(_) => super::resolution::recorded_resolution_owed(orch, job_id)
+                        .await
+                        .unwrap_or_else(|error| {
+                            log::warn!(
+                                "Could not read what the recorded PR resolution of {job_id} owes: {error}"
+                            );
+                            false
+                        }),
+                    None => false,
+                };
+                if let (Some(resolution), true) = (resolution, owed) {
                     // A read never waits out another resolution's settlement
                     // of the same issue; that resolution finishes the job.
                     if let Err(error) = resolve_recorded_pr_node(
@@ -1709,19 +1722,29 @@ pub async fn close_pr_with_assessment(
         api::close_pr(http, &auth, &owner, &repo, pr_number).await?;
     }
 
-    resolve_pr_node(orch, job_id, PrNodeResolution::Close, attribution, None).await?;
+    let settlement = super::resolution::resolve_pr_node_reporting(
+        orch,
+        job_id,
+        PrNodeResolution::Close,
+        attribution,
+        None,
+    )
+    .await?;
 
     // Release runtime resources and apply the established branch cleanup policy.
     // This runs after the cascade above has stopped the issue's agents: killing
     // a live agent's terminals only invites it to open new ones.
     let issue_id = load_mr_issue_id(&db, &mr_id).await?;
     let had_issue = issue_id.is_some();
-    if let Some(issue_id) = issue_id {
+    if let (Some(issue_id), Some(generation)) = (issue_id, settlement.generation) {
         let orch_inner = orch.clone();
         cairn_common::task::spawn(async move {
             if let Err(e) = cleanup_issue_jobs(
                 &orch_inner,
-                TeardownScope::Issue(issue_id),
+                TeardownScope::Issue {
+                    issue_id,
+                    generation,
+                },
                 TeardownReason::Discarded,
             )
             .await
@@ -3414,9 +3437,15 @@ mod tests {
                         .await
                         .unwrap();
                     } else {
-                        resolve_pr_node(&orch, "builder-job", resolution, None, None)
-                            .await
-                            .unwrap();
+                        super::super::resolution::resolve_pr_node(
+                            &orch,
+                            "builder-job",
+                            resolution,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
                     }
                     let resolved_at = orch
                         .db

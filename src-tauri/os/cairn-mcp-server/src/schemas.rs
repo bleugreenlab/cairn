@@ -300,10 +300,13 @@ pub struct RunInput {
     /// In sequential mode, abort remaining items after a failure (default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_on_error: Option<bool>,
-    /// Commit message for successful worktree-bound batches that dirty the tree.
-    /// Stages all changes and commits once after success. Use "^" to amend the
-    /// previous commit. Without a commit_msg, a batch that dirties the worktree
-    /// is restored to HEAD. Cannot be combined with branch.
+    /// Commit message for a worktree-bound batch that leaves tracked changes.
+    /// Commits them once when the batch settles, whatever its items' exit
+    /// codes: a failed item does not prevent the commit, and the result then
+    /// leads with the failure and names the commit that landed. Run checks
+    /// without commit_msg when a verdict must come first. Use "^" to amend the
+    /// previous commit. Without a commit_msg, a managed batch's changes are
+    /// discarded rather than published. Cannot be combined with branch.
     #[serde(
         rename = "commit_msg",
         default,

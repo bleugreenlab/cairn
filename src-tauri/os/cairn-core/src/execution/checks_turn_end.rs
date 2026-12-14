@@ -1591,11 +1591,13 @@ pub(crate) async fn settle_released_turn_end_slot(
     successor: TurnEndSuccessor,
 ) {
     crate::orchestrator::lifecycle::arm_turn_end_successor(orch, job_id, successor).await;
-    crate::execution::checks_base_compile::recheck_compile_holds(orch, None, Some(job_id)).await;
+    // Failures of both are logged; the next turn end or wave release retries.
+    let _ = crate::execution::checks_base_compile::recheck_compile_holds(orch, None, Some(job_id))
+        .await;
     if let Some(issue_id) = issue_id_for_job(&orch.db.local, job_id).await {
         crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &issue_id).await;
     }
-    crate::orchestrator::wakes::route_checks_settled_edge(orch, job_id).await;
+    let _ = crate::orchestrator::wakes::route_checks_settled_edge(orch, job_id).await;
 }
 
 /// What delivering one completed wave's outcomes decided: the identity it was
@@ -1929,11 +1931,13 @@ fn turn_check_delivery(
 /// run against it is wasted work (CAIRN-2648). Best-effort — enumerates the issue's
 /// jobs from `db` (the issue's owning database) and pulls each one's cancellation
 /// lever, a no-op for any job with no suite in flight.
+/// An error is a failed enumeration (no suite was signalled) or a failed
+/// retirement of the issue's compile holds.
 pub(crate) async fn cancel_turn_end_checks_for_issue(
     orch: &Orchestrator,
     db: &LocalDb,
     issue_id: &str,
-) {
+) -> Result<(), String> {
     let issue_id_owned = issue_id.to_string();
     let job_ids = db
         .read(|conn| {
@@ -1953,7 +1957,7 @@ pub(crate) async fn cancel_turn_end_checks_for_issue(
             })
         })
         .await;
-    match job_ids {
+    let signalled = match job_ids {
         Ok(ids) => {
             for job_id in &ids {
                 orch.cancel_turn_end_checks(job_id, TurnEndCancelReason::IssueResolved);
@@ -1963,22 +1967,29 @@ pub(crate) async fn cancel_turn_end_checks_for_issue(
                 short_id(issue_id),
                 ids.len()
             );
+            Ok(())
         }
-        Err(e) => log::warn!(
-            "cancel_turn_end_checks_for_issue({}): failed to enumerate jobs: {}",
-            short_id(issue_id),
-            e
-        ),
-    }
-    if let Err(error) = crate::execution::checks_base_compile::store::retire_issue(
+        Err(e) => {
+            log::warn!(
+                "cancel_turn_end_checks_for_issue({}): failed to enumerate jobs: {}",
+                short_id(issue_id),
+                e
+            );
+            Err(format!("turn-end checks were not signalled: {e}"))
+        }
+    };
+    let retired = crate::execution::checks_base_compile::store::retire_issue(
         db,
         issue_id,
         chrono::Utc::now().timestamp_millis(),
     )
     .await
-    {
+    .map(|_| ())
+    .map_err(|error| {
         log::warn!("could not retire compile holds for issue {issue_id}: {error}");
-    }
+        format!("compile holds were not retired: {error}")
+    });
+    signalled.and(retired)
 }
 
 /// Whether a turn-end (`when:review`) wave may still be launched for a job.

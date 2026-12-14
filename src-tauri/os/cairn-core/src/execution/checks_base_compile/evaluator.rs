@@ -1454,7 +1454,7 @@ note: function defined here
         // demand to inspect.
         let slot = orch.try_begin_turn_end_checks("j", "a1").ok().unwrap();
 
-        super::super::recheck_compile_holds(&orch, Some("p"), None).await;
+        let _ = super::super::recheck_compile_holds(&orch, Some("p"), None).await;
         assert!(store::pending_rearms(&db, Some("p"))
             .await
             .unwrap()
@@ -1472,7 +1472,7 @@ note: function defined here
         )
         .await
         .unwrap();
-        super::super::recheck_compile_holds(&orch, Some("p"), None).await;
+        let _ = super::super::recheck_compile_holds(&orch, Some("p"), None).await;
         let demands = store::pending_rearms(&db, Some("p")).await.unwrap();
         let [demand] = demands.as_slice() else {
             panic!("one successor is owed: {demands:?}");
@@ -1502,7 +1502,7 @@ note: function defined here
             .is_none());
 
         // Another evidence edge reuses the persisted successor.
-        super::super::recheck_compile_holds(&orch, Some("p"), None).await;
+        let _ = super::super::recheck_compile_holds(&orch, Some("p"), None).await;
         assert_eq!(
             store::pending_rearms(&db, Some("p")).await.unwrap(),
             demands

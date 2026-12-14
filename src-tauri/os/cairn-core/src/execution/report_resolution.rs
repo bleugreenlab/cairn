@@ -596,30 +596,39 @@ async fn disposition(db: &LocalDb, execution_id: &str) -> Result<Disposition, St
 /// Turn `execution_id`'s recorded intent into the issue's `done` resolution
 /// when the execution has finished, or clear it when it never can. Idempotent:
 /// an execution with no intent is a single indexed read.
+///
+/// A drain never waits for the issue's resolution guard. While someone holds
+/// it, the issue is being resolved or torn down, and the drain returns with
+/// the intent still recorded: the gate sweep's [`drain_all`], at least once a
+/// minute, gives it another look. Every sweep of an execution drains it, so
+/// a drain that queued on the guard instead would settle the same resolution
+/// once for each sweep that arrived while it ran.
 pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
     let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
+    let issue_id = match disposition(&db, execution_id).await? {
+        Disposition::Nothing | Disposition::Wait => return Ok(()),
+        Disposition::Clear => return clear_intent(&db, execution_id).await,
+        Disposition::Resolve(issue_id, _) => issue_id,
+    };
+    let issue_db = crate::issues::crud::owning_db_for_issue(&orch.db, &issue_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(guard) = crate::issues::crud::try_lock_resolution(&issue_db, &issue_id) else {
+        return Ok(());
+    };
+    // Read again under the guard: whoever held it may have resolved the issue.
     match disposition(&db, execution_id).await? {
         Disposition::Nothing | Disposition::Wait => Ok(()),
-        Disposition::Clear => {
-            db.execute(
-                "UPDATE executions
-                    SET report_resolution_artifact_id = NULL, report_resolution_via = NULL,
-                        report_resolution_at = NULL
-                  WHERE id = ?1",
-                params![execution_id],
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            Ok(())
-        }
+        Disposition::Clear => clear_intent(&db, execution_id).await,
         Disposition::Resolve(issue_id, confirmed_at_ms) => {
-            crate::issues::status::update_status_requested_at(
+            crate::issues::status::resolve_status_held_requested_at(
                 orch,
                 &issue_id,
                 "done",
                 crate::issues::status::ResolutionActor::System,
+                &guard,
                 confirmed_at_ms,
             )
             .await
@@ -627,6 +636,20 @@ pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String
             .map_err(|refusal| refusal.to_string())
         }
     }
+}
+
+/// Clear `execution_id`'s recorded intent: it can no longer resolve anything.
+async fn clear_intent(db: &LocalDb, execution_id: &str) -> Result<(), String> {
+    db.execute(
+        "UPDATE executions
+            SET report_resolution_artifact_id = NULL, report_resolution_via = NULL,
+                report_resolution_at = NULL
+          WHERE id = ?1",
+        params![execution_id],
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// [`drain`] every execution holding intent, in every open database: the boot

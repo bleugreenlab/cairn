@@ -171,36 +171,47 @@ pub(crate) async fn route_checks_settled(
 ///
 /// The subscriber gate comes first because settlement is a repository-backed
 /// read and every turn end of every node reaches here. Almost none are watched.
-pub(crate) async fn route_checks_settled_edge(orch: &Orchestrator, job_id: &str) {
-    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
-        return;
-    };
-    let Ok(Some(coords)) = crate::execution::checks_turn_end::resolve_job_coords(&db, job_id).await
-    else {
-        return;
+///
+/// An error is a read or a routing that failed, so the edge may not have
+/// reached a subscriber; nothing to route (no subscriber, no settlement yet,
+/// no coordinates) is `Ok`.
+pub(crate) async fn route_checks_settled_edge(
+    orch: &Orchestrator,
+    job_id: &str,
+) -> Result<(), String> {
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|error| format!("{job_id}: no database ({error})"))?;
+    let coords = match crate::execution::checks_turn_end::resolve_job_coords(&db, job_id).await {
+        Ok(Some(coords)) => coords,
+        Ok(None) => return Ok(()),
+        Err(error) => return Err(format!("{job_id}: coordinates unread ({error})")),
     };
     let uri = crate::execution::checks_turn_end::checks_uri_for_job(&coords);
     match super::store::any_active_subscriber(&orch.db.local, SOURCE_KIND_CONDITION, &uri).await {
-        Ok(false) => return,
+        Ok(false) => return Ok(()),
         Ok(true) => {}
         Err(error) => {
             log::warn!("checks-settled edge for {uri}: subscriber gate failed ({error})");
-            return;
+            return Err(format!("{uri}: subscriber gate failed ({error})"));
         }
     }
     let snapshot = match node_checks_settlement(orch, job_id, None).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
             log::debug!("checks-settled edge for {uri}: no settlement snapshot ({error})");
-            return;
+            return Ok(());
         }
     };
     if !snapshot.settlement.is_settled() {
-        return;
+        return Ok(());
     }
-    if let Err(error) = route_checks_settled(orch, &coords.node_segment, &uri, &snapshot).await {
-        log::warn!("checks-settled edge for {uri}: routing failed ({error})");
-    }
+    route_checks_settled(orch, &coords.node_segment, &uri, &snapshot)
+        .await
+        .map_err(|error| {
+            log::warn!("checks-settled edge for {uri}: routing failed ({error})");
+            format!("{uri}: routing failed ({error})")
+        })
 }
 
 /// Route the settled edge for every node of an issue that has just resolved.
@@ -211,12 +222,18 @@ pub(crate) async fn route_checks_settled_edge(orch: &Orchestrator, job_id: &str)
 /// mid-turn when it was stopped. A node whose wave IS in flight is left to that
 /// wave, which the resolution cancels and whose release routes the edge with
 /// the cancellation in its words.
-pub(crate) async fn route_checks_settled_edges_for_issue(orch: &Orchestrator, issue_id: &str) {
+///
+/// Every node is attempted; an error names each whose edge may not have been
+/// routed, or the census that failed.
+pub(crate) async fn route_checks_settled_edges_for_issue(
+    orch: &Orchestrator,
+    issue_id: &str,
+) -> Result<(), String> {
     let db = match crate::issues::crud::owning_db_for_issue(&orch.db, issue_id).await {
         Ok(db) => db,
         Err(error) => {
             log::warn!("checks-settled edges for resolved issue {issue_id}: no database ({error})");
-            return;
+            return Err(format!("checks-settled edges: no database ({error})"));
         }
     };
     let jobs = db
@@ -233,14 +250,25 @@ pub(crate) async fn route_checks_settled_edges_for_issue(orch: &Orchestrator, is
         Ok(jobs) => jobs,
         Err(error) => {
             log::warn!("checks-settled edges for resolved issue {issue_id}: jobs unread ({error})");
-            return;
+            return Err(format!("checks-settled edges: jobs unread ({error})"));
         }
     };
+    let mut failed = Vec::new();
     for job_id in jobs {
         if orch.turn_end_checks_in_flight(&job_id) {
             continue;
         }
-        route_checks_settled_edge(orch, &job_id).await;
+        if let Err(error) = route_checks_settled_edge(orch, &job_id).await {
+            failed.push(error);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "checks-settled edges not routed: {}",
+            failed.join("; ")
+        ))
     }
 }
 

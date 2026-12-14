@@ -2855,7 +2855,17 @@ impl Orchestrator {
     /// downstream: the ledger's keyed items are idempotent, and the team push
     /// keeps its own per-issue fingerprint. Fire-and-forget: a send error (no
     /// subscribers) is ignored.
-    pub fn emit_attention_event(&self, mut event: AttentionEvent) {
+    pub fn emit_attention_event(&self, event: AttentionEvent) {
+        let _ = self.emit_attention_event_recorded(event);
+    }
+
+    /// [`Self::emit_attention_event`], answering whether a `Resolved` fact's
+    /// push was recorded: how many fresh pushes it created, or why none were.
+    /// Every other fact answers `Ok(0)`.
+    pub(crate) fn emit_attention_event_recorded(
+        &self,
+        mut event: AttentionEvent,
+    ) -> Result<usize, String> {
         if event.route_provenance.is_none() {
             event.route_provenance = crate::routes::current_provenance();
         }
@@ -2873,7 +2883,7 @@ impl Orchestrator {
         // keyed-item idempotency makes the cache unnecessary. The legacy router
         // is retained only for `ExternalMessageReply`, which targets external
         // `cairn watch` drivers rather than a parent wake.
-        match &event.fact {
+        let recorded = match &event.fact {
             AttentionFact::ExternalMessageReply { .. } => {
                 let _ = crate::orchestrator::wakes::route_child_attention(
                     self,
@@ -2884,12 +2894,12 @@ impl Orchestrator {
                     key.detail_uri.as_deref(),
                     event.fact.urgency(),
                 );
+                Ok(0)
             }
-            _ => {
-                crate::orchestrator::attention_delivery::create_resolved_push(self, &event);
-            }
-        }
+            _ => crate::orchestrator::attention_delivery::create_resolved_push(self, &event),
+        };
         let _ = self.attention_changed.send(event);
+        recorded
     }
 
     /// Wake any in-flight `cairn watch` for an issue whose actionable state

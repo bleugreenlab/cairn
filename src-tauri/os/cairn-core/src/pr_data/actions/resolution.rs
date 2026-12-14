@@ -1603,15 +1603,21 @@ async fn claim_merge_request_resolution_in_generation(
 /// generation zero; they cannot acquire authority over explicitly reopened work.
 ///
 /// A person who closed the issue keeps that decision, and a pull request that a
-/// newer one superseded does not close the issue the newer one serves.
+/// newer one superseded does not close the issue the newer one serves. An
+/// issue that already reads merged or closed is resolved again only while its
+/// `resolution_cleanups` entry says the resolution still owes something; a
+/// settled one has nothing for a repeat to do.
 async fn observation_resolves_issue(
     db: &LocalDb,
     issue_id: &str,
     mr_id: &str,
 ) -> Result<bool, String> {
-    let Some(status) = db
-        .query_opt_text(
-            "SELECT i.status FROM issues i
+    let Some((status, owed)) = db
+        .query_opt(
+            "SELECT i.status,
+                    EXISTS (SELECT 1 FROM resolution_cleanups c
+                             WHERE c.kind = 'issue' AND c.subject_id = i.id)
+               FROM issues i
               WHERE i.id = ?1
                 AND i.resolution_generation = (
                     SELECT COALESCE(issue_resolution_generation, 0)
@@ -1624,6 +1630,7 @@ async fn observation_resolves_issue(
                             OR other.opened_at > (SELECT opened_at FROM merge_requests WHERE id = ?2))
                 )",
             params![issue_id, mr_id],
+            |row| Ok((row.text(0)?, row.i64(1)? != 0)),
         )
         .await
         .map_err(|e| db_error("Failed to load the issue an observed resolution belongs to", e))?
@@ -1634,11 +1641,55 @@ async fn observation_resolves_issue(
         .parse::<crate::models::IssueStatus>()
         .is_ok_and(|status| {
             !status.is_terminal()
-                || matches!(
-                    status,
-                    crate::models::IssueStatus::Merged | crate::models::IssueStatus::Closed
-                )
+                || (owed
+                    && matches!(
+                        status,
+                        crate::models::IssueStatus::Merged | crate::models::IssueStatus::Closed
+                    ))
         }))
+}
+
+/// Whether the recorded terminal pull request `owner_id` produced still owes
+/// its resolution anything: its issue not yet resolved (a crash between the
+/// merge request's row and the issue cascade), its issue's
+/// `resolution_cleanups` entry still owed, or its `pr` action run not yet
+/// complete. A read of a pull request whose resolution owes nothing has no
+/// reason to retry it, and a retry each read re-ran the issue cascade, whose
+/// notifications prompted the next read (cairn/9022).
+pub(super) async fn recorded_resolution_owed(
+    orch: &Orchestrator,
+    owner_id: &str,
+) -> Result<bool, String> {
+    let db = crate::execution::routing::routing_db_for_id(&orch.db, owner_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let owed = db
+        .query_opt_i64(
+            "SELECT CASE
+                    WHEN mr.issue_id IS NOT NULL
+                         AND (i.status IS NULL
+                              OR i.status NOT IN ('merged', 'closed', 'done', 'failed')
+                              OR EXISTS (SELECT 1 FROM resolution_cleanups c
+                                          WHERE c.kind = 'issue' AND c.subject_id = mr.issue_id))
+                    THEN 1
+                    WHEN EXISTS (SELECT 1 FROM action_runs a
+                                  WHERE a.parent_job_id = ?1
+                                    AND a.status NOT IN ('complete', 'failed'))
+                    THEN 1
+                    WHEN NOT EXISTS (SELECT 1 FROM action_runs a WHERE a.parent_job_id = ?1)
+                         AND EXISTS (SELECT 1 FROM action_runs a
+                                      WHERE a.id = ?1 AND a.status NOT IN ('complete', 'failed'))
+                    THEN 1
+                    ELSE 0 END
+               FROM merge_requests mr LEFT JOIN issues i ON i.id = mr.issue_id
+              WHERE mr.job_id = ?1
+              ORDER BY mr.opened_at DESC LIMIT 1",
+            params![owner_id],
+        )
+        .await
+        .map_err(|error| db_error("Failed to read what a recorded resolution owes", error))?;
+    // No merge request to read: let the retry say why.
+    Ok(owed.is_none_or(|owed| owed != 0))
 }
 
 /// Resolve the PR's issue through the one terminal cascade.
@@ -1751,6 +1802,20 @@ pub async fn resolve_pr_node(
     attribution: Option<PrResolutionAttribution>,
     merged_commit: Option<&str>,
 ) -> Result<(), String> {
+    resolve_pr_node_reporting(orch, owner_id, resolution, attribution, merged_commit)
+        .await
+        .map(|_| ())
+}
+
+/// [`resolve_pr_node`], answering with its issue's settlement: what a caller
+/// that hands the issue's teardown off reads the resolved generation from.
+pub(super) async fn resolve_pr_node_reporting(
+    orch: &Orchestrator,
+    owner_id: &str,
+    resolution: PrNodeResolution,
+    attribution: Option<PrResolutionAttribution>,
+    merged_commit: Option<&str>,
+) -> Result<SettlementReport, String> {
     resolve_pr_node_as(
         orch,
         owner_id,
@@ -1763,7 +1828,7 @@ pub async fn resolve_pr_node(
         HoldWait::Wait,
     )
     .await
-    .map(|_| ())
+    .map(|(_, report)| report)
 }
 
 /// [`resolve_pr_node`] for a merge whose route knows exactly what it landed,
@@ -4162,6 +4227,171 @@ mod tests {
                 Some(1),
             );
         }
+    }
+
+    /// A restart that cuts a merge's settlement short right after its row
+    /// leaves the announcement owed. The reconcile pass makes it, so the
+    /// parent coordinator hears of the merge exactly once, and a second pass
+    /// announces nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_cut_tail_announces_its_resolution_exactly_once() {
+        use crate::orchestrator::attention_push::list_pending;
+
+        let db = migrated_db().await;
+        seed_pr_node_merge_request_for_artifact_job(&db).await;
+        seed_parent_coordinator(&db, false).await;
+        let orch = test_orchestrator(db, MockGitClient::new());
+        crate::issues::status::tail_cut::arm("issue-pr-node");
+        resolve_pr_node(
+            &orch,
+            "builder-job",
+            PrNodeResolution::Merge,
+            Some(PrResolutionAttribution::operator_ui()),
+            None,
+        )
+        .await
+        .expect("the merge records its row");
+        let pending = || async {
+            list_pending(&orch.db.local, "parent-coordinator")
+                .await
+                .unwrap()
+                .len()
+        };
+        assert_eq!(pending().await, 0, "the tail that announces was cut short");
+        let entry = || async {
+            crate::execution::resolution_cleanups::issue_entry(&orch.db.local, "issue-pr-node")
+                .await
+                .unwrap()
+        };
+        // The first recovery cannot record its push: the tail stays owed, and
+        // nothing that waits on it (the teardown) runs.
+        orch.db
+            .local
+            .execute_script(
+                "CREATE TRIGGER pushes_unavailable BEFORE INSERT ON attention_pushes
+                 BEGIN SELECT RAISE(ABORT, 'pushes unavailable'); END;",
+            )
+            .await
+            .unwrap();
+        crate::execution::teardown::reconcile_resolved_resources(&orch).await;
+        let owed = entry().await.expect("the tail is still owed");
+        assert_eq!(owed.tail_settled_at_ms, None);
+        assert_eq!(
+            owed.teardown_settled_at_ms, None,
+            "no teardown runs before the tail is settled"
+        );
+        assert_eq!(pending().await, 0);
+        orch.db
+            .local
+            .execute_script("DROP TRIGGER pushes_unavailable;")
+            .await
+            .unwrap();
+        crate::execution::teardown::reconcile_resolved_resources_at(
+            &orch,
+            chrono::Utc::now().timestamp_millis()
+                + crate::execution::resolution_cleanups::RETRY_CAP_MS,
+        )
+        .await;
+        assert_eq!(pending().await, 1, "the reconcile pass announced it");
+        let entry =
+            crate::execution::resolution_cleanups::issue_entry(&orch.db.local, "issue-pr-node")
+                .await
+                .unwrap();
+        assert!(
+            entry.is_none_or(|entry| entry.tail_settled_at_ms.is_some()),
+            "the tail is no longer owed"
+        );
+        crate::execution::teardown::reconcile_resolved_resources_at(
+            &orch,
+            chrono::Utc::now().timestamp_millis()
+                + crate::execution::resolution_cleanups::RETRY_CAP_MS,
+        )
+        .await;
+        assert_eq!(pending().await, 1, "and only once");
+    }
+
+    /// A merged pull request whose resolution owes nothing gives a read no
+    /// reason to retry it, and a retry that runs anyway settles nothing: the
+    /// issue cascade a read once re-ran each time (cairn/9022) stays quiet.
+    #[tokio::test(flavor = "current_thread")]
+    async fn reading_a_settled_merged_pr_does_nothing() {
+        let db = migrated_db().await;
+        seed_pr_node_merge_request_for_artifact_job(&db).await;
+        let orch = test_orchestrator(db, MockGitClient::new());
+        resolve_pr_node(
+            &orch,
+            "builder-job",
+            PrNodeResolution::Merge,
+            Some(PrResolutionAttribution::operator_ui()),
+            None,
+        )
+        .await
+        .expect("the merge resolves the issue");
+        let db = &orch.db.local;
+        assert!(
+            recorded_resolution_owed(&orch, "builder-job")
+                .await
+                .unwrap(),
+            "its teardown is still owed"
+        );
+        let generation = db
+            .query_opt_i64(
+                "SELECT resolution_generation FROM issues WHERE id = 'issue-pr-node'",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        crate::execution::resolution_cleanups::mark_teardown_settled(
+            db,
+            "issue-pr-node",
+            generation,
+        )
+        .await
+        .unwrap();
+        crate::execution::resolution_cleanups::mark_scratch_settled(
+            db,
+            "issue-pr-node",
+            generation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::execution::resolution_cleanups::issue_entry(db, "issue-pr-node")
+                .await
+                .unwrap(),
+            None,
+            "the merge settled its tail and resources"
+        );
+        assert!(!recorded_resolution_owed(&orch, "builder-job")
+            .await
+            .unwrap());
+        let mr = scalar(
+            db,
+            "SELECT id FROM merge_requests WHERE job_id = ?1",
+            "builder-job",
+        )
+        .await
+        .unwrap();
+        assert!(!observation_resolves_issue(db, "issue-pr-node", &mr)
+            .await
+            .unwrap());
+
+        let settled = crate::issues::resolution_tests::settled_events(&orch, "issue-pr-node").await;
+        for _ in 0..3 {
+            resolve_recorded_pr_node(
+                &orch,
+                "builder-job",
+                PrNodeResolution::Merge,
+                HoldWait::IfFree,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            crate::issues::resolution_tests::settled_events(&orch, "issue-pr-node").await,
+            settled
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

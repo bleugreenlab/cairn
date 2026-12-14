@@ -10201,9 +10201,38 @@ mod terminal_finalize_tests {
             )
             .await
             .unwrap();
+        // The resolution enrols the issue and settles its resources;
+        // teardown follows it.
+        orch.db
+            .local
+            .write(|conn| {
+                Box::pin(async move {
+                    crate::execution::resolution_cleanups::record_issue(
+                        conn,
+                        "i",
+                        crate::transitions::Resolution::Merged,
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap();
+        crate::execution::resolution_cleanups::mark_tail_settled(&orch.db.local, "i", 0)
+            .await
+            .unwrap();
+        crate::execution::teardown::settle_issue_resources(
+            &orch,
+            &orch.db.local,
+            "i",
+            crate::transitions::Resolution::Merged,
+        )
+        .await;
         crate::execution::teardown::cleanup_issue_jobs(
             &orch,
-            crate::execution::teardown::TeardownScope::Issue("i".into()),
+            crate::execution::teardown::TeardownScope::Issue {
+                issue_id: "i".into(),
+                generation: 0,
+            },
             crate::execution::teardown::TeardownReason::Merged,
         )
         .await

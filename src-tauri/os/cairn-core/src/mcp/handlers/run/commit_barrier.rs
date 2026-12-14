@@ -57,10 +57,53 @@ fn working_tree_conflict_markers(
         .collect()
 }
 
+/// Opens the line naming a commit that landed from a batch whose items all
+/// succeeded.
+pub(super) const COMMITTED_MARKER: &str = "\u{2713} Committed changes (";
+
+/// Opens the line naming a commit that landed from a batch with a failed item.
+/// `commit_msg` commits whatever the batch left, so a failing item's edits are
+/// in this commit; the batch's failure headline still leads the reply.
+pub(super) const COMMITTED_DESPITE_FAILURE_MARKER: &str = "\u{26a0}\u{fe0f} Committed changes (";
+
+/// The commit a batch landed, as its reply states it.
+pub(super) struct CommittedChanges<'a> {
+    pub sha: &'a str,
+    /// Aggregate `(additions, deletions)`, omitted when zero.
+    pub stat: Option<(i32, i32)>,
+    /// Whether any item failed, which the line must not dress as success.
+    pub item_failed: bool,
+    /// Fragments that follow the stat, each set off by ` — `.
+    pub notes: Vec<String>,
+}
+
+/// The one rendering of a landed commit, shared by the ambient seal and the
+/// managed publication outcomes. The stat sits outside the `(<sha>)` parens and
+/// both markers end in `Committed changes (`, so `run_commit_sha` and the
+/// frontend's sha and stat extractors read either form.
+pub(super) fn committed_changes_line(committed: CommittedChanges<'_>) -> String {
+    let marker = if committed.item_failed {
+        COMMITTED_DESPITE_FAILURE_MARKER
+    } else {
+        COMMITTED_MARKER
+    };
+    let mut line = format!("{marker}{})", committed.sha);
+    if let Some((add, del)) = committed.stat.filter(|&(add, del)| add > 0 || del > 0) {
+        line.push_str(&format!(" +{add}/-{del}"));
+    }
+    if committed.item_failed {
+        line.push_str(" — despite item failure");
+    }
+    for note in &committed.notes {
+        line.push_str(&format!(" — {note}"));
+    }
+    line
+}
+
 /// Aggregate `(additions, deletions)` across a captured working-copy patch. The
 /// commit barrier appends this to the committed-changes message so the run's
 /// commit row can show lines-changed the way a write's file rows do.
-fn aggregate_diff_stat(patch: &str) -> (i32, i32) {
+pub(super) fn aggregate_diff_stat(patch: &str) -> (i32, i32) {
     crate::jj::parse_git_patch(patch)
         .iter()
         .fold((0, 0), |(add, del), change| {
@@ -147,35 +190,22 @@ pub(super) fn run_commit_barrier(
                 match vcs.seal_all(checkout_path, commit_msg, author) {
                     Ok(commit_result) => {
                         committed = true;
-                        let pr_suffix = commit_result
+                        // An amend converted to a child commit (its target is
+                        // shared with a sibling bookmark) is surfaced, so the
+                        // agent's `^` intent visibly landed as a new commit
+                        // rather than a rewrite of shared history.
+                        let notes = commit_result
                             .pr_number
-                            .map(|pr| format!(" updated PR#{}", pr))
-                            .unwrap_or_default();
-                        // Annotate the committed-changes line with the sealed
-                        // commit's aggregate `+adds/-dels`, kept OUTSIDE the
-                        // `(sha)` parens so the sha parsers (frontend and archival
-                        // `run_commit_sha`, both anchored on `(<sha>)`) stay
-                        // intact. The run's commit-msg row parses this back out to
-                        // render a diff stat like a write's per-file rows. Omitted
-                        // for a zero-line change (a pure rename or mode change),
-                        // where the row's DiffStat renders nothing anyway.
-                        let stat_suffix = patch
-                            .as_deref()
-                            .map(aggregate_diff_stat)
-                            .filter(|&(add, del)| add > 0 || del > 0)
-                            .map(|(add, del)| format!(" +{add}/-{del}"))
-                            .unwrap_or_default();
-                        message.push_str(&format!(
-                            "\u{2713} Committed changes ({}){}{}",
-                            commit_result.sha, stat_suffix, pr_suffix
-                        ));
-                        // Surface an amend that was converted to a child commit
-                        // because the target commit is shared with a sibling
-                        // bookmark, so the agent's `^` intent visibly landed as a
-                        // new commit rather than a rewrite of shared history.
-                        if let Some(note) = &commit_result.amend_note {
-                            message.push_str(&format!(" — {note}"));
-                        }
+                            .map(|pr| format!("updated PR#{pr}"))
+                            .into_iter()
+                            .chain(commit_result.amend_note.clone())
+                            .collect();
+                        message.push_str(&committed_changes_line(CommittedChanges {
+                            sha: &commit_result.sha,
+                            stat: patch.as_deref().map(aggregate_diff_stat),
+                            item_failed: !all_ok,
+                            notes,
+                        }));
                     }
                     Err(e) if e.contains("nothing to commit") => {
                         // Tree was (or became) clean; already equals HEAD.
@@ -332,12 +362,71 @@ mod commit_barrier_tests {
     #[test]
     fn commit_msg_commits_dirty_worktree_even_on_partial_failure() {
         // Some(msg) + dirty: a partial-success batch (all_ok=false) still seals
-        // its dirt rather than stranding the successful items' changes.
-        let vcs = FakeVcs::new().dirty(Ok(true));
+        // its dirt rather than stranding the successful items' changes, and
+        // names the commit under a warning rather than a success mark.
+        let vcs = FakeVcs::new()
+            .dirty(Ok(true))
+            .capture(Some(patch_naming("x.rs")));
         let out = run_commit_barrier(&vcs, wt(), Some("add file"), false, None, None, None);
         assert_eq!(vcs.seals(), 1, "a dirty worktree must be sealed");
         assert!(out.worktree_changed);
         assert!(out.committed, "a real commit must set committed");
+        assert_eq!(
+            out.message,
+            "\u{26a0}\u{fe0f} Committed changes (abc123) +1/-1 — despite item failure"
+        );
+        assert!(!out.message.contains('\u{2713}'), "{}", out.message);
+    }
+
+    #[test]
+    fn an_all_success_seal_keeps_the_success_mark() {
+        let vcs = FakeVcs::new()
+            .dirty(Ok(true))
+            .capture(Some(patch_naming("x.rs")));
+        let out = run_commit_barrier(&vcs, wt(), Some("edit"), true, None, None, None);
+        assert_eq!(out.message, "\u{2713} Committed changes (abc123) +1/-1");
+    }
+
+    /// A failed batch that leaves nothing, or whose seal is refused, never
+    /// claims a commit.
+    #[test]
+    fn a_failed_batch_without_a_seal_claims_no_commit() {
+        let clean = FakeVcs::new().dirty(Ok(false));
+        let out = run_commit_barrier(&clean, wt(), Some("x"), false, None, None, None);
+        assert!(!out.committed);
+        assert!(out.message.is_empty(), "{}", out.message);
+
+        let refused = FakeVcs::new()
+            .dirty(Ok(true))
+            .seal(Err("pre-commit hook failed".to_string()));
+        let out = run_commit_barrier(&refused, wt(), Some("x"), false, None, None, None);
+        assert!(!out.committed);
+        assert!(
+            !out.message.contains("Committed changes"),
+            "{}",
+            out.message
+        );
+        assert_eq!(super::super::run_commit_sha(&out.message), None);
+    }
+
+    /// A timed-out item with a usable delta is a failed item like any other:
+    /// the stat and an amend note keep their places after the warning.
+    #[test]
+    fn the_failure_line_keeps_stat_and_notes() {
+        let line = committed_changes_line(CommittedChanges {
+            sha: "0123abcd",
+            stat: Some((2, 1)),
+            item_failed: true,
+            notes: vec!["amended as a new commit".into()],
+        });
+        assert_eq!(
+            line,
+            "\u{26a0}\u{fe0f} Committed changes (0123abcd) +2/-1 — despite item failure — amended as a new commit"
+        );
+        assert_eq!(
+            super::super::run_commit_sha(&line).as_deref(),
+            Some("0123abcd")
+        );
     }
 
     #[test]

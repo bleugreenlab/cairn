@@ -545,7 +545,7 @@ pub(crate) fn spawn_checks_settled_edge(orch: &Orchestrator, job_id: &str) {
     let edge_orch = orch.clone();
     let job_id = job_id.to_string();
     orch.spawn_detached(async move {
-        crate::orchestrator::wakes::route_checks_settled_edge(&edge_orch, &job_id).await;
+        let _ = crate::orchestrator::wakes::route_checks_settled_edge(&edge_orch, &job_id).await;
     });
 }
 
@@ -761,7 +761,8 @@ const STARTUP_REARM_PARALLELISM: usize = 4;
 /// [`reconcile_turn_end_attempts_on_startup`]: crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup
 /// [`RESTART_INTERRUPTED_REASON`]: crate::execution::checks_turn_end::RESTART_INTERRUPTED_REASON
 pub async fn rearm_review_checks_on_startup(orch: &Orchestrator) -> usize {
-    crate::execution::checks_base_compile::recheck_compile_holds(orch, None, None).await;
+    // Failures are logged; the next evidence edge rechecks.
+    let _ = crate::execution::checks_base_compile::recheck_compile_holds(orch, None, None).await;
     let candidates = match rearm_candidate_jobs(&orch.db.local).await {
         Ok(jobs) => jobs,
         Err(e) => {

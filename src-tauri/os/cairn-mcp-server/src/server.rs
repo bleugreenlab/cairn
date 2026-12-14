@@ -427,7 +427,7 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
 
 Items run in PARALLEL by default; `sequential:true` runs in order (fail-fast unless `stop_on_error:false`). Output composes under `=== <header> ===` headers in input order. One call in, one final result out, in the same turn whenever it can be. A batch in which every item declares a `timeout` stays open for their parallel maximum or sequential sum (at least the 120-second synchronous window, at most the 6-hour batch ceiling). Only a batch that outlives its window suspends: one with an item that omits `timeout` after 120 seconds, or a declared one past its sum; it resumes with the finished result. A batch that outlives its window but whose call cannot suspend (a call nested in another tool's cell, or one whose wait could not be recorded in time) keeps running instead of being cancelled: the call answers with a `cairn:~/batches/<id>` handle, Cairn delivers the batch's result to this job as a notice when it settles, and the batch must not be re-run. An item's `timeout` (ms) kills that item at the bound and reports whatever output it produced rather than terminating the call. For a tree-bound batch in which every item declares a timeout, those bounds also limit how long the batch waits for a busy machine (the parallel maximum or sequential sum, capped at the 6-hour batch ceiling) and tell a remote executor how long to hold its queue place; if any item omits one, the batch may wait up to that ceiling. An omitted timeout also lets a tree-bound item run to completion under the ceiling. A response item (`cairn://responses/...`) runs to its `timeout`, or without one to its definition's declared timeout, under the same ceiling, and its batch suspends past the window like a long shell batch. An MCP-tool item runs to its declared `timeout` under the same ceiling and suspends the same way. Without a `timeout` it is never cut short: it runs inline through the 120-second window, and if it is still running then, the call answers with its batch's `cairn:~/batches/<id>` handle (not an error) while the call keeps running up to the ceiling. Your turn continues, and the result arrives as a notice. Do not call the tool again, since that starts the same work twice; cancel it with `write {target:<handle>, mode:"patch", payload:{action:"cancel"}}`. `background:true` on an MCP-tool or response item answers with that handle at once, and `background:false` waits and suspends as a declared `timeout` does; one item that goes to the background takes its whole batch, whose other items report in the same notice. Stopping the run cancels an in-flight MCP request. A `cairn.run` of a response or MCP-tool item from @cairn/sdk inside a shell item has no call of its own to suspend on: one with a declared `timeout` ends at 120 seconds, and one that goes to the background answers with its handle there. REPL, decide (`cairn://models/decide`), and embed (`cairn://models/embed`) items execute on the host inside the 120-second window, and a longer `timeout` is cut to 120 seconds; a complete (`cairn://models/complete`) item runs like a response item.
 
-If a successful batch dirties the tree, `commit_msg` is required and commits all worktree changes once after success (`^` amends); without it the worktree is restored to HEAD. `branch` runs the batch against another revision — a branch name, a commit, or a node URI — to tell a regression from a failure already on the base (read `cairn:@/check-results/<base>?suite=S&environment=current` first: the ledger may already hold that verdict, and diffs and ancestry are `cairn:@/vcs/...` reads, not branch runs); it is verdict-only: tracked writes persist across its items and are discarded once when the batch ends (its `$TMPDIR` is still the node's scratch, so writes there persist), and commit_msg, MCP, and REPL items are rejected. A branch a live job owns (by name or node URI, yours or another agent's) is first carried onto its own base once, and the batch runs on that one captured commit; a conflict there installs nothing, wakes no one, and is reported as `conflicts with base` with the paths, not as a test verdict. A commit id, the default branch, and any ref no job owns are exact snapshots that are never carried, and a commit id equal to a managed branch's head is still exact. `executor` places the batch on a specific machine (`{name:"..."}`) or platform (`{os:"linux"}`), optionally refined by `requiredToolchains`: the batch runs on a machine that satisfies it or is refused naming what prevents it, never quietly elsewhere. It is a call-level option beside `commands` (one batch runs on one machine), and a selector inside every item moves beside `commands` when all items name the same selector (different machines require separate calls); read cairn://executors for what is available, and omit it otherwise. On a batch of machine-service MCP calls (a server many machines run, such as `cairn://mcp/axon/<tool>` for desktop automation) `executor:{name}` or `{os}` instead chooses which machine serves every call in the batch: it may be omitted when exactly one machine serves the server, is required when several do, and the node default never chooses it; read `cairn://mcp/<server>` for each machine's tools. Every result's first line names the machine the batch ran on, unless an item failed: then the result is `isError:true` and its first line names each failed item ahead of that (`1 of 2 items failed: item 2 exited 1.`). A failed item is a non-zero exit, a timeout, a kill, a cancel, or a loss. Code that needs each item's `{exitCode, ended, succeeded}` calls `run` through `@cairn/sdk`, whose result carries them as typed `items`. A node may set a default machine with `write cairn:~ patch {executor:{...}}`; a call that names none inherits it (the result says `(node default)`), and sub-agent tasks and check lanes never do.
+If a batch leaves tracked changes, `commit_msg` commits them once when the batch settles (`^` amends), whatever its items' exit codes: a failed item does not prevent the commit, and the result then opens with the failure and names the commit that landed (`⚠️ Committed changes (<sha>) — despite item failure`). A committing batch is not a gate, so run checks without `commit_msg` when a verdict must come first. Without `commit_msg`, a managed batch's changes are discarded rather than published, and an ambient checkout is left as the batch left it. `branch` runs the batch against another revision — a branch name, a commit, or a node URI — to tell a regression from a failure already on the base (read `cairn:@/check-results/<base>?suite=S&environment=current` first: the ledger may already hold that verdict, and diffs and ancestry are `cairn:@/vcs/...` reads, not branch runs); it is verdict-only: tracked writes persist across its items and are discarded once when the batch ends (its `$TMPDIR` is still the node's scratch, so writes there persist), and commit_msg, MCP, and REPL items are rejected. A branch a live job owns (by name or node URI, yours or another agent's) is first carried onto its own base once, and the batch runs on that one captured commit; a conflict there installs nothing, wakes no one, and is reported as `conflicts with base` with the paths, not as a test verdict. A commit id, the default branch, and any ref no job owns are exact snapshots that are never carried, and a commit id equal to a managed branch's head is still exact. `executor` places the batch on a specific machine (`{name:"..."}`) or platform (`{os:"linux"}`), optionally refined by `requiredToolchains`: the batch runs on a machine that satisfies it or is refused naming what prevents it, never quietly elsewhere. It is a call-level option beside `commands` (one batch runs on one machine), and a selector inside every item moves beside `commands` when all items name the same selector (different machines require separate calls); read cairn://executors for what is available, and omit it otherwise. On a batch of machine-service MCP calls (a server many machines run, such as `cairn://mcp/axon/<tool>` for desktop automation) `executor:{name}` or `{os}` instead chooses which machine serves every call in the batch: it may be omitted when exactly one machine serves the server, is required when several do, and the node default never chooses it; read `cairn://mcp/<server>` for each machine's tools. Every result's first line names the machine the batch ran on, unless an item failed: then the result is `isError:true` and its first line names each failed item ahead of that (`1 of 2 items failed: item 2 exited 1.`). A failed item is a non-zero exit, a timeout, a kill, a cancel, or a loss. Code that needs each item's `{exitCode, ended, succeeded}` calls `run` through `@cairn/sdk`, whose result carries them as typed `items`. A node may set a default machine with `write cairn:~ patch {executor:{...}}`; a call that names none inherits it (the result says `(node default)`), and sub-agent tasks and check lanes never do.
 
 A sole `{waitFor:...}` item suspends until a duration elapses (`{duration:"3m"}`), a terminal exits or prints a phrase (`{kind:"terminal",ref:"cairn:~/terminal/dev",on:"output",phrase:"ready"}`), or ANOTHER node's project check lanes settle (`{kind:"checks",ref:"cairn://p/CAIRN/123/1/builder/checks",on:"settled"}`, or `on:"verdict",suite:"..."` for one suite), resuming with the lanes' verdicts. You cannot wait on your own lanes; for those, end the turn on `write cairn:~/wakes {subscribe:{kind:"checks"}}` instead."#,
         meta = tool_result_size_meta()
@@ -548,6 +548,24 @@ mod run_result_tests {
     #[test]
     fn an_item_that_exits_one_is_an_error_whose_only_payload_is_its_text() {
         let text = "1 of 2 items failed: item 2 exited 1.\n\nRan on x.";
+        let envelope = RunBatchEnvelope {
+            items: vec![
+                status(Some(0), RunItemEnd::Exited),
+                status(Some(1), RunItemEnd::Exited),
+            ],
+            ..RunBatchEnvelope::text(text.into())
+        };
+        let result = run_tool_result(envelope, &[]);
+        assert_eq!(result.is_error, Some(true));
+        assert_text_only(&result, text);
+    }
+
+    /// A failed committing batch reports both outcomes: the failure first, and
+    /// the commit that landed after it. The edge passes both through as one
+    /// error result.
+    #[test]
+    fn a_failed_batch_that_committed_is_an_error_carrying_both_outcomes() {
+        let text = "1 of 2 items failed: item 2 exited 1.\n\nRan on x.\n\n\u{26a0}\u{fe0f} Committed changes (0123abcd4567) +2/-1 — despite item failure";
         let envelope = RunBatchEnvelope {
             items: vec![
                 status(Some(0), RunItemEnd::Exited),
@@ -1144,6 +1162,36 @@ mod tests {
                 !surface.contains("600000") && !surface.contains("600,000"),
                 "the retired 600000 ms maximum must not be advertised: {surface}"
             );
+        }
+    }
+
+    /// A committing batch commits what it left whatever its items' exit codes,
+    /// so neither the run description nor the `commit_msg` field may promise a
+    /// commit only after success: an agent reading that uses a committing batch
+    /// as a gate and lands a failing tree.
+    #[test]
+    fn the_advertised_commit_msg_contract_commits_despite_failed_items() {
+        let run = test_server()
+            .tool_router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "run")
+            .expect("run tool should exist");
+        let description = run.description.as_deref().unwrap_or_default().to_string();
+        let schema = serde_json::Value::Object((*run.input_schema).clone());
+        let field = schema
+            .pointer("/properties/commit_msg/description")
+            .and_then(|value| value.as_str())
+            .unwrap_or_else(|| panic!("commit_msg description missing: {schema}"))
+            .to_string();
+        for surface in [&description, &field] {
+            assert!(
+                surface.contains("a failed item does not prevent the commit"),
+                "{surface}"
+            );
+            for promise in ["once after success", "commits once after success"] {
+                assert!(!surface.contains(promise), "{promise}: {surface}");
+            }
         }
     }
 

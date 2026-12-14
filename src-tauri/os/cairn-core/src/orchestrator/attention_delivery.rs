@@ -14,7 +14,10 @@ use cairn_attention::delivery::{
 #[cfg(test)]
 use cairn_db::turso::params;
 use std::sync::Arc;
-pub(crate) fn create_resolved_push(orch: &Orchestrator, event: &AttentionEvent) {
+pub(crate) fn create_resolved_push(
+    orch: &Orchestrator,
+    event: &AttentionEvent,
+) -> Result<usize, String> {
     cairn_attention::delivery::create_resolved_push(&crate::attention_host::runtime(orch), event)
 }
 pub(crate) async fn push_to_issue_watchers(
@@ -911,7 +914,8 @@ mod tests {
                     updated_at: 1,
                     route_provenance: None,
                 },
-            );
+            )
+            .unwrap();
 
             let watcher = list_pending(&orch.db.local, "watcher").await.unwrap();
             assert_eq!(watcher.len(), 1);
@@ -949,7 +953,8 @@ mod tests {
                 updated_at,
                 route_provenance: None,
             },
-        );
+        )
+        .unwrap();
     }
     /// Every live `resolved:` push for the fixture child, as (id, fingerprint).
     async fn resolved_pushes(orch: &Orchestrator, recipient: &str) -> Vec<(String, String)> {
@@ -1116,7 +1121,8 @@ mod tests {
                 updated_at: 2,
                 route_provenance: None,
             },
-        );
+        )
+        .unwrap();
 
         let job_id = orch
             .db
@@ -1169,7 +1175,8 @@ mod tests {
                 updated_at: 1,
                 route_provenance: None,
             },
-        );
+        )
+        .unwrap();
 
         let watcher = list_pending(&orch.db.local, "watcher").await.unwrap();
         assert_eq!(watcher.len(), 1);
@@ -1204,7 +1211,8 @@ mod tests {
                 updated_at: 1,
                 route_provenance: None,
             },
-        );
+        )
+        .unwrap();
 
         let watcher = list_pending(&orch.db.local, "watcher").await.unwrap();
         assert_eq!(watcher.len(), 1);
@@ -1240,7 +1248,8 @@ mod tests {
                 updated_at: 1,
                 route_provenance: None,
             },
-        );
+        )
+        .unwrap();
 
         let watcher = list_pending(&orch.db.local, "watcher").await.unwrap();
         assert_eq!(watcher.len(), 1);
@@ -1276,7 +1285,8 @@ mod tests {
                 updated_at: 1,
                 route_provenance: None,
             },
-        );
+        )
+        .unwrap();
 
         assert!(list_pending(&orch.db.local, "child-job")
             .await

@@ -1,25 +1,48 @@
 //! The resolution cleanups still owed, as a stored set.
 //!
-//! Resolving an issue settles what its jobs hold: processes, terminals and
-//! their output, batches, check requests, execution environments, and the
-//! unanswered tool calls of the turns it cancelled. Settlement can be left
-//! pending (an executor away, an exit not yet reported), so something must
-//! retry it. The retry reads `resolution_cleanups` and nothing else; it never
-//! re-derives which resolved owners still hold resources.
+//! After a resolution's row, this set is the one record of what the
+//! resolution still owes, and only the holder of the issue's resolution guard
+//! settles it. An `issue` entry owes three things, each marked when it is
+//! settled:
+//!
+//! - the **tail**: the steps after the row (check cancellation, the job
+//!   projection, the announcement, the nudges), marked by
+//!   `issues::status::resolve_terminal_locked` when they have run;
+//! - the **teardown**: browsers, previews, dev instances, archival and branch
+//!   retirement, marked by `execution::teardown` when it ends; and the
+//!   issue's **scratch**, marked separately because it is removed only once
+//!   the resources are settled, which can be after the teardown;
+//! - the **resources** its jobs hold: processes, terminals and their output,
+//!   batches, check requests, execution environments, and the unanswered tool
+//!   calls of the turns it cancelled, marked by a settlement pass that leaves
+//!   nothing pending and no process live.
+//!
+//! Any of the three can be cut short (an executor away, an exit not yet
+//! reported, a restart mid-tail), so something must finish it. The retry reads
+//! `resolution_cleanups` and nothing else (`execution::teardown::settle_owed`);
+//! it never re-derives which resolved owners still hold resources.
 //!
 //! The set is kept true at the moments it changes, in the transaction that
 //! changes it:
 //!
-//! - an issue resolving records an `issue` entry ([`record_issue`], from
-//!   `issues::crud::resolve`), and reopening deletes it ([`clear_issue_any`]);
-//! - settlement that leaves nothing pending deletes the entry for the
-//!   generation it settled ([`clear_issue`]);
+//! - an issue resolving records an `issue` entry owing all three
+//!   ([`record_issue`], from `issues::crud::resolve`), and reopening deletes
+//!   it ([`clear_issue_any`]);
+//! - each mark is written for the enrolment it settled, and the entry is
+//!   deleted once all are set ([`mark_resources_settled`],
+//!   [`mark_tail_settled`], [`mark_teardown_settled`], [`mark_scratch_settled`]);
 //! - a resource acquired for an owner whose issue is already resolved records
-//!   an entry ([`note_acquisition`]). Every production insert into a table
-//!   settlement reads is held to this by a source scan in this module's tests;
+//!   an entry owing resources ([`note_acquisition`]). Every production insert
+//!   into a table settlement reads is held to this by a source scan in this
+//!   module's tests;
 //! - a turn cancelled by resolution records a `calls` entry through the
 //!   `resolution_cleanups_cancelled_turn` trigger (the migration's), and the
 //!   retry deletes it once the turn has no open call ([`clear_calls`]).
+//!
+//! The resources mark is written against the enrolment's token, because an
+//! acquisition adds resources and mints a new token. The tail and teardown
+//! marks are written against the resolution generation: an acquisition owes
+//! neither, so it must not make a tail already under way miss its own mark.
 //!
 //! A pass that leaves an entry owed defers it ([`defer_issue`],
 //! [`defer_calls`]) by [`retry_delay_ms`], and [`pending`] returns only the
@@ -89,11 +112,11 @@ pub(crate) fn parse_resolution(status: &str) -> Option<Resolution> {
     }
 }
 
-/// Record that `issue_id`, resolved as `resolution`, may still hold resources.
-/// The generation is the issue's own, read in the same statement, and the row
-/// is written only while the issue reads resolved. Every write mints a new
-/// token, so a settlement already under way cannot delete or defer this
-/// enrolment, and makes the entry due now.
+/// Record that `issue_id`, just resolved as `resolution`, owes its tail, its
+/// teardown and its resources. The generation is the issue's own, read in the
+/// same statement, and the row is written only while the issue reads
+/// resolved. Every write mints a new token, so a settlement already under way
+/// cannot delete or defer this enrolment, and makes the entry due now.
 pub(crate) async fn record_issue(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -110,11 +133,197 @@ pub(crate) async fn record_issue(
              recorded_at=excluded.recorded_at,
              attempts=0,
              retry_at_ms=NULL,
-             pending_reason=NULL"),
+             pending_reason=NULL,
+             resources_settled_at_ms=NULL,
+             tail_settled_at_ms=NULL,
+             teardown_settled_at_ms=NULL,
+             scratch_settled_at_ms=NULL"),
         params![issue_id, resolution_text(resolution)],
     )
     .await?;
     Ok(())
+}
+
+/// Record that `issue_id`, already resolved as `resolution`, owes the
+/// settlement of a resource acquired since. A new entry owes resources only:
+/// the resolution's tail and teardown ran when it was resolved. An existing
+/// entry keeps whatever tail and teardown it still owes.
+pub(crate) async fn record_acquisition(
+    conn: &TrackedConnection,
+    issue_id: &str,
+    resolution: Resolution,
+) -> DbResult<()> {
+    conn.execute(
+        concat!("INSERT INTO resolution_cleanups(kind,subject_id,run_id,resolution,resolution_generation,token,recorded_at,
+                                          tail_settled_at_ms,teardown_settled_at_ms,scratch_settled_at_ms)
+         SELECT 'issue', id, NULL, ?2, resolution_generation, lower(hex(randomblob(16))), unixepoch(),
+                unixepoch()*1000, unixepoch()*1000, unixepoch()*1000
+           FROM issues WHERE id=?1 AND status IN (", cairn_db::resolved_issue_statuses_sql!(), ")
+         ON CONFLICT(kind,subject_id) DO UPDATE SET
+             resolution=excluded.resolution,
+             resolution_generation=excluded.resolution_generation,
+             token=excluded.token,
+             recorded_at=excluded.recorded_at,
+             attempts=0,
+             retry_at_ms=NULL,
+             pending_reason=NULL,
+             resources_settled_at_ms=NULL"),
+        params![issue_id, resolution_text(resolution)],
+    )
+    .await?;
+    Ok(())
+}
+
+/// An issue's `resolution_cleanups` entry, as read under its resolution guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IssueEntry {
+    pub resolution: Resolution,
+    pub generation: i64,
+    pub token: String,
+    /// When a settlement pass left no resource pending (unix ms).
+    pub resources_settled_at_ms: Option<i64>,
+    /// When the steps after the row ran (unix ms).
+    pub tail_settled_at_ms: Option<i64>,
+    /// When the background teardown ran (unix ms).
+    pub teardown_settled_at_ms: Option<i64>,
+    /// When the issue's scratch was removed (unix ms).
+    pub scratch_settled_at_ms: Option<i64>,
+}
+
+/// The issue's entry, if it has one: what its resolution still owes.
+pub(crate) async fn issue_entry(db: &LocalDb, issue_id: &str) -> DbResult<Option<IssueEntry>> {
+    let row = db
+        .query_opt(
+            "SELECT resolution, resolution_generation, token, resources_settled_at_ms,
+                    tail_settled_at_ms, teardown_settled_at_ms, scratch_settled_at_ms
+             FROM resolution_cleanups WHERE kind='issue' AND subject_id=?1",
+            params![issue_id],
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.opt_i64(1)?,
+                    row.opt_text(2)?,
+                    (
+                        row.opt_i64(3)?,
+                        row.opt_i64(4)?,
+                        row.opt_i64(5)?,
+                        row.opt_i64(6)?,
+                    ),
+                ))
+            },
+        )
+        .await?;
+    Ok(row.and_then(|(resolution, generation, token, marks)| {
+        Some(IssueEntry {
+            resolution: parse_resolution(&resolution)?,
+            generation: generation.unwrap_or_default(),
+            token: token.unwrap_or_default(),
+            resources_settled_at_ms: marks.0,
+            tail_settled_at_ms: marks.1,
+            teardown_settled_at_ms: marks.2,
+            scratch_settled_at_ms: marks.3,
+        })
+    }))
+}
+
+/// Delete the issue's entry once everything it owes is settled.
+const CLEAR_SETTLED_SQL: &str = "DELETE FROM resolution_cleanups
+     WHERE kind='issue' AND subject_id=?1
+       AND resources_settled_at_ms IS NOT NULL
+       AND tail_settled_at_ms IS NOT NULL
+       AND teardown_settled_at_ms IS NOT NULL
+       AND scratch_settled_at_ms IS NOT NULL";
+
+/// Mark the issue's resources settled for the enrolment `token` names, and
+/// delete the entry if its tail and teardown are settled too. A newer
+/// enrolment (an acquisition since) is never marked. Whether the entry is
+/// gone.
+pub(crate) async fn mark_resources_settled(
+    db: &LocalDb,
+    issue_id: &str,
+    token: &str,
+) -> DbResult<bool> {
+    mark(
+        db,
+        "UPDATE resolution_cleanups SET resources_settled_at_ms=?3
+         WHERE kind='issue' AND subject_id=?1 AND token=?2",
+        issue_id,
+        cairn_db::turso::Value::Text(token.to_string()),
+    )
+    .await
+}
+
+/// Mark the steps after the row settled for resolution `generation`, and
+/// delete the entry if its resources and teardown are settled too.
+pub(crate) async fn mark_tail_settled(
+    db: &LocalDb,
+    issue_id: &str,
+    generation: i64,
+) -> DbResult<bool> {
+    mark(
+        db,
+        "UPDATE resolution_cleanups SET tail_settled_at_ms=?3
+         WHERE kind='issue' AND subject_id=?1 AND resolution_generation=?2",
+        issue_id,
+        cairn_db::turso::Value::Integer(generation),
+    )
+    .await
+}
+
+/// Mark the background teardown settled for resolution `generation`, and
+/// delete the entry if its resources and tail are settled too.
+pub(crate) async fn mark_teardown_settled(
+    db: &LocalDb,
+    issue_id: &str,
+    generation: i64,
+) -> DbResult<bool> {
+    mark(
+        db,
+        "UPDATE resolution_cleanups SET teardown_settled_at_ms=?3
+         WHERE kind='issue' AND subject_id=?1 AND resolution_generation=?2",
+        issue_id,
+        cairn_db::turso::Value::Integer(generation),
+    )
+    .await
+}
+
+/// Mark the issue's scratch removed for resolution `generation`, and delete
+/// the entry if nothing else is owed.
+pub(crate) async fn mark_scratch_settled(
+    db: &LocalDb,
+    issue_id: &str,
+    generation: i64,
+) -> DbResult<bool> {
+    mark(
+        db,
+        "UPDATE resolution_cleanups SET scratch_settled_at_ms=?3
+         WHERE kind='issue' AND subject_id=?1 AND resolution_generation=?2",
+        issue_id,
+        cairn_db::turso::Value::Integer(generation),
+    )
+    .await
+}
+
+async fn mark(
+    db: &LocalDb,
+    update: &'static str,
+    issue_id: &str,
+    enrolment: cairn_db::turso::Value,
+) -> DbResult<bool> {
+    let issue_id = issue_id.to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    db.write(move |conn| {
+        let (issue_id, enrolment) = (issue_id.clone(), enrolment.clone());
+        Box::pin(async move {
+            conn.execute(update, params![issue_id.as_str(), enrolment, now_ms])
+                .await?;
+            let cleared = conn
+                .execute(CLEAR_SETTLED_SQL, params![issue_id.as_str()])
+                .await?;
+            Ok(cleared > 0)
+        })
+    })
+    .await
 }
 
 /// The token of the issue's current enrolment, if it has one. A settlement
@@ -129,9 +338,10 @@ pub(crate) async fn issue_enrolment(db: &LocalDb, issue_id: &str) -> DbResult<Op
     .map(Option::flatten)
 }
 
-/// Delete the issue's entry if it is still the enrolment `token` names. An
-/// acquisition, a re-resolution or a reopen-then-resolve that wrote the entry
-/// since keeps its newer enrolment.
+/// Delete the issue's entry if it is still the enrolment `token` names, owed
+/// or not: the entry is stale (the issue no longer reads the resolution it
+/// names). An acquisition, a re-resolution or a reopen-then-resolve that wrote
+/// the entry since keeps its newer enrolment.
 pub(crate) async fn clear_issue(db: &LocalDb, issue_id: &str, token: &str) -> DbResult<()> {
     db.execute(
         "DELETE FROM resolution_cleanups
@@ -278,7 +488,7 @@ pub(crate) async fn note_acquisition(db: &LocalDb, job_id: &str) -> Result<usize
         Box::pin(async move {
             for (issue_id, status) in &found {
                 if let Some(resolution) = parse_resolution(status) {
-                    record_issue(conn, issue_id, resolution).await?;
+                    record_acquisition(conn, issue_id, resolution).await?;
                 }
             }
             Ok(())
@@ -305,7 +515,7 @@ pub(crate) async fn note_acquisition_conn(conn: &TrackedConnection, job_id: &str
     drop(rows);
     for (issue_id, status) in found {
         if let Some(resolution) = parse_resolution(&status) {
-            record_issue(conn, &issue_id, resolution).await?;
+            record_acquisition(conn, &issue_id, resolution).await?;
         }
     }
     Ok(())

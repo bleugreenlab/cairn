@@ -40,18 +40,19 @@ use crate::storage::{run_db_blocking, LocalDb, RowExt};
 /// collapses repeat undelivered emits, while a status/generation fingerprint
 /// prevents the same terminal resolution from re-firing after delivery. The
 /// resolved child issue's own jobs are excluded so a child never receives its own
-/// notification.
-pub fn create_resolved_push(runtime: &AttentionRuntime, event: &AttentionEvent) {
+/// notification. Returns how many fresh pushes it created, or why it created
+/// none, which a caller that owes the announcement keeps owed.
+pub fn create_resolved_push(
+    runtime: &AttentionRuntime,
+    event: &AttentionEvent,
+) -> Result<usize, String> {
     if !matches!(event.fact, AttentionFact::Resolved { .. }) {
-        return;
+        return Ok(0);
     }
     let runtime = runtime.clone();
     let event = event.clone();
-    if let Err(error) =
-        run_db_blocking(move || async move { create_resolved_push_async(&runtime, &event).await })
-    {
-        log::warn!("resolved push creation failed: {error}");
-    }
+    run_db_blocking(move || async move { create_resolved_push_async(&runtime, &event).await })
+        .inspect_err(|error| log::warn!("resolved push creation failed: {error}"))
 }
 
 pub(crate) async fn create_resolved_push_async(

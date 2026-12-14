@@ -393,6 +393,15 @@ async fn archived_session_text_is_still_searchable() {
 fn run_commit_sha_takes_the_last_barrier_line_and_only_a_hex_sha() {
     let quoted = "grep: \u{2713} Committed changes (abc1234)\n\n\u{2713} Committed changes (0123abcd4567) +1 -0";
     assert_eq!(run_commit_sha(quoted).as_deref(), Some("0123abcd4567"));
+    // A failed batch's commit carries the warning mark; an earlier success
+    // mark quoted in its output does not outrank it.
+    let failed = "grep: \u{2713} Committed changes (abc1234)\n\n\u{26a0}\u{fe0f} Committed changes (89abcdef0123) +2/-1 — despite item failure";
+    assert_eq!(run_commit_sha(failed).as_deref(), Some("89abcdef0123"));
+    let quoted_warning = "grep: \u{26a0}\u{fe0f} Committed changes (abc1234)\n\n\u{2713} Committed changes (0123abcd4567)";
+    assert_eq!(
+        run_commit_sha(quoted_warning).as_deref(),
+        Some("0123abcd4567")
+    );
     assert_eq!(run_commit_sha("\u{2713} Committed changes (<sha>)"), None);
     assert_eq!(
         run_commit_sha("Committed changes (abc1234)"),

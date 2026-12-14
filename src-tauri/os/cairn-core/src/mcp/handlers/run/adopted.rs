@@ -1291,6 +1291,29 @@ mod parked_cancel_tests {
             attempt_id: "attempt-1".into(),
         }
     }
+    /// An adopted batch whose items failed but whose delta landed seals its
+    /// failure-first report with the commit its warning line names.
+    #[tokio::test]
+    async fn an_adopted_failed_batch_records_the_commit_it_landed() {
+        let root = tempfile::tempdir().unwrap();
+        let (_orch, db) = fixture(root.path()).await;
+        let id = "adopted-failed-commit";
+        let row = adopted(&db, id, &cancelled_outcome(id)).await;
+        let report = "1 of 1 item failed: item 1 exited 1.\n\ngrep: \u{2713} Committed changes (abc1234)\n\n\u{26a0}\u{fe0f} Committed changes (0123abcd4567) +1/-1 — despite item failure";
+        let sealed = record_settlement(&db, &row, "incarnation", report)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sealed.starts_with("1 of 1 item failed"), "{sealed}");
+        let commit = db
+            .query_opt_text(
+                "SELECT published_commit FROM run_batch_adopted_outcomes WHERE request_id=?1",
+                params![id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit.as_deref(), Some("0123abcd4567"));
+    }
     /// A cancel against a parked batch whose task is live in this runner is
     /// recorded on its wait too, so a restart before the result settles still
     /// seals it into the adopted report.

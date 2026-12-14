@@ -4472,7 +4472,9 @@ mod settled_endings {
         merge(&orch).await;
 
         for _replay in 0..2 {
-            route_checks_settled_edges_for_issue(&orch, "i").await;
+            route_checks_settled_edges_for_issue(&orch, "i")
+                .await
+                .unwrap();
         }
         let told = told(&orch).await;
         assert_eq!(told.len(), 1, "{told:?}");
@@ -4511,7 +4513,9 @@ mod settled_endings {
         .unwrap();
         merge(&orch).await;
 
-        route_checks_settled_edges_for_issue(&orch, "i").await;
+        route_checks_settled_edges_for_issue(&orch, "i")
+            .await
+            .unwrap();
         assert!(
             told(&orch).await.is_empty(),
             "the wave in flight owns the edge"

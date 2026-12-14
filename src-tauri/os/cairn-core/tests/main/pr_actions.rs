@@ -867,6 +867,7 @@ async fn reconcile_after_merge_for_action_run_owner_stores_files_under_parent_jo
         ctx,
         Some(actions::LandedRange::new(base, tip)),
         actions::CheckoutReconciliation::RepairLocalFold,
+        None,
     )
     .await;
 

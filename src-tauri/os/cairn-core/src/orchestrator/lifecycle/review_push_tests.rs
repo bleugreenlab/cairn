@@ -2733,7 +2733,8 @@ async fn resolving_an_issue_cancels_its_jobs_turn_end_checks() {
         &orch.db.local,
         "i-rev",
     )
-    .await;
+    .await
+    .unwrap();
 
     assert!(
         slot.is_cancelled(),

@@ -478,7 +478,7 @@ pub(crate) async fn settle_owned_batches(
         }
     }
     let mut reports = Vec::new();
-    match detached::all_running(db).await {
+    match detached::all_running_unhomed(db).await {
         Ok(rows) => {
             for row in rows {
                 if row.commits && job_ids.contains(&row.job_id) {
@@ -493,18 +493,39 @@ pub(crate) async fn settle_owned_batches(
         }),
     }
     // A parked batch from an earlier runner may have no detached row yet.
-    for job in job_ids {
-        match db.query_all(
-            "SELECT condition_json FROM agent_waits WHERE job_id=?1 AND state IN ('pending','resolving') AND kind='run_batch'",
-            (job.clone(),), |row| Ok(row.get::<String>(0)?),
-        ).await {
-            Ok(rows) => for json in rows {
-                if let Ok(crate::mcp::handlers::durable_suspend::Condition::RunBatch {
-                    request_id, commits: true, ..
-                }) = serde_json::from_str(&json) { requests.insert(request_id, job.clone()); }
-            },
+    for chunk in job_ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
+        let binds: Vec<cairn_db::turso::Value> = chunk
+            .iter()
+            .cloned()
+            .map(cairn_db::turso::Value::Text)
+            .collect();
+        match db
+            .query_all(
+                format!(
+                    "SELECT job_id, condition_json FROM agent_waits WHERE job_id IN ({})
+                       AND state IN ('pending','resolving') AND kind='run_batch'",
+                    cairn_db::sql::placeholders(chunk.len())
+                ),
+                binds,
+                |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+            )
+            .await
+        {
+            Ok(rows) => {
+                for (job, json) in rows {
+                    if let Ok(crate::mcp::handlers::durable_suspend::Condition::RunBatch {
+                        request_id,
+                        commits: true,
+                        ..
+                    }) = serde_json::from_str(&json)
+                    {
+                        requests.insert(request_id, job);
+                    }
+                }
+            }
             Err(error) => reports.push(SettlementResource {
-                uri: fallback_uri.into(), outcome: SettlementOutcome::CleanupPending,
+                uri: fallback_uri.into(),
+                outcome: SettlementOutcome::CleanupPending,
                 diagnostic: Some(error.to_string()),
             }),
         }

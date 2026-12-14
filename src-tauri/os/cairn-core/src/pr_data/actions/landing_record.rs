@@ -2994,9 +2994,35 @@ mod tests {
 
         // No full events remain. Teardown still writes the proved history and
         // does not give the later live job or the earlier empty merge ownership.
+        db.write(|conn| {
+            Box::pin(async move {
+                crate::execution::resolution_cleanups::record_issue(
+                    conn,
+                    "issue-gh",
+                    crate::transitions::Resolution::Merged,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+        let generation = db
+            .query_opt_i64(
+                "SELECT resolution_generation FROM issues WHERE id='issue-gh'",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        crate::execution::resolution_cleanups::mark_tail_settled(db, "issue-gh", generation)
+            .await
+            .unwrap();
         cleanup_issue_jobs(
             &orch,
-            TeardownScope::Issue("issue-gh".into()),
+            TeardownScope::Issue {
+                issue_id: "issue-gh".into(),
+                generation,
+            },
             TeardownReason::Merged,
         )
         .await

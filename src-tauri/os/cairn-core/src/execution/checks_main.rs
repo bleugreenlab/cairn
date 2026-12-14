@@ -3229,7 +3229,8 @@ async fn try_report_lane(
         let orch = orch.clone();
         let project = project_id.to_string();
         cairn_common::task::spawn(async move {
-            crate::execution::checks_base_compile::recheck_compile_holds(
+            // Failures are logged; the next evidence edge rechecks.
+            let _ = crate::execution::checks_base_compile::recheck_compile_holds(
                 &orch,
                 Some(&project),
                 None,

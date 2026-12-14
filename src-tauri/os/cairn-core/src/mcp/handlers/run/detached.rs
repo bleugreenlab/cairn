@@ -2049,17 +2049,22 @@ pub(crate) async fn running_for_job(
 
 /// Every batch still unsettled detached in this database: parked or running.
 pub(crate) async fn all_running(db: &LocalDb) -> Result<Vec<DetachedBatch>, String> {
-    let batches = db
-        .query_all(
-            format!(
-                "SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE state IN ('parked','running')"
-            ),
-            (),
-            from_row,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+    let batches = all_running_unhomed(db).await?;
     Ok(with_owner_homes(db, batches).await)
+}
+
+/// [`all_running`] without each batch's owner home: one statement, for a
+/// reader that needs only whose each batch is and what it holds.
+pub(crate) async fn all_running_unhomed(db: &LocalDb) -> Result<Vec<DetachedBatch>, String> {
+    db.query_all(
+        format!(
+            "SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE state IN ('parked','running')"
+        ),
+        (),
+        from_row,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// How a running batch ends.

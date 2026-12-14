@@ -1169,7 +1169,8 @@ pub(crate) async fn prepare_branch(
                 let project = prepared.project_id.clone();
                 let orch = orch.clone();
                 cairn_common::task::spawn(async move {
-                    crate::execution::checks_base_compile::recheck_compile_holds(
+                    // Failures are logged; the next evidence edge rechecks.
+                    let _ = crate::execution::checks_base_compile::recheck_compile_holds(
                         &orch,
                         Some(&project),
                         Some(&owner),

@@ -2281,22 +2281,30 @@ pub(crate) async fn settle_requests_for_resolution(
 
     let mut resources = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for job_id in job_ids {
-        if !seen.insert(job_id) {
-            continue;
-        }
+    let job_ids: Vec<String> = job_ids
+        .iter()
+        .filter(|job_id| seen.insert(job_id.as_str()))
+        .cloned()
+        .collect();
+    for chunk in job_ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
+        let binds: Vec<cairn_db::turso::Value> = chunk
+            .iter()
+            .cloned()
+            .map(cairn_db::turso::Value::Text)
+            .collect();
         let rows = db
             .query_all(
                 format!(
                     "SELECT {ROW_COLUMNS} FROM check_requests
-                     WHERE requester_job_id=?1 AND state IN {OPEN_STATES}
-                     ORDER BY accepted_at_ms,id"
+                     WHERE requester_job_id IN ({}) AND state IN {OPEN_STATES}
+                     ORDER BY accepted_at_ms,id",
+                    cairn_db::sql::placeholders(chunk.len())
                 ),
-                (job_id.clone(),),
+                binds,
                 CheckRequestRow::from_row,
             )
             .await
-            .map_err(|error| format!("enumerate check requests of {job_id}: {error}"))?;
+            .map_err(|error| format!("enumerate the resolved jobs' check requests: {error}"))?;
         for row in rows {
             let key = db
                 .query_opt_text(

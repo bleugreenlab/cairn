@@ -24418,9 +24418,9 @@ async fn resolved_environment_retries_after_response_guard_and_resident_exit() {
              INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
                VALUES('response','p','job','exited',1,1);"
         ).await.unwrap();
-        // Resolved by raw SQL: record the owed cleanup the resolve write would have.
+        // Resolved by raw SQL: record the owed resources a settled resolution leaves.
         orch.db.local.write(|conn| Box::pin(async move {
-            crate::execution::resolution_cleanups::record_issue(
+            crate::execution::resolution_cleanups::record_acquisition(
                 conn, "i", crate::transitions::Resolution::Merged,
             ).await
         })).await.unwrap();

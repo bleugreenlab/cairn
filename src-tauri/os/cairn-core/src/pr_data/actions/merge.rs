@@ -625,12 +625,16 @@ impl CheckoutReconciliation {
     }
 }
 
+/// `resolved_generation` is the issue's resolution generation as the merge's
+/// resolution left it: the teardown runs only while that resolution still owes
+/// it, and with `None` (no resolution recorded) the reconcile pass owns it.
 pub async fn reconcile_after_merge(
     orch: Orchestrator,
     db: Arc<LocalDb>,
     ctx: MergeMrContext,
     landed: Option<LandedRange>,
     checkout_reconciliation: CheckoutReconciliation,
+    resolved_generation: Option<i64>,
 ) {
     let owner_id = ctx.mr.job_id.clone();
     let repo_path = ctx.mr.repo_path.clone();
@@ -677,7 +681,7 @@ pub async fn reconcile_after_merge(
     // 4. Release runtime resources and apply the established branch cleanup policy.
     //    Scoped to the merged PR's issue, so a Coordinator worktree on a
     //    different issue survives and the step-3 fast-forward sticks.
-    if let Some(issue_id) = issue_id.as_deref() {
+    if let (Some(issue_id), Some(generation)) = (issue_id.as_deref(), resolved_generation) {
         // A merge that reaches here already ran a verified fold (the merge
         // postcondition) or an out-of-band GitHub squash — the content is
         // incorporated, so branches are cleaned up unconditionally. The
@@ -685,7 +689,10 @@ pub async fn reconcile_after_merge(
         // here, where an ancestor test would misfire on a legitimate squash.
         if let Err(e) = cleanup_issue_jobs(
             &orch,
-            TeardownScope::Issue(issue_id.to_string()),
+            TeardownScope::Issue {
+                issue_id: issue_id.to_string(),
+                generation,
+            },
             TeardownReason::Discarded,
         )
         .await
@@ -1573,6 +1580,7 @@ async fn merge_pr_for_job_past_barrier(
         merge_context,
         published.as_ref().map(LandedRange::of),
         CheckoutReconciliation::RepairLocalFold,
+        settlement.generation,
     ));
 
     log::info!(

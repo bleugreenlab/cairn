@@ -779,9 +779,47 @@ async fn resolving_an_issue_removes_its_residences_and_marks_its_replicas() {
         .scratch(&job, &uri, Some(&format!("issue-{suffix}")), None)
         .await;
 
+    // Resolved by raw SQL, with its resources already settled.
+    let issue = format!("issue-{suffix}");
+    let enrolled = issue.clone();
+    world
+        .orch
+        .db
+        .local
+        .write(move |conn| {
+            let issue = enrolled.clone();
+            Box::pin(async move {
+                crate::execution::resolution_cleanups::record_issue(
+                    conn,
+                    &issue,
+                    crate::transitions::Resolution::Merged,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+    let token =
+        crate::execution::resolution_cleanups::issue_enrolment(&world.orch.db.local, &issue)
+            .await
+            .unwrap()
+            .unwrap();
+    crate::execution::resolution_cleanups::mark_resources_settled(
+        &world.orch.db.local,
+        &issue,
+        &token,
+    )
+    .await
+    .unwrap();
+    crate::execution::resolution_cleanups::mark_tail_settled(&world.orch.db.local, &issue, 0)
+        .await
+        .unwrap();
     crate::execution::teardown::cleanup_issue_jobs(
         &world.orch,
-        crate::execution::teardown::TeardownScope::Issue(format!("issue-{suffix}")),
+        crate::execution::teardown::TeardownScope::Issue {
+            issue_id: issue,
+            generation: 0,
+        },
         crate::execution::teardown::TeardownReason::Merged,
     )
     .await

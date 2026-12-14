@@ -80,11 +80,13 @@ fn orchestrator(db: LocalDb, root: &Path) -> Orchestrator {
     .build()
 }
 
+/// Enrol an issue the fixture resolved by raw SQL as owing its resources: the
+/// shape of a resolution whose tail and teardown already ran.
 async fn record(db: &LocalDb, issue: &str) {
     let issue = issue.to_string();
     db.write(|conn| {
         let issue = issue.clone();
-        Box::pin(async move { record_issue(conn, &issue, Resolution::Merged).await })
+        Box::pin(async move { record_acquisition(conn, &issue, Resolution::Merged).await })
     })
     .await
     .unwrap();
@@ -417,6 +419,292 @@ async fn an_acquisition_makes_a_deferred_cleanup_due_again() {
         Some(NOW + 1_000 + RETRY_BASE_MS),
         "its backoff starts over"
     );
+}
+
+/// While someone holds an issue's resolution guard, the pass leaves its entry
+/// alone: no step settles anything, and its schedule does not move.
+#[tokio::test]
+async fn the_reconcile_pass_skips_an_issue_under_its_resolution_guard() {
+    let root = tempfile::tempdir().unwrap();
+    let orch = stuck_orchestrator("cleanups-guard.db", root.path()).await;
+    let db = &orch.db.local;
+    let guard = crate::issues::crud::lock_resolution(db, "done").await;
+    reconcile_resolved_resources_at(&orch, NOW).await;
+    assert_eq!(schedule(db, "issue", "done").await, (0, None, None));
+    assert_eq!(
+        db.query_opt_text(
+            "SELECT exit_reason FROM job_terminals WHERE id='terminal'",
+            ()
+        )
+        .await
+        .unwrap(),
+        None,
+        "no resource step ran"
+    );
+    drop(guard);
+    reconcile_resolved_resources_at(&orch, NOW).await;
+    assert_eq!(
+        schedule(db, "issue", "done").await.0,
+        1,
+        "once the guard is free, the pass settles it"
+    );
+}
+
+/// A resolution owes its tail, its teardown and its resources, and its entry
+/// goes only once all three are marked. A resources mark names the enrolment
+/// it settled, so an older pass never marks a newer one.
+#[tokio::test]
+async fn an_entry_clears_only_when_tail_teardown_and_resources_are_settled() {
+    let db = fixture("cleanups-marks.db").await;
+    for missing in MARKS {
+        db.write(|conn| {
+            Box::pin(async move { record_issue(conn, "done", Resolution::Merged).await })
+        })
+        .await
+        .unwrap();
+        let token = issue_enrolment(&db, "done").await.unwrap().unwrap();
+        let mut cleared = false;
+        for mark in MARKS {
+            if mark != missing {
+                cleared |= settle_mark(&db, mark, &token).await;
+            }
+        }
+        assert!(!cleared, "{missing} is still owed");
+        assert_eq!(entries(&db).await, vec![issue_entry("done", "merged", 0)]);
+        assert!(
+            settle_mark(&db, missing, &token).await,
+            "{missing} was the last"
+        );
+        assert!(entries(&db).await.is_empty());
+    }
+
+    db.write(|conn| Box::pin(async move { record_issue(conn, "done", Resolution::Merged).await }))
+        .await
+        .unwrap();
+    let earlier = issue_enrolment(&db, "done").await.unwrap().unwrap();
+    assert_eq!(note_acquisition(&db, "child").await.unwrap(), 1);
+    for mark in ["tail", "teardown", "scratch"] {
+        settle_mark(&db, mark, &earlier).await;
+    }
+    assert!(
+        !settle_mark(&db, "resources", &earlier).await,
+        "the acquisition's newer enrolment is not marked by the earlier token"
+    );
+    let current = issue_enrolment(&db, "done").await.unwrap().unwrap();
+    assert!(settle_mark(&db, "resources", &current).await);
+}
+
+const MARKS: [&str; 4] = ["resources", "tail", "teardown", "scratch"];
+
+async fn settle_mark(db: &LocalDb, mark: &str, token: &str) -> bool {
+    match mark {
+        "resources" => mark_resources_settled(db, "done", token).await,
+        "tail" => mark_tail_settled(db, "done", 0).await,
+        "teardown" => mark_teardown_settled(db, "done", 0).await,
+        _ => mark_scratch_settled(db, "done", 0).await,
+    }
+    .unwrap()
+}
+
+async fn enrol_resolution(db: &LocalDb, issue: &'static str) {
+    db.write(|conn| Box::pin(async move { record_issue(conn, issue, Resolution::Merged).await }))
+        .await
+        .unwrap();
+}
+
+fn teardown_of(issue: &str, generation: i64) -> crate::execution::teardown::TeardownScope {
+    crate::execution::teardown::TeardownScope::Issue {
+        issue_id: issue.to_string(),
+        generation,
+    }
+}
+
+/// A teardown handed off by one resolution never runs for another: one that
+/// arrives after a reopen and a newer resolution leaves the newer one's
+/// teardown owed, and one for an issue whose teardown is no longer owed (no
+/// entry) does nothing at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_or_unowed_teardown_does_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture("cleanups-stale-teardown.db").await;
+    enrol_resolution(&db, "done").await;
+    // Reopened and resolved again: generation 1 now owes its teardown.
+    db.execute(
+        "UPDATE issues SET resolution_generation = 1 WHERE id = 'done'",
+        (),
+    )
+    .await
+    .unwrap();
+    enrol_resolution(&db, "done").await;
+    let orch = orchestrator(db, root.path());
+    let db = orch.db.local.clone();
+    let residence = crate::scratch::ensure_job_scratch_dir("done-job", None);
+    crate::execution::teardown::cleanup_issue_jobs(
+        &orch,
+        teardown_of("done", 0),
+        crate::execution::teardown::TeardownReason::Discarded,
+    )
+    .await
+    .unwrap();
+    let entry = super::issue_entry(&db, "done").await.unwrap().unwrap();
+    assert_eq!(entry.generation, 1);
+    assert_eq!(
+        entry.teardown_settled_at_ms, None,
+        "generation 0's teardown did not run for generation 1"
+    );
+    assert!(residence.exists());
+
+    db.execute("DELETE FROM resolution_cleanups", ())
+        .await
+        .unwrap();
+    crate::execution::teardown::cleanup_issue_jobs(
+        &orch,
+        teardown_of("done", 1),
+        crate::execution::teardown::TeardownReason::Discarded,
+    )
+    .await
+    .unwrap();
+    assert!(residence.exists(), "no entry owes a teardown, so none ran");
+    crate::scratch::remove_job_scratch_dir("done-job");
+}
+
+/// A teardown that runs while a terminal still holds the issue's resources
+/// leaves the scratch, and the scratch stays owed: once the terminal exits,
+/// the reconcile pass settles the resources, removes the scratch and retires
+/// the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scratch_left_by_a_teardown_is_removed_once_resources_settle() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture("cleanups-scratch-owed.db").await;
+    db.execute(
+        "INSERT INTO job_terminals(id,job_id,project_id,session_id,command,status,created_at,slug)
+         VALUES('terminal','done-job','p','session','sleep 100','running',1,'watch')",
+        (),
+    )
+    .await
+    .unwrap();
+    enrol_resolution(&db, "done").await;
+    mark_tail_settled(&db, "done", 0).await.unwrap();
+    let orch = orchestrator(db, root.path());
+    let db = orch.db.local.clone();
+    let residence = crate::scratch::ensure_job_scratch_dir("done-job", None);
+    crate::execution::teardown::cleanup_issue_jobs(
+        &orch,
+        teardown_of("done", 0),
+        crate::execution::teardown::TeardownReason::Merged,
+    )
+    .await
+    .unwrap();
+    let entry = super::issue_entry(&db, "done").await.unwrap().unwrap();
+    assert!(entry.teardown_settled_at_ms.is_some());
+    assert_eq!(
+        entry.scratch_settled_at_ms, None,
+        "the scratch is still owed"
+    );
+    assert!(residence.exists(), "a live terminal keeps the scratch");
+
+    db.execute(
+        "UPDATE job_terminals SET status='exited', exited_at=2 WHERE id='terminal'",
+        (),
+    )
+    .await
+    .unwrap();
+    reconcile_resolved_resources_at(&orch, NOW).await;
+    assert!(!residence.exists(), "{}", residence.display());
+    assert!(entries(&db).await.is_empty(), "nothing is owed any more");
+}
+
+/// A resolved issue's teardown runs under its resolution guard: it waits for
+/// whoever holds it, the pass skips the issue meanwhile, and the teardown's
+/// mark is what retires the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teardown_waits_for_and_excludes_the_reconcile_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture("cleanups-teardown-guard.db").await;
+    db.write(|conn| Box::pin(async move { record_issue(conn, "done", Resolution::Merged).await }))
+        .await
+        .unwrap();
+    let token = issue_enrolment(&db, "done").await.unwrap().unwrap();
+    mark_resources_settled(&db, "done", &token).await.unwrap();
+    mark_tail_settled(&db, "done", 0).await.unwrap();
+    let orch = orchestrator(db, root.path());
+    let db = orch.db.local.clone();
+    let guard = crate::issues::crud::lock_resolution(&db, "done").await;
+    let tearing = orch.clone();
+    let teardown = cairn_common::task::spawn(async move {
+        crate::execution::teardown::cleanup_issue_jobs(
+            &tearing,
+            crate::execution::teardown::TeardownScope::Issue {
+                issue_id: "done".into(),
+                generation: 0,
+            },
+            crate::execution::teardown::TeardownReason::Merged,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!teardown.is_finished(), "teardown waits for the guard");
+    reconcile_resolved_resources_at(&orch, NOW + crate::execution::teardown::TEARDOWN_GRACE_MS)
+        .await;
+    assert_eq!(schedule(&db, "issue", "done").await, (0, None, None));
+    drop(guard);
+    teardown.await.unwrap().unwrap();
+    assert!(
+        entries(&db).await.is_empty(),
+        "the teardown's mark retired it"
+    );
+}
+
+/// The jobs of a resolved issue whose processes have all exited, plus 20
+/// running batches of another owner, settled as a resolution settles them.
+async fn settlement_reads(name: &str, jobs: usize) -> usize {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture(name).await;
+    let mut sql = String::new();
+    for job in 0..jobs {
+        sql.push_str(&format!(
+            "INSERT INTO jobs(id,project_id,issue_id,status,created_at,updated_at)
+               VALUES('job-{job}','p','done','complete',1,1);
+             INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+               VALUES('run-{job}','p','job-{job}','exited',1,1);"
+        ));
+    }
+    for batch in 0..20 {
+        sql.push_str(&format!(
+            "INSERT INTO run_batch_detached(request_id,job_id,run_id,commits,holds_branch,state,reason,created_ms)
+               VALUES('batch-{batch}','open-job','run',1,1,'running','detached',1);"
+        ));
+    }
+    db.execute_script(sql).await.unwrap();
+    record(&db, "done").await;
+    let orch = orchestrator(db, root.path());
+    let (resources, reads) = orch
+        .db
+        .local
+        .own_reads(settle_issue_resources(
+            &orch,
+            &orch.db.local,
+            "done",
+            Resolution::Merged,
+        ))
+        .await;
+    assert!(
+        !resources
+            .iter()
+            .any(|resource| resource.outcome
+                == crate::issues::status::SettlementOutcome::CleanupPending),
+        "{resources:?}"
+    );
+    reads.statements
+}
+
+/// Settlement reads each fact once for all of an issue's jobs: the count of
+/// statements does not grow with the jobs (cairn/9026 read ~6 per job).
+#[tokio::test]
+async fn settling_150_jobs_reads_a_constant_number_of_times() {
+    let few = settlement_reads("cleanups-reads-few.db", 3).await;
+    let many = settlement_reads("cleanups-reads-many.db", 150).await;
+    assert_eq!(few, many, "3 jobs read {few} statements, 150 read {many}");
 }
 
 #[tokio::test]

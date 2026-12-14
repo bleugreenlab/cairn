@@ -216,9 +216,11 @@ pub fn ensure_job_scratch_dir(job_id: &str, home_uri: Option<&str>) -> PathBuf {
 }
 
 /// Remove a job's registered scratch residence and its job-id-keyed directory
-/// (idempotent, best-effort). A missing directory is success: the OS may have
-/// reaped it, or the job may never have spawned a process.
-pub fn remove_job_scratch_dir(job_id: &str) {
+/// (idempotent). A missing directory is success: the OS may have reaped it, or
+/// the job may never have spawned a process. Whether both are gone: a failed
+/// deletion keeps the registration, so a later attempt still finds the
+/// residence it names.
+pub fn remove_job_scratch_dir(job_id: &str) -> bool {
     let mapped = mapped_job_scratch_dir(job_id);
     let unnamed = unnamed_job_scratch_dir(job_id);
     let mut dirs = Vec::with_capacity(2);
@@ -229,20 +231,30 @@ pub fn remove_job_scratch_dir(job_id: &str) {
         dirs.push(unnamed);
     }
 
+    let mut removed = true;
     for dir in dirs {
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => log::info!("Teardown: removed job scratch dir {}", dir.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!(
-                "Teardown: failed to remove job scratch dir {}: {e}",
-                dir.display()
-            ),
+            Err(e) => {
+                removed = false;
+                log::warn!(
+                    "Teardown: failed to remove job scratch dir {}: {e}",
+                    dir.display()
+                )
+            }
         }
     }
+    if !removed {
+        return false;
+    }
     match std::fs::remove_file(scratch_map_path(job_id)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => log::warn!("Failed to remove scratch-dir registration for job {job_id}: {e}"),
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            log::warn!("Failed to remove scratch-dir registration for job {job_id}: {e}");
+            false
+        }
     }
 }
 
@@ -306,6 +318,29 @@ mod tests {
         );
         assert_eq!(job_scratch_dir(&job_id), dir);
         remove_job_scratch_dir(&job_id);
+        assert!(!dir.exists());
+        assert!(!scratch_map_path(&job_id).exists());
+    }
+
+    /// A residence that could not be deleted is reported, and its
+    /// registration is kept so the next attempt still finds it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_deletion_keeps_the_residence_registered() {
+        use std::os::unix::fs::PermissionsExt;
+        let job_id = format!("test-{}", uuid::Uuid::new_v4());
+        let dir = ensure_job_scratch_dir(&job_id, Some("cairn://p/cairn/9183/1/builder"));
+        let held = dir.join("held");
+        std::fs::create_dir_all(held.join("inner")).unwrap();
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let removed = remove_job_scratch_dir(&job_id);
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!removed, "the deletion failed and says so");
+        assert_eq!(job_scratch_dir(&job_id), dir, "its registration is kept");
+        assert!(
+            remove_job_scratch_dir(&job_id),
+            "the next attempt removes it"
+        );
         assert!(!dir.exists());
         assert!(!scratch_map_path(&job_id).exists());
     }

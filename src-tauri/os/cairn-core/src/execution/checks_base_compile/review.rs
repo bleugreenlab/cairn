@@ -254,16 +254,21 @@ pub(crate) async fn attribute_review_compile(
 }
 
 /// Reconsider confirmed holds after evidence or branch coordinates change.
+/// Every hold is attempted; an error names each read or write that failed,
+/// so a caller that owes the recheck keeps owing it. A hold whose evidence no
+/// longer applies (no coordinates, an ambiguous merge base) is not a failure.
 pub(crate) async fn recheck_compile_holds(
     orch: &crate::orchestrator::Orchestrator,
     project: Option<&str>,
     only_job: Option<&str>,
-) {
+) -> Result<(), String> {
     use super::store;
     let db = &orch.db.local;
-    let Ok(held) = store::held(db, project).await else {
-        return;
-    };
+    let held = store::held(db, project).await.map_err(|error| {
+        log::warn!("could not read compile holds to recheck: {error}");
+        format!("compile holds are unreadable: {error}")
+    })?;
+    let mut failed: Vec<String> = Vec::new();
     let mut by_job = std::collections::BTreeMap::<_, Vec<_>>::new();
     for hold in held {
         if only_job.is_none_or(|job| job == hold.key.job_id) {
@@ -278,48 +283,78 @@ pub(crate) async fn recheck_compile_holds(
             crate::execution::checks_turn_end::turn_end_launchability(orch, &job).await,
             crate::execution::checks_turn_end::WaveLaunchability::Withdrawn(_)
         ) {
-            let _ = store::retire_job(
+            if let Err(error) = store::retire_job(
                 db,
                 &job,
                 "review owner is no longer active",
                 chrono::Utc::now().timestamp_millis(),
             )
-            .await;
+            .await
+            {
+                failed.push(format!("retiring {job}'s holds: {error}"));
+            }
             continue;
         }
-        let Ok(Some(coords)) =
-            crate::execution::checks_turn_end::resolve_job_coords(db, &job).await
-        else {
-            continue;
+        let coords = match crate::execution::checks_turn_end::resolve_job_coords(db, &job).await {
+            Ok(Some(coords)) => coords,
+            Ok(None) => continue,
+            Err(error) => {
+                failed.push(format!("{job}'s coordinates: {error}"));
+                continue;
+            }
         };
-        let Ok(head) = crate::execution::cache::resolve_job_logical_head(orch, &job).await else {
-            continue;
+        let head = match crate::execution::cache::resolve_job_logical_head(orch, &job).await {
+            Ok(head) => head,
+            Err(error) => {
+                failed.push(format!("{job}'s head: {error}"));
+                continue;
+            }
         };
         let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let read_jj = jj.clone();
         let config = orch.config_dir.clone();
         let worktree = PathBuf::from(&coords.repository_path);
-        let Ok(Ok(repository)) = tokio::task::spawn_blocking(move || {
+        let repository = match tokio::task::spawn_blocking(move || {
             crate::jj::coordinate_repository(&read_jj, &config, &worktree)
         })
         .await
-        else {
-            continue;
+        {
+            Ok(Ok(repository)) => repository,
+            Ok(Err(error)) => {
+                failed.push(format!("{job}'s repository: {error}"));
+                continue;
+            }
+            Err(error) => {
+                failed.push(format!("{job}'s repository: {error}"));
+                continue;
+            }
         };
-        let Ok(tip) = default_tip(db, &coords.project_id, &repository).await else {
-            continue;
+        let tip = match default_tip(db, &coords.project_id, &repository).await {
+            Ok(tip) => tip,
+            Err(error) => {
+                failed.push(format!("{job}'s default tip: {error}"));
+                continue;
+            }
         };
         let read_jj = jj.clone();
         let read_repo = repository.clone();
         let read_head = head.clone();
         let read_tip = tip.clone();
-        let Ok(Ok(bases)) = tokio::task::spawn_blocking(move || {
+        let bases = match tokio::task::spawn_blocking(move || {
             let jj = read_jj.pin_immutable_read(&read_repo, &[&read_head, &read_tip])?;
             crate::jj::merge_bases(&jj, &read_repo, &read_head, &read_tip)
         })
         .await
-        else {
-            continue;
+        {
+            Ok(Ok(bases)) => bases,
+            Ok(Err(error)) => {
+                failed.push(format!("{job}'s merge base: {error}"));
+                continue;
+            }
+            Err(error) => {
+                failed.push(format!("{job}'s merge base: {error}"));
+                continue;
+            }
         };
         let [base] = bases.as_slice() else {
             continue;
@@ -407,12 +442,17 @@ pub(crate) async fn recheck_compile_holds(
                 Ok(_) => {}
                 Err(error) => {
                     log::warn!("could not persist compile-hold successor for {job}: {error}");
+                    failed.push(format!("{job}'s successor: {error}"));
                 }
             }
         }
     }
-    let Ok(pending) = store::pending_rearms(db, project).await else {
-        return;
+    let pending = match store::pending_rearms(db, project).await {
+        Ok(pending) => pending,
+        Err(error) => {
+            failed.push(format!("pending successors are unreadable: {error}"));
+            Vec::new()
+        }
     };
     for demand in pending {
         if only_job.is_some_and(|job| job != demand.job_id) {
@@ -433,6 +473,7 @@ pub(crate) async fn recheck_compile_holds(
                     "could not retire compile-hold successor for {}: {error}",
                     demand.job_id
                 );
+                failed.push(format!("retiring {}'s successor: {error}", demand.job_id));
             }
             continue;
         }
@@ -448,6 +489,15 @@ pub(crate) async fn recheck_compile_holds(
             &demand.job_id,
             &demand.successor.attempt_id,
         );
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        log::warn!(
+            "compile-hold recheck left work undone: {}",
+            failed.join("; ")
+        );
+        Err(failed.join("; "))
     }
 }
 
