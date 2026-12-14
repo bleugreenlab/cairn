@@ -207,6 +207,14 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("main_incident_budget", "projects"),
     owned("main_incidents", "projects"),
     owned("main_incident_evidence", "projects"),
+    // The merge queue: a few rows per landed PR, and one state row per project.
+    owned("merge_queue_entries", "projects"),
+    owned("merge_queue_batches", "projects"),
+    owned("merge_queue_batch_members", "projects"),
+    owned("merge_queue_batch_lanes", "projects"),
+    owned("merge_queue_events", "projects"),
+    owned("merge_queue_outbox", "projects"),
+    owned("merge_queue_project_state", "projects"),
     // One row per previewed branch, and the preview instrument's events.
     owned("previews", "projects"),
     owned("preview_events", "projects"),

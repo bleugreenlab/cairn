@@ -238,6 +238,15 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("main_incident_budget", "project_id = ?1"),
     spec("main_incidents", "project_id = ?1"),
     spec("main_incident_evidence", "project_id = ?1"),
+    // Merge queue: entries before the batches that name them, members and
+    // lanes after their batches.
+    spec("merge_queue_entries", "project_id = ?1"),
+    spec("merge_queue_batches", "project_id = ?1"),
+    spec("merge_queue_batch_members", "project_id = ?1"),
+    spec("merge_queue_batch_lanes", "project_id = ?1"),
+    spec("merge_queue_events", "project_id = ?1"),
+    spec("merge_queue_outbox", "project_id = ?1"),
+    spec("merge_queue_project_state", "project_id = ?1"),
     spec("image_refs", "project_id = ?1"),
     spec("attachments", "project_id = ?1 OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
     spec(

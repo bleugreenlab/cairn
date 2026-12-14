@@ -47,6 +47,7 @@ pub mod cut_resume_ledger;
 pub mod events;
 pub mod history_pack;
 pub mod host_network;
+pub mod merge_queue;
 pub mod message_replacements;
 pub mod metrics;
 pub mod migration_files;

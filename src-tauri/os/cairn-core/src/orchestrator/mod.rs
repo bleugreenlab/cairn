@@ -62,6 +62,7 @@ mod integrity_sweep;
 pub mod landing;
 pub mod lifecycle;
 mod maintenance;
+pub mod merge_queue;
 pub mod model_defaults;
 pub mod model_selection;
 pub mod models;
