@@ -71,6 +71,19 @@ application database, and its tests fail when a table is added without a
 classification, when a table gains `search_*` triggers without being marked
 indexed, or when a class below loses its row in this document.
 
+### Everything an agent can read
+
+The catalog covers stored text; the inventory (`search/inventory.rs`) covers
+addresses. It gives every resource kind of the contract registry, and every
+readable thing outside it (project files, library definitions, help pages,
+commit messages, offered catalog items, node scratch, app logs), one line:
+indexed as a named content type, or not indexed with its reason in one
+sentence. Both are `match`es with no wildcard arm, so a new resource kind
+does not compile until it has a line. Its tests hold every indexed line to a
+public kind, require every public kind to be claimed, and index one document
+of each content type through the real drain to check that the address a hit
+carries parses to a kind whose line claims that type.
+
 Indexed content, by public kind:
 
 | Content | Kind and address | What is indexed |
@@ -83,6 +96,114 @@ Indexed content, by public kind:
 | Chat transcripts | `chat_turn`, `.../chat/turn/T` | The `content` of `user`, `assistant`, `tool_result` and legacy `text` events, archived history included. Tool inputs, thinking, `user:seed`/`launch`/`continuation` briefings and read results are not indexed. |
 | Messages | `message`, `cairn://p/P/messages/N` | Directs, issue-channel, thread-channel and project-board messages. The title is `from SENDER to RECIPIENTS`; the role is `system` for machine notices (`system`, `main cadence`, `route:*`, camp senders), `operator` for the operator, else `agent`. A message is found from its sender's and every recipient's thread and issue. |
 | Thread database rows | `thread_row`, `cairn://p/P/THREAD/db/TABLE/PK` | Every row of a thread table with a single-column primary key, text columns as `column: value` lines. A table without such a key has no row address and is not indexed. |
+| Project files | `file`, `file:PATH?branch=main` | Each project's default-branch tree, read from its object store at a commit: the files `read` shows (no symlinks, nothing git ignores), less any path under a read refusal or a sandbox deny entry, less binaries (a NUL byte in the first 8 KiB, or not UTF-8), less data and generated files (lockfiles, minified bundles, source maps, test snapshots, JSON/JSONL/CSV/TSV over 64 KiB, anything over 1 MiB) and whatever the project's own `.cairn/searchignore` (gitignore syntax, read from the indexed commit) lists. At most the first 512 KiB of a file; a cut file's title says so. The title is the path, so `in=title` finds a file by name. Found only by a caller whose run is in that project. |
+| Library definitions | `skill`, `agent`, `recipe`, `workflow`, `response`, `route`; `cairn://skills/ID` and the like | The definitions in force in each scope (every project, and the workspace as the empty scope): rows `LibraryRoots::list` marks Active, so an untrusted project layer, a shadowed definition, a pack collision and an item a pack offers but nobody installed never enter. The body is the definition file (`SKILL.md`, the agent, recipe, response or route file, a workflow's `workflow.yaml`), capped like a file. A search finds one scope's definitions: the project it names, else the caller's run project, else (for a caller with no run) the workspace's. A project's hit addresses `cairn://p/KEY/skills/ID` (and the like), which opens that project's definition whoever reads it; a workspace hit keeps the bare `cairn://skills/ID`, which means the workspace's for the run-less caller it is shown to. A project skill can be both a `file` hit (the default branch's text) and a `skill` hit (the text in force). |
+| Help pages | `help`, `cairn://help?kind=SLUG` and `cairn://help` | One page per resource kind, generated from its contract: name, address, description, its own read keys, its mutations and their keys, its related links. The read filters every affordance repeats (grep, context, paging, output mode) are on the general page only, with the read catalog and mutation reference, so a search for them does not return a page per kind. Workspace-scoped, so every caller finds them. |
+
+### Sources outside the database
+
+Help pages are not rows, so no trigger queues them. They come through the
+index's one path for text outside the database: an `ExternalSource`
+(`cairn_db::storage`) registered on the index at startup
+(`search/sources/`), fed by `search_outbox` rows whose `source_table` is the
+source's own. An `upsert` or `delete` names `{scope}:{key}`; a `resync`
+names a scope, re-reads it and deletes the keys it no longer lists, so a
+delete of an absent key is a no-op. A scope is a project id, or empty for
+the workspace, and it is the documents' `project_id`, so the drain's project
+authority covers them as it covers rows. A full rebuild reads every
+registered source, so a rebuild never drops them. A source that cannot be
+read leaves its entry pending for the next drain, since its marker already
+moved and nothing else would queue the work again; the rest of the batch
+applies.
+
+### Two rings: records, then documents
+
+Records (issues, comments, messages, transcripts and the other rows) are
+short and authored; documents outside the database (files, help pages,
+library definitions) are long natural text. One index holds both, but
+they are never one ranked list, and never one table of statistics: seven
+thousand files would otherwise decide which words count as distinctive for
+an issue, and take the first page from the records an agent was looking
+for. So every index search is a records search or an outside search
+(`Group` in `search_index.rs`): a search that names only outside kinds is
+an outside search, any other is a records search and never returns an
+outside document. Each is scored by BM25 on its own group's document
+count, token counts and document frequencies, and judged distinctive on
+the same counts. The records group's figures are the whole index's less
+the outside group's, which is small. Document counts and document
+frequencies are exact; the token totals behind BM25's average field length
+are not, because the index keeps each document's field length quantized,
+so a records search can score slightly differently from a records-only
+index. The evaluation set holds the same top-3 with every help page and
+the repository's files present. The outside group's totals are counted
+once per index generation and shared by every search until the next
+commit.
+
+A ranked read shows the records as its list, as before, and the outside
+kinds after it under their own heading (`Also in files, help and the
+library (5 of 41)`), with their own ranks and a `kind=` that searches only
+them. The section shows on the first page and holds five hits; that length
+is not yet fitted to cases whose answer is a file, help page or definition.
+Naming only outside kinds makes them the list, with no section; naming
+both puts the records in the list and the named outside kinds in the
+section. The SQL `hits()` follows the same rule: it ranks records unless
+its filters name only outside kinds.
+
+Freshness is a sweep the background drain runs about once a minute. Each
+source compares its change marker with the one `search_source_cursors`
+records for the scope and queues a resync when they differ. For help pages
+the marker is a hash of the generated pages, so they are re-indexed once
+after a build that changes them and never otherwise.
+
+Project files do not wait for the sweep. Their marker is the default-branch
+commit a project is indexed at, and the source reads documents at that
+commit. A refresh resolves the default branch as `read` does, from the
+bookmark in Cairn's own store, diffs the marker against it in the object
+store, queues an upsert or delete per changed path and moves the marker in
+one transaction, so a drain never reads new entries at the old commit. The
+move is a compare-and-swap: a refresh that read an older head loses to one
+that already moved the marker, re-reads, and diffs from there, so the
+marker never goes back. With no marker, or when the diff cannot be read or
+a `.gitignore` or `.cairn/searchignore` changed, it queues a resync of the
+project. A refresh runs after every default-branch advance is installed
+(Cairn's own merges, and an observed advance once its bookmark is
+reconciled), once at startup (a new project's first index), and about once
+a minute for every project, which catches an advance whose notification
+was missed. The bound is 60 seconds from the advance reaching Cairn's store
+to the merged file being findable. A rebuild
+forgets the marker of any source not registered when it ran (the
+orchestrator registers files after the startup rebuild), so the startup
+pass re-indexes it rather than trusting a marker whose documents are gone.
+
+Library definitions are swept by the orchestrator about once a minute. A
+scope's marker hashes its layers (the project's trust included) and the
+size and time of every listing input `library::list_inputs` names, so a
+definition written to disk, removed, or put in or out of force by a trust
+change is findable within about a minute. A project search and a search
+with no project each see one scope's definitions: the index holds the
+others behind a must-not clause, as it does other projects' files, because
+a project scope also includes the empty project id that workspace posts
+share.
+
+### Files and your branch
+
+File hits come from the default branch only. A hit addresses
+`file:PATH?branch=main`, the default branch's current file, which can differ
+from the indexed text for a moment after a merge, so it is never called
+exact. When the caller's branch changed that path, the hit says so and names
+`file:PATH`, the caller's own text. A file that exists only on the caller's
+branch is not found. Branch trees are many, short-lived and mostly copies of
+the default branch; a branch's own changes are its agent's own, listed by
+`cairn:@/vcs/diff` and grepped exactly by `read file:?grep=`. The default
+branch is the shared picture an agent lacks.
+
+A `file:` address cannot name another project, so a caller finds only its
+own run's project's files: the index holds other projects' files behind a
+must-not clause, and the `documents` view filters them out. A caller with no
+run project, and an enrolled API client, finds no files; a `kind=file` read
+says so in its header. At query time each file hit is re-checked against the
+read refusals and the current deny list; a refused path is dropped and an
+idempotent delete of its document is queued.
 
 Not indexed, in the application database. **Later** is a named follow-up;
 **never** is a decision, with its reason. Where to look instead is the
@@ -133,7 +254,7 @@ Not indexed, outside the database:
 
 | Content | Where to look | Status |
 |---|---|---|
-| Repository docs, skills, recipes and agent definitions | `file:docs`, `cairn://skills` | Later: indexed per revision, under a new kind. |
+| Library items a pack offers but nobody installed | the pack's catalog | Never: offered, not in force. |
 | Commit messages | `cairn:@/vcs/log?grep=` | Later: needs a decision on which branches. |
 | Node scratch | the node's scratch | Never: working space, deleted when its owner resolves. |
 | App logs | `~/.cairn/logs` | Never: machine noise that may carry secrets. |
@@ -151,11 +272,12 @@ Search is one resource at three scopes, all served by one reader:
 | `cairn://search` | Every project; `project=KEY` narrows to one |
 
 The corpus is issues, comments, artifacts, messages, chat turns (one document
-per indexed transcript event), posts, tenets and thread-database rows (see
-"What search covers"). The `kind` vocabulary is those names in the order of
-`SearchContentType`, from which the resource derives both the accepted values
-and the `kind` help: `issue`, `comment`, `artifact`, `chat_turn`, `message`,
-`post`, `tenet`, `thread_row`.
+per indexed transcript event), posts, tenets, thread-database rows and help
+pages (see "What search covers"). The `kind` vocabulary is those names in the
+order of `SearchContentType`, from which the resource derives both the
+accepted values and the `kind` help: `issue`, `comment`, `artifact`,
+`chat_turn`, `message`, `post`, `tenet`, `thread_row`, `help`, `file`,
+`skill`, `agent`, `recipe`, `workflow`, `response`, `route`.
 
 A scope is a set of documents, not of rows: a message counts as inside a
 thread or issue scope when its own thread or issue is in scope, or when one of

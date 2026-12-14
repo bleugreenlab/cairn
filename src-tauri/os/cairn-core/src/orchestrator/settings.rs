@@ -6,6 +6,18 @@ use crate::models::{ChannelsConfig, Settings, UpdateSettings};
 
 use super::Orchestrator;
 
+/// [`Orchestrator::sandbox_deny_read`] for a configuration directory, for
+/// callers that hold the directory rather than the orchestrator (search's
+/// file source, which applies it at ingest).
+pub(crate) fn sandbox_deny_read_paths(config_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut paths = settings::load_sandbox_deny_read(config_dir);
+    let credential = crate::authorization::protected::operator_credential_path(config_dir);
+    if !paths.contains(&credential) {
+        paths.push(credential);
+    }
+    paths
+}
+
 // Keep token resolution behind this closure: on macOS, merely reading a stored
 // token can open a keychain authorization dialog and block headless runners.
 fn validate_telegram_channel_update(
@@ -262,13 +274,7 @@ impl Orchestrator {
     /// getting one settings write approved, which is the reverse of the
     /// dependency this credential is supposed to have.
     pub(crate) fn sandbox_deny_read(&self) -> Vec<std::path::PathBuf> {
-        let mut paths = settings::load_sandbox_deny_read(&self.config_dir);
-        let credential =
-            crate::authorization::protected::operator_credential_path(&self.config_dir);
-        if !paths.contains(&credential) {
-            paths.push(credential);
-        }
-        paths
+        sandbox_deny_read_paths(&self.config_dir)
     }
 
     /// Update settings with partial input.

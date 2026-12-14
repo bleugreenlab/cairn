@@ -887,6 +887,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("merge_request_changed_files_backfill_state", MARKER),
     keep("skill_prompt_sharing_state", MARKER),
     keep("check_pass_backlog_state", MARKER),
+    keep(
+        "search_source_cursors",
+        "one row per external search source and scope",
+    ),
     keep("attention_push_retirement_backfill", MARKER),
     keep("embedding_state", MARKER),
     keep("integrity_sweep_state", MARKER),

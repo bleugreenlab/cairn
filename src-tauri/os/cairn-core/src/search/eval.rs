@@ -220,6 +220,99 @@ async fn rank_all(
     out
 }
 
+/// The documents outside the database a live index holds beside the corpus:
+/// every help page, and every text file of the repository this test runs in
+/// (filed under the corpus's `cairn` project, so they compete in its
+/// queries), each as the file source would index it.
+fn outside_documents(names: &Names) -> Vec<(SearchDocumentMeta, String)> {
+    let meta = |key: String, kind: &str, project_id: &str, title: String, uri: String| {
+        SearchDocumentMeta {
+            key,
+            kind: kind.to_string(),
+            project_id: project_id.to_string(),
+            issue: None,
+            thread_id: None,
+            job_id: None,
+            node: None,
+            turn: None,
+            role: String::new(),
+            title,
+            uri_base: "absolute".to_string(),
+            uri_tail: uri,
+            authored_uri_tail: None,
+            created_at: 0,
+            parties: Vec::new(),
+        }
+    };
+    let mut documents: Vec<(SearchDocumentMeta, String)> = super::sources::help::documents()
+        .into_iter()
+        .map(|page| {
+            let uri = if page.key.is_empty() {
+                "cairn://help".to_string()
+            } else {
+                format!("cairn://help?kind={}", page.key)
+            };
+            (
+                meta(format!("help::{}", page.key), "help", "", page.title, uri),
+                page.body,
+            )
+        })
+        .collect();
+    let Some(cairn) = names
+        .projects
+        .iter()
+        .find(|(_, key)| key.as_str() == "cairn")
+        .map(|(id, _)| id.clone())
+    else {
+        return documents;
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = root.canonicalize().expect("repository root");
+    let ignored = std::fs::read(root.join(super::sources::files::SEARCHIGNORE))
+        .ok()
+        .and_then(|bytes| super::sources::files::searchignore(&bytes));
+    for entry in ignore::WalkBuilder::new(&root)
+        .hidden(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build()
+        .flatten()
+    {
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(path) = entry.path().strip_prefix(&root) else {
+            continue;
+        };
+        let path = path.to_string_lossy().replace('\\', "/");
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        // The file source's own rules: the project list, then the defaults.
+        if ignored.as_ref().is_some_and(|ignored| {
+            ignored
+                .matched_path_or_any_parents(&path, false)
+                .is_ignore()
+        }) || super::sources::files::default_exclusion(&path, bytes.len()).is_some()
+        {
+            continue;
+        }
+        let Some((body, _)) = super::sources::files::indexed_text(&bytes) else {
+            continue;
+        };
+        documents.push((
+            meta(
+                format!("file:{cairn}:{path}"),
+                "file",
+                &cairn,
+                path.clone(),
+                format!("file:{path}?branch=main"),
+            ),
+            body,
+        ));
+    }
+    documents
+}
+
 #[derive(Debug)]
 struct Accuracy {
     queries: usize,
@@ -1144,22 +1237,16 @@ async fn live_ranking_report() {
 }
 
 async fn fixture_index() -> (tempfile::TempDir, SearchIndex, Names) {
+    fixture_index_with(false).await
+}
+
+/// The corpus fixture, with the documents outside the database beside it
+/// when `outside` holds.
+async fn fixture_index_with(outside: bool) -> (tempfile::TempDir, SearchIndex, Names) {
     let corpus: Corpus = serde_json::from_str(&data("corpus.json")).expect("corpus.json parses");
     let dir = tempfile::tempdir().expect("tempdir");
     let index = SearchIndex::open_or_create(dir.path().join("index")).expect("index opens");
     let background_body = vec![FILLER; corpus.background_words].join(" ");
-    index
-        .load_fixture(
-            corpus
-                .documents
-                .into_iter()
-                .map(FixtureDocument::into_indexed)
-                .collect(),
-            BACKGROUND,
-            &background_body,
-        )
-        .await
-        .expect("fixture loads");
     let names = Names {
         projects: corpus.projects,
         threads: corpus
@@ -1168,6 +1255,18 @@ async fn fixture_index() -> (tempfile::TempDir, SearchIndex, Names) {
             .map(|(id, name)| (id, cairn_uri::ThreadHome::top(name)))
             .collect(),
     };
+    let mut documents: Vec<(SearchDocumentMeta, String)> = corpus
+        .documents
+        .into_iter()
+        .map(FixtureDocument::into_indexed)
+        .collect();
+    if outside {
+        documents.extend(outside_documents(&names));
+    }
+    index
+        .load_fixture(documents, BACKGROUND, &background_body)
+        .await
+        .expect("fixture loads");
     (dir, index, names)
 }
 
@@ -1176,6 +1275,26 @@ async fn the_evaluation_set_keeps_its_top_three_accuracy() {
     let (_dir, index, names) = fixture_index().await;
     let ranks = rank_all(&index, &names, &eval_set()).await;
     println!("{}", report_row("fixture", &ranks));
+    let accuracy = accuracy(&ranks);
+    assert!(
+        accuracy.top3 >= TOP3_FLOOR,
+        "top-3 accuracy fell to {}/{} (floor {TOP3_FLOOR}): {accuracy:?}",
+        accuracy.top3,
+        accuracy.queries
+    );
+}
+
+/// The ranking guard for documents outside the database: with every help
+/// page and the repository's own text files in the index beside the corpus,
+/// the record list keeps its floor. Records and outside documents are scored
+/// on their own statistics and a records search never returns an outside
+/// one, so the list is the corpus's alone. Before that rule, the same fixture
+/// fell to 14/50 top-3 (19/50 with the outside kinds only filtered out).
+#[tokio::test]
+async fn the_record_list_keeps_its_floor_beside_documents_outside_the_database() {
+    let (_dir, index, names) = fixture_index_with(true).await;
+    let ranks = rank_all(&index, &names, &eval_set()).await;
+    println!("{}", report_row("fixture with files and help", &ranks));
     let accuracy = accuracy(&ranks);
     assert!(
         accuracy.top3 >= TOP3_FLOOR,

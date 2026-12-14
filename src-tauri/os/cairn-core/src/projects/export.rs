@@ -168,6 +168,7 @@ const EXPORT_KEYED: &[(&str, &str)] = &[];
 /// A manifest entry named here is dropped from the plan, so the sweep keeps it
 /// while the export does not.
 const EXPORT_EXCLUDED: &[(&str, &str)] = &[
+    ("search_source_cursors", "this install's search-index state: what its index last ingested from each source; a destination indexes from scratch"),
     ("outbound_calls", "install-local egress audit, evicted after 90 days"),
     ("object_grant_events", "install-local authorization evidence about this runner's object grants and mirrors, evicted after 14 days"),
     ("issue_filing_lookups", "this runner's filing-receipt telemetry, evicted after 180 days; a destination's own filings record their own"),

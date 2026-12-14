@@ -423,11 +423,20 @@ impl DbState {
             let mut tick = tokio::time::interval(SEARCH_DRAIN_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_error: Option<String> = None;
+            let mut ticks: u64 = 0;
             loop {
                 tick.tick().await;
                 let (Some(local), Some(search)) = (local.upgrade(), search.upgrade()) else {
                     return;
                 };
+                // External sources (help, files, library) queue their own
+                // resyncs when their markers move; the drain below applies them.
+                if ticks.is_multiple_of(SOURCE_SWEEP_TICKS) {
+                    if let Err(error) = crate::search::sources::sweep(&local).await {
+                        log::warn!("search source sweep failed: {error}");
+                    }
+                }
+                ticks = ticks.wrapping_add(1);
                 let drained = match local
                     .query_opt_i64(
                         "SELECT 1 FROM search_outbox WHERE status = 'pending' LIMIT 1",
@@ -482,6 +491,10 @@ impl ServingSearch {
 
 /// How often the background search drain looks for pending outbox rows.
 const SEARCH_DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Drain ticks between sweeps of the external search sources: about a
+/// minute, the freshness bound `docs/search.md` states for them.
+const SOURCE_SWEEP_TICKS: u64 = 120;
 
 /// A backfill's start and finish, with how many rows it queued and how long
 /// it took; the steps between are silent.

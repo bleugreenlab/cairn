@@ -28,9 +28,11 @@ pub mod catalog;
 #[cfg(test)]
 mod eval;
 pub(crate) mod grant;
+pub mod inventory;
 mod outbound;
 pub(crate) mod reads;
 pub mod resource;
+pub mod sources;
 mod thin;
 mod web;
 
@@ -270,6 +272,14 @@ fn build_uri(
             None => issue_or_project(),
         },
         SearchContentType::Tenet | SearchContentType::ThreadRow => build_project_uri(project_key),
+        SearchContentType::Help => "cairn://help".to_string(),
+        SearchContentType::File
+        | SearchContentType::Skill
+        | SearchContentType::Agent
+        | SearchContentType::Recipe
+        | SearchContentType::Workflow
+        | SearchContentType::Response
+        | SearchContentType::Route => build_project_uri(project_key),
     }
 }
 

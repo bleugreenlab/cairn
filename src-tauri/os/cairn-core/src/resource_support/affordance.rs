@@ -26,6 +26,32 @@ use cairn_uri::{CairnResource, ResourceKind};
 /// `-A`/`-B`/`-C` documentation gap).
 pub const UNIVERSAL_GREP_FILTER: &str = "- `grep=REGEX` searches rendered text with line-number-prefixed matches; long lines are windowed around matches. `head_limit` caps matches, not context lines, and reports the full total; `head_offset` skips matches. Beside grep, `offset`/`limit` choose the searched lines (or this resource's own record page). A body's `output_mode=count` counts matches.\n";
 
+/// The read filters every resource's affordance repeats: the grep contract and
+/// each modifier, as one block. The general `cairn://help` search document
+/// carries it once, so the kinds' own help documents need not.
+pub fn shared_read_filters() -> String {
+    let modifiers = cairn_common::query::READ_MODIFIERS
+        .iter()
+        .filter(|(_, _, file_only)| !file_only)
+        .map(|(key, grammar, _)| {
+            format!(
+                "`{}`",
+                cairn_common::query::read_modifier_label(key, grammar)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    format!("{UNIVERSAL_GREP_FILTER}- {modifiers}\n")
+}
+
+/// Whether `key` is one of the read filters [`shared_read_filters`] covers.
+pub fn is_shared_read_filter(key: &str) -> bool {
+    key == "grep"
+        || cairn_common::query::READ_MODIFIERS
+            .iter()
+            .any(|(modifier, _, _)| *modifier == key)
+}
+
 /// The transcript kinds, whose `grep` reads the events behind the digest rather
 /// than its rendered rows.
 pub const TRANSCRIPT_GREP_KINDS: [ResourceKind; 4] = [

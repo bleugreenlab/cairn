@@ -791,11 +791,7 @@ fn view_ctes(
              d.title AS title, char(57344) || 'b:' || d.key AS body, d.created_at AS created_at \
              FROM search_documents d, __names n WHERE {scope_predicate}{} \
              AND (d.kind <> 'chat_turn' OR d.title <> ''{authored_exception}))",
-            if excludes_rows {
-                " AND d.kind <> 'thread_row'"
-            } else {
-                ""
-            }
+            grant.sql_predicate("d", scope.searched_project())
         ),
     ];
     if !excludes_rows {
@@ -1027,11 +1023,7 @@ async fn eligible_keys(
     let mut eligible = HashSet::new();
     let keys: Vec<&String> = keys.iter().collect();
     for chunk in keys.chunks(500) {
-        let excluded = grant
-            .excluded_kinds
-            .iter()
-            .map(|kind| format!(" AND d.kind <> {}", sql_literal(kind)))
-            .collect::<String>();
+        let excluded = grant.sql_predicate("d", scope.searched_project());
         let sql = format!(
             "SELECT d.key FROM search_documents d WHERE d.key IN ({}) AND {}{excluded}",
             (1..=chunk.len())
@@ -1062,6 +1054,7 @@ struct SnippetQuery<'a> {
 /// stored text, rows from their thread stores, all scrubbed. A placeholder
 /// naming a key outside the caller's scope or grant becomes NULL.
 async fn hydrate(
+    orch: &Orchestrator,
     index: &crate::storage::SearchIndex,
     metadata: &LocalDb,
     scope: &Scope,
@@ -1082,6 +1075,9 @@ async fn hydrate(
         return Ok(());
     }
     let eligible = eligible_keys(metadata, scope, grant, &named).await?;
+    // A file body is held to what `read` serves this caller now, as a
+    // ranked hit is.
+    let eligible = grant.drop_refused_files(orch, eligible).await;
     let mut bodies = BTreeSet::new();
     let mut snippets: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     let mut thread_rows = BTreeSet::new();
@@ -1235,6 +1231,34 @@ fn search_read_failure(error: DbError) -> String {
     }
 }
 
+/// Ranked `(source key, score)` pairs, and the note a cut list carries.
+type RankedHits = (Vec<(String, f64)>, Option<String>);
+
+/// One `hits()` call's ranked keys, capped at `cap`, and the note a cut list
+/// carries. Whatever the grant holds back, refused files included, is a
+/// must-not term in `filters`, so it is neither counted in the note nor
+/// ranked ahead of an eligible match: a refused key would otherwise surface
+/// in joins and aggregates though no view row carries it.
+fn ranked_hits(
+    index: &crate::storage::SearchIndex,
+    query: &str,
+    filters: &crate::models::SearchFilters,
+    project_ids: &[String],
+    cap: Option<usize>,
+) -> Result<RankedHits, String> {
+    let found = index
+        .search_keys(query, filters, Some(project_ids), cap)
+        .map_err(|error| format!("hits('{query}') failed: {error}"))?;
+    let note = cap.filter(|cap| found.matched > *cap).map(|cap| {
+        format!(
+            "hits('{query}') matched {}; ranked top {cap} used; push filters into its second \
+             argument",
+            found.matched
+        )
+    });
+    Ok((found.hits, note))
+}
+
 async fn run_statement(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1270,22 +1294,15 @@ async fn run_statement(
             .map(|pair| pair.split_once('=').unwrap_or((pair, "")));
         let args = FilterArgs::parse(pairs, "hits()")?;
         let filters = index_filters(db, scope, &args, grant).await?;
-        let found = index
-            .search_keys(
-                &call.query,
-                &filters,
-                Some(&scope.project_ids),
-                paged.then_some(HITS_CAP),
-            )
-            .map_err(|error| format!("hits('{}') failed: {error}", call.query))?;
-        if paged && found.matched > HITS_CAP {
-            notes.push(format!(
-                "hits('{}') matched {}; ranked top {HITS_CAP} used; push filters into its second \
-                 argument",
-                call.query, found.matched
-            ));
-        }
-        hits_ctes.push(hits_cte(position + 1, &found.hits));
+        let (held, note) = ranked_hits(
+            index,
+            &call.query,
+            &filters,
+            &scope.project_ids,
+            paged.then_some(HITS_CAP),
+        )?;
+        notes.extend(note);
+        hits_ctes.push(hits_cte(position + 1, &held));
         hit_queries.push(SnippetQuery {
             query: &call.query,
             authored: filters.authored,
@@ -1308,7 +1325,16 @@ async fn run_statement(
         .await
         .map_err(search_read_failure)?;
     let mut page = read.value;
-    hydrate(index, &metadata, scope, grant, &mut page.rows, &hit_queries).await?;
+    hydrate(
+        orch,
+        index,
+        &metadata,
+        scope,
+        grant,
+        &mut page.rows,
+        &hit_queries,
+    )
+    .await?;
 
     let shown = page.rows.len();
     let mut out = format!(
@@ -1355,6 +1381,374 @@ async fn run_statement(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::{SearchDocumentMeta, SearchIndex};
+
+    /// Files of projects `p` and `q`, one of `p`'s under a deny entry, and a
+    /// skill in `p`'s scope and in the workspace's, as index metadata.
+    async fn file_and_library_metadata() -> (tempfile::TempDir, SearchIndex) {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open_or_create(dir.path().join("index")).unwrap();
+        let meta = |key: &str, kind: &str, project: &str| SearchDocumentMeta {
+            key: key.to_string(),
+            kind: kind.to_string(),
+            project_id: project.to_string(),
+            issue: None,
+            thread_id: None,
+            job_id: None,
+            node: None,
+            turn: None,
+            role: String::new(),
+            title: key.to_string(),
+            uri_base: "absolute".to_string(),
+            uri_tail: format!("cairn://test/{key}"),
+            authored_uri_tail: None,
+            created_at: 1,
+            parties: Vec::new(),
+        };
+        index
+            .load_fixture(
+                vec![
+                    (meta("file:p:a.txt", "file", "p"), "pelagine".into()),
+                    (meta("file:p:private/b.txt", "file", "p"), "pelagine".into()),
+                    (meta("file:q:a.txt", "file", "q"), "pelagine".into()),
+                    (meta("skill:p:x", "skill", "p"), "pelagine".into()),
+                    (meta("skill::y", "skill", ""), "pelagine".into()),
+                ],
+                0,
+                "",
+            )
+            .await
+            .unwrap();
+        (dir, index)
+    }
+
+    fn workspace_scope() -> Scope {
+        Scope {
+            label: "the workspace".to_string(),
+            project_ids: vec!["p".to_string(), "q".to_string(), String::new()],
+            project: None,
+            thread_id: None,
+            issue: None,
+        }
+    }
+
+    fn run_in_p(checkout: &std::path::Path) -> SearchGrant {
+        SearchGrant {
+            excluded_kinds: Vec::new(),
+            files: Some(grant::FileScope {
+                project_id: "p".to_string(),
+                checkout: checkout.to_path_buf(),
+                changed: Default::default(),
+                refused_prefixes: Vec::new(),
+            }),
+            run_project: Some("p".to_string()),
+        }
+    }
+
+    const ALL_KEYS: [&str; 5] = [
+        "file:p:a.txt",
+        "file:p:private/b.txt",
+        "file:q:a.txt",
+        "skill:p:x",
+        "skill::y",
+    ];
+
+    /// A deny entry inside the checkout, added after the file was indexed,
+    /// holds it back before any statement runs: no `documents` row (so no
+    /// title, address or share of an aggregate), no `hits()` match, and no
+    /// hydration.
+    #[tokio::test]
+    async fn a_newly_denied_file_is_gone_from_every_sql_relation() {
+        let (_dir, index) = file_and_library_metadata().await;
+        let metadata = index.metadata_db().await.unwrap();
+        let scope = workspace_scope();
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(checkout.path().join("private")).unwrap();
+        let mut denied = run_in_p(checkout.path());
+        if let Some(files) = denied.files.as_mut() {
+            files.refused_prefixes =
+                grant::refused_prefixes(checkout.path(), &[checkout.path().join("private")]);
+            assert_eq!(files.refused_prefixes, ["private"]);
+        }
+        let query = |sql: &str, grant: &SearchGrant| {
+            let sql = format!(
+                "WITH {} {sql}",
+                view_ctes(&scope, &Names::default(), grant, &[], &[])
+            );
+            let metadata = metadata.clone();
+            async move {
+                metadata
+                    .query_all(sql, (), |row| row.text(0))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            query(
+                "SELECT key FROM documents WHERE kind = 'file' ORDER BY key",
+                &denied
+            )
+            .await,
+            ["file:p:a.txt"]
+        );
+        assert_eq!(
+            query(
+                "SELECT CAST(count(*) AS TEXT) FROM documents WHERE kind = 'file'",
+                &denied
+            )
+            .await,
+            ["1"],
+            "the refused file is in no aggregate"
+        );
+        let files = denied.files.as_ref().unwrap();
+        assert!(files.refuses("private/b.txt"));
+        assert!(!files.refuses("a.txt"));
+        assert!(!files.refuses("privateer.txt"), "a prefix is a directory");
+        assert_eq!(denied.refused_file_keys(), ["file:p:private"]);
+        assert_eq!(denied.refused_file_key_prefixes(), ["file:p:private/"]);
+        let keys: BTreeSet<String> = ALL_KEYS.iter().map(|key| key.to_string()).collect();
+        let mut eligible: Vec<String> = eligible_keys(&metadata, &scope, &denied, &keys)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        eligible.sort();
+        assert_eq!(eligible, ["file:p:a.txt", "skill:p:x"]);
+    }
+
+    /// A newly denied file that outranks every permitted match is neither
+    /// counted nor takes a place under the cap: the permitted match below it
+    /// fills the capped list, and the cut note counts only what is eligible.
+    #[tokio::test]
+    async fn a_denied_file_ranked_first_takes_no_place_under_the_hits_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open_or_create(dir.path().join("index")).unwrap();
+        let meta = |key: &str| SearchDocumentMeta {
+            key: key.to_string(),
+            kind: "file".to_string(),
+            project_id: "p".to_string(),
+            issue: None,
+            thread_id: None,
+            job_id: None,
+            node: None,
+            turn: None,
+            role: String::new(),
+            title: String::new(),
+            uri_base: "absolute".to_string(),
+            uri_tail: format!("cairn://test/{key}"),
+            authored_uri_tail: None,
+            created_at: 1,
+            parties: Vec::new(),
+        };
+        let dense = "pelagine pelagine pelagine pelagine".to_string();
+        let sparse = "pelagine among many other unrelated words here".to_string();
+        index
+            .load_fixture(
+                vec![
+                    (meta("file:p:private/b.txt"), dense.clone()),
+                    (meta("file:p:private/c.txt"), dense),
+                    (meta("file:p:a.txt"), sparse.clone()),
+                    (meta("file:p:d.txt"), sparse),
+                ],
+                0,
+                "",
+            )
+            .await
+            .unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let mut denied = run_in_p(checkout.path());
+        denied.files.as_mut().unwrap().refused_prefixes = vec!["private".to_string()];
+        // Files are an outside kind: a search that names no kind is a
+        // records search and never returns one.
+        let filters = |grant: &SearchGrant| crate::models::SearchFilters {
+            content_types: Some(vec![crate::models::SearchContentType::File.to_string()]),
+            exclude_keys: grant.refused_file_keys(),
+            exclude_key_prefixes: grant.refused_file_key_prefixes(),
+            file_project: grant.file_project().map(str::to_string),
+            ..Default::default()
+        };
+        let projects = ["p".to_string()];
+        let keys = |hits: Vec<(String, f64)>| -> Vec<String> {
+            hits.into_iter().map(|(key, _)| key).collect()
+        };
+
+        let (open, note) = ranked_hits(
+            &index,
+            "pelagine",
+            &filters(&run_in_p(checkout.path())),
+            &projects,
+            Some(2),
+        )
+        .unwrap();
+        let mut open = keys(open);
+        open.sort();
+        assert_eq!(
+            open,
+            ["file:p:private/b.txt", "file:p:private/c.txt"],
+            "the denied files outrank the permitted ones"
+        );
+        assert!(note.unwrap().contains("matched 4"));
+
+        let (held, note) =
+            ranked_hits(&index, "pelagine", &filters(&denied), &projects, Some(2)).unwrap();
+        let mut held = keys(held);
+        held.sort();
+        assert_eq!(held, ["file:p:a.txt", "file:p:d.txt"]);
+        assert_eq!(note, None, "two eligible matches fit a cap of two");
+
+        let (held, note) =
+            ranked_hits(&index, "pelagine", &filters(&denied), &projects, Some(1)).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(!held[0].0.starts_with("file:p:private/"));
+        assert!(
+            note.unwrap().contains("matched 2;"),
+            "the note counts eligible matches only"
+        );
+    }
+
+    /// The pre-query refusal is the operator credential boundary's: every
+    /// credential file it covers in any Cairn home inside the checkout is
+    /// refused (the sealed store and a peer home's secret, not only this
+    /// install's operator credential), and nothing else is.
+    #[test]
+    fn the_pre_query_refusal_is_the_credential_boundarys() {
+        // Every name the boundary covers, read from the shared list so this
+        // test names no credential constant itself.
+        let names: Vec<&str> = cairn_common::auth::CREDENTIAL_FILES
+            .iter()
+            .copied()
+            .chain(["notes.txt"])
+            .collect();
+        // A project rooted at the OS home holds every Cairn home in its tree:
+        // this install's, a peer's, and another install's dev-instance home.
+        let os_home = tempfile::tempdir().unwrap();
+        let root = os_home.path().canonicalize().unwrap();
+        let homes = [".cairn", ".cairn-peer", ".cairn-dev-x"];
+        for home in homes {
+            std::fs::create_dir_all(root.join(home)).unwrap();
+            for file in &names {
+                std::fs::write(root.join(home).join(file), "x").unwrap();
+            }
+        }
+        let config_dir = root.join(".cairn");
+        let floor = cairn_sandbox::OperatorCredentialFloor::new(Some(root.clone()), []);
+        let scope = grant::FileScope {
+            project_id: "p".to_string(),
+            checkout: root.clone(),
+            changed: Default::default(),
+            refused_prefixes: grant::refused_prefixes(
+                &root,
+                &grant::refused_host_paths(&config_dir, Vec::new(), floor.clone()),
+            ),
+        };
+        let canonical = floor.with_home(&config_dir);
+        let mut refused = Vec::new();
+        for home in homes {
+            for file in &names {
+                let path = format!("{home}/{file}");
+                assert_eq!(
+                    scope.refuses(&path),
+                    canonical.names_credential(&root.join(&path)),
+                    "{path}"
+                );
+                if scope.refuses(&path) {
+                    refused.push(path);
+                }
+            }
+        }
+        // A peer home's every credential file, not only this install's
+        // operator credential.
+        for file in cairn_common::auth::CREDENTIAL_FILES {
+            assert!(refused.contains(&format!(".cairn-peer/{file}")), "{file}");
+        }
+        assert!(!refused.iter().any(|path| path.ends_with("notes.txt")));
+    }
+
+    /// The `documents` view and SQL hydration's gate apply the rules ranked
+    /// reads apply: a run in `p` sees `p`'s files and `p`'s definitions; a
+    /// caller with no run sees no files and the workspace's definitions. A
+    /// body whose path a deny entry now covers is not hydrated, and its
+    /// delete is queued.
+    #[tokio::test]
+    async fn sql_views_and_hydration_hold_the_file_and_library_rules() {
+        let (_dir, index) = file_and_library_metadata().await;
+        let metadata = index.metadata_db().await.unwrap();
+        let scope = workspace_scope();
+        let checkout = tempfile::tempdir().unwrap();
+        let in_p = run_in_p(checkout.path());
+        let run_less = SearchGrant::default();
+        let keys: BTreeSet<String> = ALL_KEYS.iter().map(|key| key.to_string()).collect();
+        let sorted = |set: HashSet<String>| -> Vec<String> {
+            let mut keys: Vec<String> = set.into_iter().collect();
+            keys.sort();
+            keys
+        };
+
+        // Hydration's gate.
+        assert_eq!(
+            sorted(
+                eligible_keys(&metadata, &scope, &in_p, &keys)
+                    .await
+                    .unwrap()
+            ),
+            ["file:p:a.txt", "file:p:private/b.txt", "skill:p:x"]
+        );
+        assert_eq!(
+            sorted(
+                eligible_keys(&metadata, &scope, &run_less, &keys)
+                    .await
+                    .unwrap()
+            ),
+            ["skill::y"]
+        );
+
+        // The documents view.
+        let view = |grant: &SearchGrant| {
+            format!(
+                "WITH {} SELECT key FROM documents ORDER BY key",
+                view_ctes(&scope, &Names::default(), grant, &[], &[])
+            )
+        };
+        let rows = |sql: String| {
+            let metadata = metadata.clone();
+            async move {
+                metadata
+                    .query_all(sql, (), |row| row.text(0))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            rows(view(&in_p)).await,
+            ["file:p:a.txt", "file:p:private/b.txt", "skill:p:x"]
+        );
+        assert_eq!(rows(view(&run_less)).await, ["skill::y"]);
+
+        // The refusal step hydration runs on its eligible keys.
+        let outbox = crate::storage::migrated_test_db("search-sql-refused-files.db").await;
+        let config = tempfile::tempdir().unwrap();
+        let deny = vec![checkout.path().join("private")];
+        std::fs::create_dir_all(&deny[0]).unwrap();
+        let eligible = eligible_keys(&metadata, &scope, &in_p, &keys)
+            .await
+            .unwrap();
+        let held = in_p
+            .drop_refused_files_with(config.path(), &deny, &outbox, eligible)
+            .await;
+        assert_eq!(sorted(held), ["file:p:a.txt", "skill:p:x"]);
+        let queued = outbox
+            .query_all(
+                "SELECT source_id, op FROM search_outbox WHERE source_table = 'project_files'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            queued,
+            [("p:private/b.txt".to_string(), "delete".to_string())]
+        );
+    }
 
     /// A search read maintenance kept from finishing says so, says nothing
     /// partial was kept, is never retried under a decoding, and says how to

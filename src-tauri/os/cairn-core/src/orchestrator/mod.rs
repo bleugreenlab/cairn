@@ -74,7 +74,7 @@ pub mod recipes;
 pub mod replay_base;
 pub mod served_api;
 pub mod session;
-mod settings;
+pub(crate) mod settings;
 mod sign_in_notices;
 pub(crate) mod weight_peers;
 pub use sign_in_notices::time_left as sign_in_time_left;
@@ -4242,6 +4242,9 @@ impl Orchestrator {
 
             crate::orchestrator::base_advance::reconcile_startup_remote_default_advances(&orch)
                 .await;
+            // After the catch-up, so each project's files index at the head
+            // the runner just brought current.
+            crate::search::sources::start(&orch).await;
             crate::execution::checks_main::origin_observed(&orch).await;
             // After the catch-up, so project `launch` services start from the
             // base tip the runner has just brought current. Thread-owned

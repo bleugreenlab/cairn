@@ -3203,6 +3203,8 @@ pub(crate) async fn follow_base_advance(
         crate::project_services::supervisor::note_base_advance(orch, project_id);
         crate::projects::codemap::note_base_advance(orch, db, project_id, repo_path, base_branch)
             .await;
+        // Search holds the base tree's files, so the merge changes them too.
+        crate::search::sources::files::note_base_advance(orch, project_id, repo_path, base_branch);
     }
 
     // Anything cut FROM the branch that just merged loses its base the moment
@@ -3569,6 +3571,13 @@ async fn reconcile_default_advance_with_budget(
         // After base synchronization recovers, the heartbeat catches a
         // missed publication.
         crate::publications::note_base_advance(orch, project_id);
+        // Search reads the default bookmark too, for the same reason.
+        crate::search::sources::files::note_base_advance(
+            orch,
+            project_id,
+            &repo_path,
+            default_branch,
+        );
     }
     bookmark
 }

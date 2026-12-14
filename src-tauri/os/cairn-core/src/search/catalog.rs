@@ -9,6 +9,10 @@
 //! hold the registry to the schema, to the index's triggers, to the public
 //! kinds and to that document, so a new table, a new trigger or a dropped
 //! doc row fails the build until it is classified.
+//!
+//! The catalog answers for tables; [`super::inventory`] answers for every
+//! address an agent can read, resource kinds and sources outside the
+//! database alike.
 
 /// Why a table is never indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -574,6 +578,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             // The index's own queue and backfill cursors.
             "search_backfills",
             "search_outbox",
+            "search_source_cursors",
             "service_schedules",
             "session_positions",
             "session_skyline_watermarks",
@@ -754,6 +759,14 @@ mod tests {
         // Thread rows come from thread databases, not a main-database table
         // (`thread_databases_yield_rows_only_for_addressable_tables`).
         covered.insert("thread_row");
+        // External sources (help, files, library) are not tables either; the
+        // inventory (`super::inventory`) accounts for them.
+        covered.extend(
+            SearchContentType::ALL
+                .iter()
+                .filter(|content_type| content_type.is_external())
+                .map(|content_type| content_type.public_kind()),
+        );
         assert_eq!(covered, public);
     }
 

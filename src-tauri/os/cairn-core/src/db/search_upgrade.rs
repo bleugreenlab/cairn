@@ -60,6 +60,9 @@ impl DbState {
         let serving = self.search_index();
         let generation = uuid::Uuid::new_v4();
         let shadow = Arc::new(open_generation(&generation_path(base, generation))?);
+        // Sources registered after boot (a project's files, the library)
+        // belong to the serving generation; its replacement indexes them too.
+        shadow.inherit_external_sources(&serving);
         serving.start_upgrade_capture().await;
         let result = async {
             let count = shadow.rebuild_shadow(&self.local).await?;
@@ -118,6 +121,7 @@ impl Drop for UpgradeProgress<'_> {
 fn open_generation(path: &Path) -> DbResult<SearchIndex> {
     let index = SearchIndex::open_for_serving(path)?;
     index.set_thread_row_source(Arc::new(crate::threads::search_rows::ThreadStoreRows));
+    crate::search::sources::register(&index);
     Ok(index)
 }
 

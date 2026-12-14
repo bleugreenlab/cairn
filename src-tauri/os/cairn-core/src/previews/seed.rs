@@ -393,6 +393,9 @@ const OPERATIONAL: &[&str] = &[
     "search_reads",
     "outbound_calls",
     "search_results",
+    // What this install's index last ingested per source; a preview indexes
+    // from scratch, so a copied cursor would claim documents it lacks.
+    "search_source_cursors",
     "search_id_watermark",
     "service_log",
     "service_schedules",

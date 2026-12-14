@@ -512,6 +512,27 @@ impl ProjectOverlayRegistry {
             .entries(base_commit, head_commit, prefix, limits)
     }
 
+    /// Every path the coordinate `head` changes against `base` (edited, added
+    /// or deleted): the paths whose text on that branch differs from the base
+    /// tree's. Read-only, from the same cached corrections reads use.
+    pub(crate) fn changed_paths(
+        &self,
+        project_id: &str,
+        repository_path: &Path,
+        base_commit: &str,
+        head_commit: &str,
+        limits: &ObjectReadLimits,
+    ) -> Result<BTreeSet<String>, ObjectReadError> {
+        if base_commit == head_commit {
+            return Ok(BTreeSet::new());
+        }
+        Ok(self
+            .state(project_id, repository_path)
+            .corrections(base_commit, head_commit, limits)?
+            .whiteouts
+            .clone())
+    }
+
     pub fn load_entries(
         &self,
         project_id: &str,

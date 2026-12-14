@@ -1006,6 +1006,7 @@ mod tests {
         };
         let client = SearchGrant {
             excluded_kinds: vec![grant::THREAD_ROW_KIND],
+            ..Default::default()
         };
         assert_eq!(
             render_row(&row, None, &client),

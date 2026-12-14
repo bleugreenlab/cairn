@@ -193,6 +193,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("action_configs", "project_id = ?1"),
     spec("skill_configs", "project_id = ?1"),
     spec("threads", "project_id = ?1"),
+    spec("search_source_cursors", "project_id = ?1"),
     spec("tenets", "project_id = ?1"),
     spec("tenet_supersessions", "project_id = ?1"),
     spec("tenet_errata", "project_id = ?1"),

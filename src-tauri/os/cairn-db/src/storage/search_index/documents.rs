@@ -536,6 +536,53 @@ pub(super) async fn thread_row_keys(
     })
 }
 
+/// The keys indexed for one scope of an external source, across its content
+/// types. A key range over the primary key, so it seeks rather than scans.
+pub(super) async fn external_keys(
+    db: &LocalDb,
+    content_types: &[SearchContentType],
+    scope: &str,
+) -> DbResult<Vec<String>> {
+    let mut keys = Vec::new();
+    for content_type in content_types {
+        // Every key of the scope starts `{type}:{scope}:`; `;` is the
+        // character after `:`, so the range is exactly that prefix.
+        let low = source_key(content_type, &format!("{scope}:"));
+        let high = source_key(content_type, &format!("{scope};"));
+        keys.extend(
+            db.query_all(
+                "SELECT key FROM search_documents WHERE key >= ?1 AND key < ?2",
+                (low, high),
+                |row| row.text(0),
+            )
+            .await?,
+        );
+    }
+    Ok(keys)
+}
+
+/// The address of an external source's document, from its type and its
+/// `{scope}:{key}` source id. `None` for a type no external source supplies.
+pub(super) fn external_uri(content_type: &SearchContentType, source_id: &str) -> Option<String> {
+    let (_, key) = source_id.split_once(':')?;
+    match content_type {
+        SearchContentType::Help if key.is_empty() => Some("cairn://help".to_string()),
+        SearchContentType::Help => Some(format!("cairn://help?kind={key}")),
+        // The default branch's current file: the index holds that branch's
+        // text, which a just-merged change may make differ for a moment.
+        SearchContentType::File => Some(format!("file:{key}?branch=main")),
+        // The bare library address, which resolves to the definition in
+        // force for the reader's project.
+        SearchContentType::Skill => Some(format!("cairn://skills/{key}")),
+        SearchContentType::Agent => Some(format!("cairn://agents/{key}")),
+        SearchContentType::Recipe => Some(format!("cairn://recipes/{key}")),
+        SearchContentType::Workflow => Some(format!("cairn://workflows/{key}")),
+        SearchContentType::Response => Some(format!("cairn://responses/{key}")),
+        SearchContentType::Route => Some(format!("cairn://routes/{key}")),
+        _ => None,
+    }
+}
+
 fn placeholders(count: usize) -> String {
     (1..=count)
         .map(|index| format!("?{index}"))
@@ -747,6 +794,18 @@ impl Locator {
                 let parent = *self.post_comment_parents.get(&document.source_id)?;
                 let comment = document.source_id.parse::<i64>().ok()?;
                 ("absolute", build_post_comment_uri(parent, comment))
+            }
+            // A project-scope library definition is addressed through its
+            // project (`cairn://p/KEY/skills/ID`), which opens that
+            // project's definition whoever reads it; the bare address would
+            // resolve against the reader's own run.
+            ref content_type if content_type.is_library() && !document.project_id.is_empty() => {
+                self.project_keys.get(&document.project_id)?;
+                let bare = external_uri(content_type, &document.source_id)?;
+                ("project", bare.strip_prefix("cairn:/")?.to_string())
+            }
+            ref content_type if content_type.is_external() => {
+                ("absolute", external_uri(content_type, &document.source_id)?)
             }
             SearchContentType::ThreadRow => {
                 let project = self.project_keys.get(&document.project_id)?;

@@ -144,8 +144,9 @@ pub use runtime_admission::{
     WithdrawnAdmission, CALL_ADMISSION_WORKSPACE, DEFAULT_URGENT_BURST,
 };
 pub use search_index::{
-    backfill as search_backfill, epoch_seconds, source_key, DocumentAddress, FutureTimestamp,
-    QueryPhrase, QueryTerm, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit,
+    backfill as search_backfill, epoch_seconds, queue_external, queue_external_at, source_key,
+    DocumentAddress, ExternalDoc, ExternalEntry, ExternalOp, ExternalSource, FutureTimestamp,
+    Group, QueryPhrase, QueryTerm, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit,
     SearchKeyHits, StoredBody, ThreadRowDoc, ThreadRowSource, JOB_EVENTS_OUTBOX_TABLE,
     SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION, THREAD_ROWS_OUTBOX_TABLE,
 };

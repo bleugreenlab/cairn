@@ -365,6 +365,7 @@ function canonicalDestination(path: string): string {
 }
 
 export type Config = { source: string; root: string; log: string; report: string; helper: string; kind: string; command: string[] };
+
 export function validateConsumer(c: Config) {
   requireThat(c.command.length > 0, "explicit consumer required");
   if (c.kind === "review-load") {

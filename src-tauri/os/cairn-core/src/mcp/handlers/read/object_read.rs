@@ -246,7 +246,9 @@ pub(super) fn visible_files(
         .collect()
 }
 
-pub(super) fn visible_entries(
+/// The entries `read` shows: no symlinks, nothing the stored `.gitignore`
+/// files ignore. Search's file source indexes exactly these.
+pub(crate) fn visible_entries(
     entries: Vec<ContentEntry>,
     prefix: &str,
     mut load_ignore: impl FnMut(&str) -> Result<std::sync::Arc<[u8]>, ObjectReadError>,

@@ -20,7 +20,7 @@ pub enum AuthoredSearch {
 /// order. `cairn-common` cannot see that enumeration, so cairn-core's
 /// `the_kind_help_lists_every_public_kind` holds this text to it.
 pub const SEARCH_KIND_VALUES: &str =
-    "comma list of issue, comment, artifact, chat_turn, message, post, tenet, thread_row";
+    "comma list of issue, comment, artifact, chat_turn, message, post, tenet, thread_row, help, file, skill, agent, recipe, workflow, response, route";
 
 macro_rules! search_description {
     ($scope:literal) => {
@@ -31,7 +31,14 @@ macro_rules! search_description {
              per artifact), messages (directs, issue, thread and board messages, each at its own \
              cairn://p/KEY/messages/N and found from its sender's and every recipient's scope), \
              chat turns (one document per indexed transcript event, packed history included), \
-             posts, tenets (with their verdicts) and thread-database rows; docs/search.md lists \
+             posts, tenets (with their verdicts), thread-database rows and help pages (one per \
+             resource kind at cairn://help?kind=SLUG, and the general cairn://help) and project files \
+             (kind file, at file:PATH?branch=main, only your own run's project). File hits come from \
+             the default branch: a file only on your branch is not found, and a hit whose path your \
+             branch changed is marked; read file:PATH for your branch's text. Library definitions in \
+             force (kinds skill, agent, recipe, workflow, response, route, at cairn://skills/ID and \
+             the like) are the project's for a project search and the workspace's for one without \
+             a project. docs/search.md lists \
              what it does not cover and where to look instead. It returns only what a plain read \
              would: an outside client's grant excludes thread_row (cairn/8011).\n\
              q= ranks lexically, two lines per hit (uri, kind, time, role, turn span, then an \
@@ -49,7 +56,7 @@ macro_rules! search_description {
              documents(key, uri, kind, project, issue, node, turn, thread, role, title, body, \
              created_at): key is the unique `type:id` source key; uri opens the document, and \
              several events of one turn share it, as do an artifact's versions; kind is \
-             issue|comment|artifact|chat_turn|message|post|tenet|thread_row; project and thread are today's names (NULL for a \
+             issue|comment|artifact|chat_turn|message|post|tenet|thread_row|help|file|skill|agent|recipe|workflow|response|route; project and thread are today's names (NULL for a \
              workspace post or a document outside any thread); issue is the issue number; node is \
              `exec/node[/task/T]`; turn is the transcript turn; created_at is epoch seconds.\n\
              thread_rows(key, uri, thread, table_name, row_key, row, created_at): one per row of a \

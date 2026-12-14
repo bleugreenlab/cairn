@@ -83,6 +83,11 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    /// The project this search names, when it names one.
+    pub(super) fn searched_project(&self) -> Option<&str> {
+        self.project.as_ref().map(|(id, _)| id.as_str())
+    }
+
     /// What kind of scope this is, as `search_reads.scope_kind` records it.
     pub(super) fn kind(&self) -> &'static str {
         if self.thread_id.is_some() {
@@ -215,7 +220,9 @@ pub(super) async fn local_page(
     params: &[QueryParam],
 ) -> Result<RecordPage, String> {
     let started = Instant::now();
-    let grant = grant::for_caller(request);
+    let grant = grant::for_caller(request)
+        .with_file_scope(orch, request)
+        .await;
     let address = resource.to_uri();
     let workspace = matches!(resource, CairnResource::WorkspaceSearch);
     let (query, sql) = (param(params, "q"), param(params, "sql"));
@@ -612,7 +619,10 @@ pub(super) async fn index_filters(
         since: args.since,
         until: args.until,
         exclude_content_types: grant.excluded_content_types(),
-        exclude_keys: Vec::new(),
+        exclude_keys: grant.refused_file_keys(),
+        exclude_key_prefixes: grant.refused_file_key_prefixes(),
+        file_project: grant.file_project().map(str::to_string),
+        library_project: Some(grant.library_scope(scope.searched_project())),
         limit: None,
     })
 }
@@ -684,6 +694,9 @@ pub(super) struct Place {
     /// The job a conversation's place belongs to: what tells two stretches
     /// of one conversation apart from stretches of two.
     job_id: Option<String>,
+    /// A file hit whose path the caller's branch changed: the indexed text is
+    /// the default branch's, not the caller's.
+    changed_on_branch: bool,
     /// An issue's id, for an issue's place: what its duplicate closures are
     /// recorded under.
     issue_id: Option<String>,
@@ -713,6 +726,7 @@ impl Place {
             matched: member.hit.matched,
             earlier_version: None,
             job_id: member.row.job_id.clone(),
+            changed_on_branch: false,
             issue_id: (member.hit.content_type == SearchContentType::Issue)
                 .then(|| member.hit.id.clone()),
             keys: vec![member.hit.key.clone()],
@@ -1291,6 +1305,180 @@ pub fn issue_matches(
     Ok(IssueMatches { matches, terms })
 }
 
+/// The most outside-the-database hits the section after the list shows.
+/// The ranking evaluation's queries all want records, so this length is not
+/// yet fitted to cases whose answer is a file, help page or definition; the
+/// offline measurement (cairn/9032) reports how often such an answer lands
+/// in the section's top 1, 3 and 5.
+const SECTION_LENGTH: usize = 5;
+
+/// The public kinds outside the database, in their enumeration's order.
+fn outside_kind_names() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for content_type in SearchContentType::ALL
+        .iter()
+        .filter(|content_type| content_type.is_external())
+    {
+        let name = content_type.public_kind();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Split `filters`' kinds into the list's and the section's. With no kinds
+/// named, the list is records and the section every outside kind the grant
+/// admits; with only outside kinds named, they are the list and there is no
+/// section; with both, the records are the list and the named outside kinds
+/// the section. Returns the section's internal content types.
+fn split_outside_kinds(filters: &mut SearchFilters, grant: &SearchGrant) -> Option<Vec<String>> {
+    let is_outside = |content_type: &String| {
+        content_type
+            .parse::<SearchContentType>()
+            .is_ok_and(|content_type| content_type.is_external())
+    };
+    let section: Vec<String> = match &filters.content_types {
+        None => SearchContentType::ALL
+            .iter()
+            .filter(|content_type| content_type.is_external())
+            .filter(|content_type| !grant.excludes(content_type.public_kind()))
+            .map(|content_type| content_type.to_string())
+            .collect(),
+        Some(types) => {
+            let (outside, records): (Vec<String>, Vec<String>) =
+                types.iter().cloned().partition(is_outside);
+            if records.is_empty() {
+                return None;
+            }
+            filters.content_types = Some(records);
+            outside
+        }
+    };
+    (!section.is_empty()).then_some(section)
+}
+
+/// The section's filters: the read's own, narrowed to `types`.
+async fn filters_for_section(
+    args: &FilterArgs,
+    scope: &Scope,
+    grant: &SearchGrant,
+    db: &LocalDb,
+    types: Vec<String>,
+) -> Result<SearchFilters, String> {
+    let mut filters = index_filters(db, scope, args, grant).await?;
+    filters.content_types = Some(types);
+    filters.limit = Some(SECTION_LENGTH);
+    Ok(filters)
+}
+
+/// The documents outside the database that match a read, after its list.
+struct OutsideSection {
+    places: Vec<Place>,
+    total: usize,
+}
+
+impl OutsideSection {
+    fn render(&self) -> String {
+        let scrubber = Scrubber::new();
+        let mut out = format!(
+            "\n\nAlso in files, help and the library ({} of {}); add kind={} to search only these:",
+            self.places.len(),
+            self.total,
+            outside_kind_names().join(",")
+        );
+        for (index, place) in self.places.iter().enumerate() {
+            let mut facets = vec![place.kind.clone()];
+            if place.changed_on_branch {
+                facets.push(
+                    "changed on your branch; read file:PATH for your branch's text"
+                        .replace("PATH", file_hit_path(&place.uri).unwrap_or_default()),
+                );
+            }
+            out.push_str(&format!(
+                "\n  {}. {}   {}",
+                index + 1,
+                place.uri,
+                facets.join(" · ")
+            ));
+            let snippet = place
+                .snippet
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !snippet.is_empty() {
+                out.push_str("\n     ");
+                out.push_str(&scrubber.scrub(&snippet));
+            }
+        }
+        out.push('\n');
+        out
+    }
+}
+
+/// Rank the outside kinds on their own statistics, as an outside search,
+/// held to what `read` serves this caller. `None` when nothing matches.
+async fn outside_section(
+    orch: &Orchestrator,
+    grant: &SearchGrant,
+    query: &str,
+    filters: &SearchFilters,
+    project_ids: &[String],
+) -> Result<Option<OutsideSection>, String> {
+    let index = &orch.db.search_index();
+    let total = index
+        .search_keys(query, filters, Some(project_ids), Some(1))
+        .map_err(|error| format!("Search failed: {error}"))?
+        .matched;
+    if total == 0 {
+        return Ok(None);
+    }
+    let names = Names::load(&orch.db.local).await?;
+    let mut places = lexical(index, &names, query, filters.clone(), project_ids)
+        .await?
+        .places;
+    check_file_places(orch, grant, &mut places).await;
+    places.truncate(SECTION_LENGTH);
+    Ok((!places.is_empty()).then_some(OutsideSection { places, total }))
+}
+
+/// The path of a `file:PATH?branch=main` hit address.
+fn file_hit_path(uri: &str) -> Option<&str> {
+    let path = uri.strip_prefix("file:")?;
+    Some(path.split_once('?').map_or(path, |(path, _)| path))
+}
+
+/// Hold file hits to what `read` serves this caller now: a path a read
+/// predicate refuses (a deny entry added after it was indexed) is dropped,
+/// and an idempotent delete of its document is queued; a path the caller's
+/// branch changed is marked.
+async fn check_file_places(orch: &Orchestrator, grant: &SearchGrant, places: &mut Vec<Place>) {
+    let Some(files) = &grant.files else {
+        places.retain(|place| place.kind != grant::FILE_KIND);
+        return;
+    };
+    let key = |path: &str| format!("{}:{}:{path}", grant::FILE_KIND, files.project_id);
+    let held: std::collections::HashSet<String> = places
+        .iter()
+        .filter(|place| place.kind == grant::FILE_KIND)
+        .filter_map(|place| file_hit_path(&place.uri).map(key))
+        .collect();
+    let allowed = grant.drop_refused_files(orch, held).await;
+    places.retain_mut(|place| {
+        if place.kind != grant::FILE_KIND {
+            return true;
+        }
+        let Some(path) = file_hit_path(&place.uri) else {
+            return false;
+        };
+        if !allowed.contains(&key(path)) {
+            return false;
+        }
+        place.changed_on_branch = files.changed.contains(path);
+        true
+    });
+}
+
 /// Whether two places are the same stretch of one conversation, or the same
 /// document. Both lanes merge adjacent turns with the same rule but merge
 /// different turns, so two stretches of one job are one place when their
@@ -1488,7 +1676,23 @@ async fn ranked(
     let db = &orch.db.local;
     let index = &orch.db.search_index();
     let mut filters = index_filters(db, scope, &args, grant).await?;
-    filters.exclude_keys = super::asking_turn_keys(orch, request).await;
+    filters
+        .exclude_keys
+        .extend(super::asking_turn_keys(orch, request).await);
+    // Records and documents outside the database are two rings, never one
+    // list: the records rank as they always have, and the outside kinds
+    // follow in their own section. Naming only outside kinds makes them the
+    // list.
+    let section_types = split_outside_kinds(&mut filters, grant);
+
+    // Asking for files and finding none because of who is asking says so.
+    let rule = args
+        .kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.iter().any(|kind| kind == grant::FILE_KIND))
+        .then(|| grant.excludes(grant::FILE_KIND))
+        .filter(|excluded| *excluded)
+        .map(|_| grant::NO_FILES.to_string());
 
     let mut timing = SearchTiming::starting_at(started);
     filters.limit = candidate_limit(&filters, wanted, limits);
@@ -1517,7 +1721,7 @@ async fn ranked(
     let names = Names::load(db).await?;
     let lexical = lexical(index, &names, query, filters.clone(), &scope.project_ids).await?;
     timing.lexical_ms = Some(elapsed_ms(lexical_started));
-    let rule = matching_rule(&lexical.terms, &lexical.places);
+    let rule = rule.or(matching_rule(&lexical.terms, &lexical.places));
     // Whether the text lane found little enough that the web is asked too:
     // judged on the words, in either mode.
     let thin = super::thin::thin(
@@ -1557,6 +1761,23 @@ async fn ranked(
     let owners = duplicate_owners(db, &places).await;
     owners_first(&mut places, &owners);
     let lexical_only = timing.decline.filter(|_| semantic);
+    check_file_places(orch, grant, &mut places).await;
+    // The section shows on the first page only; later pages page the list.
+    // Authored search reads delivery evidence in conversations, so it has
+    // no outside section.
+    let section = match (offset, section_types) {
+        (0, Some(types)) if args.authored.is_none() => {
+            outside_section(
+                orch,
+                grant,
+                query,
+                &filters_for_section(&args, scope, grant, db, types).await?,
+                &scope.project_ids,
+            )
+            .await?
+        }
+        _ => None,
+    };
     let end = limit
         .map_or(places.len(), |limit| offset.saturating_add(limit))
         .min(places.len());
@@ -1576,6 +1797,9 @@ async fn ranked(
         id,
         started,
     );
+    if let Some(section) = section {
+        body.push_str(&section.render());
+    }
     // Authored search asks about private delivery evidence, not the web.
     if let Some(reason) = thin.filter(|_| args.authored.is_none()) {
         match super::outbound::check(orch, request, scope, params, query).await {
@@ -1753,6 +1977,12 @@ fn render_places(
         }
         if !place.role.is_empty() {
             facets.push(place.role.clone());
+        }
+        if place.changed_on_branch {
+            facets.push(
+                "changed on your branch; read file:PATH for your branch's text"
+                    .replace("PATH", file_hit_path(&place.uri).unwrap_or_default()),
+            );
         }
         match place.turns {
             Some((start, end)) if start == end => facets.push(format!("turn {start}")),
@@ -2108,6 +2338,43 @@ mod local_time_tests {
         assert!(read.body.contains("cairn://p/a/7"), "{}", read.body);
     }
 
+    /// No kind named: records are the list and every outside kind the grant
+    /// admits is the section. Only outside kinds named: they are the list.
+    /// Both: the records are the list, the named outside kinds the section.
+    #[test]
+    fn outside_kinds_follow_the_list_in_their_own_section() {
+        let run_less = SearchGrant::default();
+        let mut filters = SearchFilters::default();
+        let section = split_outside_kinds(&mut filters, &run_less).unwrap();
+        assert_eq!(filters.content_types, None);
+        assert!(section.contains(&"help".to_string()));
+        assert!(section.contains(&"skill".to_string()));
+        assert!(
+            !section.contains(&"file".to_string()),
+            "a run-less caller's section holds no files"
+        );
+
+        let mut filters = SearchFilters {
+            content_types: Some(vec!["help".to_string(), "skill".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(split_outside_kinds(&mut filters, &run_less), None);
+        assert_eq!(
+            filters.content_types,
+            Some(vec!["help".to_string(), "skill".to_string()])
+        );
+
+        let mut filters = SearchFilters {
+            content_types: Some(vec!["issue".to_string(), "help".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            split_outside_kinds(&mut filters, &run_less),
+            Some(vec!["help".to_string()])
+        );
+        assert_eq!(filters.content_types, Some(vec!["issue".to_string()]));
+    }
+
     /// Hits and metadata rows for `places`: `(key, kind, uri_tail, rank,
     /// created_at, matched)`; a `chat_turn` is unnumbered chat of thread `th`.
     fn gathered_places(hits: &[(&str, &str, &str, f64, i64, u64)], tiers: Tiers) -> Vec<Place> {
@@ -2347,6 +2614,7 @@ mod local_time_tests {
             matched,
             earlier_version: None,
             job_id: turn.map(|_| "j".to_string()),
+            changed_on_branch: false,
             issue_id: None,
             keys: Vec::new(),
         }

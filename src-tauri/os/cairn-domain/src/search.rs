@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Content type for search results
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchContentType {
     Issue,
@@ -18,10 +18,21 @@ pub enum SearchContentType {
     /// One row of a thread's own database.
     #[serde(rename = "thread_row")]
     ThreadRow,
+    /// One `cairn://help` page: a resource kind's, or the general one.
+    Help,
+    /// One text file of a project's default-branch tree.
+    File,
+    /// Library definitions in force, one type per library kind.
+    Skill,
+    Agent,
+    Recipe,
+    Workflow,
+    Response,
+    Route,
 }
 
 impl SearchContentType {
-    pub const ALL: [SearchContentType; 9] = [
+    pub const ALL: [SearchContentType; 17] = [
         SearchContentType::Issue,
         SearchContentType::Comment,
         SearchContentType::Artifact,
@@ -31,7 +42,35 @@ impl SearchContentType {
         SearchContentType::PostComment,
         SearchContentType::Tenet,
         SearchContentType::ThreadRow,
+        SearchContentType::Help,
+        SearchContentType::File,
+        SearchContentType::Skill,
+        SearchContentType::Agent,
+        SearchContentType::Recipe,
+        SearchContentType::Workflow,
+        SearchContentType::Response,
+        SearchContentType::Route,
     ];
+
+    /// The library definition types.
+    pub const LIBRARY: [SearchContentType; 6] = [
+        SearchContentType::Skill,
+        SearchContentType::Agent,
+        SearchContentType::Recipe,
+        SearchContentType::Workflow,
+        SearchContentType::Response,
+        SearchContentType::Route,
+    ];
+
+    pub fn is_library(&self) -> bool {
+        Self::LIBRARY.contains(self)
+    }
+
+    /// Types whose documents come from an external source (see
+    /// `cairn_db::storage::ExternalSource`) rather than a database row.
+    pub fn is_external(&self) -> bool {
+        matches!(self, SearchContentType::Help | SearchContentType::File) || self.is_library()
+    }
 
     /// The kind search presents to readers. Internal types that are one kind
     /// to a reader share it: a post comment is a `comment`, and an indexed
@@ -46,6 +85,14 @@ impl SearchContentType {
             SearchContentType::Post => "post",
             SearchContentType::Tenet => "tenet",
             SearchContentType::ThreadRow => "thread_row",
+            SearchContentType::Help => "help",
+            SearchContentType::File => "file",
+            SearchContentType::Skill => "skill",
+            SearchContentType::Agent => "agent",
+            SearchContentType::Recipe => "recipe",
+            SearchContentType::Workflow => "workflow",
+            SearchContentType::Response => "response",
+            SearchContentType::Route => "route",
         }
     }
 
@@ -70,6 +117,14 @@ impl std::fmt::Display for SearchContentType {
             SearchContentType::PostComment => write!(f, "post_comment"),
             SearchContentType::Tenet => write!(f, "tenet"),
             SearchContentType::ThreadRow => write!(f, "thread_row"),
+            SearchContentType::Help => write!(f, "help"),
+            SearchContentType::File => write!(f, "file"),
+            SearchContentType::Skill => write!(f, "skill"),
+            SearchContentType::Agent => write!(f, "agent"),
+            SearchContentType::Recipe => write!(f, "recipe"),
+            SearchContentType::Workflow => write!(f, "workflow"),
+            SearchContentType::Response => write!(f, "response"),
+            SearchContentType::Route => write!(f, "route"),
         }
     }
 }
@@ -88,6 +143,14 @@ impl std::str::FromStr for SearchContentType {
             "post_comment" => Ok(SearchContentType::PostComment),
             "tenet" => Ok(SearchContentType::Tenet),
             "thread_row" => Ok(SearchContentType::ThreadRow),
+            "help" => Ok(SearchContentType::Help),
+            "file" => Ok(SearchContentType::File),
+            "skill" => Ok(SearchContentType::Skill),
+            "agent" => Ok(SearchContentType::Agent),
+            "recipe" => Ok(SearchContentType::Recipe),
+            "workflow" => Ok(SearchContentType::Workflow),
+            "response" => Ok(SearchContentType::Response),
+            "route" => Ok(SearchContentType::Route),
             _ => Err(format!("Unknown content type: {}", s)),
         }
     }
@@ -193,6 +256,20 @@ pub struct SearchFilters {
     /// like `exclude_content_types`: the asking turn's own events.
     #[serde(default)]
     pub exclude_keys: Vec<String>,
+    /// Source-key prefixes a result must not start with, applied like
+    /// `exclude_keys`: everything under a path a read predicate refuses now.
+    #[serde(default)]
+    pub exclude_key_prefixes: Vec<String>,
+    /// The one project whose `file` documents may match; files of every
+    /// other project are must-not. `None` restricts nothing (a caller that
+    /// may see no files excludes the type instead).
+    #[serde(default)]
+    pub file_project: Option<String>,
+    /// The one scope whose library documents may match: a project id, or
+    /// empty for the workspace's. A project search would otherwise also see
+    /// the workspace scope, which it shares with workspace posts.
+    #[serde(default)]
+    pub library_project: Option<String>,
     /// Maximum results to return; `None` is every match. A model-facing
     /// search pages this itself (see `cairn_core::search::search_content`).
     pub limit: Option<usize>,

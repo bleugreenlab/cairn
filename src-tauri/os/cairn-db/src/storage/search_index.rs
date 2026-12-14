@@ -11,8 +11,8 @@ use crate::operator_deliveries::{self, OperatorDelivery, VISIBLE_ATTENTION_CARRI
 use serde_json::Value as JsonValue;
 use tantivy::collector::{Collector, Count, DocSetCollector, TopDocs};
 use tantivy::query::{
-    BooleanQuery, BoostQuery, ConstScoreQuery, EnableScoring, FuzzyTermQuery, Occur, PhraseQuery,
-    Query, RangeQuery, TermQuery, Weight,
+    Bm25StatisticsProvider, BooleanQuery, BoostQuery, ConstScoreQuery, EnableScoring,
+    FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery, Weight,
 };
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, Value, FAST, STORED, STRING,
@@ -454,6 +454,186 @@ pub trait ThreadRowSource: Send + Sync {
     async fn tables(&self, thread_id: &str) -> DbResult<Vec<String>>;
 }
 
+/// One document an [`ExternalSource`] supplies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalDoc {
+    pub content_type: SearchContentType,
+    /// Unique within the scope and content type; it may hold colons.
+    pub key: String,
+    pub title: String,
+    pub body: String,
+    pub created_at: i64,
+}
+
+/// Text outside the database that the index holds: help pages, project
+/// files, library definitions. Each source is registered once with
+/// [`SearchIndex::add_external_source`] and fed by outbox rows whose
+/// `source_table` is its own: `upsert` and `delete` name `{scope}:{key}`, and
+/// `resync` names `{scope}`, which re-reads the scope and deletes the keys
+/// it no longer lists. A scope is a project id, or empty for the workspace;
+/// it is the documents' `project_id`, so the drain's project authority
+/// covers them as it covers rows.
+#[async_trait::async_trait]
+pub trait ExternalSource: Send + Sync {
+    /// The outbox `source_table` this source answers.
+    fn source_table(&self) -> &'static str;
+    /// Every content type its documents carry.
+    fn content_types(&self) -> &'static [SearchContentType];
+    /// The scopes it holds documents for in `db`, for a rebuild.
+    async fn scopes(&self, db: &LocalDb) -> DbResult<Vec<String>>;
+    /// The scope's documents: those keyed by `keys`, or every one.
+    async fn documents(
+        &self,
+        db: &LocalDb,
+        scope: &str,
+        keys: Option<&[String]>,
+    ) -> DbResult<Vec<ExternalDoc>>;
+}
+
+/// What one queued external entry asks of the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalOp {
+    Upsert,
+    Delete,
+    Resync,
+}
+
+impl ExternalOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            ExternalOp::Upsert => "upsert",
+            ExternalOp::Delete => "delete",
+            ExternalOp::Resync => "resync",
+        }
+    }
+}
+
+/// One external outbox entry: `source_id` is `{scope}:{key}`, or `{scope}`
+/// for a resync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalEntry {
+    pub source_table: &'static str,
+    pub content_type: SearchContentType,
+    pub source_id: String,
+    pub op: ExternalOp,
+}
+
+/// Queue external entries in one write.
+pub async fn queue_external(db: &LocalDb, entries: Vec<ExternalEntry>) -> DbResult<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    write_external(db, entries, None).await.map(|_| ())
+}
+
+/// Queue external entries and move what `source` is indexed at in `scope`
+/// from `previous` (`None`: no cursor yet) to `stamp`, in one transaction.
+/// A source whose documents are read at the recorded stamp (a project's
+/// files at a commit) needs both together: a drain between two writes would
+/// read the old stamp for the new entries. The move is a compare-and-swap:
+/// when the cursor is no longer `previous` (a concurrent refresh moved it
+/// first) nothing is written and the result is `false`, so a refresh that
+/// read an older head can never overwrite a newer one; its caller re-reads.
+pub async fn queue_external_at(
+    db: &LocalDb,
+    entries: Vec<ExternalEntry>,
+    source: &str,
+    scope: &str,
+    previous: Option<&str>,
+    stamp: &str,
+) -> DbResult<bool> {
+    let cursor = Cursor {
+        source: source.to_string(),
+        scope: scope.to_string(),
+        previous: previous.map(str::to_string),
+        stamp: stamp.to_string(),
+    };
+    write_external(db, entries, Some(cursor)).await
+}
+
+#[derive(Clone)]
+struct Cursor {
+    source: String,
+    scope: String,
+    previous: Option<String>,
+    stamp: String,
+}
+
+async fn write_external(
+    db: &LocalDb,
+    entries: Vec<ExternalEntry>,
+    cursor: Option<Cursor>,
+) -> DbResult<bool> {
+    db.write(move |conn| {
+        let entries = entries.clone();
+        let cursor = cursor.clone();
+        Box::pin(async move {
+            if let Some(cursor) = cursor {
+                let moved = match cursor.previous {
+                    None => {
+                        conn.execute(
+                            "INSERT INTO search_source_cursors(source, project_id, stamp, updated_at)
+                             VALUES (?1, ?2, ?3, unixepoch())
+                             ON CONFLICT(source, project_id) DO NOTHING",
+                            turso::params![cursor.source, cursor.scope, cursor.stamp],
+                        )
+                        .await?
+                    }
+                    Some(previous) => {
+                        conn.execute(
+                            "UPDATE search_source_cursors SET stamp = ?3, updated_at = unixepoch()
+                             WHERE source = ?1 AND project_id = ?2 AND stamp = ?4",
+                            turso::params![cursor.source, cursor.scope, cursor.stamp, previous],
+                        )
+                        .await?
+                    }
+                };
+                if moved == 0 {
+                    return Ok(false);
+                }
+            }
+            for entry in entries {
+                conn.execute(
+                    "INSERT INTO search_outbox(id, source_table, source_id, content_type, op, status, created_at)
+                     VALUES (lower(hex(randomblob(16))), ?1, ?2, ?3, ?4, 'pending', unixepoch())",
+                    turso::params![
+                        entry.source_table,
+                        entry.source_id,
+                        entry.content_type.to_string(),
+                        entry.op.as_str()
+                    ],
+                )
+                .await?;
+            }
+            Ok(true)
+        })
+    })
+    .await
+}
+
+/// The search document of one external document in `scope`.
+fn external_document(scope: &str, doc: ExternalDoc) -> SearchDocument {
+    SearchDocument {
+        source_id: format!("{scope}:{}", doc.key),
+        content_type: doc.content_type,
+        project_id: scope.to_string(),
+        issue_id: None,
+        job_id: None,
+        thread_id: None,
+        role: String::new(),
+        title: doc.title,
+        body: doc.body,
+        created_at: doc.created_at,
+        turn_id: None,
+        session_id: None,
+        party_threads: Vec::new(),
+        party_issues: Vec::new(),
+        recipient_jobs: Vec::new(),
+        operator_authored: None,
+        authored_event: None,
+    }
+}
+
 /// The outbox `source_table` of a thread-database row. `source_id` is
 /// `{thread_id}:{table}:{pk}` for an upsert or delete, and `{thread_id}:{table}`
 /// or `{thread_id}` for a `resync`, which re-reads a table (or every table)
@@ -543,6 +723,216 @@ impl Coverage {
             }
         }
         Ok(held)
+    }
+}
+
+/// The two corpora one index holds, each ranked on its own statistics.
+/// Records (issues, comments, messages, transcripts, ...) are short authored
+/// rows; documents outside the database (files, help pages, library
+/// definitions) are long natural text. Scored on one table, seven thousand
+/// files would decide which words are distinctive for an issue. So a search
+/// is either a records search, which never returns an outside document, or
+/// an outside search, and each is scored, and judged distinctive, on its own
+/// group's document counts, token counts and document frequencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Records,
+    Outside,
+}
+
+impl Group {
+    /// An outside search names only outside kinds; anything else, including
+    /// no kind filter at all, is a records search.
+    pub fn of(filters: &SearchFilters) -> Self {
+        match &filters.content_types {
+            Some(types)
+                if !types.is_empty()
+                    && types.iter().all(|content_type| {
+                        content_type
+                            .parse::<SearchContentType>()
+                            .is_ok_and(|content_type| content_type.is_external())
+                    }) =>
+            {
+                Group::Outside
+            }
+            _ => Group::Records,
+        }
+    }
+}
+
+/// A [`Group`]'s BM25 statistics. The outside group is small, so its figures
+/// are counted directly; the records group's are the whole index's less the
+/// outside group's. Document counts and document frequencies are exact. The
+/// token totals (BM25's average field length) are not: Tantivy keeps each
+/// document's field length quantized, so the outside group's total is a sum
+/// of approximations, and a records search's average length can differ
+/// slightly from a records-only index's. Exactness would need each
+/// document's exact token count stored, a schema change that rebuilds the
+/// index.
+struct GroupStatistics<'a> {
+    searcher: &'a Searcher,
+    group: Group,
+    outside: Box<dyn Query>,
+    outside_docs: u64,
+    outside_tokens: Mutex<HashMap<Field, u64>>,
+    generation: u64,
+    cache: &'a Mutex<Option<OutsideTotals>>,
+}
+
+/// The outside group's document count and per-field token totals for one
+/// searcher generation. They change only when the index commits, so every
+/// search of a generation shares them rather than walking the outside
+/// documents again.
+#[derive(Debug, Clone, Default)]
+struct OutsideTotals {
+    generation: u64,
+    docs: u64,
+    tokens: HashMap<Field, u64>,
+}
+
+impl<'a> GroupStatistics<'a> {
+    fn new(index: &'a SearchIndex, searcher: &'a Searcher, group: Group) -> DbResult<Self> {
+        let generation = searcher.generation().generation_id();
+        let cached = index
+            .outside_totals
+            .lock()
+            .ok()
+            .and_then(|cache| cache.clone())
+            .filter(|totals| totals.generation == generation);
+        let outside: Box<dyn Query> = Box::new(BooleanQuery::new(
+            SearchContentType::ALL
+                .iter()
+                .filter(|content_type| content_type.is_external())
+                .map(|content_type| {
+                    (
+                        Occur::Should,
+                        index.exact_filter_query(
+                            index.fields.content_type,
+                            &content_type.to_string(),
+                        ),
+                    )
+                })
+                .collect(),
+        ));
+        let (outside_docs, tokens) = match cached {
+            Some(totals) => (totals.docs, totals.tokens),
+            None => (
+                searcher.search(outside.as_ref(), &Count)? as u64,
+                HashMap::new(),
+            ),
+        };
+        Ok(Self {
+            searcher,
+            group,
+            outside,
+            outside_docs,
+            outside_tokens: Mutex::new(tokens),
+            generation,
+            cache: &index.outside_totals,
+        })
+    }
+
+    /// Keep this generation's totals for the next search.
+    fn remember(&self) {
+        let tokens = self
+            .outside_tokens
+            .lock()
+            .map(|tokens| tokens.clone())
+            .unwrap_or_default();
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = Some(OutsideTotals {
+                generation: self.generation,
+                docs: self.outside_docs,
+                tokens,
+            });
+        }
+    }
+
+    fn outside_doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
+        if self.outside_docs == 0 {
+            return Ok(0);
+        }
+        let query = BooleanQuery::new(vec![
+            (
+                Occur::Must,
+                Box::new(TermQuery::new(term.clone(), IndexRecordOption::Basic)) as Box<dyn Query>,
+            ),
+            (Occur::Must, self.outside.box_clone()),
+        ]);
+        Ok(self.searcher.search(&query, &Count)? as u64)
+    }
+
+    fn outside_token_count(&self, field: Field) -> tantivy::Result<u64> {
+        if let Some(tokens) = self
+            .outside_tokens
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&field).copied())
+        {
+            return Ok(tokens);
+        }
+        let mut tokens = 0u64;
+        if self.outside_docs > 0 {
+            for address in self
+                .searcher
+                .search(self.outside.as_ref(), &DocSetCollector)?
+            {
+                tokens += u64::from(
+                    self.searcher
+                        .segment_reader(address.segment_ord)
+                        .get_fieldnorms_reader(field)?
+                        .fieldnorm(address.doc_id),
+                );
+            }
+        }
+        if let Ok(mut cache) = self.outside_tokens.lock() {
+            cache.insert(field, tokens);
+        }
+        self.remember();
+        Ok(tokens)
+    }
+
+    /// The group's document frequency of `term` in the widest of `fields`.
+    fn doc_freq_in(&self, text: &str, fields: &[Field]) -> DbResult<u64> {
+        let mut freq = 0;
+        for &field in fields {
+            freq = freq.max(Bm25StatisticsProvider::doc_freq(
+                self,
+                &Term::from_field_text(field, text),
+            )?);
+        }
+        Ok(freq)
+    }
+}
+
+impl Bm25StatisticsProvider for GroupStatistics<'_> {
+    fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
+        let outside = self.outside_token_count(field)?;
+        Ok(match self.group {
+            Group::Outside => outside,
+            Group::Records => self
+                .searcher
+                .total_num_tokens(field)?
+                .saturating_sub(outside),
+        })
+    }
+
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        Ok(match self.group {
+            Group::Outside => self.outside_docs,
+            Group::Records => self
+                .searcher
+                .total_num_docs()?
+                .saturating_sub(self.outside_docs),
+        })
+    }
+
+    fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
+        let outside = self.outside_doc_freq(term)?;
+        Ok(match self.group {
+            Group::Outside => outside,
+            Group::Records => self.searcher.doc_freq(term)?.saturating_sub(outside),
+        })
     }
 }
 
@@ -667,6 +1057,9 @@ pub struct SearchIndex {
     metadata_path: PathBuf,
     metadata: tokio::sync::OnceCell<Arc<LocalDb>>,
     thread_rows: OnceLock<Arc<dyn ThreadRowSource>>,
+    external: std::sync::RwLock<Vec<Arc<dyn ExternalSource>>>,
+    /// [`GroupStatistics`]' outside totals for the current searcher generation.
+    outside_totals: Mutex<Option<OutsideTotals>>,
 }
 
 /// Open the index writer, tolerating a directory write lock that a just-dropped
@@ -751,6 +1144,8 @@ impl SearchIndex {
             metadata_path,
             metadata: tokio::sync::OnceCell::new(),
             thread_rows: OnceLock::new(),
+            external: std::sync::RwLock::new(Vec::new()),
+            outside_totals: Mutex::new(None),
         })
     }
 
@@ -791,6 +1186,38 @@ impl SearchIndex {
     /// Register the reader of thread databases. The first registration wins.
     pub fn set_thread_row_source(&self, source: Arc<dyn ThreadRowSource>) {
         let _ = self.thread_rows.set(source);
+    }
+
+    /// Register an external source. A second registration for the same
+    /// `source_table` replaces the first.
+    pub fn add_external_source(&self, source: Arc<dyn ExternalSource>) {
+        let mut sources = self
+            .external
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sources.retain(|known| known.source_table() != source.source_table());
+        sources.push(source);
+    }
+
+    fn external_sources(&self) -> Vec<Arc<dyn ExternalSource>> {
+        self.external
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn external_source(&self, source_table: &str) -> Option<Arc<dyn ExternalSource>> {
+        self.external_sources()
+            .into_iter()
+            .find(|source| source.source_table() == source_table)
+    }
+
+    /// Register every source `other` has: a generation built to replace
+    /// `other` indexes what it indexes.
+    pub fn inherit_external_sources(&self, other: &SearchIndex) {
+        for source in other.external_sources() {
+            self.add_external_source(source);
+        }
     }
 
     /// The metadata version describes the generation being served, not the
@@ -868,6 +1295,7 @@ impl SearchIndex {
         let (indexed_count, mut pending) = self.write_rebuild(&metadata, vec![part]).await?;
         mark_applied(db, &pending.pop().unwrap_or_default()).await?;
         backfill::complete_all(db).await?;
+        self.forget_unloaded_sources(db).await?;
         self.needs_rebuild.store(false, Ordering::SeqCst);
         Ok(indexed_count)
     }
@@ -898,6 +1326,11 @@ impl SearchIndex {
             Box::pin(self.append_shadow_page(db, metadata, owners, batch, false, now))
         })
         .await?;
+        let external = self.load_external_documents(db).await;
+        if !external.is_empty() {
+            self.append_shadow_page(db, metadata, owners, external, false, now)
+                .await?;
+        }
         let index = self.clone();
         let count = tokio::task::spawn_blocking(move || {
             index.with_writer(|writer| {
@@ -1039,6 +1472,7 @@ impl SearchIndex {
         for (db, outbox_ids) in dbs.iter().zip(pending) {
             mark_applied(db, &outbox_ids).await?;
             backfill::complete_all(db).await?;
+            self.forget_unloaded_sources(db).await?;
         }
         self.needs_rebuild.store(false, Ordering::SeqCst);
         Ok(indexed_count)
@@ -1056,6 +1490,9 @@ impl SearchIndex {
         snapshot
             .documents
             .extend(self.load_thread_row_documents(db).await?);
+        snapshot
+            .documents
+            .extend(self.load_external_documents(db).await);
         ThreadOwners::load_all(db)
             .await?
             .tag_all(&mut snapshot.documents);
@@ -1140,6 +1577,61 @@ impl SearchIndex {
         Ok(())
     }
 
+    /// A rebuild replaces every document, so a source that was not registered
+    /// when it ran (one the orchestrator registers after a startup rebuild)
+    /// has none left. Its recorded stamps no longer describe the index, so
+    /// they are forgotten, and its next sweep indexes it from scratch.
+    async fn forget_unloaded_sources(&self, db: &LocalDb) -> DbResult<()> {
+        let loaded: Vec<String> = self
+            .external_sources()
+            .iter()
+            .map(|source| source.source_table().to_string())
+            .collect();
+        let rows = db
+            .query_all(
+                "SELECT DISTINCT source FROM search_source_cursors",
+                (),
+                |row| row.text(0),
+            )
+            .await?;
+        for source in rows.into_iter().filter(|source| !loaded.contains(source)) {
+            db.execute(
+                "DELETE FROM search_source_cursors WHERE source = ?1",
+                (source,),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Every external source's documents in every scope it holds. A source
+    /// or scope that cannot be read is skipped with a warning, as a thread
+    /// store is: it must not hold the rest of the rebuild out.
+    async fn load_external_documents(&self, db: &LocalDb) -> Vec<SearchDocument> {
+        let mut documents = Vec::new();
+        for source in self.external_sources() {
+            let scopes = match source.scopes(db).await {
+                Ok(scopes) => scopes,
+                Err(error) => {
+                    log::warn!("search: {} was not indexed: {error}", source.source_table());
+                    continue;
+                }
+            };
+            for scope in scopes {
+                match source.documents(db, &scope, None).await {
+                    Ok(docs) => {
+                        documents.extend(docs.into_iter().map(|doc| external_document(&scope, doc)))
+                    }
+                    Err(error) => log::warn!(
+                        "search: {} scope {scope:?} was not indexed: {error}",
+                        source.source_table()
+                    ),
+                }
+            }
+        }
+        documents
+    }
+
     pub async fn apply_pending(&self, db: &LocalDb) -> DbResult<usize> {
         self.apply_pending_scoped(db, None).await
     }
@@ -1221,12 +1713,30 @@ impl SearchIndex {
             .collect();
 
         // Every entry is acknowledged: applied, superseded, skipped, or a
-        // thread re-tag, which applies after the documents commit.
-        let applied_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+        // thread re-tag, which applies after the documents commit. The one
+        // exception is an entry for an external source not registered yet
+        // (the orchestrator registers some after startup): it stays pending
+        // rather than being read as a delete.
+        let unregistered: HashSet<String> = entries
+            .iter()
+            .filter(|entry| {
+                entry.content_type.is_external()
+                    && self.external_source(&entry.source_table).is_none()
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
+        let mut applied_ids: Vec<String> = entries
+            .iter()
+            .filter(|entry| !unregistered.contains(&entry.id))
+            .map(|entry| entry.id.clone())
+            .collect();
+        // Entries whose external source could not be read this time: left
+        // pending, so the next drain retries them.
+        let mut unread: HashSet<String> = HashSet::new();
         let mut actions: Vec<Action> = Vec::new();
         let mut retagged_issues: Vec<String> = Vec::new();
         for (entry, latest) in entries.iter().zip(latest) {
-            if !latest {
+            if !latest || unregistered.contains(&entry.id) {
                 continue;
             }
             if entry.retags_issue_thread() {
@@ -1247,6 +1757,12 @@ impl SearchIndex {
             if entry.source_table == THREAD_ROWS_OUTBOX_TABLE {
                 self.thread_row_actions(db, &metadata, entry, &mut actions)
                     .await?;
+                continue;
+            }
+            if let Some(source) = self.external_source(&entry.source_table) {
+                if !external_actions(db, &metadata, source.as_ref(), entry, &mut actions).await? {
+                    unread.insert(entry.id.clone());
+                }
                 continue;
             }
             if entry.source_table == "authored_event" {
@@ -1392,6 +1908,7 @@ impl SearchIndex {
             changes.extend(self.retag_issue_documents(&retags)?);
         }
         documents::apply_changes(&metadata, changes).await?;
+        applied_ids.retain(|id| !unread.contains(id));
         if acknowledge {
             // Record before acknowledging: even if a retry is needed, the
             // shadow replays idempotently and no acknowledged row can escape.
@@ -1589,7 +2106,8 @@ impl SearchIndex {
             return Ok(None);
         }
         let fields = self.filtered_query_fields(filters.title_only, filters.authored)?;
-        let terms = self.terms_in(searcher, query, &fields)?;
+        let statistics = GroupStatistics::new(self, searcher, Group::of(filters))?;
+        let terms = self.terms_in(searcher, &statistics, query, &fields)?;
         let Some((text_query, coverage, held)) = self.build_text_query(&terms, &fields) else {
             return Ok(None);
         };
@@ -1648,15 +2166,16 @@ impl SearchIndex {
         query: &str,
         filters: &SearchFilters,
     ) -> DbResult<QueryTerms> {
+        let searcher = self.reader.searcher();
+        let statistics = GroupStatistics::new(self, &searcher, Group::of(filters))?;
         self.terms_in(
-            &self.reader.searcher(),
+            &searcher,
+            &statistics,
             query,
             &self.filtered_query_fields(filters.title_only, filters.authored)?,
         )
     }
 
-    /// The distinct words `query` searches for, as [`Self::search`] reads
-    /// it: bit `i` of a hit's `matched` is word `i`.
     /// The words the index's analyzer reads `text` as: what tells which of a
     /// query's words a passage the index did not match (a semantic hit's
     /// excerpt) holds.
@@ -1664,13 +2183,28 @@ impl SearchIndex {
         self.tokenize(text)
     }
 
+    /// The distinct words `query` searches for, as [`Self::search`] reads
+    /// it: bit `i` of a hit's `matched` is word `i`. Read as a records search
+    /// reads it.
     pub fn query_terms(&self, query: &str, title_only: bool) -> DbResult<QueryTerms> {
         let searcher = self.reader.searcher();
-        self.terms_in(&searcher, query, &self.query_fields(title_only))
+        let statistics = GroupStatistics::new(self, &searcher, Group::Records)?;
+        self.terms_in(
+            &searcher,
+            &statistics,
+            query,
+            &self.query_fields(title_only),
+        )
     }
 
-    fn terms_in(&self, searcher: &Searcher, query: &str, fields: &[Field]) -> DbResult<QueryTerms> {
-        let num_docs = searcher.num_docs();
+    fn terms_in(
+        &self,
+        searcher: &Searcher,
+        statistics: &GroupStatistics<'_>,
+        query: &str,
+        fields: &[Field],
+    ) -> DbResult<QueryTerms> {
+        let num_docs = statistics.total_num_docs()?;
         let floor = |share: f64| (share * num_docs as f64).max(DISTINCTIVE_FLOOR);
 
         let mut phrases: Vec<QueryPhrase> = Vec::new();
@@ -1738,13 +2272,13 @@ impl SearchIndex {
 
         let threshold = floor(DISTINCTIVE_SHARE);
         for term in &mut terms {
-            let mut freq = self.doc_freq(searcher, &term.text, fields)?;
+            let mut freq = statistics.doc_freq_in(&term.text, fields)?;
             for form in &term.forms {
                 let words: Vec<&str> = form.split(' ').collect();
                 freq += if words.len() > 1 {
                     self.phrase_freq(searcher, &words, fields)?
                 } else {
-                    self.doc_freq(searcher, form, fields)?
+                    statistics.doc_freq_in(form, fields)?
                 };
             }
             term.doc_freq = freq;
@@ -1757,7 +2291,7 @@ impl SearchIndex {
             phrase.bit = (terms.len() + offset) as u32;
             let mut rarest = u64::MAX;
             for token in &phrase.tokens {
-                rarest = rarest.min(self.doc_freq(searcher, token, fields)?);
+                rarest = rarest.min(statistics.doc_freq_in(token, fields)?);
             }
             phrase.doc_freq = rarest;
             phrase.in_corpus = rarest > 0;
@@ -1768,14 +2302,6 @@ impl SearchIndex {
             phrases,
             num_docs,
         })
-    }
-
-    fn doc_freq(&self, searcher: &Searcher, text: &str, fields: &[Field]) -> DbResult<u64> {
-        let mut freq = 0;
-        for &field in fields {
-            freq = freq.max(searcher.doc_freq(&Term::from_field_text(field, text))?);
-        }
-        Ok(freq)
     }
 
     /// Documents holding `words` as a phrase, in title or body (the larger of
@@ -1903,9 +2429,11 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let coverage = prepared.coverage.weights(&searcher)?;
-        let top_docs = searcher.search(
+        let statistics = GroupStatistics::new(self, &searcher, Group::of(&filters))?;
+        let top_docs = searcher.search_with_statistics_provider(
             prepared.search.as_ref(),
             &ranked(collect, coverage, prepared.exact),
+            &statistics,
         )?;
         let addresses: Vec<DocAddress> = top_docs.iter().map(|(_, address)| *address).collect();
         let held = prepared.held.held_by(&searcher, &addresses)?;
@@ -1953,10 +2481,12 @@ impl SearchIndex {
         let search_query = prepared.search;
         let exact = prepared.exact;
         let coverage = prepared.coverage.weights(&searcher)?;
+        let statistics = GroupStatistics::new(self, &searcher, Group::of(filters))?;
         let (top_docs, matched) = match cap {
-            Some(cap) => searcher.search(
+            Some(cap) => searcher.search_with_statistics_provider(
                 search_query.as_ref(),
                 &(ranked(cap, coverage, exact), Count),
+                &statistics,
             )?,
             // TopDocs needs a concrete size: count the matches, then collect
             // exactly every one.
@@ -1965,8 +2495,11 @@ impl SearchIndex {
                 if matched == 0 {
                     return Ok(SearchKeyHits::default());
                 }
-                let top_docs =
-                    searcher.search(search_query.as_ref(), &ranked(matched, coverage, exact))?;
+                let top_docs = searcher.search_with_statistics_provider(
+                    search_query.as_ref(),
+                    &ranked(matched, coverage, exact),
+                    &statistics,
+                )?;
                 (top_docs, matched)
             }
         };
@@ -2025,8 +2558,21 @@ impl SearchIndex {
         let searcher = self.reader.searcher();
         let fields = self.filtered_query_fields(false, authored)?;
         let snippet_field = self.snippet_field(authored)?;
+        // Excerpts of outside documents read the words as an outside search
+        // does: a word only files hold is in their corpus, not the records'.
+        let group = if !keys.is_empty()
+            && keys.iter().all(|key| {
+                key.split_once(':')
+                    .and_then(|(content_type, _)| content_type.parse::<SearchContentType>().ok())
+                    .is_some_and(|content_type| content_type.is_external())
+            }) {
+            Group::Outside
+        } else {
+            Group::Records
+        };
+        let statistics = GroupStatistics::new(self, &searcher, group)?;
         let terms = match query.map(str::trim).filter(|query| !query.is_empty()) {
-            Some(query) => Some(self.terms_in(&searcher, query, &fields)?),
+            Some(query) => Some(self.terms_in(&searcher, &statistics, query, &fields)?),
             None => None,
         };
         let words = terms
@@ -2377,12 +2923,87 @@ impl SearchIndex {
                 self.exact_filter_query(self.fields.source_key, key),
             ));
         }
+        for prefix in &filters.exclude_key_prefixes {
+            clauses.push((Occur::MustNot, self.key_prefix_query(prefix)));
+        }
+        // A records search never returns an outside document; an outside one
+        // names its kinds in `content_types`.
+        if Group::of(filters) == Group::Records {
+            for content_type in SearchContentType::ALL
+                .iter()
+                .filter(|content_type| content_type.is_external())
+            {
+                clauses.push((
+                    Occur::MustNot,
+                    self.exact_filter_query(self.fields.content_type, &content_type.to_string()),
+                ));
+            }
+        }
+        if let Some(scope) = &filters.library_project {
+            // Must not: a library definition of any other scope.
+            let library = SearchContentType::LIBRARY
+                .iter()
+                .map(|content_type| {
+                    (
+                        Occur::Should,
+                        self.exact_filter_query(
+                            self.fields.content_type,
+                            &content_type.to_string(),
+                        ),
+                    )
+                })
+                .collect();
+            clauses.push((
+                Occur::MustNot,
+                Box::new(BooleanQuery::new(vec![
+                    (
+                        Occur::Must,
+                        Box::new(BooleanQuery::new(library)) as Box<dyn Query>,
+                    ),
+                    (
+                        Occur::MustNot,
+                        self.exact_filter_query(self.fields.project_id, scope),
+                    ),
+                ])),
+            ));
+        }
+        if let Some(project) = &filters.file_project {
+            // Must not: a file of any other project.
+            clauses.push((
+                Occur::MustNot,
+                Box::new(BooleanQuery::new(vec![
+                    (
+                        Occur::Must,
+                        self.exact_filter_query(
+                            self.fields.content_type,
+                            &SearchContentType::File.to_string(),
+                        ),
+                    ),
+                    (
+                        Occur::MustNot,
+                        self.exact_filter_query(self.fields.project_id, project),
+                    ),
+                ])),
+            ));
+        }
 
         if clauses.len() == 1 {
             clauses.pop().expect("text query must be present").1
         } else {
             Box::new(BooleanQuery::new(clauses))
         }
+    }
+
+    /// Every document whose source key starts with `prefix`: the term range
+    /// from `prefix` up to, not including, its successor.
+    fn key_prefix_query(&self, prefix: &str) -> Box<dyn Query> {
+        let term = |text: &str| Term::from_field_text(self.fields.source_key, text);
+        let upper = prefix_successor(prefix)
+            .map_or(Bound::Unbounded, |upper| Bound::Excluded(term(&upper)));
+        Box::new(ConstScoreQuery::new(
+            Box::new(RangeQuery::new(Bound::Included(term(prefix)), upper)),
+            0.0,
+        ))
     }
 
     fn exact_filter_query(&self, field: Field, value: &str) -> Box<dyn Query> {
@@ -3757,6 +4378,20 @@ fn parse_outbox_op(value: &str) -> DbResult<SearchOutboxOp> {
 }
 
 /// A document's identity in the index and the key of its metadata row.
+/// The least string greater than every string starting with `prefix`, or
+/// `None` when there is none (an empty prefix). UTF-8 byte order is code point
+/// order, so this is also the bound in the term dictionary's order.
+fn prefix_successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = (u32::from(last) + 1..=u32::from(char::MAX)).find_map(char::from_u32) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
 pub fn source_key(content_type: &SearchContentType, source_id: &str) -> String {
     format!("{content_type}:{source_id}")
 }
@@ -3842,7 +4477,7 @@ fn commit_id(token: &str) -> bool {
 }
 
 fn is_unit(word: &str) -> bool {
-    UNITS.iter().any(|unit| *unit == word)
+    UNITS.contains(&word)
 }
 
 /// `number`'s digit groups (`1.5` is `1`, `5`, as the analyzer splits it),
@@ -4039,6 +4674,89 @@ fn match_window<'a>(body: &'a str, words: &[String]) -> &'a str {
     &body[start..end]
 }
 
+/// The actions of one external outbox entry, and whether it was resolved. A
+/// source that cannot be read leaves the index as it is and the entry
+/// unresolved, so the caller leaves it pending for the next drain: its
+/// source's stamp already moved, so nothing would queue the work again. The
+/// rest of the batch applies regardless. A delete of an absent key is a no-op.
+async fn external_actions(
+    db: &LocalDb,
+    metadata: &LocalDb,
+    source: &dyn ExternalSource,
+    entry: &SearchOutboxEntry,
+    actions: &mut Vec<Action>,
+) -> DbResult<bool> {
+    let result = match entry.op {
+        SearchOutboxOp::Delete => {
+            actions.push(Action::Delete(source_key(
+                &entry.content_type,
+                &entry.source_id,
+            )));
+            return Ok(true);
+        }
+        SearchOutboxOp::Upsert => {
+            let Some((scope, key)) = entry.source_id.split_once(':') else {
+                return Ok(true);
+            };
+            let wanted = [key.to_string()];
+            source
+                .documents(db, scope, Some(&wanted))
+                .await
+                .map(|docs| {
+                    match docs
+                        .into_iter()
+                        .find(|doc| doc.content_type == entry.content_type && doc.key == key)
+                    {
+                        Some(doc) => vec![Action::Upsert(Box::new(external_document(scope, doc)))],
+                        None => vec![Action::Delete(source_key(
+                            &entry.content_type,
+                            &entry.source_id,
+                        ))],
+                    }
+                })
+        }
+        SearchOutboxOp::Resync => {
+            let scope = entry.source_id.as_str();
+            let indexed = documents::external_keys(metadata, source.content_types(), scope).await?;
+            source.documents(db, scope, None).await.map(|current| {
+                let current: Vec<SearchDocument> = current
+                    .into_iter()
+                    .map(|doc| external_document(scope, doc))
+                    .collect();
+                let present: HashSet<String> = current
+                    .iter()
+                    .map(|document| source_key(&document.content_type, &document.source_id))
+                    .collect();
+                let mut resynced: Vec<Action> = indexed
+                    .into_iter()
+                    .filter(|key| !present.contains(key))
+                    .map(Action::Delete)
+                    .collect();
+                resynced.extend(
+                    current
+                        .into_iter()
+                        .map(|document| Action::Upsert(Box::new(document))),
+                );
+                resynced
+            })
+        }
+    };
+    match result {
+        Ok(resolved) => {
+            actions.extend(resolved);
+            Ok(true)
+        }
+        Err(error) => {
+            log::warn!(
+                "search: {} {} was not applied and stays queued: {error}",
+                entry.source_table,
+                entry.source_id
+            );
+            Ok(false)
+        }
+    }
+}
+
 /// The search document of one thread-database row.
 fn thread_row_document(
     thread_id: &str,
@@ -4213,6 +4931,25 @@ fn hit_matches_filters(hit: &SearchIndexHit, filters: &SearchFilters) -> bool {
         .exclude_content_types
         .contains(&hit.content_type.to_string())
         || filters.exclude_keys.contains(&hit.key)
+        || filters
+            .exclude_key_prefixes
+            .iter()
+            .any(|prefix| hit.key.starts_with(prefix.as_str()))
+    {
+        return false;
+    }
+    if Group::of(filters) == Group::Records && hit.content_type.is_external() {
+        return false;
+    }
+    if filters.file_project.as_ref().is_some_and(|project| {
+        hit.content_type == SearchContentType::File && &hit.project_id != project
+    }) {
+        return false;
+    }
+    if filters
+        .library_project
+        .as_ref()
+        .is_some_and(|scope| hit.content_type.is_library() && &hit.project_id != scope)
     {
         return false;
     }
