@@ -113,6 +113,7 @@ pub(crate) use lifecycle::{
 pub use lifecycle::{
     compose_launch_inputs, continue_job_impl, continue_job_or_enqueue, on_job_complete_impl,
     prepare_job, preview_job_digest, resume_job_from_digest, DigestPreview, ResumeContext,
+    ResumeMessage,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use lifecycle::{

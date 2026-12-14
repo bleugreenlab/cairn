@@ -113,11 +113,18 @@ pub(crate) async fn deliver_direct(
             carried_thread_message_id: Some(message_id.to_string()),
             ..Default::default()
         });
+        // A message someone sent is theirs; one with no sender and no
+        // person's message behind it is Cairn's notice.
+        let message = if request.sender.is_some() || carried.is_some() {
+            crate::execution::jobs::ResumeMessage::authored(request.message)
+        } else {
+            crate::execution::jobs::ResumeMessage::cairn(request.message)
+        };
         return match crate::execution::jobs::continue_job_impl(
             request.cause,
             orch,
             job_id,
-            Some(request.message),
+            Some(message),
             None,
             resume,
         ) {

@@ -199,6 +199,10 @@ impl AttentionHost for CoreAttentionHost {
         Box::pin(self.0.resources().resolve_reference(&self.0, uri))
     }
     fn references_block<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Option<String>> {
+        // Text that cites no resource has no block; the surface is not consulted.
+        if cairn_common::references::cited_resource_uris(text).is_empty() {
+            return Box::pin(async { None });
+        }
         Box::pin(self.0.resources().references_block(&self.0, text))
     }
     /// Record that a terminal child makes a watching thread's turns compactable.

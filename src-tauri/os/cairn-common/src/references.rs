@@ -123,6 +123,16 @@ pub fn reference_uris(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The URIs an agent's references block resolves for `text`: its distinct
+/// URIs other than `file:` paths, which the text already carries. Text with
+/// none has no block, so a caller can skip the resolver.
+pub fn cited_resource_uris(text: &str) -> Vec<String> {
+    reference_uris(text)
+        .into_iter()
+        .filter(|uri| !uri.starts_with("file:"))
+        .collect()
+}
+
 /// A passage cut to [`QUOTATION_CHARS`], and whether anything was cut. The cut
 /// lands on a word break when one keeps at least half the bound.
 pub fn quotation_excerpt(text: &str) -> (String, bool) {

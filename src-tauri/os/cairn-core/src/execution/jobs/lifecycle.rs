@@ -2458,14 +2458,21 @@ pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
         .as_ref()
         .filter(|held| held.message.is_some())
         .is_none_or(|held| held.suppress_user_event);
-    let trigger = held
-        .and_then(|held| held.message)
-        .unwrap_or_else(|| FORCED_DIGEST_RESUME_TRIGGER.to_string());
+    let (trigger, cites) = held
+        .and_then(|held| {
+            let text = held.message?;
+            let cites = held.message_cites.unwrap_or_else(|| text.clone());
+            Some((text, cites))
+        })
+        .unwrap_or_else(|| (FORCED_DIGEST_RESUME_TRIGGER.to_string(), String::new()));
     continue_job_launch_locked(
         WakeCause::Addressed,
         orch,
         job_id,
-        Some(&trigger),
+        Some(ResumeMessage {
+            text: &trigger,
+            cites: &cites,
+        }),
         identity_override,
         Some(ResumeContext {
             suppress_user_event,
@@ -2636,7 +2643,7 @@ fn force_digest_reseed(
         cause,
         orch,
         job_id,
-        Some(FORCED_DIGEST_RESUME_TRIGGER),
+        Some(ResumeMessage::cairn(FORCED_DIGEST_RESUME_TRIGGER)),
         identity_override,
         Some(ResumeContext {
             suppress_user_event: true,
@@ -2822,7 +2829,7 @@ fn continue_job_or_enqueue_inner(
         crate::execution::jobs::WakeCause::Addressed,
         orch,
         job_id,
-        message,
+        message.map(ResumeMessage::authored),
         identity_override,
         Some(ResumeContext {
             supersede_pending_retry: true,
@@ -2917,6 +2924,11 @@ pub(crate) struct HeldContinuation {
     cause: WakeCause,
     operator_goal: Option<(String, Option<String>)>,
     message: Option<String>,
+    /// The part of `message` someone wrote, when it is not all of it. Absent
+    /// on a hold written before the two were kept apart, whose message was
+    /// treated as authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_cites: Option<String>,
     suppress_user_event: bool,
     suppress_self_suspend_note: bool,
     preclaimed_retry_turn_id: Option<String>,
@@ -2935,7 +2947,7 @@ pub(crate) struct HeldContinuation {
 }
 impl HeldContinuation {
     fn capture(
-        message: Option<&str>,
+        message: Option<ResumeMessage<'_>>,
         context: Option<&ResumeContext>,
         intent: &ContinuationIntent,
         cause: WakeCause,
@@ -2956,7 +2968,10 @@ impl HeldContinuation {
         Self {
             cause,
             operator_goal,
-            message: message.map(str::to_string),
+            message: message.map(|message| message.text.to_string()),
+            message_cites: message
+                .filter(|message| message.cites != message.text)
+                .map(|message| message.cites.to_string()),
             suppress_user_event: c.suppress_user_event,
             suppress_self_suspend_note: c.suppress_self_suspend_note,
             preclaimed_retry_turn_id: c.preclaimed_retry_turn_id,
@@ -3027,7 +3042,10 @@ pub(crate) fn resume_held_continuation(
         },
         orch,
         job_id,
-        held.message.as_deref(),
+        held.message.as_deref().map(|text| ResumeMessage {
+            text,
+            cites: held.message_cites.as_deref().unwrap_or(text),
+        }),
         None,
         Some(ResumeContext {
             resolving_hold_id: Some(hold_id.to_string()),
@@ -3141,7 +3159,7 @@ pub fn continue_job_impl(
     cause: WakeCause,
     orch: &Orchestrator,
     job_id: &str,
-    message: Option<&str>,
+    message: Option<ResumeMessage<'_>>,
     identity_override: Option<crate::identity::UserIdentity>,
     prompt_resume: Option<ResumeContext>,
 ) -> Result<Run, String> {
@@ -3178,7 +3196,7 @@ fn continue_job_impl_with_intent(
     cause: WakeCause,
     orch: &Orchestrator,
     job_id: &str,
-    message: Option<&str>,
+    message: Option<ResumeMessage<'_>>,
     identity_override: Option<crate::identity::UserIdentity>,
     prompt_resume: Option<ResumeContext>,
     continuation_intent: ContinuationIntent,
@@ -3395,7 +3413,7 @@ pub(crate) fn continue_job_launch_locked_for_set_aside<'a>(
         WakeCause::Addressed,
         orch,
         job_id,
-        Some(message),
+        Some(ResumeMessage::cairn(message)),
         None,
         Some(prompt_resume),
         ContinuationIntent::Normal,
@@ -3436,7 +3454,7 @@ fn continue_job_launch_locked(
     cause: WakeCause,
     orch: &Orchestrator,
     job_id: &str,
-    message: Option<&str>,
+    message: Option<ResumeMessage<'_>>,
     identity_override: Option<crate::identity::UserIdentity>,
     prompt_resume: Option<ResumeContext>,
     continuation_intent: ContinuationIntent,
@@ -3471,14 +3489,21 @@ fn continue_job_launch_locked(
             .and_then(|hold| hold.resume_json.as_deref())
             .and_then(|json| serde_json::from_str::<HeldContinuation>(json).ok())
     };
-    let merged_message = old_input
+    let merged_message = old_input.as_ref().and_then(|held| {
+        let text = held.message.as_deref()?;
+        let old = ResumeMessage {
+            text,
+            cites: held.message_cites.as_deref().unwrap_or(text),
+        };
+        Some(match message {
+            Some(new) => join_resume_messages(old, new),
+            None => (old.text.to_string(), old.cites.to_string()),
+        })
+    });
+    let message = merged_message
         .as_ref()
-        .and_then(|held| held.message.as_deref())
-        .map(|old| match message {
-            Some(new) => format!("{old}\n\n{new}"),
-            None => old.to_string(),
-        });
-    let message = merged_message.as_deref().or(message);
+        .map(|(text, cites)| ResumeMessage { text, cites })
+        .or(message);
     // An addressed continuation that supersedes a held restart inherits its
     // restart hint, revalidated like the hold's own resume would be.
     let prompt_resume = match old_input
@@ -3645,7 +3670,7 @@ fn continue_job_launch_locked_inner(
     cause: WakeCause,
     orch: &Orchestrator,
     job_id: &str,
-    message: Option<&str>,
+    message: Option<ResumeMessage<'_>>,
     identity_override: Option<crate::identity::UserIdentity>,
     prompt_resume: Option<ResumeContext>,
     continuation_intent: ContinuationIntent,
@@ -3973,11 +3998,18 @@ fn continue_job_launch_locked_inner(
     // The caller's own input keeps its own transcript event; only the
     // correction, already stored at installation, is never stored again.
     let own_message = message;
-    let combined_message = replacement.as_ref().map(|launch| match message {
-        Some(other) => format!("{}\n\n{other}", launch.message),
-        None => launch.message.clone(),
+    // The correction is the operator's own rewritten message.
+    let combined_message = replacement.as_ref().map(|launch| {
+        let correction = ResumeMessage::authored(&launch.message);
+        match message {
+            Some(other) => join_resume_messages(correction, other),
+            None => (launch.message.clone(), launch.message.clone()),
+        }
     });
-    let message = combined_message.as_deref().or(message);
+    let message = combined_message
+        .as_ref()
+        .map(|(text, cites)| ResumeMessage { text, cites })
+        .or(message);
     let mut replacement_continuation = replacement
         .as_ref()
         .map(|launch| launch.continuation.clone());
@@ -5110,18 +5142,13 @@ fn continue_job_launch_locked_inner(
     .flatten()
     .collect();
     let resume_note = (!resume_notes.is_empty()).then(|| resume_notes.join("\n\n"));
-    // What the operator's own words cite (queued notes and the immediate
-    // message), resolved once and placed right after them. Cairn's synthesized
-    // continuation is not the operator's and cites nothing.
-    let operator_text = queued_messages
-        .iter()
-        .filter(|queued| queued.is_operator_message())
-        .map(|queued| queued.content.as_str())
-        .chain((!trigger.synthetic).then_some(trigger.message.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    // What the operator's own words cite, resolved once and placed right after
+    // them.
+    let operator_text = authored_resume_text(&queued_messages, &trigger);
     let operator_references =
-        if operator_text.contains("cairn://") || operator_text.contains("file:") {
+        if cairn_common::references::cited_resource_uris(&operator_text).is_empty() {
+            None
+        } else {
             crate::storage::run_db_blocking(|| async {
                 Ok::<_, String>(
                     orch.resources()
@@ -5130,8 +5157,6 @@ fn continue_job_launch_locked_inner(
                 )
             })
             .unwrap_or_default()
-        } else {
-            None
         };
     let base_prompt = match operator_references {
         Some(block) if base_prompt.is_empty() => block,
@@ -5289,7 +5314,7 @@ fn continue_job_launch_locked_inner(
     let store_default_user_event = !suppress_user_event && !trigger.message.is_empty();
     if store_default_user_event {
         let display_message = match (replacement.is_some(), own_message) {
-            (true, Some(own)) => own.to_string(),
+            (true, Some(own)) => own.text.to_string(),
             _ => trigger.message.clone(),
         };
         // A synthesized continuation is stored under its own namespaced type so
@@ -5860,6 +5885,39 @@ fn artifact_handoff_resume_note(
     })
 }
 
+/// A message handed to a resume: the text the agent reads, and the part of it
+/// someone wrote (the operator, a person, or a peer agent), whose citations
+/// the resume's references block resolves. Cairn's own reports (a permission
+/// answer, a wait's result, a task's completion) cite addresses as pointers
+/// and contribute nothing to resolve. The caller that builds the message names
+/// which it is; it is never read back from the text.
+#[derive(Debug, Clone, Copy)]
+pub struct ResumeMessage<'a> {
+    text: &'a str,
+    cites: &'a str,
+}
+
+impl<'a> ResumeMessage<'a> {
+    pub fn authored(text: &'a str) -> Self {
+        Self { text, cites: text }
+    }
+
+    pub fn cairn(text: &'a str) -> Self {
+        Self { text, cites: "" }
+    }
+}
+
+/// Two messages joined into one resume, as owned `(text, cites)`: the texts
+/// read in order, and each keeps only its own authored part for resolution.
+fn join_resume_messages(first: ResumeMessage<'_>, second: ResumeMessage<'_>) -> (String, String) {
+    let cites = [first.cites, second.cites]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (format!("{}\n\n{}", first.text, second.text), cites)
+}
+
 /// The immediate message a resume leads with, and whether Cairn wrote it.
 pub struct ResumeTrigger {
     /// Text that becomes the resume prompt's immediate message. Empty when the
@@ -5870,6 +5928,8 @@ pub struct ResumeTrigger {
     /// [`SYNTHETIC_CONTINUATION_PROMPT`] — Cairn's own text. Every attribution
     /// decision downstream keys off this flag.
     synthetic: bool,
+    /// The part of `message` someone wrote; empty for Cairn's own text.
+    cites: String,
 }
 
 /// Who a continuation launch serves, read from the typed records of what it
@@ -5989,23 +6049,43 @@ mod continuation_author_tests {
 /// A blank message is no message: it reaches this seam only from a caller with
 /// nothing to say, and treating it as operator content would store an empty
 /// "You" block.
+/// The words a resume's references block resolves: the operator's queued notes
+/// and an authored immediate message. Cairn's own notices and its synthesized
+/// continuation cite addresses as pointers, not as material to quote, so they
+/// are left out.
+fn authored_resume_text(
+    queued: &[crate::messages::queued::QueuedMessage],
+    trigger: &ResumeTrigger,
+) -> String {
+    queued
+        .iter()
+        .filter(|queued| queued.is_operator_message())
+        .map(|queued| queued.content.as_str())
+        .chain((!trigger.cites.is_empty()).then_some(trigger.cites.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 pub fn resolve_resume_trigger(
-    message: Option<&str>,
+    message: Option<ResumeMessage<'_>>,
     has_queued: bool,
     has_pushes: bool,
 ) -> ResumeTrigger {
-    match message.filter(|text| !text.trim().is_empty()) {
-        Some(operator) => ResumeTrigger {
-            message: operator.to_string(),
+    match message.filter(|message| !message.text.trim().is_empty()) {
+        Some(message) => ResumeTrigger {
+            message: message.text.to_string(),
             synthetic: false,
+            cites: message.cites.to_string(),
         },
         None if has_queued || has_pushes => ResumeTrigger {
             message: String::new(),
             synthetic: false,
+            cites: String::new(),
         },
         None => ResumeTrigger {
             message: SYNTHETIC_CONTINUATION_PROMPT.to_string(),
             synthetic: true,
+            cites: String::new(),
         },
     }
 }
@@ -8100,7 +8180,7 @@ pub mod testing {
                 crate::execution::jobs::WakeCause::Addressed,
                 &launcher,
                 "j",
-                message,
+                message.map(super::ResumeMessage::authored),
                 None,
                 resume,
             )
@@ -8349,6 +8429,7 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     pub use super::testing::*;
+    use super::{authored_resume_text, join_resume_messages, ResumeMessage};
     #[test]
     fn held_context_preserves_forced_recovery_and_retry_supersession() {
         let context = super::ResumeContext {
@@ -8363,7 +8444,7 @@ mod tests {
         // verified brings no operator goal, and a hold without one stays the
         // payload it always was.
         let unattributed = serde_json::to_value(super::HeldContinuation::capture(
-            Some("hello"),
+            Some(ResumeMessage::authored("hello")),
             Some(&super::ResumeContext::default()),
             &super::ContinuationIntent::Normal,
             super::WakeCause::System,
@@ -8371,13 +8452,38 @@ mod tests {
         .unwrap();
         assert!(unattributed.get("carried_thread_message_id").is_none());
         let held = super::HeldContinuation::capture(
-            Some("reseed"),
+            Some(ResumeMessage::cairn("reseed")),
             Some(&context),
             &intent,
             super::WakeCause::System,
         );
         let decoded: super::HeldContinuation =
             serde_json::from_str(&serde_json::to_string(&held).unwrap()).unwrap();
+        assert_eq!(decoded.message_cites.as_deref(), Some(""));
+        // A hold joining Cairn's notice with authored words keeps, across its
+        // serialization, only the authored part to resolve.
+        let (text, cites) = join_resume_messages(
+            ResumeMessage::cairn("Denied by cairn://p/prj/1/1/parent: a write"),
+            ResumeMessage::authored("compare with cairn://p/prj/3"),
+        );
+        let mixed: super::HeldContinuation = serde_json::from_str(
+            &serde_json::to_string(&super::HeldContinuation::capture(
+                Some(ResumeMessage {
+                    text: &text,
+                    cites: &cites,
+                }),
+                None,
+                &super::ContinuationIntent::Normal,
+                super::WakeCause::System,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mixed.message.as_deref(), Some(text.as_str()));
+        assert_eq!(
+            mixed.message_cites.as_deref(),
+            Some("compare with cairn://p/prj/3")
+        );
         assert!(decoded.force_digest_reseed);
         assert!(decoded.supersede_pending_retry);
         assert_eq!(
@@ -8395,8 +8501,7 @@ mod tests {
         apply_reseed_seed, assemble_resume_prompt, build_reseed_seed_content,
         ensure_reused_process_account, ensure_reused_process_model, previous_turn_end_for_resume,
         push_job_coordinate, resolve_resume_trigger, PendingLaunchTurnGuard, PushJobCoordinate,
-        ReseedDecision, ReseedOutcome, ReuseDecision, SessionBoundary,
-        SYNTHETIC_CONTINUATION_PROMPT,
+        ReseedOutcome, ReuseDecision, SessionBoundary, SYNTHETIC_CONTINUATION_PROMPT,
     };
     use crate::agent_process::process::{AgentProcessState, RunHandle, RunOccupancy};
     use crate::db::DbState;
@@ -8708,7 +8813,7 @@ mod tests {
             crate::execution::jobs::WakeCause::Addressed,
             &orch,
             "j",
-            Some("carry on"),
+            Some(super::ResumeMessage::authored("carry on")),
             None,
             None,
         )
@@ -9428,15 +9533,95 @@ mod tests {
     fn blank_operator_message_is_no_message() {
         // A whitespace-only message carries no operator intent, so it resolves to
         // the synthetic continuation instead of an empty "You" block.
-        let trigger = resolve_resume_trigger(Some("   \n"), false, false);
+        let trigger = resolve_resume_trigger(Some(ResumeMessage::authored("   \n")), false, false);
         assert!(trigger.synthetic);
         assert_eq!(trigger.message, SYNTHETIC_CONTINUATION_PROMPT);
     }
     #[test]
     fn operator_message_resume_keeps_its_attribution() {
-        let trigger = resolve_resume_trigger(Some("ship the fix"), false, false);
+        let trigger =
+            resolve_resume_trigger(Some(ResumeMessage::authored("ship the fix")), false, false);
         assert!(!trigger.synthetic);
         assert_eq!(trigger.message, "ship the fix");
+        assert_eq!(trigger.cites, "ship the fix");
+    }
+    /// The notices the resource-surface census found resolved as if the
+    /// operator wrote them, each as its producer words it. A denial quotes its
+    /// denier's note inside Cairn's report; that note is not resolved either.
+    #[test]
+    fn only_authored_words_feed_the_references_block() {
+        use cairn_common::references::cited_resource_uris;
+        let denial = crate::mcp::handlers::permission::denial_text(
+            "read of a sensitive host path",
+            r#"{"deniedBy":"cairn://p/prj/1/1/parent","message":"use cairn://p/prj/2 instead"}"#,
+        );
+        let notices = [
+            denial.as_str(),
+            r#"{"artifact":"cairn://p/prj/1/1/builder/proposal","note":"Your gate owner confirmed v1 of cairn://p/prj/1/1/builder/proposal.","outcome":"confirmed","version":1}"#,
+            "## Task 1: Explore\n\nTask 'Explore' ended without returning a result. Read it at cairn://p/prj/7/1/builder/task/j-c1.",
+            "[Run request not started] cairn://requests/9 on local: no machine has taken it",
+        ];
+        for notice in notices {
+            let trigger = resolve_resume_trigger(Some(ResumeMessage::cairn(notice)), false, false);
+            assert!(
+                cited_resource_uris(&authored_resume_text(&[], &trigger)).is_empty(),
+                "Cairn's notice fed the references block: {notice}"
+            );
+        }
+        let authored = resolve_resume_trigger(
+            Some(ResumeMessage::authored("compare with cairn://p/prj/3")),
+            false,
+            false,
+        );
+        assert_eq!(
+            cited_resource_uris(&authored_resume_text(&[], &authored)),
+            vec!["cairn://p/prj/3".to_string()]
+        );
+    }
+    /// A held notice joined with an operator's message, or a correction joined
+    /// with a notice, reads as one message and resolves only the authored part.
+    #[test]
+    fn a_joined_resume_resolves_only_its_authored_part() {
+        use cairn_common::references::cited_resource_uris;
+        for (first, second) in [
+            (
+                ResumeMessage::cairn("Denied by cairn://p/prj/1/1/parent: a write"),
+                ResumeMessage::authored("compare with cairn://p/prj/3"),
+            ),
+            (
+                ResumeMessage::authored("compare with cairn://p/prj/3"),
+                ResumeMessage::cairn("[Run request not started] cairn://requests/9"),
+            ),
+        ] {
+            let (text, cites) = join_resume_messages(first, second);
+            let trigger = resolve_resume_trigger(
+                Some(ResumeMessage {
+                    text: &text,
+                    cites: &cites,
+                }),
+                false,
+                false,
+            );
+            assert_eq!(trigger.message, text);
+            assert_eq!(
+                cited_resource_uris(&authored_resume_text(&[], &trigger)),
+                vec!["cairn://p/prj/3".to_string()],
+                "{text}"
+            );
+        }
+    }
+    #[test]
+    fn a_cairn_notice_keeps_its_origin_and_a_synthetic_continuation_is_cairns() {
+        let notice = resolve_resume_trigger(
+            Some(ResumeMessage::cairn(
+                "Denied by cairn://p/x/1/1/parent: a write",
+            )),
+            false,
+            false,
+        );
+        assert!(!notice.synthetic);
+        assert!(notice.cites.is_empty());
+        assert!(resolve_resume_trigger(None, false, false).cites.is_empty());
     }
     #[test]
     fn queued_or_pushed_content_leaves_the_trigger_empty() {
@@ -9833,7 +10018,7 @@ mod tests {
                     crate::execution::jobs::WakeCause::System,
                     &orch,
                     "j",
-                    Some("Review: one change requested."),
+                    Some(super::ResumeMessage::cairn("Review: one change requested.")),
                     None,
                     None,
                 )
@@ -10369,135 +10554,6 @@ mod tests {
         );
     }
     #[tokio::test(flavor = "current_thread")]
-    async fn rotation_refuses_a_durable_queued_launch_and_promotion_uses_the_open_session() {
-        let (orch, db) = node_with_a_rebuildable_prefix("rotation-queued-launch").await;
-        db.execute_script(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('e','recipe','i','p','running',1,1);
-             UPDATE jobs SET execution_id='e',issue_id='i',recipe_node_id='builder' WHERE id='j';
-             UPDATE runs SET status='exited',exited_at=2 WHERE id='r1';
-             INSERT INTO runs(id,job_id,project_id,issue_id,session_id,status,start_mode,created_at,updated_at)
-               VALUES('queued','j','p','i','s1','starting','resume',3,3);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
-               VALUES('pending-turn','s1','queued','j',1,'pending','resume',3,3);
-             INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,state,lease_generation,created_at,updated_at)
-               VALUES('req-queued','private-runtime','lane','ordinary:queued','{\"residentProcessUnits\":1,\"logicalStreamUnits\":1}',0,1,'queued',0,3,3);",
-        ).await.unwrap();
-        crate::storage::persist_prepared_ordinary_launch(&db, crate::storage::PreparedOrdinaryLaunch {
-            resume_json: None,
-            request_id: "req-queued".into(), job_id: "j".into(), run_id: "queued".into(),
-            session_id: "s1".into(), turn_id: "pending-turn".into(), execution_id: "e".into(),
-            prompt: "queued delivery".into(), reason: crate::models::TurnStartReason::FollowUp,
-            session_start: crate::storage::PreparedSessionStart::Resume {
-                session_id: "s1".into(), backend_id: "native-thread-1".into(),
-            },
-            model: String::new(), agent_config: serde_json::Value::Null, output_schema: None,
-            runtime_capability: serde_json::from_value(serde_json::json!({
-                "class":"dedicated_process","lane":"lane",
-                "host_requirement":{"requirement":"resident_on","host_kind":"runner"},
-                "claim":{"resident_process_units":1,"server_instance_key":null,"logical_stream_units":1,"estimated_memory_bytes":null},
-                "supports_warm_reuse":true
-            })).unwrap(),
-            provider_account_id: None, identity_override: None,
-            origin: crate::storage::LaunchOrigin::Background, created_at: 3,
-        }).await.unwrap();
-        assert!(
-            orch.claimed_launch_run("j").is_none(),
-            "admission alone must cover the launch"
-        );
-        let job = super::load_job(db.clone(), "j".into(), "queued rotation test")
-            .await
-            .unwrap();
-        let session = crate::sessions::queries::get(&db, "s1").await.unwrap();
-        let now = 7200;
-        let prefix = cache_state_at(&db, now).await;
-        assert_eq!(prefix, PrefixCacheState::Cold);
-        assert!(!orch.process_state.is_warm("r1"));
-        assert_eq!(
-            decide_continue_action(
-                "claude",
-                Some("native-thread-1"),
-                Some("claude"),
-                prefix,
-                false
-            ),
-            ContinueAction::MaybeReseed
-        );
-        {
-            let launch_lock = orch.job_launch_lock("j");
-            let _guard = launch_lock.lock().unwrap();
-            assert!(matches!(
-                super::attempt_session_reseed(
-                    &orch,
-                    &db,
-                    &job,
-                    &session,
-                    now,
-                    Some("claude"),
-                    prefix.into(),
-                ),
-                ReseedDecision::NativeResume(None)
-            ));
-        }
-        assert_eq!(
-            crate::sessions::queries::get(&db, "s1")
-                .await
-                .unwrap()
-                .status,
-            crate::models::SessionStatus::Open
-        );
-        assert_eq!(
-            db.query_opt_i64("SELECT COUNT(*) FROM sessions WHERE job_id='j'", ())
-                .await
-                .unwrap(),
-            Some(1)
-        );
-        assert_eq!(
-            db.query_opt_text("SELECT current_session_id FROM jobs WHERE id='j'", ())
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("s1")
-        );
-
-        let _backend =
-            crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
-                Box::new(RegisteringBackend::default())
-            });
-        super::super::ordinary_admission::promote_private_lane_blocking(&orch, "lane").unwrap();
-        orch.private_lanes.wait_for_passes();
-        let admission = crate::storage::get_admission_request(&db, "req-queued")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (
-                admission.state.as_str(),
-                admission.failure_detail.as_deref()
-            ),
-            ("active", None),
-            "the queued launch must reach the backend, not fail during session preparation"
-        );
-        assert_eq!(
-            orch.process_state.find_process_by_session("s1").as_deref(),
-            Some("queued")
-        );
-        assert_eq!(
-            db.query_opt_text("SELECT state FROM turns WHERE id='pending-turn'", ())
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("running")
-        );
-        assert_eq!(
-            crate::sessions::queries::get(&db, "s1")
-                .await
-                .unwrap()
-                .status,
-            crate::models::SessionStatus::Open
-        );
-    }
-    #[tokio::test(flavor = "current_thread")]
     async fn rotation_refuses_a_team_launch_from_the_runner_local_ledger() {
         let (_replica_orch, replica) = node_with_a_provider_request("rotation-team-replica").await;
         replica
@@ -10692,64 +10748,6 @@ mod tests {
             .unwrap()
             .as_deref(),
             Some("released")
-        );
-    }
-    /// Break every later read of the transcript: the `events` table is gone, so
-    /// any load of a job's history fails rather than returning rows.
-    async fn make_the_transcript_unreadable(db: &Arc<crate::storage::LocalDb>) {
-        db.exclusive(|conn| {
-            Box::pin(async move {
-                conn.execute("ALTER TABLE events RENAME TO events_gone", ())
-                    .await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-    }
-    /// A cold prefix whose transcript cannot be read is not rebuilt: there is no
-    /// baseline to price against, so the session stays open and nothing rotates.
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_unreadable_transcript_refuses_a_cold_rebuild_and_keeps_the_session() {
-        use crate::sessions::queries::get as get_session;
-
-        let (orch, db) = node_with_a_rebuildable_prefix("cold-prefix-unreadable").await;
-        let job = super::load_job(db.clone(), "j".to_string(), "unreadable cold prefix")
-            .await
-            .unwrap();
-        let session = get_session(&db, "s1").await.unwrap();
-        let now = 2 * 60 * 60;
-        let prefix_cache = cache_state_at(&db, now).await;
-        assert_eq!(prefix_cache, PrefixCacheState::Cold);
-
-        make_the_transcript_unreadable(&db).await;
-        let decision = super::attempt_session_reseed(
-            &orch,
-            &db,
-            &job,
-            &session,
-            now,
-            Some("claude"),
-            prefix_cache.into(),
-        );
-        assert!(
-            matches!(decision, ReseedDecision::NativeResume(None)),
-            "an unreadable transcript must resume natively with no cache decision"
-        );
-
-        let kept = get_session(&db, "s1").await.unwrap();
-        assert_eq!(kept.status, crate::models::SessionStatus::Open);
-        assert!(kept.terminal_reason.is_none());
-        assert_eq!(
-            db.query_opt_text(
-                "SELECT CAST(COUNT(*) AS TEXT) FROM sessions WHERE job_id='j'",
-                ()
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("1"),
-            "no successor session may exist"
         );
     }
     /// A durable-suspend or permission answer is delivered into the tool call

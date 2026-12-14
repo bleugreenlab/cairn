@@ -2020,7 +2020,9 @@ fn resume_parent_after_task_settled(
         crate::execution::jobs::WakeCause::System,
         orch,
         &resume.parent_job_id,
-        Some(&resume.message),
+        Some(crate::execution::jobs::ResumeMessage::cairn(
+            &resume.message,
+        )),
         None,
         resume_context,
     );

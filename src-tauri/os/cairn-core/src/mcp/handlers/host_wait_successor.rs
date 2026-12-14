@@ -645,7 +645,7 @@ pub(crate) async fn continue_into_host_wait_successor(
                 crate::execution::jobs::WakeCause::Addressed,
                 orch,
                 job_id,
-                Some(content),
+                Some(crate::execution::jobs::ResumeMessage::cairn(content)),
                 None,
                 Some(context),
             ) {

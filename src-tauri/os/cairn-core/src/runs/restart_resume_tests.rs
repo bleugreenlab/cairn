@@ -575,7 +575,9 @@ async fn a_wake_inside_the_recovery_window_is_held_and_becomes_the_one_resume() 
             crate::execution::jobs::WakeCause::Addressed,
             &woken,
             "j",
-            Some("check results landed"),
+            Some(crate::execution::jobs::ResumeMessage::cairn(
+                "check results landed",
+            )),
             None,
             None,
         )
@@ -997,7 +999,9 @@ async fn a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_ses
             crate::execution::jobs::WakeCause::Addressed,
             &woken,
             "j",
-            Some("next message"),
+            Some(crate::execution::jobs::ResumeMessage::authored(
+                "next message",
+            )),
             None,
             None,
         )
@@ -3102,7 +3106,7 @@ async fn a_process_end_answers_each_cut_off_call_once_and_the_next_launch_hears_
             crate::execution::jobs::WakeCause::Addressed,
             &launcher,
             "jp",
-            Some("carry on"),
+            Some(crate::execution::jobs::ResumeMessage::authored("carry on")),
             None,
             None,
         )

@@ -1463,7 +1463,10 @@ async fn a_store_that_never_answers_holds_one_resolver_and_not_the_loop() {
         "a second resolver never starts while one is in flight"
     );
     // The loop's other work still runs: the daily SQL metric is admitted.
-    assert!(crate::orchestrator::wakes::metrics::fire_due_metrics(&fx.orch, now()).await);
+    let admission = crate::orchestrator::wakes::metrics::admit(&fx.db, now())
+        .await
+        .unwrap();
+    assert!(!admission.started.is_empty(), "{admission:?}");
     let attempts = fx
         .db
         .query_opt_i64("SELECT COUNT(*) FROM metric_readings", ())

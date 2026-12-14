@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use cairn_common::references::{
-    file_reference, quotation_excerpt, reference_uris, render_references_block,
+    cited_resource_uris, file_reference, quotation_excerpt, render_references_block,
     without_references_block, ReferenceEntry, References, MAX_REFERENCE_ENTRIES,
 };
 use cairn_db::turso::params;
@@ -59,10 +59,7 @@ pub(crate) async fn references_block(orch: &Orchestrator, text: &str) -> Option<
 /// remainder counted. `file:` URIs are left out before the cap: the path is
 /// already in the text, so an entry for it tells the agent nothing.
 async fn agent_references(orch: &Orchestrator, text: &str) -> References {
-    let uris: Vec<String> = reference_uris(text)
-        .into_iter()
-        .filter(|uri| !uri.starts_with("file:"))
-        .collect();
+    let uris = cited_resource_uris(text);
     if uris.is_empty() {
         return References::default();
     }

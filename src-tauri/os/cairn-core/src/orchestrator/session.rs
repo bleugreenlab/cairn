@@ -1891,6 +1891,18 @@ struct MessagingParts {
 /// failure is logged once, naming the run and the part. A panic is caught here
 /// rather than by the database bridge, which would otherwise take every other
 /// part down with it.
+/// What a messaging section's references block resolves: the messages people
+/// and agents wrote. Cairn's lifecycle posts are injected as messages too, but
+/// they cite their nodes as pointers, not as material to quote.
+fn cited_messages_text(recent: &[PromptMessage]) -> String {
+    recent
+        .iter()
+        .filter(|msg| msg.sender_name != SYSTEM_SENDER)
+        .map(|msg| cairn_common::references::without_references_block(&msg.content))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 async fn messaging_part<T>(
     run_id: &str,
     part: &str,
@@ -1998,14 +2010,10 @@ async fn gather_messaging_parts(
 
     // What the injected messages cite, resolved once for all of them. It
     // rides this per-run section, so the block lands in the user message and
-    // never in the cached system prompt. Text that names no address has
+    // never in the cached system prompt. Text that cites no resource has
     // nothing to resolve, so the resource surface is not consulted.
-    let cited = recent
-        .iter()
-        .map(|msg| cairn_common::references::without_references_block(&msg.content))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let references = if cairn_common::references::reference_uris(&cited).is_empty() {
+    let cited = cited_messages_text(&recent);
+    let references = if cairn_common::references::cited_resource_uris(&cited).is_empty() {
         None
     } else {
         messaging_part(run_id, "references", async {
@@ -2332,6 +2340,10 @@ async fn injected_channels_for_job(
 /// A channel message already handed to this job as a direct copy (see
 /// [`ISSUE_CHANNEL_COPY_PREFIX`]) is skipped too, by a probe of the copy's
 /// recipient rows on their primary key, so the issue's agent reads it once.
+/// The `sender_name` of Cairn's lifecycle posts in a channel;
+/// [`CHANNEL_MESSAGES_SQL`] spells the same name.
+const SYSTEM_SENDER: &str = "system";
+
 const CHANNEL_MESSAGES_SQL: &str = "SELECT rowid, sender_name, content, created_at
      FROM messages INDEXED BY idx_messages_channel_seq
      WHERE channel_type = ?1 AND channel_id = ?2
@@ -6516,29 +6528,80 @@ mod tests {
 
     const PEER_LINE: &str = "- **Reviewer** (running) - `cairn://p/proj/1/1/reviewer`";
 
-    /// The reported case. A cairn-core test binary's resource port panics on
-    /// any call, so here it stands in for a resolver that panics on what the
-    /// message cites (a database-engine assertion in production): the panic
-    /// costs the references block and nothing else.
+    /// The reported case: a resolver that panics on what a message cites (a
+    /// database-engine assertion in production) costs its part and nothing
+    /// else, and says which part it cost.
     #[tokio::test]
-    async fn a_cited_resource_that_fails_to_resolve_leaves_the_peers_and_the_message() {
+    async fn a_part_whose_gathering_panics_is_left_out_and_logged() {
+        crate::test_support::capture_log(MESSAGING_CONTEXT_LOG_TARGET);
+        let references: Option<Option<String>> = messaging_part("run-cites", "references", async {
+            panic!("assertion failed in the engine")
+        })
+        .await;
+        assert!(references.is_none());
+        let logged: Vec<String> = crate::test_support::captured_log(MESSAGING_CONTEXT_LOG_TARGET)
+            .into_iter()
+            .filter(|line| line.contains("run-cites"))
+            .collect();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(
+            logged[0].contains("references left out: panicked: assertion failed in the engine"),
+            "{logged:?}"
+        );
+    }
+
+    /// A lifecycle post is injected like any message, but what it cites is
+    /// never resolved: the section is built without consulting the resource
+    /// surface, which in this binary would end the test.
+    #[tokio::test]
+    async fn a_system_post_is_injected_without_resolving_what_it_cites() {
         let db = Arc::new(migrated_db().await);
-        seed_messaging(&db, "run-cites", "review cairn://p/proj/1 before merging").await;
+        seed_messaging(&db, "run-system", "rebase onto main").await;
+        insert_msg(
+            &db,
+            "m2",
+            "issue",
+            "proj/1",
+            None,
+            SYSTEM_SENDER,
+            "Reviewer (cairn://p/proj/1/1/reviewer) started working",
+            1001,
+        )
+        .await;
         let orch = test_orchestrator(db.clone());
 
-        let (section, logged) = messaging_for(&orch, "run-cites");
+        let (section, logged) = messaging_for(&orch, "run-system");
 
-        assert!(section.contains(PEER_LINE), "{section}");
         assert!(
-            section.contains("operator: review cairn://p/proj/1 before merging"),
+            section.contains("Reviewer (cairn://p/proj/1/1/reviewer) started working"),
             "{section}"
         );
-        assert!(!section.contains("could not be read"), "{section}");
-        assert_eq!(logged.len(), 1, "{logged:?}");
-        assert!(logged[0].contains("references"), "{logged:?}");
-        assert!(
-            read_cursor(&db, "sess").await.is_some(),
-            "the messages shown are still marked injected"
+        assert!(!section.contains("## References"), "{section}");
+        assert!(logged.is_empty(), "{logged:?}");
+    }
+
+    #[test]
+    fn only_written_messages_feed_the_references_block() {
+        let message = |sender_name: &str, content: &str| PromptMessage {
+            rowid: 1,
+            sender_name: sender_name.to_string(),
+            content: content.to_string(),
+            created_at: 1,
+        };
+        let recent = [
+            message(
+                SYSTEM_SENDER,
+                "Planner (cairn://p/proj/1/1/planner) started working",
+            ),
+            message("operator", "review cairn://p/proj/1 before merging"),
+            message("Reviewer", "see cairn://p/proj/2"),
+        ];
+        assert_eq!(
+            cairn_common::references::cited_resource_uris(&cited_messages_text(&recent)),
+            vec![
+                "cairn://p/proj/1".to_string(),
+                "cairn://p/proj/2".to_string()
+            ]
         );
     }
 

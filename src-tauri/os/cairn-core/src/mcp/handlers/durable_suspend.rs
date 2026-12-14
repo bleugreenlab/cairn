@@ -2776,7 +2776,7 @@ async fn resolve_inner(
                         wake_cause,
                         orch,
                         &r.job_id,
-                        Some(&prompt),
+                        Some(crate::execution::jobs::ResumeMessage::cairn(&prompt)),
                         None,
                         Some(ResumeContext {
                             suppress_user_event: true,
@@ -7919,11 +7919,13 @@ mod tests {
             crate::execution::jobs::WakeCause::System,
             orch,
             "job-1",
-            Some(if operator {
-                "operator resume"
-            } else {
-                "peer direct message"
-            }),
+            Some(crate::execution::jobs::ResumeMessage::authored(
+                if operator {
+                    "operator resume"
+                } else {
+                    "peer direct message"
+                },
+            )),
             None,
             Some(ResumeContext {
                 suppress_user_event: !operator,

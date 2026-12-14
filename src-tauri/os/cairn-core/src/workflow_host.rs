@@ -234,7 +234,7 @@ impl WorkflowHost for CoreWorkflowHost {
             crate::execution::jobs::WakeCause::System,
             &self.0,
             job_id,
-            Some(message),
+            Some(crate::execution::jobs::ResumeMessage::cairn(message)),
             None,
             None,
         )

@@ -1378,7 +1378,7 @@ async fn an_unconfirmed_spawned_session_rotates_on_its_next_continuation() {
         cairn_core::internal::execution::jobs::WakeCause::Addressed,
         &orch,
         "j",
-        Some("carry this forward"),
+        Some(cairn_core::internal::execution::jobs::ResumeMessage::authored("carry this forward")),
         None,
         None,
     );
@@ -1488,7 +1488,7 @@ async fn an_unconfirmed_session_with_no_events_rotates_unseeded() {
         cairn_core::internal::execution::jobs::WakeCause::Addressed,
         &orch,
         "j",
-        Some("carry this forward"),
+        Some(cairn_core::internal::execution::jobs::ResumeMessage::authored("carry this forward")),
         None,
         None,
     )
@@ -1538,5 +1538,219 @@ async fn an_operator_thread_message_enqueues_urgent() {
     assert_eq!(
         continue_cold(&orch, None, None).await,
         (1, "operator".to_string())
+    );
+}
+
+/// A rebuild priced worth its bytes still never rotates under a launch that
+/// durable admission holds queued; promotion then starts that launch on the
+/// open session.
+#[tokio::test(flavor = "current_thread")]
+async fn rotation_refuses_a_durable_queued_launch_and_promotion_uses_the_open_session() {
+    let (orch, db) = node_with_a_rebuildable_prefix("rotation-queued-launch").await;
+    db.execute_script(
+        "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
+         INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('e','recipe','i','p','running',1,1);
+         UPDATE jobs SET execution_id='e',issue_id='i',recipe_node_id='builder' WHERE id='j';
+         UPDATE runs SET status='exited',exited_at=2 WHERE id='r1';
+         INSERT INTO runs(id,job_id,project_id,issue_id,session_id,status,start_mode,created_at,updated_at)
+           VALUES('queued','j','p','i','s1','starting','resume',3,3);
+         INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+           VALUES('pending-turn','s1','queued','j',1,'pending','resume',3,3);
+         INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,state,lease_generation,created_at,updated_at)
+           VALUES('req-queued','private-runtime','lane','ordinary:queued','{\"residentProcessUnits\":1,\"logicalStreamUnits\":1}',0,1,'queued',0,3,3);",
+    )
+    .await
+    .unwrap();
+    cairn_db::storage::persist_prepared_ordinary_launch(
+        &db,
+        cairn_db::storage::PreparedOrdinaryLaunch {
+            resume_json: None,
+            request_id: "req-queued".into(),
+            job_id: "j".into(),
+            run_id: "queued".into(),
+            session_id: "s1".into(),
+            turn_id: "pending-turn".into(),
+            execution_id: "e".into(),
+            prompt: "queued delivery".into(),
+            reason: cairn_core::models::TurnStartReason::FollowUp,
+            session_start: cairn_db::storage::PreparedSessionStart::Resume {
+                session_id: "s1".into(),
+                backend_id: "native-thread-1".into(),
+            },
+            model: String::new(),
+            agent_config: serde_json::Value::Null,
+            output_schema: None,
+            runtime_capability: serde_json::from_value(serde_json::json!({
+                "class":"dedicated_process","lane":"lane",
+                "host_requirement":{"requirement":"resident_on","host_kind":"runner"},
+                "claim":{"resident_process_units":1,"server_instance_key":null,"logical_stream_units":1,"estimated_memory_bytes":null},
+                "supports_warm_reuse":true
+            }))
+            .unwrap(),
+            provider_account_id: None,
+            identity_override: None,
+            origin: cairn_db::storage::LaunchOrigin::Background,
+            created_at: 3,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        orch.claimed_launch_run("j").is_none(),
+        "admission alone must cover the launch"
+    );
+    let job = cairn_core::internal::execution::jobs::persistence::load_job(
+        db.clone(),
+        "j".into(),
+        "queued rotation test",
+    )
+    .await
+    .unwrap();
+    let session = cairn_core::sessions::queries::get(&db, "s1").await.unwrap();
+    let now = 7200;
+    let prefix = cache_state_at(&db, now).await;
+    assert_eq!(prefix, PrefixCacheState::Cold);
+    assert!(!orch.process_state.is_warm("r1"));
+    assert_eq!(
+        decide_continue_action(
+            "claude",
+            Some("native-thread-1"),
+            Some("claude"),
+            prefix,
+            false
+        ),
+        ContinueAction::MaybeReseed
+    );
+    {
+        let launch_lock = orch.job_launch_lock("j");
+        let _guard = launch_lock.lock().unwrap();
+        assert!(matches!(
+            cairn_core::internal::execution::jobs::lifecycle::attempt_session_reseed(
+                &orch,
+                &db,
+                &job,
+                &session,
+                now,
+                Some("claude"),
+                prefix.into(),
+            ),
+            ReseedDecision::NativeResume(None)
+        ));
+    }
+    assert_eq!(
+        cairn_core::sessions::queries::get(&db, "s1")
+            .await
+            .unwrap()
+            .status,
+        cairn_core::models::SessionStatus::Open
+    );
+    assert_eq!(
+        db.query_opt_i64("SELECT COUNT(*) FROM sessions WHERE job_id='j'", ())
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        db.query_opt_text("SELECT current_session_id FROM jobs WHERE id='j'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("s1")
+    );
+
+    let _backend =
+        cairn_core::internal::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            || Box::new(RegisteringBackend::default()),
+        );
+    cairn_core::execution::jobs::promote_private_lanes_for_test(&orch);
+    let admission = cairn_db::storage::get_admission_request(&db, "req-queued")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            admission.state.as_str(),
+            admission.failure_detail.as_deref()
+        ),
+        ("active", None),
+        "the queued launch must reach the backend, not fail during session preparation"
+    );
+    assert_eq!(
+        orch.process_state.find_process_by_session("s1").as_deref(),
+        Some("queued")
+    );
+    assert_eq!(
+        db.query_opt_text("SELECT state FROM turns WHERE id='pending-turn'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("running")
+    );
+    assert_eq!(
+        cairn_core::sessions::queries::get(&db, "s1")
+            .await
+            .unwrap()
+            .status,
+        cairn_core::models::SessionStatus::Open
+    );
+}
+
+/// A cold prefix whose transcript cannot be read is not rebuilt: there is no
+/// baseline to price against, so the session stays open and nothing rotates.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_transcript_refuses_a_cold_rebuild_and_keeps_the_session() {
+    use cairn_core::sessions::queries::get as get_session;
+
+    let (orch, db) = node_with_a_rebuildable_prefix("cold-prefix-unreadable").await;
+    let job = cairn_core::internal::execution::jobs::persistence::load_job(
+        db.clone(),
+        "j".to_string(),
+        "unreadable cold prefix",
+    )
+    .await
+    .unwrap();
+    let session = get_session(&db, "s1").await.unwrap();
+    let now = 2 * 60 * 60;
+    let prefix_cache = cache_state_at(&db, now).await;
+    assert_eq!(prefix_cache, PrefixCacheState::Cold);
+
+    // Every later read of the transcript fails rather than returning rows.
+    db.exclusive(|conn| {
+        Box::pin(async move {
+            conn.execute("ALTER TABLE events RENAME TO events_gone", ())
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    let decision = cairn_core::internal::execution::jobs::lifecycle::attempt_session_reseed(
+        &orch,
+        &db,
+        &job,
+        &session,
+        now,
+        Some("claude"),
+        prefix_cache.into(),
+    );
+    assert!(
+        matches!(decision, ReseedDecision::NativeResume(None)),
+        "an unreadable transcript must resume natively with no cache decision"
+    );
+
+    let kept = get_session(&db, "s1").await.unwrap();
+    assert_eq!(kept.status, cairn_core::models::SessionStatus::Open);
+    assert!(kept.terminal_reason.is_none());
+    assert_eq!(
+        db.query_opt_text(
+            "SELECT CAST(COUNT(*) AS TEXT) FROM sessions WHERE job_id='j'",
+            ()
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("1"),
+        "no successor session may exist"
     );
 }

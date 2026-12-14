@@ -1095,6 +1095,7 @@ pub async fn correction_control_wakes(
         ]
         .into_iter()
         .map(|(cause, message)| {
+            let message = message.map(crate::execution::jobs::ResumeMessage::cairn);
             crate::execution::jobs::continue_job_impl(cause, &waker, &job_id, message, None, None)
                 .map(|run| run.id)
         })

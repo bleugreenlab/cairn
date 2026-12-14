@@ -1016,7 +1016,7 @@ async fn a_process_under_a_closed_run_is_stopped_rather_than_reused() {
             crate::execution::jobs::WakeCause::Addressed,
             orch,
             &resumed,
-            Some("carry on"),
+            Some(crate::execution::jobs::ResumeMessage::authored("carry on")),
             None,
             None,
         );
