@@ -2655,7 +2655,10 @@ pub(super) mod background_completion_tests {
     async fn a_failed_goal_event_write_keeps_the_delivered_turn() {
         exercise_blocking_task_completion(None, true).await;
     }
-    async fn exercise_blocking_task_completion(child_artifact: Option<&str>, fail_goal_event: bool) {
+    async fn exercise_blocking_task_completion(
+        child_artifact: Option<&str>,
+        fail_goal_event: bool,
+    ) {
         let db = crate::storage::migrated_test_db("delegated-wait-launcher.db").await;
         // The production specimen that escaped the prior regression: parking
         // happens while the blocking child is genuinely still running.

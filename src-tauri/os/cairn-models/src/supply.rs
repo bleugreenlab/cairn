@@ -427,7 +427,11 @@ mod tests {
             };
             let short = supply_for(&provider, "model", &inputs).unwrap_err();
             assert!(!short.supply, "{key}: configuration, not capacity");
-            assert!(short.reason.contains("account is signed in"), "{}", short.reason);
+            assert!(
+                short.reason.contains("account is signed in"),
+                "{}",
+                short.reason
+            );
         }
     }
 

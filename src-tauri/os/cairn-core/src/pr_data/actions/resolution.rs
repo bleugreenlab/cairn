@@ -1174,7 +1174,12 @@ fn apply_carry_credit(
             continue;
         };
         let held = status.is_compile_held();
-        if !held && matches!(status.state, NodeCheckState::Pending | NodeCheckState::Running) {
+        if !held
+            && matches!(
+                status.state,
+                NodeCheckState::Pending | NodeCheckState::Running
+            )
+        {
             continue;
         }
         if held || status.state != NodeCheckState::Passed {
@@ -5005,7 +5010,10 @@ mod tests {
             snapshot.unverified_lanes(),
             ["red", "held", "inapplicable", "unverified"]
         );
-        assert_eq!(snapshot.credited_lanes(), ["queued", "never", "ended", "pending"]);
+        assert_eq!(
+            snapshot.credited_lanes(),
+            ["queued", "never", "ended", "pending"]
+        );
         snapshot.unverified = Some(snapshot.unverified_lanes());
         snapshot.credited = Some(snapshot.credited_lanes());
         assert_eq!(
