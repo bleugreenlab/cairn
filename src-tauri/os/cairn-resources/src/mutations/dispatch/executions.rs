@@ -183,9 +183,9 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?
             {
-                // A stewarded issue resolves only on upstream's merge or close,
-                // so there is no later round to file on a successor.
-                if contribution.is_some() {
+                // A continuation must not turn a stewarded PR into ordinary
+                // work on a fresh issue and restore the recipe's publish step.
+                if contribution.is_some() || original.stewards_contribution {
                     return Err(build_failure(
                         index,
                         item,
@@ -349,34 +349,25 @@ pub(super) async fn dispatch(
                 cairn_core::internal::execution::gates::cancellation::filing_actor(orch, request)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-            // A later round names nothing: the issue remembers the PR its
-            // earlier execution stewarded.
-            let contribution = match contribution {
-                Some(named) => Some(named),
-                None => contribution_filing::remembered(orch, project, *number)
+            let checked = contribution_filing::prepare_round(
+                orch,
+                project,
+                *number,
+                contribution,
+                &filing.resolution.recipe,
+                overrides
+                    .clone()
+                    .map(cairn_core::models::LaunchCustomization::Deltas),
+                branch_target,
+                continuity.clone(),
+            )
+            .await
+            .map_err(|error| build_failure(index, item, error))?;
+            if checked.is_some() {
+                contribution_filing::check_round_after(orch, project, *number, &after)
                     .await
-                    .map_err(|error| build_failure(index, item, error))?,
-            };
-            let checked = match &contribution {
-                Some(named) => Some(
-                    contribution_filing::check(
-                        orch,
-                        project,
-                        Some(*number),
-                        named,
-                        branch_target,
-                        continuity.as_ref(),
-                    )
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?,
-                ),
-                None => None,
-            };
-            // An adoption outlives the launch, and a contribution files a row
-            // and a request before it, so either is refused here, before
-            // anything is written, by every check the launch would make of its
-            // configuration.
-            if adopter.is_some() || checked.is_some() {
+                    .map_err(|error| build_failure(index, item, error))?;
+            } else if adopter.is_some() {
                 executions::check_filing(
                     orch,
                     project,
@@ -385,7 +376,7 @@ pub(super) async fn dispatch(
                     overrides.as_ref(),
                     branch_target,
                     continuity.clone(),
-                    checked.as_ref().map(|checked| &checked.target),
+                    None,
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -417,14 +408,17 @@ pub(super) async fn dispatch(
                 // execution joins the queue.
                 let mut adopted = None;
                 let mut adoption_note = String::new();
-                if let Some((thread_id, thread_name)) = &adopter {
-                    match cairn_core::internal::mcp::handlers::issues::adopt_unparented_issue_into_thread(
-                        orch, project, *number, thread_id,
-                    )
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?
+                let adopt_parent = async {
+                    use cairn_core::internal::mcp::handlers::issues::adopt_unparented_issue_into_thread;
+                    use cairn_core::issues::crud::ThreadAdoption;
+
+                    let Some((thread_id, thread_name)) = &adopter else {
+                        return Ok::<(), String>(());
+                    };
+                    match adopt_unparented_issue_into_thread(orch, project, *number, thread_id)
+                        .await?
                     {
-                        cairn_core::issues::crud::ThreadAdoption::Adopted(_) => {
+                        ThreadAdoption::Adopted(_) => {
                             adoption_note = format!(
                                 "\nAdopted {project}/{number} under thread {thread_name}: it had no \
                                  parent, so its attention (plan gates, reviews, failures) now \
@@ -433,24 +427,35 @@ pub(super) async fn dispatch(
                             );
                             adopted = Some(thread_name.clone());
                         }
-                        // Someone gave it a parent between the read above and
-                        // this write; that parent stands.
-                        cairn_core::issues::crud::ThreadAdoption::AlreadyParented(_) => {
+                        ThreadAdoption::AlreadyParented(_) => {
                             adoption_note = format!(
                                 "\n{project}/{number} gained a parent before {thread_name} could \
                                  adopt it; that parent stands."
                             );
                         }
                     }
-                }
+                    Ok(())
+                };
                 let started = match checked {
-                    Some(checked) => contribution_filing::file(
-                        orch, request, project, *number, checked, filing, continuity, overrides,
-                        intent, after,
+                    Some(checked) => contribution_filing::file_after_claim(
+                        orch,
+                        request,
+                        project,
+                        *number,
+                        checked,
+                        filing,
+                        continuity,
+                        overrides,
+                        intent,
+                        after,
+                        adopt_parent,
                     )
                     .await
                     .map(|started| started.account),
                     None => {
+                        adopt_parent
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
                         executions::start_execution_from_collection(
                             orch,
                             project,

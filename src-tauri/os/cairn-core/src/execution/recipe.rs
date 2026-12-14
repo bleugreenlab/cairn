@@ -224,8 +224,13 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
     // request already names.
     contribution: Option<crate::upstream_contributions::filing::ContributionLaunch>,
 ) -> Result<Launched, String> {
+    let mut gates = after.to_vec();
     let (minted_id, contribution) = match contribution {
-        Some(launch) => (Some(launch.execution_id), Some(launch.target)),
+        Some(launch) => {
+            let (execution_id, target, adopt_gate) = launch.into_parts();
+            gates.extend(adopt_gate);
+            (Some(execution_id), Some(target))
+        }
         None => (None, None),
     };
     start_and_advance(
@@ -240,7 +245,7 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
         customization,
         trigger_type,
         intent,
-        after,
+        &gates,
         principal,
         filing_capture,
         contribution,
@@ -464,6 +469,9 @@ async fn launch_recipe_execution(
         .as_ref()
         .map(|target| target.contribution_id.clone());
 
+    if reservation.is_none() {
+        crate::upstream_contributions::filing::admit_plain_launch(&db, issue_id).await?;
+    }
     let (recipe, mut snapshot) = compose_launch_snapshot(
         orch,
         issue_id,
@@ -474,9 +482,10 @@ async fn launch_recipe_execution(
         branch_target,
         continuity,
         trigger_type.clone(),
-        contribution,
+        contribution.is_some(),
     )
     .await?;
+    snapshot.contribution = contribution;
     crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| e.to_string())?;
@@ -615,7 +624,7 @@ async fn compose_launch_snapshot(
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
     trigger_type: TriggerType,
-    contribution: Option<crate::models::ContributionTarget>,
+    stewardship: bool,
 ) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
     // Definitions come from the project's selected config source.
     let source = project_source_for_recipe(orch, project_id).await?;
@@ -717,11 +726,10 @@ async fn compose_launch_snapshot(
     // operator-accepted `update` act, which replaces the recipe's PR step and
     // is refused until the review's verdict approves the head. Checked here,
     // after any launch-time graph edit, as well as at filing.
-    if let Some(target) = contribution {
+    if stewardship {
         crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
         let db = resolve_owning_db_for_project(orch, project_id).await?;
         crate::execution::review_verdicts::require_verdict_node(&db, &snapshot).await?;
-        snapshot.contribution = Some(target);
     }
 
     // A constraint reads an upstream node's stored selection at launch, so the
@@ -744,7 +752,7 @@ pub(crate) async fn check_issue_launch(
     customization: Option<LaunchCustomization>,
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
-    contribution: Option<crate::models::ContributionTarget>,
+    stewardship: bool,
 ) -> Result<(), String> {
     compose_launch_snapshot(
         orch,
@@ -756,7 +764,7 @@ pub(crate) async fn check_issue_launch(
         branch_target,
         continuity,
         TriggerType::Manual,
-        contribution,
+        stewardship,
     )
     .await?
     .1
@@ -892,6 +900,10 @@ pub(crate) async fn start_event_triggered_execution(
     let trigger_type_str = trigger_type.to_string();
 
     let db = resolve_owning_db_for_project(orch, project_id).await?;
+
+    if let Some(issue_id) = issue_id {
+        crate::upstream_contributions::filing::admit_plain_launch(&db, issue_id).await?;
+    }
 
     // Build execution snapshot with event payload.
     let roots = orch.library_roots_async(Some(project_id)).await?;
@@ -1556,6 +1568,29 @@ async fn insert_issue_execution_atomic(
             lifecycle: execution.lifecycle,
         };
         Box::pin(async move {
+            use crate::upstream_contributions::filing;
+            let remembered = filing::remembered_conn(conn, &issue_id).await?;
+            if reservation.is_none() && remembered.is_some() {
+                return Err(filing::plain_launch_refusal());
+            }
+            if let Some(reservation) = reservation.as_deref() {
+                let mut claim = conn.query(
+                    "SELECT 1 FROM upstream_contributions
+                      WHERE id = ?1 AND claim_execution_id = ?2 AND claim_issue_id = ?3
+                        AND id = json_extract(?4, '$.contribution.contributionId')
+                        AND upstream_full_name = json_extract(?4, '$.contribution.upstreamFullName')
+                        AND pr_number = json_extract(?4, '$.contribution.prNumber')
+                        AND head_repository = json_extract(?4, '$.contribution.headRepository')
+                        AND head_ref = json_extract(?4, '$.contribution.headRef')
+                        AND base_ref = json_extract(?4, '$.contribution.baseRef')",
+                    params![reservation, execution.id.as_str(), issue_id.as_str(), execution.snapshot.as_deref()],
+                ).await?;
+                if gates.is_empty() || claim.next().await?.is_none() {
+                    return Err(crate::storage::DbError::internal(
+                        "A stewarding launch needs a matching contribution reservation and adopt gate. Nothing was filed.",
+                    ));
+                }
+            }
             let now = chrono::Utc::now().timestamp();
             crate::execution::gates::authoring::refuse_cycles_conn(
                 conn, &dbs, &own_db, &issue_id, None, &gates, &satisfied,
@@ -2051,6 +2086,46 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn plain_insert_rechecks_stewardship_after_preflight() {
+        use crate::execution::gates::sweep::testing::{count, env};
+        use crate::upstream_contributions::filing::admit_plain_launch;
+
+        let env = env("remembered-admission.db").await;
+        admit_plain_launch(&env.db, "i2").await.unwrap();
+
+        // A stewarding snapshot becomes visible after the caller's read. A
+        // newer ordinary snapshot must not mask the stewarding history.
+        pending_filing(&env, "steward", LaunchIntent::NewAttempt, false)
+            .await
+            .unwrap();
+        pending_filing(&env, "ordinary", LaunchIntent::ParallelAlternative, false)
+            .await
+            .unwrap();
+        env.db
+            .execute(
+                "UPDATE executions SET snapshot = ?1 WHERE id = 'steward'",
+                (r#"{"contribution":{"contributionId":"c","upstreamFullName":"a/b","prNumber":1,"headRepository":"fork/b","headRef":"topic","baseRef":"main"}}"#,),
+            )
+            .await
+            .unwrap();
+
+        let error = pending_filing(&env, "refused", LaunchIntent::NewAttempt, false)
+            .await
+            .err()
+            .expect("stewardship must be checked inside the insert transaction");
+        assert!(
+            error.contains("stewards an upstream pull request"),
+            "{error}"
+        );
+        assert_eq!(pending_state(&env, "steward").await, "canonical");
+        assert_eq!(
+            count(&env, "SELECT COUNT(*) FROM executions WHERE id = 'refused'").await,
+            0
+        );
+        assert_eq!(count(&env, "SELECT COUNT(*) FROM execution_supersessions WHERE successor_execution_id = 'refused'").await, 0);
     }
 
     #[tokio::test]

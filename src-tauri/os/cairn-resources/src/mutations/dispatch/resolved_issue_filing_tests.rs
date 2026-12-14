@@ -229,3 +229,31 @@ async fn filing_and_release_agree_on_which_issues_are_resolved() {
         "filing stays on exactly the issues release would start"
     );
 }
+
+#[tokio::test]
+async fn a_resolved_steward_cannot_file_an_ordinary_successor() {
+    let env = env("resolved-steward.db").await;
+    add_issue(&env, 310, None).await;
+    env.db
+        .execute_script(
+            r#"INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot)
+                 VALUES('steward','build','si310','p','complete',1,1,
+                        '{"contribution":{"contributionId":"c","upstreamFullName":"a/b","prNumber":1,"headRepository":"fork/b","headRef":"topic","baseRef":"main"}}');"#,
+        )
+        .await
+        .unwrap();
+    resolve(&env, 310, "closed_at", "closed").await;
+    let before = written(&env, 310).await;
+    for preview in [true, false] {
+        let error = file(&env, 310, preview).await.unwrap_err();
+        assert!(
+            error.contains("File a new issue with `execution.contribution`"),
+            "{error}"
+        );
+        assert_eq!(written(&env, 310).await, before);
+        assert_eq!(
+            count(&env, "SELECT COUNT(*) FROM issues WHERE number = 1000").await,
+            0
+        );
+    }
+}

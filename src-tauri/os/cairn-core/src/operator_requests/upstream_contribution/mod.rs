@@ -133,7 +133,9 @@ pub(crate) async fn file_adopt(
         act: Some(ContributionAct::Adopt),
         rationale: format!(
             "Adopt {} for this round: start its agent branch at the fork tip of `{}` on {} and \
-             merge upstream's default branch into it. Nothing is pushed.",
+             merge upstream's default branch into it. Each round needs its own acceptance because \
+             it fixes this execution's fork tip and authorizes catch-up on its new bookmark. \
+             Nothing is pushed.",
             contribution.display(),
             contribution.head_ref,
             contribution.head_repository

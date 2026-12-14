@@ -541,17 +541,19 @@ async fn attempt_once(
                  unrelated histories",
                 consent.full_name, consent.branch
             );
-            block(
-                orch,
-                db,
-                project_id,
-                &consent,
-                &default,
-                Blocked::Unrelated,
-                reason,
-                attempt,
-                &[],
-            )
+            cairn_platform::stack::off_frame(|| {
+                block(
+                    orch,
+                    db,
+                    project_id,
+                    &consent,
+                    &default,
+                    Blocked::Unrelated,
+                    reason,
+                    attempt,
+                    &[],
+                )
+            })
             .await?;
             return Ok(Attempted::Done);
         }
@@ -560,17 +562,19 @@ async fn attempt_once(
     // Under the approval policy nothing may land, so nothing is sealed and no
     // conflict work is started: one quiet episode, as the switch said.
     if !consent.can_land {
-        block(
-            orch,
-            db,
-            project_id,
-            &consent,
-            &default,
-            Blocked::Policy,
-            POLICY_REASON.to_string(),
-            attempt,
-            &[],
-        )
+        cairn_platform::stack::off_frame(|| {
+            block(
+                orch,
+                db,
+                project_id,
+                &consent,
+                &default,
+                Blocked::Policy,
+                POLICY_REASON.to_string(),
+                attempt,
+                &[],
+            )
+        })
         .await?;
         return Ok(Attempted::Done);
     }
@@ -629,33 +633,37 @@ async fn attempt_once(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            block(
-                orch,
-                db,
-                project_id,
-                &consent,
-                &default,
-                Blocked::Conflicted,
-                reason,
-                attempt,
-                &paths,
-            )
+            cairn_platform::stack::off_frame(|| {
+                block(
+                    orch,
+                    db,
+                    project_id,
+                    &consent,
+                    &default,
+                    Blocked::Conflicted,
+                    reason,
+                    attempt,
+                    &paths,
+                )
+            })
             .await?;
             return Ok(Attempted::Done);
         }
         Err(error) => {
             let reason = format!("the sync could not be prepared: {error}");
-            block(
-                orch,
-                db,
-                project_id,
-                &consent,
-                &default,
-                Blocked::Failed,
-                reason,
-                attempt,
-                &[],
-            )
+            cairn_platform::stack::off_frame(|| {
+                block(
+                    orch,
+                    db,
+                    project_id,
+                    &consent,
+                    &default,
+                    Blocked::Failed,
+                    reason,
+                    attempt,
+                    &[],
+                )
+            })
             .await?;
             return Ok(Attempted::Done);
         }
@@ -687,17 +695,19 @@ async fn attempt_once(
         Relation::Behind => SyncShape::FastForward,
         _ => SyncShape::Merge,
     };
-    let landed = crate::pr_data::actions::land_upstream_sync(
-        orch,
-        project_id,
-        &attempt_id,
-        &branch,
-        &upstream,
-        &sealed.commit,
-        generation,
-        shape,
-        &title,
-    )
+    let landed = cairn_platform::stack::off_frame(|| {
+        crate::pr_data::actions::land_upstream_sync(
+            orch,
+            project_id,
+            &attempt_id,
+            &branch,
+            &upstream,
+            &sealed.commit,
+            generation,
+            shape,
+            &title,
+        )
+    })
     .await;
     match landed {
         Ok(landed) => {
@@ -752,17 +762,19 @@ async fn attempt_once(
                 &consent.branch,
             )
             .await;
-            block(
-                orch,
-                db,
-                project_id,
-                &consent,
-                &default,
-                Blocked::Policy,
-                why,
-                attempt,
-                &[],
-            )
+            cairn_platform::stack::off_frame(|| {
+                block(
+                    orch,
+                    db,
+                    project_id,
+                    &consent,
+                    &default,
+                    Blocked::Policy,
+                    why,
+                    attempt,
+                    &[],
+                )
+            })
             .await?;
             Ok(Attempted::Done)
         }
@@ -777,17 +789,19 @@ async fn attempt_once(
                 &consent.branch,
             )
             .await;
-            block(
-                orch,
-                db,
-                project_id,
-                &consent,
-                &default,
-                Blocked::Failed,
-                why,
-                attempt,
-                &[],
-            )
+            cairn_platform::stack::off_frame(|| {
+                block(
+                    orch,
+                    db,
+                    project_id,
+                    &consent,
+                    &default,
+                    Blocked::Failed,
+                    why,
+                    attempt,
+                    &[],
+                )
+            })
             .await?;
             Ok(Attempted::Done)
         }
@@ -1352,7 +1366,11 @@ async fn settle_effects(
             .map_err(|error| format!("the upstream sync post was not claimed: {error}"))?;
         if claimed == 1 {
             episode.posted_at = Some(now);
-            if post(orch, db, project_id, consent, default, episode, pair).await == Posted::Failed {
+            let posted = cairn_platform::stack::off_frame(|| {
+                post(orch, db, project_id, consent, default, &*episode, pair)
+            })
+            .await;
+            if posted == Posted::Failed {
                 db.execute(
                     "UPDATE upstream_sync_episodes SET posted_at = NULL WHERE id = ?1",
                     params![episode.id.as_str()],
@@ -1433,22 +1451,24 @@ async fn sync_issue(
     )
     .await
     .map_err(|error| format!("the Sync with upstream issue request was not recorded: {error}"))?;
-    let created = crate::mcp::handlers::issues::create_issue_in_project(
-        orch,
-        &consent.key,
-        title.clone(),
-        Some(sync_issue_description(consent, default, pair, paths)),
-        Some(vec![SYNC_ISSUE_LABEL.to_string()]),
-        // Merging upstream is mechanical work whose method the issue already
-        // gives, so it runs unplanned (tenet 1526).
-        Some(crate::mcp::handlers::issues::CreateExecutionSpec {
-            recipe: Some("chore".to_string()),
-            ..Default::default()
-        }),
-        None,
-        None,
-        authorship.clone(),
-    )
+    let created = cairn_platform::stack::off_frame(|| {
+        crate::mcp::handlers::issues::create_issue_in_project(
+            orch,
+            &consent.key,
+            title.clone(),
+            Some(sync_issue_description(consent, default, pair, paths)),
+            Some(vec![SYNC_ISSUE_LABEL.to_string()]),
+            // Merging upstream is mechanical work whose method the issue already
+            // gives, so it runs unplanned (tenet 1526).
+            Some(crate::mcp::handlers::issues::CreateExecutionSpec {
+                recipe: Some("chore".to_string()),
+                ..Default::default()
+            }),
+            None,
+            None,
+            authorship.clone(),
+        )
+    })
     .await;
     match created {
         Ok(created) => Ok(Some(created.issue_id)),

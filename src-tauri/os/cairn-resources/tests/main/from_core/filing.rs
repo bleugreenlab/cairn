@@ -247,3 +247,95 @@ mod issue_filing_reply {
         );
     }
 }
+
+#[tokio::test]
+async fn remembered_execution_append_refuses_invalid_or_live_rounds_without_writes() {
+    let env = env("remembered-append-refusal.db").await;
+    env.db
+        .execute_script(
+            r#"UPDATE issues SET parent_issue_id = NULL, parent_job_id = NULL WHERE id = 'i3';
+               UPDATE projects SET upstream_full_name = 'a/b', upstream_default_branch = 'main',
+                                   upstream_tracking = 1 WHERE id = 'p';
+               INSERT INTO upstream_contributions(id,project_id,upstream_full_name,pr_number,
+                       head_repository,head_ref,base_ref,provenance,imported_head_sha,filing_issue_id,
+                       steward_execution_id,state,state_observed_at_ms,created_at_ms)
+                 VALUES('c','p','a/b',1,'fork/b','topic','main','imported','tip','i3',
+                        'steward','open',1,1);
+               INSERT INTO threads(id,project_id,name,created_at,updated_at)
+                 VALUES('t-steward','p','steward',1,1);
+               INSERT INTO jobs(id,project_id,node_name,status,thread_id,uri_segment,created_at,updated_at)
+                 VALUES('job-steward','p','Steward','running','t-steward','thread',1,1);
+               INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+                 VALUES('run-steward','p','job-steward','live',1,1);
+               INSERT INTO executions(id, recipe_id, issue_id, status, started_at, seq, snapshot)
+                 VALUES('steward', 'build', 'i3', 'running', 1, 1,
+                        '{"contribution":{"contributionId":"c","upstreamFullName":"a/b","prNumber":1,"headRepository":"fork/b","headRef":"topic","baseRef":"main"}}');"#,
+        )
+        .await
+        .unwrap();
+    for (payload, expected) in [
+        (json!({"recipe": "chore", "contribution": null}), "verdict"),
+        (
+            json!({"recipe": "build", "overrides": {"without": ["Review", "Verdict"]}}),
+            "verdict",
+        ),
+        (json!({"recipe": "build"}), "already has a live round"),
+    ] {
+        for preview in [true, false] {
+            let report = cairn_core::internal::mcp::handlers::write::handle_write(
+                &env.orch,
+                &cairn_core::internal::mcp::types::McpCallbackRequest {
+                    answer_bound_ms: None,
+                    thread_id: None,
+                    cwd: "/".to_string(),
+                    run_id: Some("run-steward".to_string()),
+                    tool: "write".to_string(),
+                    payload: json!({"preview": preview, "changes": [
+                        {"target": "cairn://p/prj/3/executions", "mode": "append", "payload": payload}
+                    ]}),
+                    tool_use_id: None,
+                    origin: None,
+                    callback_id: None,
+                },
+            )
+            .await;
+            assert!(report.contains(expected), "expected {expected}: {report}");
+        }
+        assert_eq!(
+            env.db
+                .query_opt_i64("SELECT COUNT(*) FROM executions WHERE issue_id = 'i3'", ())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            env.db
+                .query_opt_i64(
+                    "SELECT COUNT(*) FROM issues WHERE id = 'i3' AND parent_thread_id IS NULL",
+                    (),
+                )
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        for (sql, expected) in [
+            ("SELECT COUNT(*) FROM requests", 0),
+            ("SELECT COUNT(*) FROM execution_gates", 0),
+            ("SELECT COUNT(*) FROM execution_supersessions", 0),
+            (
+                "SELECT COUNT(*) FROM executions WHERE id = 'steward' AND status = 'running' AND lifecycle = 'canonical'",
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM upstream_contributions WHERE id = 'c' AND steward_execution_id = 'steward' AND claim_execution_id IS NULL",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                env.db.query_opt_i64(sql, ()).await.unwrap(),
+                Some(expected),
+                "{sql}"
+            );
+        }
+    }
+}

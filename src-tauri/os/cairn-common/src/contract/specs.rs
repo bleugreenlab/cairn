@@ -313,7 +313,7 @@ pub(crate) const EXECUTION_CONTINUITY: KeySpec = KeySpec::new(
 pub(crate) const EXECUTION_CONTRIBUTION: KeySpec = KeySpec::new(
     "contribution",
     KeyType::Str,
-    "an existing upstream PR on a fork branch for this execution to steward, e.g. {contribution:\"#5780\"}: `owner/name#N`, the PR's URL, `#N` or `N` (the project's upstream). Cairn reads it on GitHub and refuses, filing nothing, unless it is open into upstream's followed branch with its head on origin; it then files the operator's `adopt` request and holds the execution until that is done. The recipe must build and end in a PR, whose step the operator-accepted `update` push replaces; not with `branch: base` or a continuity coordinate. A later execution on the issue remembers it",
+    "an existing upstream PR on a fork branch for this execution to steward, e.g. {contribution:\"#5780\"}: `owner/name#N`, the PR's URL, `#N` or `N` (the project's upstream). Cairn reads it on GitHub and refuses, filing nothing, unless it is open into upstream's followed branch with its head on origin; it then files the operator's `adopt` request and holds the execution until that is done. The recipe must build and end in a PR, whose step the operator-accepted `update` push replaces; not with `branch: base` or a continuity coordinate. The executions collection remembers the PR for later rounds, each held on a new adopt of its current fork tip. The desktop composer and automatic issue starts refuse on a stewarded issue",
 );
 pub(crate) const EXECUTION: KeySpec = KeySpec::new(
     "execution",

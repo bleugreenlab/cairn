@@ -32,7 +32,9 @@
 //!
 //! On a deep chain, the lowest large child is the one to cut first. A child
 //! held inline is part of its parent's state, and so of every ancestor's, and
-//! each ancestor pays for it again in its poll frame.
+//! each ancestor pays for it again in its poll frame. A future's state must fit
+//! its largest branch: without a cut, even callers that never file an upstream
+//! contribution carry that branch of `create_issue_in_project` inline.
 //!
 //! A wrapper that takes a child future by value (to time it, scope a task
 //! local around it, or race it against a timer) is the same cost again: the
@@ -43,12 +45,13 @@
 //!
 //! `cairn-core` holds deep paths to one stack budget (its `stack_headroom`
 //! module), so a regression fails a guard by name instead of as an overflow in
-//! whichever unrelated test happens to run deepest: `tests/main/stack_headroom.rs`
-//! guards the tool path, `execution::checks`'s `write_check_stack_headroom`
+//! whichever unrelated test happens to run deepest.
+//! `cairn-resources/tests/main/stack_headroom.rs` guards the tool path, `execution::checks`'s `write_check_stack_headroom`
 //! guards a write-check wave from its spawned task down to placement, and
 //! `tests/main/pr_actions.rs`'s remote default-branch merge guards a public
 //! merge from `merge_pr_for_job` through its landing, resolution and the
-//! issue's settlement.
+//! issue's settlement. The fork-sync test in `store_merge::tests::upstream_sync`
+//! guards the automatic fast-forward, merge, and conflict paths.
 
 use std::future::Future;
 use std::pin::Pin;

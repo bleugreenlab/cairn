@@ -57,6 +57,7 @@ pub struct ResolvedFiling {
     pub issue_id: String,
     pub title: String,
     pub parent: Option<String>,
+    pub stewards_contribution: bool,
     pub resolution: &'static str,
     pub continuity: crate::models::Continuity,
     pub start: String,
@@ -126,10 +127,15 @@ pub async fn resolved_filing(
                     continuity = crate::models::Continuity::From(coordinate);
                 }
             }
+            let stewards_contribution =
+                crate::upstream_contributions::filing::remembered_conn(conn, &id)
+                    .await?
+                    .is_some();
             Ok(Some(ResolvedFiling {
                 issue_id: id,
                 title,
                 parent,
+                stewards_contribution,
                 // Done work landed nothing, so like closed work it continues
                 // from its branch head, which teardown keeps.
                 resolution: if merged {
@@ -215,7 +221,7 @@ pub async fn check_filing(
             .map(crate::models::LaunchCustomization::Deltas),
         branch_target,
         continuity,
-        contribution.cloned(),
+        contribution.is_some(),
     )
     .await
 }

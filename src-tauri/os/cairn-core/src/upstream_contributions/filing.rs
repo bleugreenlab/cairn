@@ -257,7 +257,8 @@ impl CheckedContribution {
     pub fn would_adopt(&self) -> String {
         format!(
             "Would adopt {} '{}': head {}:{} at {}, base {}:{}; the execution would wait for the \
-             operator's adopt acceptance. Nothing was written.",
+             operator's adopt acceptance. Each round accepts its current fork tip and authorizes merge catch-up for \
+             its new bookmark. Nothing was written.",
             self.target.display(),
             self.title,
             self.origin_owner,
@@ -306,25 +307,7 @@ pub async fn check(
     };
     let (upstream, default_branch) = followed.require()?;
     refuse_other_repository(named, upstream)?;
-    let upstream_repo =
-        UpstreamRepo::new(upstream).map_err(|error| format!("{error}. {NOTHING_FILED}"))?;
-    let origin = OriginRepo::of_checkout(Path::new(&project.repo_path)).map_err(|error| {
-        format!(
-            "Cairn could not name this project's origin repository ({error}), and it can push \
-             only to origin. {NOTHING_FILED}"
-        )
-    })?;
-    let pr = github::read_pr(&upstream_repo, named.number)
-        .await
-        .map_err(|error| match error {
-            ReadError::NotFound => format!(
-                "{}. Name an open pull request on {upstream}. {NOTHING_FILED}",
-                error.sentence(upstream, named.number)
-            ),
-            unreachable => unreachable.sentence(upstream, named.number),
-        })?;
-    refuse_pr(upstream, default_branch, &origin.full_name(), &pr)?;
-    let existing = store::find_by_pr(&db, &project_id, upstream, pr.number)
+    let existing = store::find_by_pr(&db, &project_id, upstream, named.number)
         .await
         .map_err(|error| error.to_string())?;
     let issue_id = match issue {
@@ -343,12 +326,30 @@ pub async fn check(
             .map_err(|error| error.to_string())?;
         if let Some(round) = round {
             return Err(round_is_live(
-                &format!("{upstream}#{}", pr.number),
+                &format!("{upstream}#{}", named.number),
                 &round,
                 issue_id.as_deref(),
             ));
         }
     }
+    let upstream_repo =
+        UpstreamRepo::new(upstream).map_err(|error| format!("{error}. {NOTHING_FILED}"))?;
+    let origin = OriginRepo::of_checkout(Path::new(&project.repo_path)).map_err(|error| {
+        format!(
+            "Cairn could not name this project's origin repository ({error}), and it can push \
+             only to origin. {NOTHING_FILED}"
+        )
+    })?;
+    let pr = github::read_pr(&upstream_repo, named.number)
+        .await
+        .map_err(|error| match error {
+            ReadError::NotFound => format!(
+                "{}. Name an open pull request on {upstream}. {NOTHING_FILED}",
+                error.sentence(upstream, named.number)
+            ),
+            unreachable => unreachable.sentence(upstream, named.number),
+        })?;
+    refuse_pr(upstream, default_branch, &origin.full_name(), &pr)?;
     let origin_name = origin.full_name();
     let origin_owner = origin_name
         .split_once('/')
@@ -394,37 +395,240 @@ fn round_is_live(pr: &str, round: &store::LiveRound, issue_id: Option<&str>) -> 
     )
 }
 
-/// The contribution the issue's latest stewarding execution named, so a later
-/// round filed with plain `continuity: auto` stewards the same PR.
-pub async fn remembered(
+pub(crate) async fn remembered_for_issue(
+    db: &LocalDb,
+    issue_id: &str,
+) -> crate::storage::DbResult<Option<ContributionRef>> {
+    let issue_id = issue_id.to_owned();
+    db.read(move |conn| Box::pin(async move { remembered_conn(conn, &issue_id).await }))
+        .await
+}
+
+pub(crate) async fn remembered_conn(
+    conn: &crate::storage::TrackedConnection,
+    issue_id: &str,
+) -> crate::storage::DbResult<Option<ContributionRef>> {
+    use crate::storage::RowExt;
+
+    // A durable steward row can stand in for its offloaded snapshot. Compare
+    // sequences so an older, still-local round cannot hide the newer one.
+    let mut rows = conn
+        .query(
+            "SELECT e.snapshot, NULL AS upstream, NULL AS pr, e.seq, 1 AS from_snapshot,
+                    0 AS observed, e.id
+               FROM executions e
+              WHERE e.issue_id = ?1 AND json_type(e.snapshot, '$.contribution') <> 'null'
+             UNION ALL
+             SELECT NULL, c.upstream_full_name, c.pr_number, e.seq, 0,
+                    c.created_at_ms, c.id
+               FROM upstream_contributions c
+               LEFT JOIN executions e ON e.id = c.steward_execution_id
+              WHERE c.filing_issue_id = ?1
+              ORDER BY seq DESC, from_snapshot DESC, observed DESC, id DESC LIMIT 1",
+            (issue_id.to_string(),),
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => match row.opt_text(0)? {
+            Some(snapshot) => remembered_in(&snapshot)
+                .map_err(|error| crate::storage::DbError::internal(error.to_string())),
+            None => Ok(Some(ContributionRef {
+                repository: Some(row.text(1)?),
+                number: row.i64(2)?,
+            })),
+        },
+        None => Ok(None),
+    }
+}
+
+fn remembered_in(snapshot: &str) -> Result<Option<ContributionRef>, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct Stewardship {
+        contribution: Option<ContributionTarget>,
+    }
+
+    Ok(serde_json::from_str::<Stewardship>(snapshot)?
+        .contribution
+        .map(|target| ContributionRef {
+            repository: Some(target.upstream_full_name),
+            number: target.pr_number,
+        }))
+}
+
+pub(crate) fn plain_launch_refusal() -> crate::storage::DbError {
+    crate::storage::DbError::internal(
+        "This issue stewards an upstream pull request. Start a stewarding round with Build instead. Automatic starts cannot file the operator's adoption request. Nothing was filed.",
+    )
+}
+
+pub(crate) async fn admit_plain_launch(db: &LocalDb, issue_id: &str) -> Result<(), String> {
+    if remembered_for_issue(db, issue_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err(plain_launch_refusal().to_string());
+    }
+    Ok(())
+}
+
+/// Resolve and validate a contribution before an executions append can write
+/// a parent, reserve the PR, or file an adoption request.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_round(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
-) -> Result<Option<ContributionRef>, String> {
+    explicit: Option<ContributionRef>,
+    recipe_id: &str,
+    customization: Option<crate::models::LaunchCustomization>,
+    branch: Option<BranchTarget>,
+    continuity: Option<Continuity>,
+) -> Result<Option<CheckedContribution>, String> {
     let db = orch.db.for_project(project_key).await;
-    let snapshot = db
-        .query_opt_text(
-            "SELECT e.snapshot FROM executions e
-               JOIN issues i ON i.id = e.issue_id
-               JOIN projects p ON p.id = i.project_id
-              WHERE p.key = ?1 COLLATE NOCASE AND i.number = ?2
-                AND e.snapshot LIKE '%\"contribution\":{%'
-              ORDER BY e.seq DESC LIMIT 1",
-            (cairn_uri::canonical_project(project_key), i64::from(number)),
-        )
+    let (project_id, issue_id, _) =
+        crate::mcp::handlers::executions::resolve_project_and_issue(&db, project_key, number)
+            .await?;
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(snapshot.and_then(|text| remembered_in(&text)))
+    let named = match explicit {
+        Some(named) => Some(named),
+        None => remembered_for_issue(&db, &issue_id)
+            .await
+            .map_err(|error| error.to_string())?,
+    };
+    let Some(named) = named else {
+        return Ok(None);
+    };
+    refuse_launch_options(branch, continuity.as_ref())?;
+    crate::execution::recipe::check_issue_launch(
+        orch,
+        &issue_id,
+        recipe_id,
+        &project_id,
+        customization,
+        branch,
+        continuity.clone(),
+        true,
+    )
+    .await?;
+    check(
+        orch,
+        project_key,
+        Some(number),
+        &named,
+        branch,
+        continuity.as_ref(),
+    )
+    .await
+    .map(Some)
 }
 
-fn remembered_in(snapshot: &str) -> Option<ContributionRef> {
-    let value: serde_json::Value = serde_json::from_str(snapshot).ok()?;
-    let target: ContributionTarget =
-        serde_json::from_value(value.get("contribution")?.clone()).ok()?;
-    Some(ContributionRef {
-        repository: Some(target.upstream_full_name),
-        number: target.pr_number,
+/// Check caller-authored gates before claiming a PR. The insert repeats
+/// admission against its transaction, including gates filed concurrently.
+pub async fn check_round_after(
+    orch: &Orchestrator,
+    project_key: &str,
+    number: i32,
+    after: &[crate::routes::TriggerClause],
+) -> Result<(), String> {
+    use crate::execution::gates::authoring;
+
+    let predicates = authoring::canonical_predicates(after, "after")?;
+    if predicates.is_empty() {
+        return Ok(());
+    }
+    let db = orch.db.for_project(project_key).await;
+    let (project_id, issue_id, _) =
+        crate::mcp::handlers::executions::resolve_project_and_issue(&db, project_key, number)
+            .await?;
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let satisfied = authoring::already_satisfied(orch, &predicates).await;
+    let own_db = db.clone();
+    let dbs = orch.db.clone();
+    db.read(move |conn| {
+        Box::pin(async move {
+            authoring::refuse_cycles_conn(
+                conn,
+                &dbs,
+                &own_db,
+                &issue_id,
+                None,
+                &predicates,
+                &satisfied,
+            )
+            .await
+        })
     })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Check the composer before any seed validation or launch can write. The
+/// composer cannot file a frozen adopt on behalf of a live agent run.
+pub async fn check_desktop_admission(
+    orch: &Orchestrator,
+    project_id: &str,
+    issue_id: &str,
+    recipe_id: Option<&str>,
+    customization: Option<crate::models::LaunchCustomization>,
+    branch: Option<BranchTarget>,
+    seeded: bool,
+) -> Result<(), String> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(named) = remembered_for_issue(&db, issue_id)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    const AGENT_REMEDY: &str = "Ask an agent in Cairn to start a Build execution for this issue, then accept the adoption request in Cairn.";
+    if seeded {
+        return Err(format!(
+            "Seeded nodes cannot start a stewardship round. {AGENT_REMEDY}"
+        ));
+    }
+    let recipe_id = recipe_id.ok_or("Select Build to configure a stewardship round.")?;
+    if branch == Some(BranchTarget::Base) {
+        return Err(
+            "A stewardship round cannot commit to the base branch. Choose New branch.".into(),
+        );
+    }
+    crate::execution::recipe::check_issue_launch(
+        orch, issue_id, recipe_id, project_id, customization, branch, None, true,
+    )
+    .await
+    .map_err(|error| match error.as_str() {
+        cairn_workflow::branch_target::CONTRIBUTION_RECIPE_REFUSAL =>
+            "This recipe needs a builder feeding a terminal PR step. Select Build or restore those steps in the composer.".into(),
+        crate::execution::review_verdicts::NO_VERDICT_RECIPE =>
+            "This recipe needs a review that follows the builder on its branch and produces a verdict. Select Build or restore its review and verdict steps in the composer.".into(),
+        _ => error,
+    })?;
+    if let Some(upstream) = named.repository {
+        let contribution = store::find_by_pr(&db, project_id, &upstream, named.number)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(contribution) = contribution {
+            if let Some(round) = store::live_round(&db, &contribution.id)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Err(format!(
+                    "{upstream}#{} already has a live round: {}/{} execution {} is {}. Open that issue in Cairn and stop the execution, or wait for it to finish. Nothing was filed.",
+                    named.number, round.project_key, round.issue_number, round.execution_seq, round.status,
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "The composer cannot start a round for an existing upstream pull request. {AGENT_REMEDY}"
+    ))
 }
 
 /// A named contribution on an issue filing, with the run filing it: its
@@ -456,8 +660,21 @@ pub async fn check_recipe(
 /// `adopt` request that names it, and the PR it stewards.
 #[derive(Debug, Clone)]
 pub struct ContributionLaunch {
-    pub execution_id: String,
-    pub target: ContributionTarget,
+    execution_id: String,
+    target: ContributionTarget,
+    adopt_gate: Vec<crate::routes::TriggerClause>,
+}
+
+impl ContributionLaunch {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        String,
+        ContributionTarget,
+        Vec<crate::routes::TriggerClause>,
+    ) {
+        (self.execution_id, self.target, self.adopt_gate)
+    }
 }
 
 /// The `after` clause holding an execution until `request_uri` is done.
@@ -585,6 +802,38 @@ pub async fn file(
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
 ) -> Result<StartedExecution, String> {
+    file_after_claim(
+        orch,
+        filer,
+        project_key,
+        number,
+        checked,
+        filing,
+        continuity,
+        overrides,
+        intent,
+        after,
+        async { Ok(()) },
+    )
+    .await
+}
+
+/// Run the append adapter's optional parent update only after the PR claim
+/// succeeds. A claim refusal must not reparent the issue.
+#[allow(clippy::too_many_arguments)]
+pub async fn file_after_claim(
+    orch: &Orchestrator,
+    filer: &CallbackRequest,
+    project_key: &str,
+    number: i32,
+    checked: CheckedContribution,
+    filing: ExecutionFiling,
+    continuity: Option<Continuity>,
+    overrides: Option<crate::models::LaunchDeltas>,
+    intent: crate::execution::recipe::LaunchIntent,
+    after: Vec<crate::routes::TriggerClause>,
+    before_start: impl Future<Output = Result<(), String>>,
+) -> Result<StartedExecution, String> {
     let db = orch.db.for_project(project_key).await;
     let issue_id = db
         .query_opt_text(
@@ -610,7 +859,8 @@ pub async fn file(
     };
     let execution_id = ids::mint_child(&issue_id);
     let claim = super::refresh::claim_for_filing(orch, &db, &pr, &execution_id);
-    let mut started = launch_claimed(&db, &pr, &execution_id, claim, |row| {
+    let mut started = launch_claimed(&db, &pr, &execution_id, claim, |row| async {
+        before_start.await?;
         let mut target = checked.target.clone();
         target.contribution_id = row.id;
         adopt_and_start(
@@ -626,6 +876,7 @@ pub async fn file(
             intent,
             after,
         )
+        .await
     })
     .await?;
     let sentence = checked.adopting();
@@ -648,7 +899,7 @@ async fn adopt_and_start(
     continuity: Option<Continuity>,
     overrides: Option<crate::models::LaunchDeltas>,
     intent: crate::execution::recipe::LaunchIntent,
-    mut after: Vec<crate::routes::TriggerClause>,
+    after: Vec<crate::routes::TriggerClause>,
 ) -> Result<StartedExecution, String> {
     let adopt = crate::operator_requests::upstream_contribution::file_adopt(
         orch,
@@ -665,8 +916,7 @@ async fn adopt_and_start(
         )
     })?;
     let started = match adopted_gate(&adopt.uri) {
-        Ok(gate) => {
-            after.extend(gate);
+        Ok(adopt_gate) => {
             crate::mcp::handlers::executions::start_execution(
                 orch,
                 project_key,
@@ -680,6 +930,7 @@ async fn adopt_and_start(
                 Some(ContributionLaunch {
                     execution_id,
                     target,
+                    adopt_gate,
                 }),
             )
             .await
@@ -882,10 +1133,11 @@ mod tests {
             }
         });
         assert_eq!(
-            remembered_in(&snapshot.to_string()),
+            remembered_in(&snapshot.to_string()).unwrap(),
             Some(named(Some("jundot/omlx"), 5780))
         );
-        assert_eq!(remembered_in(&json!({}).to_string()), None);
+        assert_eq!(remembered_in("{}").unwrap(), None);
+        assert!(remembered_in(r#"{"contribution":{}}"#).is_err());
     }
 
     /// A project with issues 1 (`issue-a`), 2 and 3, and PR 5780 recorded as
@@ -916,6 +1168,23 @@ mod tests {
             .await
             .unwrap());
         (root, std::sync::Arc::new(db))
+    }
+
+    #[tokio::test]
+    async fn a_durable_steward_survives_its_snapshot_being_offloaded() {
+        let (_root, db) = stewarded().await;
+        db.execute_script(
+            r#"INSERT INTO executions(id, recipe_id, issue_id, status, started_at, seq, lifecycle, snapshot)
+                 VALUES ('previous', 'build', 'issue-a', 'complete', 1, 1, 'superseded',
+                         '{"contribution":{"contributionId":"previous","upstreamFullName":"jundot/omlx","prNumber":1,"headRepository":"bleugreen/omlx","headRef":"perf/x","baseRef":"main"}}'),
+                        ('execution-a', 'build', 'issue-a', 'complete', 1, 2, 'canonical', NULL);"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            remembered_for_issue(&db, "issue-a").await.unwrap(),
+            Some(named(Some("jundot/omlx"), 5780))
+        );
     }
 
     fn filed_from(issue_id: &str) -> store::ImportedPr {

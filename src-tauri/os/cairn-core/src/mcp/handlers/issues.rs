@@ -272,33 +272,37 @@ pub async fn create_issue_in_project(
             let intent = crate::execution::recipe::LaunchIntent::NewAttempt;
             let started = match contribution {
                 Some((filer, checked)) => {
-                    crate::upstream_contributions::filing::file(
-                        orch,
-                        &filer,
-                        &ctx.project_key,
-                        issue.number,
-                        checked,
-                        filing,
-                        spec.continuity,
-                        spec.overrides,
-                        intent,
-                        spec.after,
-                    )
+                    cairn_platform::stack::off_frame(|| {
+                        crate::upstream_contributions::filing::file(
+                            orch,
+                            &filer,
+                            &ctx.project_key,
+                            issue.number,
+                            checked,
+                            filing,
+                            spec.continuity,
+                            spec.overrides,
+                            intent,
+                            spec.after,
+                        )
+                    })
                     .await
                 }
                 None => {
-                    super::executions::start_execution(
-                        orch,
-                        &ctx.project_key,
-                        issue.number,
-                        filing,
-                        spec.branch_target,
-                        spec.continuity,
-                        spec.overrides,
-                        intent,
-                        spec.after,
-                        None,
-                    )
+                    cairn_platform::stack::off_frame(|| {
+                        super::executions::start_execution(
+                            orch,
+                            &ctx.project_key,
+                            issue.number,
+                            filing,
+                            spec.branch_target,
+                            spec.continuity,
+                            spec.overrides,
+                            intent,
+                            spec.after,
+                            None,
+                        )
+                    })
                     .await
                 }
             };

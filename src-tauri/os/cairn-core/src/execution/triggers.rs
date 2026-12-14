@@ -161,6 +161,20 @@ pub(crate) fn dispatch_event_recipes(
     initiator: Option<Initiator>,
 ) {
     for recipe in recipes {
+        if recipe.scope() == TriggerScope::Issue {
+            if let Some(issue_id) = event_issue_id {
+                let admission = crate::storage::run_db_blocking(|| async {
+                    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    crate::upstream_contributions::filing::admit_plain_launch(&db, issue_id).await
+                });
+                if let Err(error) = admission {
+                    log::info!("Skipping issue-scoped recipe '{}': {error}", recipe.name);
+                    continue;
+                }
+            }
+        }
         let effective_payload = if let Some(policy) = accumulator::get_accumulation_policy(&recipe)
         {
             let db = orch.db.local.clone();
@@ -403,6 +417,95 @@ mod tests {
     use crate::models::{
         AgentFilter, AgentFilterMode, EventFilter, NodePosition, RecipeNode, TriggerConfig,
     };
+
+    #[tokio::test]
+    async fn remembered_issue_declines_events_before_accumulating() {
+        use crate::execution::gates::sweep::testing::{count, env};
+        use serde_json::json;
+
+        let env = env("remembered-event-admission.db").await;
+        env.db.execute(
+            "INSERT INTO executions(id, recipe_id, issue_id, status, started_at, seq, snapshot)
+             VALUES('steward', 'build', 'i2', 'complete', 1, 1, ?1)",
+            (r#"{"contribution":{"contributionId":"c","upstreamFullName":"a/b","prNumber":1,"headRepository":"fork/b","headRef":"topic","baseRef":"main"}}"#,),
+        ).await.unwrap();
+        let env = tokio::task::spawn_blocking(move || {
+            let filter = serde_json::from_value(json!({"every": 2, "groupBy": "skillId"})).unwrap();
+            let mut job = make_job_ended_recipe("job", None);
+            let mut skill = make_skill_called_recipe("skill", Some(filter));
+            for recipe in [&mut job, &mut skill] {
+                recipe.nodes[0].trigger_config.as_mut().unwrap().scope = Some(TriggerScope::Issue);
+            }
+            dispatch_event_recipes(
+                &env.orch,
+                vec![job.clone()],
+                TriggerType::JobEnded,
+                json!({}),
+                Some("i2"),
+                "p",
+                None,
+            );
+            dispatch_event_recipes(
+                &env.orch,
+                vec![skill],
+                TriggerType::SkillCalled,
+                json!({"skillId":"review"}),
+                Some("i2"),
+                "p",
+                None,
+            );
+            dispatch_event_recipes(
+                &env.orch,
+                vec![job.clone()],
+                TriggerType::JobEnded,
+                json!({}),
+                Some("i3"),
+                "p",
+                None,
+            );
+            job.nodes[0].trigger_config.as_mut().unwrap().scope = Some(TriggerScope::Project);
+            dispatch_event_recipes(
+                &env.orch,
+                vec![job],
+                TriggerType::JobEnded,
+                json!({}),
+                Some("i2"),
+                "p",
+                None,
+            );
+            env
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM executions WHERE issue_id = 'i2'"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(&env, "SELECT COUNT(*) FROM trigger_accumulator_state").await,
+            0
+        );
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM executions WHERE issue_id = 'i3'"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM executions WHERE issue_id IS NULL AND project_id = 'p'"
+            )
+            .await,
+            1
+        );
+    }
 
     fn make_job_ended_recipe(name: &str, filter: Option<EventFilter>) -> Recipe {
         Recipe {

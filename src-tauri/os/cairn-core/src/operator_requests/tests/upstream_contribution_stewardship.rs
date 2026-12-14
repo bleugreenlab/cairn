@@ -1058,3 +1058,323 @@ async fn a_withdrawal_during_the_claims_remote_reads_pushes_nothing() {
     assert!(error.contains("requested changes"), "{error}");
     assert_eq!(refs(&steward.origin), origin_before, "nothing was pushed");
 }
+
+/// A later round on the stewarded issue names no contribution: the issue
+/// remembers its PR, and the round is filed held on a fresh `adopt` keyed to
+/// its own execution, never on the earlier round's act. The fork moved on
+/// since that act, so the new card freezes the tip as it stands now; once the
+/// operator accepts it the release creates the round's jobs, and the builder's
+/// branch is minted at that tip while its declared base stays the read-only
+/// upstream branch.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builder_starts() {
+    use crate::execution::recipe::LaunchIntent;
+    use crate::operator_requests::upstream_contribution as contribution;
+
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let (orch, db) = (&steward.orch, &steward.orch.db.local);
+    // The round launches `build` from disk, as an agent's append does.
+    for (path, body) in [
+        (
+            "recipes/build.yaml",
+            include_str!("../../../../../packs/core/recipes/build.yaml"),
+        ),
+        (
+            "agents/build.md",
+            include_str!("../../../../../packs/core/agents/build.md"),
+        ),
+        (
+            "agents/planner.md",
+            include_str!("../../../../../packs/core/agents/planner.md"),
+        ),
+        (
+            "agents/pr-review.md",
+            include_str!("../../../../../packs/core/agents/pr-review.md"),
+        ),
+    ] {
+        let path = orch.config_dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    // The first round has ended, and a reviewer pushed to the PR's branch
+    // since its adopt act fixed the tip.
+    sql(
+        orch,
+        "UPDATE executions SET status='complete' WHERE id='execution'",
+    )
+    .await;
+    sql(
+        orch,
+        "UPDATE jobs SET status='complete' WHERE execution_id='execution'",
+    )
+    .await;
+    let checkout = &steward.checkout;
+    let tree = git_stdout(
+        checkout,
+        &["rev-parse", &format!("{}^{{tree}}", steward.tip)],
+    );
+    let moved = git_stdout(
+        checkout,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &steward.tip,
+            "-m",
+            "a reviewer's suggestion",
+        ],
+    );
+    git(
+        checkout,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{moved}:refs/heads/{HEAD_REF}"),
+        ],
+    );
+    let base = git_stdout(checkout, &["rev-parse", "main"]);
+    assert_ne!(moved, steward.tip);
+    assert_ne!(moved, base);
+    // Upstream's main moved too, adding its own `prefill.rs`: the fork tip
+    // and the followed branch have diverged and conflict, as omlx's did.
+    git(checkout, &["checkout", "-q", "-b", "upstream-next", "main"]);
+    std::fs::write(checkout.join("prefill.rs"), "pub fn upstream() {}\n").unwrap();
+    git(checkout, &["add", "-A"]);
+    git(checkout, &["commit", "-q", "-m", "upstream prefill"]);
+    let upstream_next = git_stdout(checkout, &["rev-parse", "HEAD"]);
+    git(checkout, &["push", "-q", "upstream", "upstream-next:main"]);
+    git(checkout, &["checkout", "-q", "main"]);
+    git(checkout, &["branch", "-D", "upstream-next"]);
+    assert_eq!(
+        git_stdout(checkout, &["merge-base", &moved, &upstream_next]),
+        base,
+        "the fork tip and upstream's main share only the old base"
+    );
+    let upstream_refs = refs(&steward.upstream_git);
+    let (jj, store) = (&steward.jj, &steward.store);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| crate::jj::import_remote_bookmark(jj, store, "upstream", "main").unwrap())
+            .join()
+            .unwrap()
+    });
+
+    // Preparation names nothing and finds the PR the issue stewards, at its
+    // current head; the preview says why the round adopts again.
+    let prepared = filing::prepare_round(orch, "project", 1, None, "build", None, None, None)
+        .await
+        .unwrap()
+        .expect("the issue remembers the PR it stewards");
+    assert_eq!(prepared.target.contribution_id, steward.contribution_id);
+    assert_eq!(prepared.head_sha, moved);
+    // Naming the same PR explicitly prepares the same round.
+    let named =
+        ContributionRef::parse(&serde_json::json!(format!("{}#{PR}", steward.upstream))).unwrap();
+    let explicit =
+        filing::prepare_round(orch, "project", 1, Some(named), "build", None, None, None)
+            .await
+            .unwrap()
+            .expect("an explicit reference prepares a round");
+    assert_eq!(
+        (explicit.target.contribution_id, explicit.head_sha),
+        (steward.contribution_id.clone(), moved.clone())
+    );
+    let preview = prepared.would_adopt();
+    assert!(
+        preview.contains("Each round accepts its current fork tip"),
+        "{preview}"
+    );
+    let requests_before = update_cards(&steward).await;
+    let execution_filing = crate::mcp::handlers::executions::resolve_filing(
+        orch,
+        "project",
+        1,
+        Some("build"),
+        Default::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let started = filing::file(
+        orch,
+        &callback("thread-run"),
+        "project",
+        1,
+        prepared,
+        execution_filing,
+        None,
+        None,
+        LaunchIntent::NewAttempt,
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(started.account.contains("HELD"), "{}", started.account);
+    assert_eq!(update_cards(&steward).await, requests_before);
+
+    // The round is held with no jobs, its snapshot names the same PR, and its
+    // PR step is pruned.
+    let round = db
+        .query_opt_text(
+            "SELECT id FROM executions WHERE issue_id='issue' ORDER BY seq DESC LIMIT 1",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(round, "execution");
+    let status = |sql: &'static str| {
+        let round = round.clone();
+        async move { db.query_opt_text(sql, (round,)).await.unwrap() }
+    };
+    assert_eq!(
+        status("SELECT status FROM executions WHERE id=?1")
+            .await
+            .as_deref(),
+        Some("held")
+    );
+    let jobs = |round: String| async move {
+        db.query_opt_i64("SELECT COUNT(*) FROM jobs WHERE execution_id=?1", (round,))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(jobs(round.clone()).await, 0, "no jobs while held");
+    let snapshot: crate::models::ExecutionSnapshot = serde_json::from_str(
+        &status("SELECT snapshot FROM executions WHERE id=?1")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let target = snapshot.contribution.as_ref().expect("the round stewards");
+    assert_eq!(target.contribution_id, steward.contribution_id);
+    assert_eq!((target.pr_number, target.head_ref.as_str()), (PR, HEAD_REF));
+    assert!(
+        !snapshot.recipe.nodes.iter().any(|node| node.name == "PR"),
+        "the PR step is pruned"
+    );
+
+    // A fresh adopt card, keyed to this round's execution, freezes the tip
+    // as it stands now rather than reusing the first round's act.
+    let key = format!("{}:adopt:{round}", contribution::KIND);
+    let adopt_id = db
+        .query_opt_text("SELECT id FROM requests WHERE coalescing_key=?1", (key,))
+        .await
+        .unwrap()
+        .expect("the round's adopt card");
+    assert_ne!(adopt_id, steward.adopt_id);
+    let card = get(orch, &adopt_id).await.unwrap().unwrap();
+    assert_eq!(card.state, RequestState::Open);
+    let accepted = accept_as(orch, &card, device_owner(now_ms()))
+        .await
+        .unwrap();
+    let (frozen, act) = contribution::frozen(&accepted.attempts[0].acceptance).unwrap();
+    assert_eq!(frozen.execution_id, round);
+    assert_eq!(
+        (act.act, act.expected_old.as_str()),
+        (ContributionAct::Adopt, moved.as_str())
+    );
+    dispatch_accepted(orch, &accepted.attempts[0].authorization_event_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(orch, &adopt_id).await.unwrap().unwrap().state,
+        RequestState::Done
+    );
+    let adopts: Vec<_> = rows::acts(db, &steward.contribution_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|act| act.act == "adopt")
+        .map(|act| (act.request_id, act.new_head))
+        .collect();
+    assert_eq!(
+        adopts,
+        vec![
+            (steward.adopt_id.clone(), Some(steward.tip.clone())),
+            (adopt_id.clone(), Some(moved.clone())),
+        ]
+    );
+
+    // The done act releases the round, and its release creates the jobs.
+    crate::execution::gates::sweep::evaluate_execution(orch, &round)
+        .await
+        .unwrap();
+    assert_ne!(
+        status("SELECT status FROM executions WHERE id=?1")
+            .await
+            .as_deref(),
+        Some("held")
+    );
+    assert!(jobs(round.clone()).await > 0, "the release creates jobs");
+    let builder = status("SELECT id FROM jobs WHERE execution_id=?1 AND node_name='Builder'")
+        .await
+        .expect("the round's builder");
+    let job = crate::execution::jobs::persistence::load_job(
+        db.clone(),
+        builder.clone(),
+        "the round's builder",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        job.base_branch.as_deref(),
+        Some("main@upstream"),
+        "the declared base is the read-only upstream branch"
+    );
+
+    // Its branch is minted at the tip this round adopted, not the base and
+    // not the first round's tip, in merge catch-up mode by this acceptance.
+    let next_branch = "agent/project-1-builder-2";
+    let behavior = crate::execution::step_behavior::StepBehavior {
+        mints_branch: true,
+        inherits_branch: false,
+        requires_parent_head: false,
+    };
+    let prepared = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::execution::jobs::lifecycle::prepare_store_coordinate(
+                    orch,
+                    jj,
+                    store,
+                    checkout,
+                    &job,
+                    &behavior,
+                    |_: &str| None,
+                    |_: &str| unreachable!("a minting job reads no parent"),
+                    || Ok(next_branch.to_string()),
+                )
+                .map_err(|refusal| refusal.to_string())
+            })
+            .join()
+            .unwrap()
+    })
+    .expect("the remembered round's branch is minted");
+    assert_eq!(prepared.branch.as_deref(), Some(next_branch));
+    assert_eq!(
+        crate::jj::bookmark_commit(jj, store, next_branch).as_deref(),
+        Some(moved.as_str()),
+        "the builder starts at the tip this round adopted, not upstream's diverged main"
+    );
+    assert_ne!(moved, upstream_next);
+    let mode = crate::orchestrator::catch_up::mode_for(db, "project", store, next_branch)
+        .await
+        .unwrap()
+        .expect("merge catch-up mode is in force for the new bookmark");
+    assert!(
+        mode.set_by
+            .contains(&format!("accepted adopt request {adopt_id}")),
+        "{}",
+        mode.set_by
+    );
+    assert_eq!(
+        refs(&steward.upstream_git),
+        upstream_refs,
+        "the round writes nothing upstream"
+    );
+}

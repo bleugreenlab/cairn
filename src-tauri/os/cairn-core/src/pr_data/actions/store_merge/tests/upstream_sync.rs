@@ -163,331 +163,334 @@ fn upstream_bookmarks(fx: &MergeFixture) -> String {
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(jj)]
-async fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
+fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
     let Some(bin) = jj_bin() else { return };
-    let fx = setup_clean_merge_with_git(&bin, crate::services::RealGitClient).await;
-    let db = fx.orch.db.local.clone();
-    db.execute(
-        "UPDATE projects SET upstream_full_name = 'up/repo', upstream_default_branch = 'main',
-                upstream_tracking = 1 WHERE id = ?1",
-        params![PROJECT],
-    )
-    .await
-    .unwrap();
-    crate::threads::crud::create(
-        &db,
-        crate::models::CreateThread {
-            parent_thread_id: None,
-            project_id: PROJECT.to_string(),
-            // Any name: the notice goes to the oldest open thread.
-            name: Some("release-train".to_string()),
-            jurisdiction: None,
-            definition: None,
-            model: None,
-        },
-    )
-    .await
-    .unwrap();
-    let base = crate::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
-
-    // Without the operator's consent nothing lands, however far behind.
-    let first = advance_upstream(&fx, &base, "up1.rs", "one\n");
-    sync(&fx).await;
-    assert_eq!(origin_main(&fx), base, "auto-sync off lands nothing");
-
-    // A failed check (the remote removed, say) leaves the imported bookmark
-    // in the store; it is never synced, not even by the attempt turning the
-    // switch on starts, until a check succeeds again.
-    fx.orch.upstream_sync.fail_for_test(PROJECT);
-    crate::orchestrator::upstream_sync::set_auto_sync(&fx.orch, PROJECT, true)
-        .await
-        .unwrap();
-    sync(&fx).await;
-    assert_eq!(origin_main(&fx), base, "an unobserved tip is not synced");
-    fx.orch.upstream_sync.observe_for_test(PROJECT, &first);
-
-    // Only behind: upstream's tip itself, fast-forwarded, so main is upstream's.
-    sync(&fx).await;
-    assert_eq!(
-        origin_main(&fx),
-        first,
-        "a behind-only fork mirrors upstream"
-    );
-    assert_eq!(origin_parents(&fx, &first), vec![base.clone()]);
-    assert_eq!(
-        upstream_bookmarks(&fx).trim(),
-        "main@upstream false",
-        "syncing never tracks upstream or adds a bookmark"
-    );
-
-    // Diverged and clean: one two-parent merge, published merge-shaped. The
-    // fork's push lands after the pair was read, so the first seal is on the
-    // old tip and the attempt seals again on the new one.
-    let fork = push_main_outside_cairn(&fx, "fork1.rs");
-    let second = advance_upstream(&fx, &first, "up2.rs", "two\n");
-    sync(&fx).await;
-    let merged = origin_main(&fx);
-    let episodes = db
-        .query_all(
-            "SELECT state || ': ' || reason FROM upstream_sync_episodes",
-            (),
-            |row| row.text(0),
+    crate::stack_headroom::within_budget("upstream sync attempt", move || async move {
+        let fx = setup_clean_merge_with_git(&bin, crate::services::RealGitClient).await;
+        let db = fx.orch.db.local.clone();
+        db.execute(
+            "UPDATE projects SET upstream_full_name = 'up/repo', upstream_default_branch = 'main',
+                    upstream_tracking = 1 WHERE id = ?1",
+            params![PROJECT],
         )
         .await
         .unwrap();
-    assert_eq!(
-        origin_parents(&fx, &merged),
-        vec![fork.clone(), second.clone()],
-        "origin main {merged}, fork {fork}; episodes: {episodes:?}"
-    );
-    assert_eq!(
-        count(
-            &fx,
-            "SELECT COUNT(*) FROM merge_attempt_events WHERE state = 'executing'
-              AND detail LIKE '{\"publication\":%\"shape\":\"merge\"%'
-              AND detail LIKE '%\"subject\":{\"upstreamSync\":%'"
+        crate::threads::crud::create(
+            &db,
+            crate::models::CreateThread {
+                parent_thread_id: None,
+                project_id: PROJECT.to_string(),
+                // Any name: the notice goes to the oldest open thread.
+                name: Some("release-train".to_string()),
+                jurisdiction: None,
+                definition: None,
+                model: None,
+            },
         )
-        .await,
-        1,
-        "the merge is journaled as a merge publication of an upstream sync"
-    );
-    assert_eq!(
-        count(&fx, "SELECT COUNT(*) FROM upstream_sync_episodes").await,
-        0
-    );
-    // Nothing moved: the pair is not attempted again.
-    sync(&fx).await;
-    assert_eq!(origin_main(&fx), merged);
+        .await
+        .unwrap();
+        let base = crate::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
 
-    // An issue someone else filed with the same label and title is never
-    // taken as the sync's own: only this installation's authorship counts.
-    let sync_title = "Sync with upstream: merge up/repo@main into main";
-    let planted = crate::mcp::handlers::issues::create_issue_in_project(
-        &fx.orch,
-        "proj",
-        sync_title.to_string(),
-        None,
-        Some(vec![upstream_merge::SYNC_ISSUE_LABEL.to_string()]),
-        None,
-        None,
-        None,
-        crate::issues::crud::installation_machine_authorship("someone-else", 1).unwrap(),
-    )
-    .await
-    .unwrap()
-    .issue_id;
+        // Without the operator's consent nothing lands, however far behind.
+        let first = advance_upstream(&fx, &base, "up1.rs", "one\n");
+        sync(&fx).await;
+        assert_eq!(origin_main(&fx), base, "auto-sync off lands nothing");
 
-    // A conflict: main is untouched, one episode, one issue, one post.
-    let clash = push_main_outside_cairn(&fx, "clash.rs");
-    let third = advance_upstream(&fx, &second, "clash.rs", "upstream\n");
-    sync(&fx).await;
-    assert_eq!(
-        origin_main(&fx),
-        clash,
-        "a conflicting sync leaves main alone"
-    );
-    let issues = "SELECT COUNT(*) FROM issues i JOIN upstream_sync_episodes e ON e.issue_id = i.id";
-    let open_issues = "SELECT COUNT(DISTINCT i.id) FROM issues i
-                         JOIN upstream_sync_episodes e ON e.issue_id = i.id
-                        WHERE i.status NOT IN ('merged', 'closed', 'done')";
-    let posts = "SELECT COUNT(*) FROM messages WHERE content LIKE 'Syncing `main` with%'";
-    assert_eq!(count(&fx, issues).await, 1);
-    assert_eq!(count(&fx, posts).await, 1);
-    let issue = db
-        .query_opt_text("SELECT issue_id FROM upstream_sync_episodes", ())
+        // A failed check (the remote removed, say) leaves the imported bookmark
+        // in the store; it is never synced, not even by the attempt turning the
+        // switch on starts, until a check succeeds again.
+        fx.orch.upstream_sync.fail_for_test(PROJECT);
+        crate::orchestrator::upstream_sync::set_auto_sync(&fx.orch, PROJECT, true)
+            .await
+            .unwrap();
+        sync(&fx).await;
+        assert_eq!(origin_main(&fx), base, "an unobserved tip is not synced");
+        fx.orch.upstream_sync.observe_for_test(PROJECT, &first);
+
+        // Only behind: upstream's tip itself, fast-forwarded, so main is upstream's.
+        sync(&fx).await;
+        assert_eq!(
+            origin_main(&fx),
+            first,
+            "a behind-only fork mirrors upstream"
+        );
+        assert_eq!(origin_parents(&fx, &first), vec![base.clone()]);
+        assert_eq!(
+            upstream_bookmarks(&fx).trim(),
+            "main@upstream false",
+            "syncing never tracks upstream or adds a bookmark"
+        );
+
+        // Diverged and clean: one two-parent merge, published merge-shaped. The
+        // fork's push lands after the pair was read, so the first seal is on the
+        // old tip and the attempt seals again on the new one.
+        let fork = push_main_outside_cairn(&fx, "fork1.rs");
+        let second = advance_upstream(&fx, &first, "up2.rs", "two\n");
+        sync(&fx).await;
+        let merged = origin_main(&fx);
+        let episodes = db
+            .query_all(
+                "SELECT state || ': ' || reason FROM upstream_sync_episodes",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            origin_parents(&fx, &merged),
+            vec![fork.clone(), second.clone()],
+            "origin main {merged}, fork {fork}; episodes: {episodes:?}"
+        );
+        assert_eq!(
+            count(
+                &fx,
+                "SELECT COUNT(*) FROM merge_attempt_events WHERE state = 'executing'
+                  AND detail LIKE '{\"publication\":%\"shape\":\"merge\"%'
+                  AND detail LIKE '%\"subject\":{\"upstreamSync\":%'"
+            )
+            .await,
+            1,
+            "the merge is journaled as a merge publication of an upstream sync"
+        );
+        assert_eq!(
+            count(&fx, "SELECT COUNT(*) FROM upstream_sync_episodes").await,
+            0
+        );
+        // Nothing moved: the pair is not attempted again.
+        sync(&fx).await;
+        assert_eq!(origin_main(&fx), merged);
+
+        // An issue someone else filed with the same label and title is never
+        // taken as the sync's own: only this installation's authorship counts.
+        let sync_title = "Sync with upstream: merge up/repo@main into main";
+        let planted = crate::mcp::handlers::issues::create_issue_in_project(
+            &fx.orch,
+            "proj",
+            sync_title.to_string(),
+            None,
+            Some(vec![upstream_merge::SYNC_ISSUE_LABEL.to_string()]),
+            None,
+            None,
+            None,
+            crate::issues::crud::installation_machine_authorship("someone-else", 1).unwrap(),
+        )
         .await
         .unwrap()
+        .issue_id;
+
+        // A conflict: main is untouched, one episode, one issue, one post.
+        let clash = push_main_outside_cairn(&fx, "clash.rs");
+        let third = advance_upstream(&fx, &second, "clash.rs", "upstream\n");
+        sync(&fx).await;
+        assert_eq!(
+            origin_main(&fx),
+            clash,
+            "a conflicting sync leaves main alone"
+        );
+        let issues =
+            "SELECT COUNT(*) FROM issues i JOIN upstream_sync_episodes e ON e.issue_id = i.id";
+        let open_issues = "SELECT COUNT(DISTINCT i.id) FROM issues i
+                             JOIN upstream_sync_episodes e ON e.issue_id = i.id
+                            WHERE i.status NOT IN ('merged', 'closed', 'done')";
+        let posts = "SELECT COUNT(*) FROM messages WHERE content LIKE 'Syncing `main` with%'";
+        assert_eq!(count(&fx, issues).await, 1);
+        assert_eq!(count(&fx, posts).await, 1);
+        let issue = db
+            .query_opt_text("SELECT issue_id FROM upstream_sync_episodes", ())
+            .await
+            .unwrap()
+            .unwrap();
+        let description = db
+            .query_opt_text(
+                "SELECT description FROM issues WHERE id = ?1",
+                params![issue.as_str()],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            description.contains(&third) && description.contains("`clash.rs`"),
+            "{description}"
+        );
+        assert!(
+            description.contains("`jj new @ main`"),
+            "the builder is told to merge a moved main: {description}"
+        );
+        assert_ne!(issue, planted, "a planted issue is not adopted");
+        assert!(
+            upstream_merge::is_sync_issue(&db, PROJECT, &issue)
+                .await
+                .unwrap(),
+            "its pull request lands merge-shaped"
+        );
+
+        // A project with no open thread has no one to tell: the episode keeps its
+        // claim, so no later pass retries, and no thread is created or reopened.
+        let threads = "SELECT COUNT(*) FROM threads";
+        let thread_count = count(&fx, threads).await;
+        db.execute_script(
+            "UPDATE threads SET status = 'closed';
+             UPDATE upstream_sync_episodes SET posted_at = NULL;
+             DELETE FROM messages WHERE content LIKE 'Syncing `main` with%';",
+        )
+        .await
         .unwrap();
-    let description = db
-        .query_opt_text(
-            "SELECT description FROM issues WHERE id = ?1",
+        sync(&fx).await;
+        sync(&fx).await;
+        assert_eq!(count(&fx, posts).await, 0, "no open thread is told nothing");
+        assert_eq!(
+            count(
+                &fx,
+                "SELECT COUNT(*) FROM upstream_sync_episodes WHERE posted_at IS NOT NULL"
+            )
+            .await,
+            1,
+            "the episode keeps its claim rather than retrying"
+        );
+        assert_eq!(
+            count(&fx, threads).await,
+            thread_count,
+            "no thread is created"
+        );
+        assert_eq!(
+            count(&fx, "SELECT COUNT(*) FROM threads WHERE status != 'closed'").await,
+            0,
+            "no thread is reopened"
+        );
+        db.execute("UPDATE threads SET status = 'active'", ())
+            .await
+            .unwrap();
+
+        // A pass that stopped after recording the episode, having filed the issue
+        // but before linking it and before posting: the next pass, in the same
+        // process, links that same issue and posts, and files nothing new.
+        let titled = format!("SELECT COUNT(*) FROM issues WHERE title = '{sync_title}'");
+        db.execute(
+            "UPDATE upstream_sync_episodes SET issue_id = NULL, posted_at = NULL",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "DELETE FROM messages WHERE content LIKE 'Syncing `main` with%'",
+            (),
+        )
+        .await
+        .unwrap();
+        sync(&fx).await;
+        assert_eq!(
+            count(&fx, &titled).await,
+            2,
+            "no second sync issue is filed"
+        );
+        assert_eq!(
+            db.query_opt_text("SELECT issue_id FROM upstream_sync_episodes", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(issue.as_str()),
+            "the filed issue is linked"
+        );
+        assert_eq!(count(&fx, posts).await, 1, "the owed post is made");
+
+        // Upstream advances twice more in the episode: comments, no new issue or
+        // post, and nothing landed. A restart attempts no settled pair again.
+        let comments = format!("SELECT COUNT(*) FROM comments WHERE issue_id = '{issue}'");
+        let comments_before = count(&fx, &comments).await;
+        let fourth = advance_upstream(&fx, &third, "up4.rs", "four\n");
+        sync(&fx).await;
+        let fifth = advance_upstream(&fx, &fourth, "up5.rs", "five\n");
+        sync(&fx).await;
+        fx.orch.upstream_sync.sync_forget_for_test(PROJECT);
+        sync(&fx).await;
+        assert_eq!(count(&fx, &comments).await, comments_before + 2);
+        assert_eq!(count(&fx, open_issues).await, 1);
+        assert_eq!(count(&fx, posts).await, 1);
+        assert_eq!(origin_main(&fx), clash);
+        assert_eq!(
+            count(
+                &fx,
+                "SELECT COUNT(*) FROM upstream_sync_episodes WHERE closed_at IS NULL"
+            )
+            .await,
+            1
+        );
+
+        // The issue closed unmerged: one build per episode, so the next advance
+        // files no replacement.
+        db.execute(
+            "UPDATE issues SET status = 'closed' WHERE id = ?1",
             params![issue.as_str()],
         )
         .await
-        .unwrap()
         .unwrap();
-    assert!(
-        description.contains(&third) && description.contains("`clash.rs`"),
-        "{description}"
-    );
-    assert!(
-        description.contains("`jj new @ main`"),
-        "the builder is told to merge a moved main: {description}"
-    );
-    assert_ne!(issue, planted, "a planted issue is not adopted");
-    assert!(
-        upstream_merge::is_sync_issue(&db, PROJECT, &issue)
-            .await
-            .unwrap(),
-        "its pull request lands merge-shaped"
-    );
+        advance_upstream(&fx, &fifth, "up6.rs", "six\n");
+        sync(&fx).await;
+        assert_eq!(count(&fx, open_issues).await, 0);
+        assert_eq!(count(&fx, &titled).await, 2, "no replacement build");
 
-    // A project with no open thread has no one to tell: the episode keeps its
-    // claim, so no later pass retries, and no thread is created or reopened.
-    let threads = "SELECT COUNT(*) FROM threads";
-    let thread_count = count(&fx, threads).await;
-    db.execute_script(
-        "UPDATE threads SET status = 'closed';
-         UPDATE upstream_sync_episodes SET posted_at = NULL;
-         DELETE FROM messages WHERE content LIKE 'Syncing `main` with%';",
-    )
-    .await
-    .unwrap();
-    sync(&fx).await;
-    sync(&fx).await;
-    assert_eq!(count(&fx, posts).await, 0, "no open thread is told nothing");
-    assert_eq!(
-        count(
-            &fx,
-            "SELECT COUNT(*) FROM upstream_sync_episodes WHERE posted_at IS NOT NULL"
+        // Consent withdrawn: the episode's open issue is closed (its build
+        // stops), the episode closes, and its pull request loses the merge route.
+        db.execute(
+            "UPDATE issues SET status = 'active' WHERE id = ?1",
+            params![issue.as_str()],
         )
-        .await,
-        1,
-        "the episode keeps its claim rather than retrying"
-    );
-    assert_eq!(
-        count(&fx, threads).await,
-        thread_count,
-        "no thread is created"
-    );
-    assert_eq!(
-        count(&fx, "SELECT COUNT(*) FROM threads WHERE status != 'closed'").await,
-        0,
-        "no thread is reopened"
-    );
-    db.execute("UPDATE threads SET status = 'active'", ())
         .await
         .unwrap();
-
-    // A pass that stopped after recording the episode, having filed the issue
-    // but before linking it and before posting: the next pass, in the same
-    // process, links that same issue and posts, and files nothing new.
-    let titled = format!("SELECT COUNT(*) FROM issues WHERE title = '{sync_title}'");
-    db.execute(
-        "UPDATE upstream_sync_episodes SET issue_id = NULL, posted_at = NULL",
-        (),
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "DELETE FROM messages WHERE content LIKE 'Syncing `main` with%'",
-        (),
-    )
-    .await
-    .unwrap();
-    sync(&fx).await;
-    assert_eq!(
-        count(&fx, &titled).await,
-        2,
-        "no second sync issue is filed"
-    );
-    assert_eq!(
-        db.query_opt_text("SELECT issue_id FROM upstream_sync_episodes", ())
+        assert!(upstream_merge::is_sync_issue(&db, PROJECT, &issue)
+            .await
+            .unwrap());
+        crate::orchestrator::upstream_sync::set_auto_sync(&fx.orch, PROJECT, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            count(
+                &fx,
+                "SELECT COUNT(*) FROM upstream_sync_episodes WHERE closed_at IS NULL"
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT status FROM issues WHERE id = ?1",
+                params![issue.as_str()]
+            )
             .await
             .unwrap()
             .as_deref(),
-        Some(issue.as_str()),
-        "the filed issue is linked"
-    );
-    assert_eq!(count(&fx, posts).await, 1, "the owed post is made");
+            Some("closed")
+        );
+        assert!(
+            !upstream_merge::is_sync_issue(&db, PROJECT, &issue)
+                .await
+                .unwrap(),
+            "a closed episode's issue is an ordinary issue"
+        );
 
-    // Upstream advances twice more in the episode: comments, no new issue or
-    // post, and nothing landed. A restart attempts no settled pair again.
-    let comments = format!("SELECT COUNT(*) FROM comments WHERE issue_id = '{issue}'");
-    let comments_before = count(&fx, &comments).await;
-    let fourth = advance_upstream(&fx, &third, "up4.rs", "four\n");
-    sync(&fx).await;
-    let fifth = advance_upstream(&fx, &fourth, "up5.rs", "five\n");
-    sync(&fx).await;
-    fx.orch.upstream_sync.sync_forget_for_test(PROJECT);
-    sync(&fx).await;
-    assert_eq!(count(&fx, &comments).await, comments_before + 2);
-    assert_eq!(count(&fx, open_issues).await, 1);
-    assert_eq!(count(&fx, posts).await, 1);
-    assert_eq!(origin_main(&fx), clash);
-    assert_eq!(
-        count(
-            &fx,
-            "SELECT COUNT(*) FROM upstream_sync_episodes WHERE closed_at IS NULL"
-        )
-        .await,
-        1
-    );
-
-    // The issue closed unmerged: one build per episode, so the next advance
-    // files no replacement.
-    db.execute(
-        "UPDATE issues SET status = 'closed' WHERE id = ?1",
-        params![issue.as_str()],
-    )
-    .await
-    .unwrap();
-    advance_upstream(&fx, &fifth, "up6.rs", "six\n");
-    sync(&fx).await;
-    assert_eq!(count(&fx, open_issues).await, 0);
-    assert_eq!(count(&fx, &titled).await, 2, "no replacement build");
-
-    // Consent withdrawn: the episode's open issue is closed (its build
-    // stops), the episode closes, and its pull request loses the merge route.
-    db.execute(
-        "UPDATE issues SET status = 'active' WHERE id = ?1",
-        params![issue.as_str()],
-    )
-    .await
-    .unwrap();
-    assert!(upstream_merge::is_sync_issue(&db, PROJECT, &issue)
-        .await
-        .unwrap());
-    crate::orchestrator::upstream_sync::set_auto_sync(&fx.orch, PROJECT, false)
-        .await
-        .unwrap();
-    assert_eq!(
-        count(
-            &fx,
-            "SELECT COUNT(*) FROM upstream_sync_episodes WHERE closed_at IS NULL"
-        )
-        .await,
-        0
-    );
-    assert_eq!(
-        db.query_opt_text(
-            "SELECT status FROM issues WHERE id = ?1",
-            params![issue.as_str()]
-        )
-        .await
-        .unwrap()
-        .as_deref(),
-        Some("closed")
-    );
-    assert!(
-        !upstream_merge::is_sync_issue(&db, PROJECT, &issue)
+        // Turning tracking off withdraws consent too, so turning it back on never
+        // resumes merging.
+        crate::orchestrator::upstream_sync::set_auto_sync(&fx.orch, PROJECT, true)
             .await
-            .unwrap(),
-        "a closed episode's issue is an ordinary issue"
-    );
-
-    // Turning tracking off withdraws consent too, so turning it back on never
-    // resumes merging.
-    crate::orchestrator::upstream_sync::set_auto_sync(&fx.orch, PROJECT, true)
-        .await
-        .unwrap();
-    crate::orchestrator::upstream_sync::set_tracking(&fx.orch, PROJECT, false)
-        .await
-        .unwrap();
-    crate::orchestrator::upstream_sync::set_tracking(&fx.orch, PROJECT, true)
-        .await
-        .unwrap();
-    let project = crate::projects::crud::get_db(&db, PROJECT)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(project.upstream_tracking && !project.upstream_auto_sync);
-    let refused = crate::orchestrator::upstream_sync::set_auto_sync(&fx.orch, "missing", true)
-        .await
-        .unwrap_err();
-    assert!(refused.contains("not found"), "{refused}");
+            .unwrap();
+        crate::orchestrator::upstream_sync::set_tracking(&fx.orch, PROJECT, false)
+            .await
+            .unwrap();
+        crate::orchestrator::upstream_sync::set_tracking(&fx.orch, PROJECT, true)
+            .await
+            .unwrap();
+        let project = crate::projects::crud::get_db(&db, PROJECT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(project.upstream_tracking && !project.upstream_auto_sync);
+        let refused = crate::orchestrator::upstream_sync::set_auto_sync(&fx.orch, "missing", true)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("not found"), "{refused}");
+    });
 }
 
 /// Histories that share nothing are refused with the reason and open no
