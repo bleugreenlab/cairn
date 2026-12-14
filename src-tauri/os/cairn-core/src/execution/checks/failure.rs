@@ -463,6 +463,7 @@ pub(super) fn no_start(reason: &cairn_common::executor_protocol::CellUnavailable
         CellUnavailableReason::Provisioning
         | CellUnavailableReason::Checkout
         | CellUnavailableReason::Preparation
+        | CellUnavailableReason::HeldScratchInput { .. }
         | CellUnavailableReason::PreparationCommandNotFound { .. } => Substrate(Shape::Preparation),
         // Nothing ran, and the environment the work was fenced to is gone:
         // the same account as a slot retired before the work started.

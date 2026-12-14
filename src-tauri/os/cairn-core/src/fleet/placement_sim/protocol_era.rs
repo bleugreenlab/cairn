@@ -44,7 +44,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 10] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 12] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -130,6 +130,22 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 10] = [
         gated_at: "bee179763530957ae0d97e44a4edbb343054f78a",
         retired_by: "cairn://p/cairn/9281",
         minimum_raised_to: 194,
+    },
+    RetiredPeerFeature {
+        name: "LocalWeightReuse",
+        since: 195,
+        retired_in: 203,
+        gated_at: "037cbb066ec2",
+        retired_by: "cairn://p/cairn/9088",
+        minimum_raised_to: 195,
+    },
+    RetiredPeerFeature {
+        name: "ResidencyBesideAlone",
+        since: 196,
+        retired_in: 204,
+        gated_at: "0f0e9a48574e77cb063785c38074a89c4688f707",
+        retired_by: "cairn://p/cairn/9344",
+        minimum_raised_to: 196,
     },
 ];
 
@@ -437,7 +453,7 @@ mod tests {
 
     #[test]
     fn every_machine_replays_at_its_recorded_version_the_basis_included() {
-        for basis in [HISTORICAL, 194, EXECUTOR_PROTOCOL_VERSION] {
+        for basis in [HISTORICAL, EXECUTOR_PROTOCOL_VERSION] {
             let era = PeerProtocolEra::of(basis).unwrap();
             for version in MIN_SUPPORTED_EXECUTOR_PROTOCOL..=basis {
                 let replayed = era.machine(version).unwrap();
@@ -449,29 +465,30 @@ mod tests {
                 assert_eq!(replayed.version(), version);
             }
         }
-        // A basis-194 machine is not promoted: it lacks every gate newer than 194.
-        let at_basis = PeerProtocolEra::of(194).unwrap().machine(194).unwrap();
+        // A machine at the basis is not promoted: it lacks every gate newer than the basis.
+        let at_basis = PeerProtocolEra::of(HISTORICAL)
+            .unwrap()
+            .machine(HISTORICAL)
+            .unwrap();
         for feature in PeerFeature::ALL {
             assert_eq!(
                 at_basis.supports(feature),
-                feature.since() <= 194,
+                feature.since() <= HISTORICAL,
                 "{}",
                 feature.name()
             );
         }
-        assert!(!at_basis.supports(PeerFeature::ResidencyBesideAlone));
     }
 
     #[test]
-    fn judged_kind_reads_the_recorded_peer_for_both_kinds_at_194_and_197() {
+    fn judged_kind_reads_the_recorded_peer_and_never_replays_the_command_era() {
         use cairn_common::wire_vocabulary::CellAdmissionKind::{Command, Residency};
-        assert_eq!(PeerFeature::ResidencyBesideAlone.since(), 196);
         let mut machine = fixture().machines[0].clone();
-        for (basis, recorded, residency) in [
-            (194, 194, Command),
-            (197, 194, Command),
-            (197, 196, Residency),
-            (197, 197, Residency),
+        let current = EXECUTOR_PROTOCOL_VERSION;
+        for (basis, recorded) in [
+            (HISTORICAL, HISTORICAL),
+            (current, HISTORICAL),
+            (current, current),
         ] {
             let era = PeerProtocolEra::of(basis).unwrap();
             machine.peer_protocol_version = recorded;
@@ -479,10 +496,22 @@ mod tests {
             assert_eq!(era.judged_kind(Command, &machine), Ok(Command), "{context}");
             assert_eq!(
                 era.judged_kind(Residency, &machine),
-                Ok(residency),
+                Ok(Residency),
                 "{context}"
             );
         }
+        // A v195 peer judged an acquisition as a command. That era is below the minimum, so a
+        // capture from it is refused rather than read with today's judgement.
+        let command_era = 195;
+        assert!(command_era < MIN_SUPPORTED_EXECUTOR_PROTOCOL);
+        let error = PeerProtocolEra::of(command_era).unwrap_err();
+        assert!(error.contains("below minimum"), "{error}");
+        machine.peer_protocol_version = command_era;
+        let error = PeerProtocolEra::of(HISTORICAL)
+            .unwrap()
+            .judged_kind(Residency, &machine)
+            .unwrap_err();
+        assert!(error.contains("below minimum"), "{error}");
         for basis in MIN_SUPPORTED_EXECUTOR_PROTOCOL..=EXECUTOR_PROTOCOL_VERSION {
             let era = PeerProtocolEra::of(basis).unwrap();
             for recorded in MIN_SUPPORTED_EXECUTOR_PROTOCOL..=basis {
@@ -640,6 +669,22 @@ mod tests {
                     "cairn://p/cairn/9281",
                     194
                 ),
+                (
+                    "LocalWeightReuse",
+                    195,
+                    203,
+                    "037cbb066ec2",
+                    "cairn://p/cairn/9088",
+                    195
+                ),
+                (
+                    "ResidencyBesideAlone",
+                    196,
+                    204,
+                    "0f0e9a48574e77cb063785c38074a89c4688f707",
+                    "cairn://p/cairn/9344",
+                    196
+                ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
@@ -688,53 +733,53 @@ mod tests {
         let mut resident = corpus.traces[0].arrivals[0].clone();
         resident.id = "retired-resident".into();
         resident.required_peer_features =
-            vec!["BoundedBatchPreparation".into(), "LiveStorageGuard".into()];
+            vec!["HealthOnlyUpdate".into(), "OperatorLoginShell".into()];
         corpus.traces[0].initial_running.push(InitialRunning {
             arrival: resident,
             machine: "m01".into(),
             remaining_ms: 500,
         });
-        corpus.traces[0].arrivals[0].required_peer_features = vec!["LiveStorageGuard".into()];
+        corpus.traces[0].arrivals[0].required_peer_features = vec!["HealthOnlyUpdate".into()];
         let bytes = corpus.to_jsonl().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
-        let arrival = r#""required_peer_features":["LiveStorageGuard"]"#;
-        let seeded = r#""required_peer_features":["BoundedBatchPreparation","LiveStorageGuard"]"#;
+        let arrival = r#""required_peer_features":["HealthOnlyUpdate"]"#;
+        let seeded = r#""required_peer_features":["HealthOnlyUpdate","OperatorLoginShell"]"#;
         assert!(text.contains(arrival) && text.contains(seeded));
         let parsed = Corpus::parse_jsonl(&bytes, Split::Tuning).unwrap();
         assert_eq!(parsed.to_jsonl().unwrap(), bytes);
         assert_eq!(
             parsed.peer_protocol_inventory().unwrap().to_json(),
-            json!({"basis": 194, "machine_versions": {"194": 1}, "capacity_event_versions": {},
+            json!({"basis": HISTORICAL, "machine_versions": {HISTORICAL.to_string(): 1},
+                "capacity_event_versions": {},
                 "retired_requirements": {
                     "BlobPeerTransfer": {"arrivals": 0, "seeded_occupants": 0},
-                    "BoundedBatchPreparation": {"arrivals": 0, "seeded_occupants": 1},
-                    "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
+                    "BoundedBatchPreparation": {"arrivals": 0, "seeded_occupants": 0},
+                    "HealthOnlyUpdate": {"arrivals": 1, "seeded_occupants": 1},
                     "ItemSandboxMode": {"arrivals": 0, "seeded_occupants": 0},
-                    "LiveStorageGuard": {"arrivals": 1, "seeded_occupants": 1},
-                    "OperatorLoginShell": {"arrivals": 0, "seeded_occupants": 0},
+                    "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},
+                    "LocalWeightReuse": {"arrivals": 0, "seeded_occupants": 0},
+                    "OperatorLoginShell": {"arrivals": 0, "seeded_occupants": 1},
                     "OperatorUnsandboxed": {"arrivals": 0, "seeded_occupants": 0},
+                    "ResidencyBesideAlone": {"arrivals": 0, "seeded_occupants": 0},
                     "PreviewSandbox": {"arrivals": 0, "seeded_occupants": 0},
                     "ResidencySupersededRefusal": {"arrivals": 0, "seeded_occupants": 0},
                     "WholeMemoryCharge": {"arrivals": 0, "seeded_occupants": 0}},
                 "derived_satisfaction": true})
         );
         // The basis is required and must be one this runner can replay.
-        let unbased = text.replacen("\"peer_protocol_basis\":194,", "", 1);
+        let basis_field = format!("\"peer_protocol_basis\":{HISTORICAL}");
+        let unbased = text.replacen(&format!("{basis_field},"), "", 1);
         assert_ne!(unbased, text);
         assert!(Corpus::parse_jsonl(unbased.as_bytes(), Split::Tuning).is_err());
-        let zero = text.replacen(
-            "\"peer_protocol_basis\":194",
-            "\"peer_protocol_basis\":0",
-            1,
-        );
+        let zero = text.replacen(&basis_field, "\"peer_protocol_basis\":0", 1);
         let error = Corpus::parse_jsonl(zero.as_bytes(), Split::Tuning).unwrap_err();
         assert!(error.contains("peer_protocol_basis 0"), "{error}");
         // At its retirement a retired name is refused, and an unknown name is never dropped.
         let mut retired = corpus.clone();
-        retired.header.peer_protocol_basis = 195;
-        retired.machines[0].peer_protocol_version = 195;
+        retired.header.peer_protocol_basis = 197;
+        retired.machines[0].peer_protocol_version = 197;
         let error = retired.validate().unwrap_err();
-        assert!(error.contains("LiveStorageGuard"), "{error}");
+        assert!(error.contains("HealthOnlyUpdate"), "{error}");
         let mut unknown = fixture();
         unknown.traces[0].arrivals[1].required_peer_features = vec!["Unknown".into()];
         let error = unknown.validate().unwrap_err();
@@ -781,7 +826,7 @@ mod tests {
             remaining_ms: 500,
         });
         seeded.validate().unwrap();
-        for name in ["LocalWeightReuse", "Unknown"] {
+        for name in ["LiveStorageGuard", "Unknown"] {
             let mut invalid = seeded.clone();
             let occupant = &mut invalid.traces[0].initial_running[0].arrival;
             occupant.required_peer_features = vec![name.into()];

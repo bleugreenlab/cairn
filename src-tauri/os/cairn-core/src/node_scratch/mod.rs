@@ -43,32 +43,28 @@ pub async fn grant_for_run(
     orch: &Orchestrator,
     run_id: Option<&str>,
     job_id: &str,
-) -> Option<(NodeScratchGrant, ResolvedScratch, std::sync::Arc<LocalDb>)> {
+) -> Result<Option<NodeScratchGrant>, String> {
     let db = match run_id {
         Some(run_id) => crate::execution::routing::routing_db_for_id(&orch.db, run_id)
             .await
-            .unwrap_or_else(|_| orch.db.local.clone()),
+            .map_err(|error| error.to_string())?,
         None => orch.db.local.clone(),
     };
-    let (grant, resolved) = grant_for_job(orch, &db, job_id).await?;
-    Some((grant, resolved, db))
+    Ok(grant_for_job(orch, &db, job_id)
+        .await?
+        .map(|(grant, _)| grant))
 }
 
 /// The grant a job's work carries, through the database its run routes to.
-/// `None` for a job that belongs to no node, or whose scratch could not be
-/// resolved (logged): that work runs with a private `$TMPDIR`, never refused.
+/// Only jobs that belong to no node use a private `$TMPDIR`. A node whose
+/// scratch cannot be opened cannot run against a substitute.
 pub async fn grant_for_job(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,
-) -> Option<(NodeScratchGrant, ResolvedScratch)> {
+) -> Result<Option<(NodeScratchGrant, ResolvedScratch)>, String> {
     lifecycle::ensure_subscribed(orch);
-    match resolve_scratch(orch, db, job_id).await {
-        Ok(Some(resolved)) => Some((resolved.scratch.grant(resolved.ceiling_bytes), resolved)),
-        Ok(None) => None,
-        Err(error) => {
-            log::warn!("could not resolve the node scratch of job {job_id}: {error}");
-            None
-        }
-    }
+    Ok(resolve_scratch(orch, db, job_id)
+        .await?
+        .map(|resolved| (resolved.scratch.grant(resolved.ceiling_bytes), resolved)))
 }

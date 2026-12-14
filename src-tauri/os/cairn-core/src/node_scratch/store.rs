@@ -104,14 +104,21 @@ pub fn maintain(repo: &ScratchRepo, head: Option<&str>, head_bytes: u64) -> Resu
 /// Remove a store for good. Renamed aside first, so a reader that races the
 /// removal sees a store that is gone rather than one half-deleted.
 pub fn delete(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
+    use std::io::ErrorKind::NotFound;
+
+    // The scratch ID is never reused. Keep the staged path stable so a
+    // failed unlink or a restart can finish the same removal.
+    let doomed = path.with_extension("deleting");
+    if let Err(error) = std::fs::rename(path, &doomed) {
+        if error.kind() != NotFound {
+            return Err(format!("stage {} for deletion: {error}", path.display()));
+        }
     }
-    let doomed = path.with_extension(format!("deleting-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::rename(path, &doomed)
-        .map_err(|error| format!("stage {} for deletion: {error}", path.display()))?;
-    std::fs::remove_dir_all(&doomed)
-        .map_err(|error| format!("delete {}: {error}", doomed.display()))
+    match std::fs::remove_dir_all(&doomed) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == NotFound => Ok(()),
+        Err(error) => Err(format!("delete {}: {error}", doomed.display())),
+    }
 }
 
 #[cfg(test)]

@@ -8826,7 +8826,10 @@ async fn prepare_and_run_batch(
     // what a holder elsewhere has not yet written back.
     let node_scratch = match (has_process, run_context.as_ref(), run_db.as_deref()) {
         (true, Some(ctx), Some(db)) if !page_call => {
-            crate::node_scratch::grant_for_job(orch, db, &ctx.job_id).await
+            match crate::node_scratch::grant_for_job(orch, db, &ctx.job_id).await {
+                Ok(scratch) => scratch,
+                Err(error) => return run_envelope(error, Vec::new()),
+            }
         }
         _ => None,
     };

@@ -14,6 +14,7 @@ pub mod grant;
 pub(crate) mod not_started;
 pub mod registry;
 pub(crate) mod republish;
+pub(crate) mod resolution;
 pub mod search_upgrade;
 pub mod secret_slot;
 pub mod security_key;
@@ -828,7 +829,22 @@ async fn file_inner(
         withdrawal: None,
         created_at: 0,
     };
-    let mut filed = store::file_request(
+    let filing_issue = resolution::filing_issue(orch, input.kind, target.as_deref()).await?;
+    let filing_guard = if let Some(issue) = &filing_issue {
+        Some(issue.lock().await)
+    } else {
+        None
+    };
+    let filing_generation = if let Some(issue) = &filing_issue {
+        let (generation, terminal) = issue.reconcile_locked(orch).await?;
+        if terminal {
+            return Err("The filing issue is resolved; no run request was filed".into());
+        }
+        Some(generation)
+    } else {
+        None
+    };
+    let mut filed = store::file_request_from_issue(
         &orch.db.local,
         &store::NormalizedRequest {
             workspace_id: crate::authorization::WORKSPACE_ID.into(),
@@ -838,10 +854,12 @@ async fn file_inner(
             coalescing_key: Some(key),
             contribution,
         },
+        filing_generation,
         now(),
     )
     .await
     .map_err(|error| error.to_string())?;
+    drop(filing_guard);
     // A concurrent join invalidates this refresh rather than letting older
     // actor facts describe the newer card.
     filed.request = require_request(orch, &filed.request.id).await?;
@@ -947,11 +965,20 @@ async fn withdraw_as(
             .is_none_or(|selected| selected == &actor.uri);
     let mut parent = None;
     let mut withdrawer_uri = actor.uri.clone();
+    // The one accepted act a parent may withdraw: a raw run request that
+    // outlived its filing issue's merge or done and was never sent.
+    let mut retained = None;
+    let mut routed_parent = None;
     let selected = if direct {
         actor.uri.clone()
     } else {
         if current.state != RequestState::Open {
-            return Err("A parent thread can withdraw contributions only while the request is open; nothing was withdrawn".into());
+            retained = store::retained_unsent_attempt(&orch.db.local, id)
+                .await
+                .map_err(|error| format!("{error}; nothing was withdrawn"))?;
+            if retained.is_none() {
+                return Err("A parent thread can withdraw contributions only while the request is open, or an accepted run request that outlived its filing issue's merge or done before it was sent; nothing was withdrawn".into());
+            }
         }
         let mut eligible = BTreeMap::new();
         let mut standing = Vec::new();
@@ -993,6 +1020,7 @@ async fn withdraw_as(
         let local_issue = if Arc::ptr_eq(&db, &orch.db.local) {
             Some((project, number))
         } else {
+            routed_parent = Some((db.clone(), project.clone(), number, thread_id.clone()));
             // Requests are install-local. Re-read the authoritative routed
             // edge immediately before mutation; it cannot share our commit.
             match issue_parent(&db, &project, number).await? {
@@ -1021,7 +1049,55 @@ async fn withdraw_as(
         .expect("selection came from active contributions");
     let gate = orch.operator_requests.carry_gate();
     let mut interrupted = None;
-    let _gate = if direct && current.state != RequestState::Open {
+    let mut retained_withdrawn = None;
+    let mut _issue_guard = None;
+    let _gate = if let Some(attempt_id) = retained {
+        // Carry's lock order: the carry gate, then the filing issue's
+        // resolution guard. Under both, the committed edge is applied and a
+        // routed parent re-read, so a close or a parent change while waiting
+        // cannot let stale authority withdraw.
+        let guard = gate.lock().await;
+        let issue = resolution::filing_issue(orch, current.kind, current.target.as_deref())
+            .await
+            .map_err(|error| format!("{error}; nothing was withdrawn"))?
+            .ok_or("the request has no filing issue; nothing was withdrawn")?;
+        _issue_guard = Some(issue.lock().await);
+        issue
+            .reconcile_locked(orch)
+            .await
+            .map_err(|error| format!("{error}; nothing was withdrawn"))?;
+        if let Some((db, project, number, thread_id)) = &routed_parent {
+            match issue_parent(db, project, *number).await? {
+                Some((current, uri)) if *thread_id == current => withdrawer_uri = uri,
+                Some((_, uri)) => {
+                    return Err(format!(
+                        "{selected} now answers to {uri}; nothing was withdrawn"
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "{selected} has no current parent thread; nothing was withdrawn"
+                    ))
+                }
+            }
+        }
+        let current = require_request(orch, id).await?;
+        let attempt = current
+            .attempts
+            .into_iter()
+            .find(|attempt| attempt.id == attempt_id)
+            .ok_or("the request no longer holds that attempt; nothing was withdrawn")?;
+        // The store compares this attempt and its grant marker again in the
+        // withdrawing transaction: the first of grant and withdrawal wins.
+        interrupted = Some(store::InterruptedWithdrawal {
+            attempt,
+            reason: scrub_text(format!(
+                "withdrawn by its owning thread {withdrawer_uri} after its filing issue resolved, before it was sent; nothing ran"
+            )),
+        });
+        retained_withdrawn = Some(attempt_id);
+        Some(guard)
+    } else if direct && current.state != RequestState::Open {
         let guard = gate.lock().await;
         let current = require_request(orch, id).await?;
         if let Some(waiting) = carry::waiting(orch, &current).await {
@@ -1060,7 +1136,12 @@ async fn withdraw_as(
     )
     .await
     .map_err(|error| error.to_string())?;
-    if let Some(attempt_id) = interrupted_id {
+    if let Some(attempt_id) = retained_withdrawn {
+        // Its queue entry would otherwise wait for a machine only to be
+        // refused at the grant.
+        orch.fleet
+            .cancel_request(&format!("fenced_command:{attempt_id}"));
+    } else if let Some(attempt_id) = interrupted_id {
         orch.fleet.finish_operator_act(&attempt_id);
     }
     delivery::kick();
@@ -1544,10 +1625,104 @@ pub(crate) async fn accept_with(
         check_snapshot(orch, &request, facts, &envelope, adapter.as_ref())
             .await
             .map_err(|error| refused(orch, &request, error))?;
-        let stored = match key {
-            None => store::accept_request(&orch.db.local, &envelope).await,
-            Some(settlement) => {
-                store::accept_request_with_key_proof(&orch.db.local, &envelope, settlement).await
+        let filing_issue =
+            resolution::filing_issue(orch, request.kind, request.target.as_deref()).await?;
+        let filing_guard = if let Some(issue) = &filing_issue {
+            let guard = issue.lock().await;
+            let (generation, terminal) = issue.reconcile_locked(orch).await?;
+            let current = store::get_request(&orch.db.local, &request.id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or("The request disappeared before acceptance")?;
+            if terminal {
+                return Err(refused(
+                    orch,
+                    &request,
+                    "The filing issue resolved before acceptance; nothing ran".into(),
+                ));
+            }
+            if current.state != RequestState::Open {
+                return Err(refused(
+                    orch,
+                    &request,
+                    "The request was no longer open at acceptance; nothing ran".into(),
+                ));
+            }
+            Some((issue, guard, generation))
+        } else {
+            None
+        };
+        let staged = if let Some((issue, _, generation)) = &filing_guard {
+            let accepted = envelope
+                .fenced_command
+                .as_ref()
+                .ok_or("Missing fenced command facts")?;
+            let scratch = fenced_command::node_scratch_now(orch, &accepted.act).await?;
+            let inputs = store::HeldRunInputs {
+                request_id: envelope.request_ids[0].clone(),
+                root_attempt_id: envelope.attempt_id.clone(),
+                project_id: accepted.act.project_id.clone(),
+                commit: accepted.act.commit.clone(),
+                local_issue: Arc::ptr_eq(&issue.db, &orch.db.local)
+                    .then(|| (issue.id.clone(), *generation)),
+                scratch: scratch.map(|scratch| store::HeldRunScratch {
+                    id: scratch.id,
+                    head: scratch.head_commit,
+                    sequence: scratch.head_seq,
+                }),
+            };
+            let repo =
+                crate::mcp::handlers::branch::project_repository_path(orch, &inputs.project_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let pin = fenced_command::commit_pin::stage(
+                &repo,
+                &inputs.request_id,
+                &inputs.root_attempt_id,
+                &inputs.commit,
+            )
+            .await
+            .map_err(|error| refused(orch, &request, error))?;
+            Some((inputs, pin))
+        } else {
+            None
+        };
+        let stored = if let Some((inputs, pin)) = staged {
+            let db = orch.db.local.clone();
+            let key = key.cloned();
+            let guard = filing_guard.map(|(_, guard, _)| guard);
+            // The DB can finish a commit after its caller is cancelled.
+            // Detach the guarded publication from that caller's lifetime.
+            cairn_common::task::spawn(async move {
+                let (_pin, _guard) = (pin, guard);
+                let result = match key {
+                    None => store::accept_request_with_inputs(&db, &envelope, Some(&inputs)).await,
+                    Some(settlement) => {
+                        store::accept_request_with_key_proof_and_inputs(
+                            &db,
+                            &envelope,
+                            &settlement,
+                            Some(&inputs),
+                        )
+                        .await
+                    }
+                };
+                if result.is_ok() {
+                    delivery::kick();
+                }
+                result
+            })
+            .await
+            .map_err(|error| {
+                format!("The acceptance publication task ended unexpectedly: {error}")
+            })?
+        } else {
+            match key {
+                None => store::accept_request(&orch.db.local, &envelope).await,
+                Some(settlement) => {
+                    store::accept_request_with_key_proof(&orch.db.local, &envelope, settlement)
+                        .await
+                }
             }
         };
         match stored {
@@ -1953,6 +2128,15 @@ impl AcceptedRequestContext {
                 );
             }
         }
+        // A recovered receipt may arrive before startup maintenance replays
+        // the filing issue's edge. A settled refusal must not reoffer a card
+        // whose historical resolution already ended its approval.
+        let _resolution = resolution::reconcile_target(
+            orch,
+            self.acceptance.kind,
+            self.acceptance.target.as_deref(),
+        )
+        .await?;
         store::report_request(
             &orch.db.local,
             &self.acceptance.attempt_id,
@@ -1977,6 +2161,19 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
         .map_err(|error| error.to_string())?
         .ok_or("No request acceptance journal record exists for dispatch")?;
     let expected = attempt.acceptance;
+    if let Some(issue) =
+        resolution::filing_issue(orch, expected.kind, expected.target.as_deref()).await?
+    {
+        let _guard = issue.lock().await;
+        issue.reconcile_locked(orch).await?;
+        if store::dispatch_disposition(&orch.db.local, event_id)
+            .await
+            .map_err(|error| error.to_string())?
+            == store::DispatchDisposition::Complete
+        {
+            return Ok(());
+        }
+    }
     if expected.install_id != orch.anon_device_manager.device_id()
         || registry::definition(expected.kind.as_str())?.actor != expected.actor_id
         || !expected.binding.names(&registry::act_digest(
@@ -2027,6 +2224,16 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
             if orch.fleet.runner_stopping_since().is_some() {
                 return Err(error);
             }
+            let _resolution =
+                resolution::reconcile_target(orch, expected.kind, expected.target.as_deref())
+                    .await?;
+            if store::dispatch_disposition(&orch.db.local, event_id)
+                .await
+                .map_err(|failure| failure.to_string())?
+                == store::DispatchDisposition::Complete
+            {
+                return Ok(());
+            }
             // No consumer claim or dispatch exists here. Positive knowledge
             // that no actor was launched permits settlement, not an old retry.
             store::fail_unclaimed_request(
@@ -2056,6 +2263,19 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
     if let Err(error) = context.recheck(orch).await {
         if orch.fleet.runner_stopping_since().is_some() {
             return Err(error);
+        }
+        let _resolution = resolution::reconcile_target(
+            orch,
+            context.acceptance.kind,
+            context.acceptance.target.as_deref(),
+        )
+        .await?;
+        if store::dispatch_disposition(&orch.db.local, event_id)
+            .await
+            .map_err(|failure| failure.to_string())?
+            == store::DispatchDisposition::Complete
+        {
+            return Ok(());
         }
         store::report_request(
             &orch.db.local,

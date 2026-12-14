@@ -337,6 +337,7 @@ pub(crate) enum Observed {
     },
     /// Positive knowledge that no process started.
     NotRun(String),
+    InputRefused(cairn_common::requests::HeldRunInputFailure, String),
     /// The command may have started; what it did is unknown.
     Unknown(String),
 }
@@ -480,6 +481,16 @@ fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
         // never reaches an operator act, raw or `lands`: once its grant
         // crosses, the fleet answers it with the machine's own outcome or
         // with its loss (`Fleet::await_operator_act_cell`).
+        Reason::HeldScratchInput { failure } => {
+            use cairn_common::executor_protocol::HeldScratchFailure;
+            use cairn_common::requests::HeldRunInputFailure as Input;
+            let failure = match failure {
+                HeldScratchFailure::Missing => Input::ScratchMissing,
+                HeldScratchFailure::Changed => Input::ScratchChanged,
+                HeldScratchFailure::Temporary => Input::TemporarySyncFailure,
+            };
+            Observed::InputRefused(failure, diagnostic.into())
+        }
         Reason::Deadline { .. }
         | Reason::Provisioning
         | Reason::Checkout
@@ -496,6 +507,23 @@ fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
         | Reason::BuildVolumeAbsent { .. }
         | Reason::ResidencySuperseded => Observed::NotRun(format!("{reason:?}: {diagnostic}")),
     }
+}
+
+fn observe_with_held_inputs(outcome: &CellOutcome, held: bool) -> Observed {
+    if let CellOutcome::Unavailable {
+        reason: CellUnavailableReason::Checkout,
+        diagnostic,
+        ..
+    } = outcome
+    {
+        if held {
+            return Observed::InputRefused(
+                cairn_common::requests::HeldRunInputFailure::CommitUnavailable,
+                diagnostic.clone(),
+            );
+        }
+    }
+    observe(outcome)
 }
 
 /// How much of an act's output its request keeps. The waiting call shows a
@@ -546,6 +574,7 @@ fn head_and_tail(output: &str, cap: usize, head: usize) -> String {
 fn empty_report(attempt_id: &str) -> FencedCommandReport {
     FencedCommandReport {
         ran: false,
+        not_run_reason: None,
         exit_code: None,
         timed_out: false,
         duration_ms: None,
@@ -647,6 +676,11 @@ fn apply_observed(
                 RequestAttemptOutcome::Done
             }
         }
+        Observed::InputRefused(reason, detail) => {
+            report.not_run_reason = Some(reason);
+            notes.push(format!("nothing ran: {detail}"));
+            RequestAttemptOutcome::Failed
+        }
         Observed::NotRun(detail) => {
             notes.push(format!("nothing ran: {detail}"));
             RequestAttemptOutcome::Failed
@@ -715,14 +749,41 @@ fn inconclusive_report(
 async fn recovered_run(
     orch: &Orchestrator,
     accepted: &FencedCommandAcceptance,
+    attempt_id: &str,
     outcome: &CellOutcome,
 ) -> ActRun {
+    let inputs = cairn_db::storage::requests::held_run_inputs(&orch.db.local, attempt_id)
+        .await
+        .map_err(|error| error.to_string());
+    let held = matches!(&inputs, Ok(Some(_)));
+    let scratch_origin = async {
+        if let Some(inputs) = inputs? {
+            return match inputs.scratch {
+                Some(scratch) => crate::node_scratch::owner::load(&orch.db.local, &scratch.id)
+                    .await
+                    .map_err(|error| error.to_string()),
+                None => Ok(None),
+            };
+        }
+        if super::super::resolution::filing_issue(
+            orch,
+            RequestKind::FencedCommand,
+            Some(&super::encode_act(&accepted.act)?),
+        )
+        .await?
+        .is_some()
+        {
+            // Legacy receipts do not prove which scratch identity was sent.
+            return Ok(None);
+        }
+        super::node_scratch_now(orch, &accepted.act).await
+    };
     let scratch_note = match outcome {
         CellOutcome::Completed {
             node_scratch: Some(report),
             metadata,
             ..
-        } => match super::node_scratch_now(orch, &accepted.act).await {
+        } => match scratch_origin.await {
             Ok(Some(scratch)) => {
                 crate::node_scratch::report::settle(orch, &scratch, report, &metadata.executor_id)
                     .await
@@ -737,9 +798,24 @@ async fn recovered_run(
         _ => None,
     };
     ActRun {
-        observed: observe(outcome),
+        observed: observe_with_held_inputs(outcome, held),
         scratch_note,
         scratch_after: Ok(None),
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::operator_requests) enum ScratchRefusal {
+    Held(cairn_common::requests::HeldRunInputFailure, String),
+    Unheld(String),
+}
+
+impl From<ScratchRefusal> for Observed {
+    fn from(refusal: ScratchRefusal) -> Self {
+        match refusal {
+            ScratchRefusal::Held(failure, detail) => Self::InputRefused(failure, detail),
+            ScratchRefusal::Unheld(detail) => Self::NotRun(detail),
+        }
     }
 }
 
@@ -748,24 +824,59 @@ async fn recovered_run(
 /// private `$TMPDIR`; the act never creates a scratch for a node. A scratch
 /// whose head moved since acceptance is refused: its files are what the
 /// command may run, and the operator accepted the ones it held then.
-async fn node_scratch(
+pub(in crate::operator_requests) async fn node_scratch(
     orch: &Orchestrator,
     accepted: &FencedCommandAcceptance,
-) -> Result<Option<(NodeScratch, NodeScratchGrant)>, String> {
-    let scratch = super::node_scratch_now(orch, &accepted.act).await?;
-    if scratch
-        .as_ref()
-        .and_then(|scratch| scratch.head_commit.as_ref())
-        != accepted.scratch_head.as_ref()
-    {
-        return Err(super::SCRATCH_MOVED.into());
-    }
+    attempt_id: &str,
+) -> Result<Option<(NodeScratch, NodeScratchGrant)>, ScratchRefusal> {
+    use cairn_common::requests::HeldRunInputFailure as Failure;
+    let held = cairn_db::storage::requests::held_run_inputs(&orch.db.local, attempt_id)
+        .await
+        .map_err(|error| ScratchRefusal::Held(Failure::TemporarySyncFailure, error.to_string()))?;
+    let strict = held.is_some();
+    let scratch = if let Some(held) = held {
+        let Some(expected) = held.scratch else {
+            return Ok(None);
+        };
+        let scratch = crate::node_scratch::owner::load(&orch.db.local, &expected.id)
+            .await
+            .map_err(|error| {
+                ScratchRefusal::Held(Failure::TemporarySyncFailure, error.to_string())
+            })?
+            .filter(|scratch| scratch.closed_at.is_none())
+            .ok_or_else(|| {
+                ScratchRefusal::Held(
+                    Failure::ScratchMissing,
+                    "the accepted scratch no longer exists".into(),
+                )
+            })?;
+        if scratch.head_commit != expected.head || scratch.head_seq != expected.sequence {
+            return Err(ScratchRefusal::Held(
+                Failure::ScratchChanged,
+                super::SCRATCH_MOVED.into(),
+            ));
+        }
+        Some(scratch)
+    } else {
+        let scratch = super::node_scratch_now(orch, &accepted.act)
+            .await
+            .map_err(ScratchRefusal::Unheld)?;
+        if scratch
+            .as_ref()
+            .and_then(|scratch| scratch.head_commit.as_ref())
+            != accepted.scratch_head.as_ref()
+        {
+            return Err(ScratchRefusal::Unheld(super::SCRATCH_MOVED.into()));
+        }
+        scratch
+    };
     let Some(scratch) = scratch else {
         return Ok(None);
     };
     crate::node_scratch::lifecycle::ensure_subscribed(orch);
     let ceiling = crate::node_scratch::owner::ceiling_bytes(orch, &scratch.project_id).await;
-    let grant = scratch.grant(ceiling);
+    let mut grant = scratch.grant(ceiling);
+    grant.require_exact_head = strict;
     Ok(Some((scratch, grant)))
 }
 
@@ -883,7 +994,9 @@ fn unclean(observed: &Observed, accepted_device: &str) -> Option<LandsEnd> {
             "the command exited {}; nothing lands",
             exit_code.map_or("without a code".to_string(), |code| code.to_string())
         ))),
-        Observed::NotRun(detail) => Some(LandsEnd::Failed(format!("nothing ran: {detail}"))),
+        Observed::NotRun(detail) | Observed::InputRefused(_, detail) => {
+            Some(LandsEnd::Failed(format!("nothing ran: {detail}")))
+        }
         Observed::Unknown(detail) => Some(LandsEnd::Inconclusive(detail.clone())),
     }
 }
@@ -1388,7 +1501,7 @@ fn raw_report(
             }
             // The first run ran, so the act was performed whatever became of
             // the rerun: its report is the first run's.
-            Observed::NotRun(detail) => {
+            Observed::NotRun(detail) | Observed::InputRefused(_, detail) => {
                 let result = apply_observed(
                     &mut report,
                     first.observed,
@@ -1467,6 +1580,7 @@ struct FleetAct {
     repository: String,
     attempt_id: String,
     context: AcceptedRequestContext,
+    held_inputs: bool,
     /// The node scratch the next run carries: the accepted one, then the one
     /// reopened for the rerun.
     scratch: tokio::sync::Mutex<Option<(NodeScratch, NodeScratchGrant)>>,
@@ -1523,7 +1637,7 @@ impl ActRunner for FleetAct {
             (None, _) => (None, Ok(None)),
         };
         ActRun {
-            observed: observe(&outcome),
+            observed: observe_with_held_inputs(&outcome, self.held_inputs),
             scratch_note,
             scratch_after,
         }
@@ -1542,7 +1656,27 @@ impl ActRunner for FleetAct {
         if let Some(declared) = &act.declaration {
             declared::recheck(orch, act, declared).await?;
         }
-        let reopened = super::node_scratch_now(orch, act).await?;
+        let previous = self.scratch.lock().await.clone();
+        let strict = previous
+            .as_ref()
+            .is_some_and(|(_, grant)| grant.require_exact_head);
+        let reopened = if let Some((scratch, _)) = previous.filter(|_| strict) {
+            Some(
+                crate::node_scratch::owner::load(&orch.db.local, &scratch.id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .filter(|scratch| scratch.closed_at.is_none())
+                    .ok_or("the accepted scratch no longer exists")?,
+            )
+        } else if cairn_db::storage::requests::held_run_inputs(&orch.db.local, &self.attempt_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            None
+        } else {
+            super::node_scratch_now(orch, act).await?
+        };
         if reopened
             .as_ref()
             .and_then(|scratch| scratch.head_commit.as_deref())
@@ -1557,7 +1691,8 @@ impl ActRunner for FleetAct {
             Some(scratch) => {
                 let ceiling =
                     crate::node_scratch::owner::ceiling_bytes(orch, &scratch.project_id).await;
-                let grant = scratch.grant(ceiling);
+                let mut grant = scratch.grant(ceiling);
+                grant.require_exact_head = strict;
                 Some((scratch, grant))
             }
             None => None,
@@ -1572,11 +1707,14 @@ impl ActRunner for FleetAct {
         if self.orch.fleet.runner_stopping_since().is_some() {
             return;
         }
-        if let crate::fleet::OperatorActRecovery::Gone { detail, output } = self
-            .orch
-            .fleet
-            .operator_act_recovery(&self.attempt_id, &self.accepted.act.executor_id)
-        {
+        // A lost connection cannot invalidate the executor's definitive
+        // input refusal: it was observed before any shell could be started.
+        if let (true, crate::fleet::OperatorActRecovery::Gone { detail, output }) = (
+            report.document.get("notRunReason").is_none(),
+            self.orch
+                .fleet
+                .operator_act_recovery(&self.attempt_id, &self.accepted.act.executor_id),
+        ) {
             let name =
                 crate::fleet::management::public_name(&self.orch, &self.accepted.act.executor_id);
             report = inconclusive_report(&self.accepted, &name, &self.attempt_id, detail, output);
@@ -1736,7 +1874,7 @@ impl FencedCommandConsumer {
                         OperatorActRecovery::Finished { first, rerun } => {
                             let mut notes = vec!["recovered the existing executor cell; no command was relaunched".into()];
                             let first = match first {
-                                Some(outcome) => recovered_run(orch, accepted, &outcome).await,
+                                Some(outcome) => recovered_run(orch, accepted, &attempt.id, &outcome).await,
                                 None => {
                                     notes.push("the executor no longer retains the first run's outcome; reporting the existing rerun's outcome".into());
                                     ActRun {
@@ -1747,7 +1885,7 @@ impl FencedCommandConsumer {
                                 }
                             };
                             let rerun = match rerun {
-                                Some(outcome) => Some(recovered_run(orch, accepted, &outcome).await),
+                                Some(outcome) => Some(recovered_run(orch, accepted, &attempt.id, &outcome).await),
                                 None => None,
                             };
                             raw_report(
@@ -1845,7 +1983,16 @@ impl RequestConsumer for FencedCommandConsumer {
         acceptance: &RequestAcceptance,
     ) -> Result<(), String> {
         let accepted = accepted(acceptance)?;
-        super::recheck_live(orch, accepted).await?;
+        if cairn_db::storage::requests::held_run_inputs(&orch.db.local, &acceptance.attempt_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            let floor = super::executor_floor(orch, &accepted.act.executor_id)?;
+            super::check_machine(accepted, &floor)?;
+        } else {
+            super::recheck_live(orch, accepted).await?;
+        }
         if let Some(declared) = &accepted.act.declaration {
             declared::recheck(orch, &accepted.act, declared).await?;
         }
@@ -1961,27 +2108,49 @@ impl RequestConsumer for FencedCommandConsumer {
         }
         let name = crate::fleet::management::public_name(orch, &accepted.act.executor_id);
         let prepared = async {
+            let issue = super::super::resolution::filing_issue(
+                orch,
+                acceptance.kind,
+                acceptance.target.as_deref(),
+            )
+            .await
+            .map_err(Observed::NotRun)?;
+            let held_inputs = issue.is_some();
+            if let Some(issue) = issue {
+                let _guard = issue.lock().await;
+                super::recover_legacy_inputs(orch, &acceptance)
+                    .await
+                    .map_err(|(failure, detail)| Observed::InputRefused(failure, detail))?;
+            }
             let repository = crate::mcp::handlers::branch::project_repository_path(
                 orch,
                 &accepted.act.project_id,
             )
             .await
-            .map_err(|error| format!("the project repository is unavailable: {error}"))?;
-            Ok::<_, String>((repository, node_scratch(orch, &accepted).await?))
+            .map_err(|error| {
+                let detail = format!("the project repository is unavailable: {error}");
+                if held_inputs {
+                    Observed::InputRefused(
+                        cairn_common::requests::HeldRunInputFailure::CommitUnavailable,
+                        detail,
+                    )
+                } else {
+                    Observed::NotRun(detail)
+                }
+            })?;
+            Ok::<_, Observed>((
+                repository,
+                node_scratch(orch, &accepted, &attempt_id).await?,
+                held_inputs,
+            ))
         }
         .await;
-        let (repository, scratch) = match prepared {
+        let (repository, scratch, held_inputs) = match prepared {
             Ok(prepared) => prepared,
-            Err(detail) => {
+            Err(observed) => {
                 // Nothing was submitted, so this is positive knowledge of no
                 // effect rather than the primitive's inconclusive dispatch error.
-                let report = report_for(
-                    Observed::NotRun(detail),
-                    &accepted,
-                    &name,
-                    &attempt_id,
-                    None,
-                );
+                let report = report_for(observed, &accepted, &name, &attempt_id, None);
                 return context.report(orch, &receipt_id(&attempt_id), report).await;
             }
         };
@@ -2035,6 +2204,7 @@ impl RequestConsumer for FencedCommandConsumer {
                 repository,
                 attempt_id: attempt_id.clone(),
                 context,
+                held_inputs,
                 scratch: tokio::sync::Mutex::new(scratch),
             };
             with_not_started_watch(

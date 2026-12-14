@@ -255,6 +255,42 @@ pub(crate) async fn run_pass(orch: &Orchestrator) {
 /// `settle` before they are dropped.
 pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) {
     for project in project_stores(orch).await {
+        // Only the prune drops objects; everything else in the pass proceeds
+        // while a legacy acceptance's commit may still lack its pin.
+        let pending =
+            crate::operator_requests::resolution::reconcile_pending(orch, &project.project_id)
+                .await;
+        if let Some(error) = &pending.reclaim_deferred {
+            log::warn!(
+                "Object reclamation deferred for {}: {error}",
+                project.project_id
+            );
+        }
+        if let Ok(repo) =
+            crate::mcp::handlers::branch::project_repository_path(orch, &project.project_id).await
+        {
+            let db = &orch.db.local;
+            if let Err(error) = crate::operator_requests::fenced_command::commit_pin::reconcile(
+                &repo,
+                |pin| async move {
+                    cairn_db::storage::requests::run_commit_is_held(
+                        db,
+                        &pin.request_id,
+                        &pin.acceptance_id,
+                        &pin.commit,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                },
+            )
+            .await
+            {
+                log::warn!(
+                    "Retained run request commit cleanup deferred for {}: {error}",
+                    repo.display()
+                );
+            }
+        }
         retire_unheld_check_refs(&project).await;
         let started = unix_now();
         let (census, objects) = match census_store(&project.store).await {
@@ -280,7 +316,8 @@ pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) 
             PruneGate::OptedOut => {}
             PruneGate::AwaitingConfirmation => record_awaiting_confirmation(db, &project).await,
             PruneGate::Open => {
-                if prune_is_due(&census, last_ok, unix_now()) {
+                if pending.reclaim_deferred.is_none() && prune_is_due(&census, last_ok, unix_now())
+                {
                     prune(orch, &project, settle).await;
                 }
             }

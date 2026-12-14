@@ -4305,13 +4305,13 @@ impl Fleet {
             );
             let mut write_finished = false;
             let gate = self.grant_mark_gate();
-            let (write_db, write_marker) = (db.clone(), marker.clone());
+            let (write_orch, write_marker) = (orch.clone(), marker.clone());
             let mut write = Box::pin(async move {
                 if let Some(gate) = gate {
                     let _ = gate.acquire().await;
                 }
-                cairn_db::storage::requests::mark_attempt_granted(
-                    &write_db,
+                crate::operator_requests::resolution::mark_granted(
+                    &write_orch,
                     &write_marker.attempt_id,
                     &write_marker.claim_id,
                     marked_at,
@@ -4356,7 +4356,7 @@ impl Fleet {
                 guard.disarm();
                 drop(shared_grant);
                 self.take_back_operator_grant(
-                    &db,
+                    orch,
                     &marker,
                     marked_at,
                     (!write_finished).then_some(write),
@@ -4447,7 +4447,7 @@ impl Fleet {
         if !sent {
             if let Some((marker, marked_at)) = &grant_mark {
                 self.take_back_operator_grant(
-                    &db,
+                    orch,
                     marker,
                     *marked_at,
                     None::<std::future::Ready<()>>,

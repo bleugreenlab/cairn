@@ -3339,7 +3339,7 @@ mod fenced_command_acceptance {
             cwd: String::new(),
             command: "touch ~/probe".into(),
             timeout_ms: 60_000,
-            node: "cairn://p/project/1/1/builder".into(),
+            node: "cairn://p/project/devops".into(),
             sandbox: None,
             declaration: None,
         }
@@ -3420,7 +3420,8 @@ mod fenced_command_acceptance {
             principal,
             ..
         } = origin(orch, &callback("run")).await.unwrap();
-        let filed = store::file_request(
+        let filing_generation = act.node.starts_with("cairn://p/project/1/").then_some(0);
+        let filed = store::file_request_from_issue(
             &orch.db.local,
             &store::NormalizedRequest {
                 workspace_id: crate::authorization::WORKSPACE_ID.into(),
@@ -3448,6 +3449,7 @@ mod fenced_command_acceptance {
                     created_at: 0,
                 },
             },
+            filing_generation,
             now(),
         )
         .await
@@ -3457,6 +3459,457 @@ mod fenced_command_acceptance {
             get(orch, &filed.request.id).await.unwrap().unwrap(),
             consumer,
         )
+    }
+
+    #[tokio::test]
+    async fn issue_resolution_edge_survives_reopen_before_request_reconciliation() {
+        use crate::issues::crud;
+        use crate::transitions::Resolution;
+
+        let orch = fixture().await;
+        let db = &orch.db.local;
+        let mut act = act();
+        act.node = "cairn://p/project/1/1/builder/task/child".into();
+        let (card, _) = filed_with(&orch, act).await;
+        {
+            let _guard = crud::lock_resolution(db, "issue").await;
+            crud::resolve_recording(
+                db,
+                orch.services.clock.as_ref(),
+                "issue",
+                Resolution::Merged,
+                None,
+                &orch.anon_device_manager.device_id(),
+            )
+            .await
+            .unwrap();
+        }
+        // Simulate the restart window: no local request transaction happened
+        // before the owning store was reopened.
+        crud::unresolve(db, orch.services.clock.as_ref(), "issue")
+            .await
+            .unwrap();
+        assert_eq!(
+            store::get_request(db, &card.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RequestState::Open,
+        );
+        let result = accept_as(
+            &orch,
+            &card,
+            device_owner(chrono::Utc::now().timestamp_millis()),
+        )
+        .await;
+        assert!(result.is_err(), "{result:?}");
+        let refused = store::get_request(db, &card.id).await.unwrap().unwrap();
+        assert_eq!(refused.state, RequestState::Failed);
+        assert!(refused.attempts.is_empty());
+        assert!(
+            wait::render_outcome(&refused).contains("resolved before this request was accepted")
+        );
+    }
+
+    /// An act filed by issue 1's builder at a commit a real repository holds,
+    /// with that node's scratch open, so acceptance stages held inputs.
+    async fn held_act(orch: &Orchestrator, repo: &std::path::Path) -> FencedCommandAct {
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=Cairn",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "input",
+        ]);
+        orch.db
+            .local
+            .execute(
+                "UPDATE projects SET repo_path=?1 WHERE id='project'",
+                (repo.to_string_lossy().into_owned(),),
+            )
+            .await
+            .unwrap();
+        crate::node_scratch::owner::open_for_owner(
+            &orch.db.local,
+            &crate::node_scratch::owner::ScratchOwner {
+                job_id: "job".into(),
+                uri: "cairn://p/project/1/1/builder".into(),
+                project_id: "project".into(),
+                thread_id: None,
+                issue_id: Some("issue".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let mut act = act();
+        act.node = "cairn://p/project/1/1/builder".into();
+        act.commit = git(&["rev-parse", "HEAD"]);
+        act
+    }
+
+    /// A raw card whose act differs from `act` only in its command, filed
+    /// without replacing the registered test consumer.
+    async fn second_card(
+        orch: &Orchestrator,
+        first: &OperatorRequest,
+        act: &FencedCommandAct,
+    ) -> OperatorRequest {
+        let mut act = act.clone();
+        act.command = "echo second".into();
+        let target = fenced_command::encode_act(&act).unwrap();
+        store::file_request_from_issue(
+            &orch.db.local,
+            &store::NormalizedRequest {
+                workspace_id: first.workspace_id.clone(),
+                kind: RequestKind::FencedCommand,
+                target: Some(target.clone()),
+                target_identity: act.executor_id.clone(),
+                coalescing_key: Some(fenced_command::coalescing_key(&target)),
+                contribution: first.requesters[0].clone(),
+            },
+            Some(0),
+            now(),
+        )
+        .await
+        .unwrap()
+        .request
+    }
+
+    /// Deleting an issue removes the row every guarded path reads, but not the
+    /// requests its nodes filed. Maintenance settles those as not run and
+    /// keeps reclaiming rather than deferring on them forever.
+    #[tokio::test]
+    async fn a_deleted_filing_issue_settles_its_requests_and_maintenance_reclaims() {
+        let orch = fixture().await;
+        let db = &orch.db.local;
+        let repo = tempfile::tempdir().unwrap();
+        let act = held_act(&orch, repo.path()).await;
+        let (accepted, _) = filed_with(&orch, act.clone()).await;
+        let accepted = accept_as(
+            &orch,
+            &accepted,
+            device_owner(chrono::Utc::now().timestamp_millis()),
+        )
+        .await
+        .unwrap();
+        let attempt = accepted.attempts[0].id.clone();
+        let open = second_card(&orch, &accepted, &act).await;
+
+        crate::issues::crud::delete_db(db, "issue", &orch.anon_device_manager.device_id())
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            let pending =
+                crate::operator_requests::resolution::reconcile_pending(&orch, "project").await;
+            assert_eq!(pending.reclaim_deferred, None, "maintenance reclaims");
+            assert!(!pending.defers_scratch_of("cairn://p/project/1/1/builder"));
+        }
+        for card in [&accepted.id, &open.id] {
+            let card = store::get_request(db, card).await.unwrap().unwrap();
+            assert_eq!(card.state, RequestState::Failed);
+            let report = card.report.as_ref().unwrap();
+            assert_eq!(report["not_run_reason"], "filing_issue_deleted", "{report}");
+        }
+        assert!(!store::attempt_granted(db, &attempt).await.unwrap());
+        assert!(
+            !store::run_commit_is_held(db, &accepted.id, &attempt, &act.commit)
+                .await
+                .unwrap(),
+            "the settled acceptance no longer holds its commit"
+        );
+    }
+
+    /// A request that cannot be reconciled holds back only its own issue's
+    /// scratch, and reclamation only when its commit might have no pin.
+    #[tokio::test]
+    async fn an_unreconcilable_request_defers_only_what_it_could_need() {
+        let orch = fixture().await;
+        let db = &orch.db.local;
+        let repo = tempfile::tempdir().unwrap();
+        let act = held_act(&orch, repo.path()).await;
+        let (accepted, _) = filed_with(&orch, act.clone()).await;
+        let accepted = accept_as(
+            &orch,
+            &accepted,
+            device_owner(chrono::Utc::now().timestamp_millis()),
+        )
+        .await
+        .unwrap();
+        second_card(&orch, &accepted, &act).await;
+        db.execute(
+            "UPDATE issues SET run_request_resolution_edges='not json' WHERE id='issue'",
+            (),
+        )
+        .await
+        .unwrap();
+
+        let pending =
+            crate::operator_requests::resolution::reconcile_pending(&orch, "project").await;
+        assert_eq!(
+            pending.reclaim_deferred, None,
+            "the held acceptance's pin protects its commit; the open card has none"
+        );
+        assert!(pending.defers_scratch_of("cairn://p/project/1/1/builder"));
+        assert!(pending.defers_scratch_of("cairn://p/project/1"));
+        assert!(!pending.defers_scratch_of("cairn://p/project/10/1/builder"));
+        assert!(!pending.defers_scratch_of("cairn://p/project/2/1/builder"));
+
+        db.execute(
+            "UPDATE request_attempts SET held_run_inputs=NULL WHERE id=?1",
+            (accepted.attempts[0].id.clone(),),
+        )
+        .await
+        .unwrap();
+        let pending =
+            crate::operator_requests::resolution::reconcile_pending(&orch, "project").await;
+        assert!(
+            pending.reclaim_deferred.is_some(),
+            "a legacy acceptance may still need its commit pinned"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_resolution_replays_without_revoking_a_granted_attempt() {
+        use store::{RunRequestResolution, RunRequestResolutionEdge};
+
+        let orch = fixture().await;
+        let issue_uri = "cairn://p/project/1";
+        let mut issue_act = act();
+        issue_act.node = format!("{issue_uri}/1/builder/task/child");
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=Cairn",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "input",
+        ]);
+        issue_act.commit = git(&["rev-parse", "HEAD"]);
+        orch.db
+            .local
+            .execute(
+                "UPDATE projects SET repo_path=?1 WHERE id='project'",
+                (repo.path().to_string_lossy().into_owned(),),
+            )
+            .await
+            .unwrap();
+
+        let scratch_owner = crate::node_scratch::owner::ScratchOwner {
+            job_id: "job".into(),
+            uri: format!("{issue_uri}/1/builder"),
+            project_id: "project".into(),
+            thread_id: None,
+            issue_id: Some("issue".into()),
+        };
+        let scratch = crate::node_scratch::owner::open_for_owner(&orch.db.local, &scratch_owner)
+            .await
+            .unwrap();
+        let (retained, _) = filed_with(&orch, issue_act.clone()).await;
+        let retained = accept_as(
+            &orch,
+            &retained,
+            device_owner(chrono::Utc::now().timestamp_millis()),
+        )
+        .await
+        .unwrap();
+        let attempt = &retained.attempts[0];
+        let inputs = store::held_run_inputs(&orch.db.local, &attempt.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inputs.scratch.as_ref().unwrap().id, scratch.id);
+        assert_eq!(inputs.scratch.as_ref().unwrap().head, None);
+        assert!(store::run_commit_is_held(
+            &orch.db.local,
+            &retained.id,
+            &attempt.id,
+            &inputs.commit
+        )
+        .await
+        .unwrap());
+        dispatch_accepted(&orch, &attempt.authorization_event_id)
+            .await
+            .unwrap();
+        let claimed = store::get_attempt(&orch.db.local, &attempt.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut open_act = issue_act;
+        open_act.command = "echo unaccepted".into();
+        // The first fixture registers the consumer; file a distinct raw card
+        // directly without replacing it.
+        let mut contribution = retained.requesters[0].clone();
+        contribution.rationale = "open card at resolution".into();
+        let target = fenced_command::encode_act(&open_act).unwrap();
+        let open = store::file_request_from_issue(
+            &orch.db.local,
+            &store::NormalizedRequest {
+                workspace_id: retained.workspace_id.clone(),
+                kind: RequestKind::FencedCommand,
+                target: Some(target.clone()),
+                target_identity: open_act.executor_id.clone(),
+                coalescing_key: Some(fenced_command::coalescing_key(&target)),
+                contribution,
+            },
+            Some(0),
+            now(),
+        )
+        .await
+        .unwrap()
+        .request;
+        let done = [RunRequestResolutionEdge {
+            generation: 0,
+            resolution: RunRequestResolution::Done,
+            at: now(),
+        }];
+        for _ in 0..2 {
+            let revoked =
+                store::reconcile_run_request_resolution(&orch.db.local, issue_uri, &done, now())
+                    .await
+                    .unwrap();
+            assert!(revoked.is_empty());
+        }
+        let open = store::get_request(&orch.db.local, &open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open.state, RequestState::Failed);
+        assert!(open.attempts.is_empty());
+        assert!(wait::render_outcome(&open).contains("did not run"));
+        let outbox = store::pending_outbox(&orch.db.local, 100).await.unwrap();
+        assert_eq!(
+            outbox
+                .iter()
+                .filter(|item| item.payload["phase"] == "run_retained")
+                .count(),
+            1,
+        );
+        crate::node_scratch::lifecycle::close_for_issue(&orch, "issue").await;
+        assert!(
+            crate::node_scratch::owner::open_by_uri(&orch.db.local, &scratch_owner.uri)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let replacement =
+            crate::node_scratch::owner::open_for_owner(&orch.db.local, &scratch_owner)
+                .await
+                .unwrap();
+        assert_ne!(replacement.id, scratch.id);
+        assert!(
+            crate::node_scratch::owner::load(&orch.db.local, &scratch.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .closed_at
+                .is_none()
+        );
+        let claim = claimed.claim_id.as_deref().unwrap();
+        store::mark_attempt_granted(&orch.db.local, &attempt.id, claim, 20)
+            .await
+            .unwrap();
+        {
+            let db = &orch.db.local;
+            let _guard = crate::issues::crud::lock_resolution(db, "issue").await;
+            crate::issues::crud::resolve_recording(
+                db,
+                orch.services.clock.as_ref(),
+                "issue",
+                crate::transitions::Resolution::Closed,
+                None,
+                &orch.anon_device_manager.device_id(),
+            )
+            .await
+            .unwrap();
+            super::resolution::reconcile(&orch, db, "issue", issue_uri)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store::get_attempt(&orch.db.local, &attempt.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RequestState::Acting,
+        );
+        super::resolution::clear_unsent_mark(&orch, &attempt.id, claim, 20)
+            .await
+            .unwrap();
+        assert!(
+            store::mark_attempt_granted(&orch.db.local, &attempt.id, claim, 21)
+                .await
+                .is_err()
+        );
+        let settled = store::get_request(&orch.db.local, &retained.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, RequestState::Failed);
+        assert_eq!(
+            settled.attempts[0].authorization_event_id,
+            attempt.authorization_event_id
+        );
+        assert!(wait::render_outcome(&settled).contains("closed before the command was sent"));
+        assert!(!store::run_commit_is_held(
+            &orch.db.local,
+            &retained.id,
+            &attempt.id,
+            &inputs.commit
+        )
+        .await
+        .unwrap());
+        crate::issues::crud::unresolve(&orch.db.local, orch.services.clock.as_ref(), "issue")
+            .await
+            .unwrap();
+        crate::node_scratch::lifecycle::close_ended(&orch).await;
+        assert!(
+            crate::node_scratch::owner::load(&orch.db.local, &scratch.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            crate::node_scratch::owner::open_by_uri(&orch.db.local, &scratch_owner.uri)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            replacement.id
+        );
     }
 
     /// A run request filed without waiting answers with its address, state,
@@ -10928,5 +11381,31 @@ mod keyed_secret_store_acts {
     }
 }
 
+#[tokio::test]
+async fn ordinary_scratch_grant_waits_for_resolution_and_refuses_a_resolved_issue() {
+    let orch = fixture().await;
+    let db = &orch.db.local;
+    let guard = crate::issues::crud::lock_resolution(db, "issue").await;
+    let grant = crate::node_scratch::grant_for_job(&orch, db, "job");
+    tokio::pin!(grant);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut grant)
+            .await
+            .is_err(),
+        "scratch lookup returned while the resolution guard was held"
+    );
+    drop(guard);
+    let (_, resolved) = grant.await.unwrap().expect("the live node has scratch");
+    assert_eq!(resolved.scratch.issue_id.as_deref(), Some("issue"));
+
+    sql(&orch, "UPDATE issues SET status='done' WHERE id='issue'").await;
+    let error = crate::node_scratch::grant_for_job(&orch, db, "job")
+        .await
+        .unwrap_err();
+    assert!(error.contains("cannot open writable scratch"), "{error}");
+}
+
+#[cfg(unix)]
+mod queued_raw_act_resolution;
 #[cfg(unix)]
 mod upstream_contribution_stewardship;

@@ -29,6 +29,7 @@ use serde_json::Value;
 use super::registry::ActorFacts;
 use crate::orchestrator::Orchestrator;
 
+pub(crate) mod commit_pin;
 pub(crate) mod consumer;
 pub(crate) mod declared;
 pub mod offer;
@@ -782,11 +783,115 @@ pub(crate) async fn node_scratch_now(
         .map_err(|error| format!("the requesting node's $TMPDIR is unreadable: {error}"))
 }
 
+/// Legacy acceptances can only recover a nonempty accepted head belonging
+/// to one extant scratch that demonstrably preceded the approval.
+pub(super) async fn recover_legacy_inputs(
+    orch: &Orchestrator,
+    acceptance: &cairn_common::requests::RequestAcceptance,
+) -> Result<(), (cairn_common::requests::HeldRunInputFailure, String)> {
+    use crate::storage::RowExt;
+    use cairn_common::requests::HeldRunInputFailure as Failure;
+    use cairn_db::{storage::requests as store, turso::params};
+    let db = &orch.db.local;
+    let temporary =
+        |error: crate::storage::DbError| (Failure::TemporarySyncFailure, error.to_string());
+    if store::held_run_inputs(db, &acceptance.attempt_id)
+        .await
+        .map_err(temporary)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let accepted = acceptance.fenced_command.as_ref().ok_or_else(|| {
+        (
+            Failure::ScratchMissing,
+            "the old approval names no scratch".into(),
+        )
+    })?;
+    let head = accepted.scratch_head.as_deref().ok_or_else(|| {
+        (
+            Failure::ScratchMissing,
+            "the old approval did not distinguish an empty scratch from no scratch".into(),
+        )
+    })?;
+    let scratches = db
+        .query_all(
+            "SELECT id,head_seq FROM node_scratches
+         WHERE owner_uri=?1 AND project_id=?2 AND head_commit=?3
+           AND created_at<?4 AND closed_at IS NULL LIMIT 2",
+            params![
+                crate::node_scratch::owner::node_uri(&accepted.act.node),
+                accepted.act.project_id.as_str(),
+                head,
+                acceptance.accepted_at.saturating_mul(1000)
+            ],
+            |row| Ok((row.text(0)?, row.i64(1)?.max(0) as u64)),
+        )
+        .await
+        .map_err(temporary)?;
+    let [(id, sequence)] = scratches.as_slice() else {
+        return Err((
+            Failure::ScratchMissing,
+            "the old approval's exact scratch is not identifiable".into(),
+        ));
+    };
+    let inputs = store::HeldRunInputs {
+        request_id: acceptance.request_ids[0].clone(),
+        root_attempt_id: acceptance.attempt_id.clone(),
+        local_issue: None,
+        project_id: accepted.act.project_id.clone(),
+        commit: accepted.act.commit.clone(),
+        scratch: Some(store::HeldRunScratch {
+            id: id.clone(),
+            head: Some(head.into()),
+            sequence: *sequence,
+        }),
+    };
+    let repo = crate::mcp::handlers::branch::project_repository_path(orch, &inputs.project_id)
+        .await
+        .map_err(|error| (Failure::CommitUnavailable, error.to_string()))?;
+    let pin = commit_pin::stage(
+        &repo,
+        &inputs.request_id,
+        &inputs.root_attempt_id,
+        &inputs.commit,
+    )
+    .await
+    .map_err(|error| (Failure::CommitUnavailable, error))?;
+    let db = db.clone();
+    cairn_common::task::spawn(async move {
+        let _pin = pin;
+        store::install_legacy_run_inputs(&db, &inputs).await
+    })
+    .await
+    .map_err(|error| (Failure::TemporarySyncFailure, error.to_string()))?
+    .map_err(temporary)
+}
+
 /// The facts the card renders, and the witness an acceptance freezes. Any
 /// error is why the request cannot be accepted now, published as an
 /// unavailable facts version.
 pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<ActorFacts, String> {
     let act = decode_act(target)?;
+    let floor = available_floor(orch, &act)?;
+    let scratch_head = node_scratch_now(orch, &act)
+        .await?
+        .and_then(|scratch| scratch.head_commit);
+    let read_alternative = read_alternative::for_act(orch, &act).await;
+    facts_with_floor(orch, act, floor, scratch_head, read_alternative)
+}
+
+pub(super) fn facts_for_held_inputs(
+    orch: &Orchestrator,
+    target: Option<&str>,
+    scratch_head: Option<String>,
+) -> Result<ActorFacts, String> {
+    let act = decode_act(target)?;
+    let floor = available_floor(orch, &act)?;
+    facts_with_floor(orch, act, floor, scratch_head, None)
+}
+
+fn available_floor(orch: &Orchestrator, act: &FencedCommandAct) -> Result<ExecutorFloor, String> {
     let floor = executor_floor(orch, &act.executor_id)?;
     if floor.device_id != act.device_id {
         return Err(format!(
@@ -800,15 +905,22 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
             floor.name
         ));
     }
-    let scratch_head = node_scratch_now(orch, &act)
-        .await?
-        .and_then(|scratch| scratch.head_commit);
+    Ok(floor)
+}
+
+fn facts_with_floor(
+    orch: &Orchestrator,
+    act: FencedCommandAct,
+    floor: ExecutorFloor,
+    scratch_head: Option<String>,
+    read_alternative: Option<String>,
+) -> Result<ActorFacts, String> {
     let mut document = card(
         &act,
         &floor,
         orch.fleet.compile_slot_width(&floor.executor_id),
     );
-    document.read_alternative = read_alternative::for_act(orch, &act).await;
+    document.read_alternative = read_alternative;
     Ok(ActorFacts {
         upstream_contribution: None,
         document: serde_json::to_value(document)

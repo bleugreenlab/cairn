@@ -375,7 +375,7 @@ impl Fleet {
     }
 
     /// The extra weight roots the settings give each machine, by executor
-    /// identity. Every attached machine new enough to take them is told its
+    /// identity. Every attached machine is told its
     /// own, so a change reaches it without a reconnect.
     pub fn hydrate_weight_roots(&self, roots: impl IntoIterator<Item = (String, Vec<String>)>) {
         let roots: HashMap<String, Vec<String>> = roots.into_iter().collect();

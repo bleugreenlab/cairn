@@ -22,8 +22,8 @@ use cairn_common::requests::materiality::{
     Shown,
 };
 use cairn_common::requests::{
-    CarriedFrom, CarryReason, RequestAcceptance, RequestAttempt, RequestAttemptOutcome,
-    RequestKind, RequestState,
+    CarriedFrom, CarryReason, HeldRunInputFailure, RequestAcceptance, RequestAttempt,
+    RequestAttemptOutcome, RequestKind, RequestState,
 };
 use cairn_db::storage::requests as store;
 use serde_json::json;
@@ -162,11 +162,27 @@ pub(crate) async fn settle_unstarted(
     attempt: &RequestAttempt,
     why: String,
 ) -> Result<String, String> {
+    settle_unstarted_for(orch, attempt, why, None).await
+}
+
+async fn settle_unstarted_for(
+    orch: &Orchestrator,
+    attempt: &RequestAttempt,
+    why: String,
+    failure: Option<HeldRunInputFailure>,
+) -> Result<String, String> {
     candidate(orch, attempt)?;
     let why = super::scrub_text(why);
     let accepted = &attempt.acceptance;
     let receipt = format!("carry:{}", accepted.attempt_id);
-    let report = super::scrub_document(json!({"phase": "carry", "error": why}));
+    let mut report = json!({"phase": "carry", "error": why});
+    if let Some(failure) = failure {
+        report["evidence"] = json!({
+            "ran":false,"output":"","notRunReason":failure,
+            "cellAttemptId":accepted.attempt_id,"detail":why,
+        });
+    }
+    let report = super::scrub_document(report);
     match attempt.claim_id.as_deref() {
         Some(claim) => store::report_request(
             &orch.db.local,
@@ -209,6 +225,15 @@ pub(crate) async fn evaluate(
 ) -> Result<Carry, String> {
     candidate(orch, attempt)?;
     let accepted = &attempt.acceptance;
+    let resolution =
+        super::resolution::reconcile_target(orch, accepted.kind, accepted.target.as_deref())
+            .await?;
+    let current_attempt = store::get_attempt(&orch.db.local, &attempt.id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if current_attempt.as_ref() != Some(attempt) {
+        return Err("the attempt changed while reconciling its filing issue".into());
+    }
     if accepted.kind == RequestKind::FencedCommand
         && store::attempt_granted(&orch.db.local, &accepted.attempt_id)
             .await
@@ -224,10 +249,63 @@ pub(crate) async fn evaluate(
         .await
         .map_err(|error| error.to_string())?
         .ok_or("the request is gone")?;
-    let current = match adapter
-        .facts(orch, Some(&request.id), accepted.target.as_deref())
+    if resolution.is_some() {
+        if let Err((failure, detail)) =
+            super::fenced_command::recover_legacy_inputs(orch, accepted).await
+        {
+            if failure == HeldRunInputFailure::TemporarySyncFailure {
+                return Err(detail);
+            }
+            return settle_unstarted_for(orch, attempt, detail, Some(failure))
+                .await
+                .map(Carry::Reopened);
+        }
+    }
+    let current = if let Some(held) = store::held_run_inputs(&orch.db.local, &attempt.id)
         .await
+        .map_err(|error| error.to_string())?
     {
+        if let Some(expected) = held.scratch {
+            let scratch = crate::node_scratch::owner::load(&orch.db.local, &expected.id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let refused = match scratch.filter(|scratch| scratch.closed_at.is_none()) {
+                None => Some((
+                    HeldRunInputFailure::ScratchMissing,
+                    "The accepted scratch no longer exists",
+                )),
+                Some(scratch)
+                    if scratch.head_commit != expected.head
+                        || scratch.head_seq != expected.sequence =>
+                {
+                    Some((
+                        HeldRunInputFailure::ScratchChanged,
+                        "The accepted scratch has changed",
+                    ))
+                }
+                Some(_) => None,
+            };
+            if let Some((failure, detail)) = refused {
+                return settle_unstarted_for(orch, attempt, detail.into(), Some(failure))
+                    .await
+                    .map(Carry::Reopened);
+            }
+        }
+        // Remeasure the executor, not a reopened node's different input.
+        super::fenced_command::facts_for_held_inputs(
+            orch,
+            accepted.target.as_deref(),
+            accepted
+                .fenced_command
+                .as_ref()
+                .and_then(|act| act.scratch_head.clone()),
+        )
+    } else {
+        adapter
+            .facts(orch, Some(&request.id), accepted.target.as_deref())
+            .await
+    };
+    let current = match current {
         Ok(facts) => facts,
         Err(why) => return reopen(orch, attempt, format!("{why}; nothing ran")).await,
     };

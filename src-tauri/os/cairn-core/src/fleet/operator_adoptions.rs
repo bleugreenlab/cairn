@@ -388,7 +388,7 @@ impl Fleet {
     /// conservative side (read as possibly started, never carried).
     pub(super) async fn take_back_operator_grant<F>(
         &self,
-        db: &crate::storage::LocalDb,
+        orch: &crate::orchestrator::Orchestrator,
         marker: &GrantMarker,
         marked_at: i64,
         unfinished_write: Option<F>,
@@ -398,13 +398,16 @@ impl Fleet {
         if let Some(write) = unfinished_write {
             let _ = self.bounded_cleanup(write).await;
         }
-        let clear =
-            store::clear_attempt_granted(db, &marker.attempt_id, &marker.claim_id, marked_at);
-        let cleared = self.bounded_cleanup(clear).await.unwrap_or_else(|| {
-            Err(crate::storage::DbError::internal(
-                "the write did not finish within its bound",
-            ))
-        });
+        let clear = crate::operator_requests::resolution::clear_unsent_mark(
+            orch,
+            &marker.attempt_id,
+            &marker.claim_id,
+            marked_at,
+        );
+        let cleared = self
+            .bounded_cleanup(clear)
+            .await
+            .unwrap_or_else(|| Err("the write did not finish within its bound".into()));
         if let Err(error) = cleared {
             log::warn!(
                 "request attempt {}'s grant record could not be taken back ({error}); it reads as possibly started and will not be carried",

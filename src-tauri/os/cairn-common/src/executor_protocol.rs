@@ -11416,7 +11416,8 @@ pub struct LearnedResourceEstimate {
 /// until the hold clears. The number moves as a rollout trigger, as 151 and 153
 /// did: the executor's own `fits` decides the offer, so without it no attached
 /// machine would admit the acquisition.
-/// Older executors: gated by [`PeerFeature::ResidencyBesideAlone`].
+/// Older executors: raises the minimum to this version, because held scratch
+/// input would otherwise widen the range past [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/8563 does not move the number. [`ExecutorCapabilities`] gains a
 /// defaulted `fence_unavailable`, why a machine cannot apply a fence profile
@@ -11732,6 +11733,7 @@ pub struct LearnedResourceEstimate {
 /// falls back to the OS hostname, so a runner gets nothing wrong from either
 /// peer.
 ///
+///
 /// Version 202 (cairn/9281) adds [`PreviewSandbox::temp`], the directory a
 /// preview process uses as its `$TMPDIR`. The executor refuses a preview
 /// batch or resident that names none, validates it beneath its previews root
@@ -11817,7 +11819,13 @@ pub struct LearnedResourceEstimate {
 /// only the bytes it attributes to targets grow to include what was counted
 /// as other, so a runner gets nothing wrong from an older executor or a newer
 /// one.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 203;
+///
+/// Version 204 (cairn/9344) adds an opt-in exact scratch head requirement to
+/// [`NodeScratchGrant`] and a typed pre-shell refusal if the requirement cannot
+/// be met. An older executor would ignore the requirement and could run with
+/// stale or missing input. Ordinary scratch grants are unchanged.
+/// Older executors: gated by [`PeerFeature::HeldScratchInput`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 204;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11923,10 +11931,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// A residency acquisition is not unclassified work ([`Need::of`]). An
-    /// older peer still holds one behind a lane running alone, so the runner
-    /// judges an acquisition there as that peer will.
-    ResidencyBesideAlone,
     /// [`ResidencyHolder::BranchPreview`] and
     /// [`ResidentProcessKind::BranchPreview`]. An older peer cannot decode
     /// them, so no branch preview is held or spawned there.
@@ -11959,11 +11963,12 @@ pub enum PeerFeature {
     /// drops the widening and reports no account, so no cited work is placed
     /// there.
     StandingGrants,
+    /// A batch can refuse to start unless its accepted scratch head is available.
+    HeldScratchInput,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::ResidencyBesideAlone,
         Self::BranchPreviewResidency,
         Self::StatedAdmission,
         Self::ObjectPlaneMirror,
@@ -11971,6 +11976,7 @@ impl PeerFeature {
         Self::OperatorActStop,
         Self::PreviewTemp,
         Self::StandingGrants,
+        Self::HeldScratchInput,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11981,7 +11987,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::ResidencyBesideAlone => "ResidencyBesideAlone",
             Self::BranchPreviewResidency => "BranchPreviewResidency",
             Self::StatedAdmission => "StatedAdmission",
             Self::ObjectPlaneMirror => "ObjectPlaneMirror",
@@ -11989,13 +11994,13 @@ impl PeerFeature {
             Self::OperatorActStop => "OperatorActStop",
             Self::PreviewTemp => "PreviewTemp",
             Self::StandingGrants => "StandingGrants",
+            Self::HeldScratchInput => "HeldScratchInput",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::ResidencyBesideAlone => "a residency acquired beside a lane running alone",
             Self::BranchPreviewResidency => "a branch preview's residency and processes",
             Self::StatedAdmission => {
                 "a batch whose caller stated a memory floor or exclusive admission"
@@ -12009,6 +12014,9 @@ impl PeerFeature {
             }
             Self::PreviewTemp => "a branch preview process's own temp directory",
             Self::StandingGrants => "a cited standing grant's widening",
+            Self::HeldScratchInput => {
+                "verification of an accepted scratch head before starting work"
+            }
         }
     }
 }
@@ -12127,8 +12135,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v195 executor sends, as v195's serializer writes
-    /// them (its wire shape is v184's recording with v195's number), read by
+    /// The frames a deployed v196 executor sends, as v196's serializer writes
+    /// them (its wire shape is v184's recording with v196's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -12139,32 +12147,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v195/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v196/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v195/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v196/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v195/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v196/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v195 Hello decodes as a Hello");
+            panic!("a v196 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v195"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v196"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v195 batch Result decodes as a completed outcome");
+            panic!("a v196 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -13119,14 +13127,12 @@ pub fn admission_kind_of_attempt(attempt_id: &str) -> CellAdmissionKind {
 
 /// The admission kind an executor speaking `peer` gives an offer of `kind`,
 /// the kind its [`Need::of`] is figured with. An executor older than
-/// [`PeerFeature::ResidencyBesideAlone`] judges an acquisition as
+/// version 196 judges an acquisition as
 /// [`CellAdmissionKind::Command`], so [`Need::of`] applies that peer's
 /// command-era unclassified and alone-lane admission semantics.
 pub fn judged_admission_kind(kind: CellAdmissionKind, peer: PeerProtocol) -> CellAdmissionKind {
     match kind {
-        CellAdmissionKind::Residency if !peer.supports(PeerFeature::ResidencyBesideAlone) => {
-            CellAdmissionKind::Command
-        }
+        CellAdmissionKind::Residency if peer.version() < 196 => CellAdmissionKind::Command,
         kind => kind,
     }
 }
@@ -19195,6 +19201,18 @@ impl ExecutorSubstrateEvidence {
     }
 }
 
+/// What prevented the executor from supplying a held scratch before spawn.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HeldScratchFailure {
+    /// The authority no longer has an open scratch with this identity.
+    Missing,
+    /// The open scratch no longer has the accepted head and sequence.
+    Changed,
+    /// The executor could not verify or materialize the required input.
+    Temporary,
+}
+
 /// `remote = "Self"` turns the derives into inherent `serialize`/`deserialize`
 /// functions, so the trait impls below wrap this one definition instead of a
 /// mirror of it. Decoding also accepts the bare `"noMatchingExecutor"` string
@@ -19216,6 +19234,11 @@ pub enum CellUnavailableReason {
     /// context required to execute this cell.
     RunnerContext,
     Preparation,
+    /// The executor did not start any command because the accepted scratch
+    /// could not be supplied.
+    HeldScratchInput {
+        failure: HeldScratchFailure,
+    },
     /// A project setup command exited "command not found" (POSIX 127,
     /// `cmd.exe` 9009) because `program`, a host toolchain named bare, does not
     /// resolve on the executor's own PATH, and the setup does not compose its
@@ -30961,6 +30984,13 @@ impl ProcessBatch {
             features.push(PeerFeature::StandingGrants);
         }
         if self
+            .node_scratch
+            .as_ref()
+            .is_some_and(|grant| grant.require_exact_head)
+        {
+            features.push(PeerFeature::HeldScratchInput);
+        }
+        if self
             .execution_residency
             .as_ref()
             .is_some_and(|fence| matches!(fence.holder, ResidencyHolder::BranchPreview { .. }))
@@ -31072,6 +31102,19 @@ pub struct NodeScratchGrant {
     #[serde(default)]
     pub head_seq: u64,
     pub ceiling_bytes: u64,
+    /// Require the authority and this replica to agree on the accepted head,
+    /// even when it is empty or cached locally. No command starts on failure.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_exact_head: bool,
+}
+
+/// Verify the identity and coordinate of a held scratch at the authority.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchHeadCheck {
+    pub scratch_id: String,
+    pub head_commit: Option<String>,
+    pub head_seq: u64,
 }
 
 /// A path inside a node scratch, as the bytes the filesystem holds.

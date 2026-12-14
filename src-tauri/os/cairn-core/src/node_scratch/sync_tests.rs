@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use cairn_common::executor_protocol::{
     ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity, ExecutorMessage,
-    NodeScratchGrant, NodeScratchReplica, ObjectChannelCredential, ScratchSyncReport,
-    ScratchWriteBackOutcome, SCRATCH_STAGE_CREDENTIAL_REFUSED,
+    HeldScratchFailure, NodeScratchGrant, NodeScratchReplica, ObjectChannelCredential,
+    ScratchSyncReport, ScratchWriteBackOutcome, SCRATCH_STAGE_CREDENTIAL_REFUSED,
 };
 use cairn_exec::node_scratch::{self as replica, Replicas, ScratchTransport};
 
@@ -65,6 +65,69 @@ impl Machine {
     async fn finish(&self, prepared: replica::Prepared) -> ScratchSyncReport {
         replica::finish(&self.replicas, Some(&self.transport), prepared, self.writer).await
     }
+}
+
+#[tokio::test]
+async fn held_scratch_checks_empty_cold_and_cached_heads_at_the_authority() {
+    let world = world(None).await;
+    let mut empty = world.grant().await;
+    empty.require_exact_head = true;
+    let a = world.a.prepare(&empty).await;
+    assert!(std::fs::read_dir(&a.tree).unwrap().next().is_none());
+    std::fs::write(a.tree.join("approved"), "original").unwrap();
+    world.a.finish(a).await;
+
+    let refusal = |result: Result<replica::Prepared, replica::PrepareError>| {
+        result
+            .err()
+            .expect("strict preparation must refuse")
+            .failure
+    };
+    let mut accepted = world.grant().await;
+    accepted.require_exact_head = true;
+    let b = world.b.prepare(&accepted).await;
+    assert_eq!(
+        std::fs::read_to_string(b.tree.join("approved")).unwrap(),
+        "original"
+    );
+    for grant in [&accepted, &empty] {
+        let result =
+            replica::prepare(&world.b.replicas, Some(&world.b.transport), grant, "second").await;
+        assert_eq!(
+            refusal(result),
+            if grant.head_commit.is_some() {
+                HeldScratchFailure::Temporary // The approved replica is already in use.
+            } else {
+                HeldScratchFailure::Changed // Empty is a head, not an absent grant.
+            }
+        );
+    }
+    world.b.finish(b).await;
+
+    let a = world.a.prepare(&accepted).await;
+    std::fs::write(a.tree.join("approved"), "changed").unwrap();
+    world.a.finish(a).await;
+    let b = replica::prepare(&world.b.replicas, Some(&world.b.transport), &accepted, "wb").await;
+    assert_eq!(
+        refusal(b),
+        HeldScratchFailure::Changed,
+        "a warm cache cannot bypass the authority"
+    );
+
+    world
+        .orch
+        .db
+        .local
+        .execute(
+            "UPDATE node_scratches SET closed_at = 1 WHERE id = ?1",
+            (world.scratch_id.clone(),),
+        )
+        .await
+        .unwrap();
+    let b = replica::prepare(&world.b.replicas, Some(&world.b.transport), &accepted, "wb").await;
+    assert_eq!(refusal(b), HeldScratchFailure::Missing);
+    let b = replica::prepare(&world.b.replicas, None, &accepted, "wb").await;
+    assert_eq!(refusal(b), HeldScratchFailure::Temporary);
 }
 
 /// A project whose repository carries `config` as its `.cairn/config.yaml`.

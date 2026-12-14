@@ -979,6 +979,18 @@ pub(crate) fn resolve_terminal_locked<'a>(
             return Ok(report);
         }
 
+        let run_requests = settle_run_requests(orch, owning_db, issue_id, &issue_uri).await;
+        if let Err(error) = &run_requests {
+            report.resources.extend(
+                SettlementReport::pending(
+                    issue_uri.clone(),
+                    resolution,
+                    format!("Run request reconciliation pending: {error}"),
+                )
+                .resources,
+            );
+        }
+
         // A reader of the issue sees the resolution as soon as its row reads
         // it, not after the settlement below, which ends processes and
         // settles projections.
@@ -1092,6 +1104,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
         // so a restart before then leaves it owed to the reconcile pass.
         match (
             all_settled([
+                run_requests,
                 closed_sessions_settled,
                 projected,
                 generations_ended,
@@ -1354,6 +1367,7 @@ pub(crate) async fn finish_owed_tail(
     resolution: Resolution,
 ) -> Result<(), String> {
     let issue_uri = issue_uri_of(db, issue_id).await;
+    let run_requests = settle_run_requests(orch, db, issue_id, &issue_uri).await;
     crate::execution::gates::sweep::notify_gate_evidence_changed();
     settle_measures(orch, resolution, &issue_uri).await;
     let check_followups = cancel_resolved_checks(orch, db, issue_id).await;
@@ -1379,12 +1393,24 @@ pub(crate) async fn finish_owed_tail(
     nudge_after_settlement(orch, issue_id).await;
     let followed_up = check_followups.finish().await;
     all_settled([
+        run_requests,
         closed_sessions,
         projected,
         generations_ended,
         announced,
         followed_up,
     ])
+}
+
+async fn settle_run_requests(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+    issue_uri: &str,
+) -> Result<(), String> {
+    crate::operator_requests::resolution::reconcile(orch, db, issue_id, issue_uri)
+        .await
+        .map(|_| ())
 }
 
 /// `Err` naming what `resources` left pending, when anything is.

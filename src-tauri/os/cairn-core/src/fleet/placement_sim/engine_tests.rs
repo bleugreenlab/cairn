@@ -1,9 +1,17 @@
 use super::*;
 use serde_json::json;
 
-/// The frozen fixtures' capture era: their runner and every machine spoke protocol 194. A
-/// historical fact, written as a literal and never derived from the current protocol constants.
-pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 194;
+/// The frozen fixtures' capture era: their runner and every machine spoke protocol 196. A
+/// literal, never derived from the current protocol constants, so the era moves only by an edit.
+/// Replay refuses an era below the supported minimum ([`PeerProtocolEra::of`]): it cannot read an
+/// older capture faithfully once the gates that era needed are deleted. A raise of the minimum past
+/// this era therefore carries the fixtures forward to the new minimum, and the assertion below
+/// stops the build at that raise rather than leaving every replay test to fail at run time.
+pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 196;
+const _: () = assert!(
+    HISTORICAL_FIXTURE_PEER_PROTOCOL >= MIN_SUPPORTED_EXECUTOR_PROTOCOL,
+    "the placement-sim fixtures' era is below the supported executor minimum, which replay refuses: raise HISTORICAL_FIXTURE_PEER_PROTOCOL to the new minimum"
+);
 
 /// The fixture carried forward to the era of the oldest live gate, with that gate. Once the
 /// supported minimum reaches the frozen era, no machine older than it is accepted and no gate
@@ -1937,8 +1945,14 @@ fn capacity_change_between_offer_and_delivery_refuses_on_current_room_without_fa
 #[test]
 fn adapter_and_audit_agree_for_both_admission_kinds_across_supported_peer_eras() {
     use cairn_common::wire_vocabulary::CellAdmissionKind;
-    assert_eq!(PeerFeature::ResidencyBesideAlone.since(), 196);
-    for (basis, recorded) in [(194, 194), (197, 194), (197, 196), (197, 197)] {
+    // Every replayable peer is at or above v196, which judges an acquisition as a residency. An
+    // older peer's command-era judgement is below the minimum, so replay refuses that era.
+    let (historical, current) = (HISTORICAL_FIXTURE_PEER_PROTOCOL, EXECUTOR_PROTOCOL_VERSION);
+    for (basis, recorded) in [
+        (historical, historical),
+        (current, historical),
+        (current, current),
+    ] {
         for kind in [CellAdmissionKind::Command, CellAdmissionKind::Residency] {
             for class in [CellCommandClass::Other, CellCommandClass::CargoCheck] {
                 let context = format!("{basis}/{recorded}/{kind:?}/{class:?}");
@@ -1951,7 +1965,7 @@ fn adapter_and_audit_agree_for_both_admission_kinds_across_supported_peer_eras()
                 entry.command_class = class;
                 let era = corpus.peer_protocol_era().unwrap();
                 let machine = &corpus.machines[0];
-                let survives = kind == CellAdmissionKind::Residency && recorded >= 196;
+                let survives = kind == CellAdmissionKind::Residency;
                 assert_eq!(
                     era.judged_kind(kind, machine).unwrap() == CellAdmissionKind::Residency,
                     survives,

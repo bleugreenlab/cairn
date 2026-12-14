@@ -235,6 +235,7 @@ pub(crate) fn classify_unavailable(
         | CellUnavailableReason::Spawn
         | CellUnavailableReason::RunnerContext
         | CellUnavailableReason::Preparation
+        | CellUnavailableReason::HeldScratchInput { .. }
         | CellUnavailableReason::PreparationCommandNotFound { .. }
         | CellUnavailableReason::ObjectInfrastructure(_) => PlacementVerdict::Structural,
         // No executor is connected. Usually that is a machine that is not there,

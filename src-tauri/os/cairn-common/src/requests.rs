@@ -737,6 +737,16 @@ pub struct FencedCommandExecutorReport {
     pub hostname: Option<String>,
 }
 
+/// Exact accepted inputs could not be made available before shell spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HeldRunInputFailure {
+    ScratchMissing,
+    ScratchChanged,
+    CommitUnavailable,
+    TemporarySyncFailure,
+}
+
 /// What a `fenced_command` attempt reports, and what a waiting filer receives.
 /// A command that ran and exited non-zero is still `ran: true`: the act was
 /// performed and the command failed.
@@ -744,6 +754,8 @@ pub struct FencedCommandExecutorReport {
 #[serde(rename_all = "camelCase")]
 pub struct FencedCommandReport {
     pub ran: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run_reason: Option<HeldRunInputFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default)]

@@ -193,6 +193,26 @@ async fn retire_tombstone(lifecycle: &Lifecycle, scratch_id: &str) {
         .map(|replicas| replicas.len())
         .unwrap_or(usize::MAX);
     if remaining == 0 {
+        let scratch = match owner::load(local, scratch_id).await {
+            Ok(Some(scratch)) if scratch.closed_at.is_some() => scratch,
+            Ok(_) => return,
+            Err(error) => {
+                log::warn!("read closed node scratch {scratch_id}: {error}");
+                return;
+            }
+        };
+        let path = store::store_path(&lifecycle.config_dir, &scratch.project_id, scratch_id);
+        match tokio::task::spawn_blocking(move || store::delete(&path)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                log::warn!("delete node scratch store {scratch_id}: {error}");
+                return;
+            }
+            Err(error) => {
+                log::warn!("delete node scratch store {scratch_id}: {error}");
+                return;
+            }
+        }
         let _ = local
             .execute(
                 "DELETE FROM node_scratches WHERE id = ?1 AND closed_at IS NOT NULL",
@@ -208,15 +228,13 @@ pub async fn close_scratch(orch: &Orchestrator, scratch: &NodeScratch) {
     let lifecycle = Lifecycle::of(orch);
     let local = &lifecycle.db.local;
     let now = chrono::Utc::now().timestamp_millis();
-    if let Err(error) = local
-        .execute(
-            "UPDATE node_scratches SET closed_at = ?2 WHERE id = ?1 AND closed_at IS NULL",
-            (scratch.id.clone(), now),
-        )
-        .await
-    {
-        log::warn!("close node scratch {}: {error}", scratch.id);
-        return;
+    match cairn_db::storage::requests::close_unheld_node_scratch(local, &scratch.id, now).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            log::warn!("close node scratch {}: {error}", scratch.id);
+            return;
+        }
     }
     lifecycle.plane.scratch.revoke_scratch(&scratch.id);
     let path = store::store_path(&lifecycle.config_dir, &scratch.project_id, &scratch.id);
@@ -291,7 +309,35 @@ pub async fn close_ended(orch: &Orchestrator) -> usize {
         }
     };
     let mut closed = 0;
+    let mut reconciled = std::collections::HashMap::new();
     for scratch in open {
+        if scratch.issue_id.is_some() {
+            let project = &scratch.project_id;
+            if !reconciled.contains_key(project) {
+                let pending =
+                    crate::operator_requests::resolution::reconcile_pending(orch, project).await;
+                reconciled.insert(project.clone(), pending);
+            }
+            if reconciled[project].defers_scratch_of(&scratch.owner_uri) {
+                log::warn!(
+                    "Node scratch cleanup of {} deferred: a run request its issue filed is unreconciled",
+                    scratch.owner_uri
+                );
+                continue;
+            }
+        }
+        if let Ok(Some(_)) = orch
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT retired_at FROM node_scratches WHERE id=?1 AND retired_at IS NOT NULL",
+                (scratch.id.clone(),),
+            )
+            .await
+        {
+            close_scratch(orch, &scratch).await;
+            continue;
+        }
         if let owner::OwnerFate::Ended(reason) = owner::owner_fate(
             &orch.db,
             scratch.issue_id.as_deref(),
@@ -332,9 +378,13 @@ pub async fn retry_closed(orch: &Orchestrator) -> usize {
     };
     let mut asked = 0;
     for scratch in closed {
-        let holders = owner::replicas(local, &scratch.id)
-            .await
-            .unwrap_or_default();
+        let holders = match owner::replicas(local, &scratch.id).await {
+            Ok(holders) => holders,
+            Err(error) => {
+                log::warn!("read closed scratch {} replicas: {error}", scratch.id);
+                continue;
+            }
+        };
         if holders.is_empty() {
             retire_tombstone(&Lifecycle::of(orch), &scratch.id).await;
             continue;

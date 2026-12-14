@@ -664,6 +664,15 @@ pub(crate) fn render_withdrawal(uri: &str, withdrawal: &RequestWithdrawal) -> St
 /// record: a decline's reason, a withdrawal, or the newest reported attempt.
 pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
     let uri = &request.uri;
+    if let Some(report) = request
+        .report
+        .as_ref()
+        .filter(|r| r.get("resolution_edge").is_some())
+    {
+        if let Some(reason) = report.get("error").and_then(Value::as_str) {
+            return format!("Operator request {uri}: the act did not run. {reason}");
+        }
+    }
     match request.state {
         RequestState::Declined => {
             let reason = request
@@ -1129,6 +1138,7 @@ mod tests {
     fn fenced(ran: bool, exit_code: Option<i32>, output: &str) -> Value {
         json!({"evidence": FencedCommandReport {
             ran,
+            not_run_reason: None,
             exit_code,
             timed_out: false,
             duration_ms: Some(2_500),

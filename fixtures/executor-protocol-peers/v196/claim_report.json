@@ -1,0 +1,7 @@
+{
+  "description": "Derived from the v195 fixture: v196 changed residency admission, not this frame.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v196"
+  }
+}

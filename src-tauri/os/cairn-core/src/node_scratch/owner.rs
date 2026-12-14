@@ -42,6 +42,7 @@ impl NodeScratch {
             head_commit: self.head_commit.clone(),
             head_seq: self.head_seq,
             ceiling_bytes,
+            require_exact_head: false,
         }
     }
 }
@@ -130,24 +131,47 @@ pub async fn owner_for_job(db: &LocalDb, job_id: &str) -> Result<Option<ScratchO
 }
 
 /// The open scratch of `owner`, created on first use.
+#[cfg(test)]
 pub async fn open_for_owner(local: &LocalDb, owner: &ScratchOwner) -> DbResult<NodeScratch> {
+    open_for_generation(local, owner, None).await
+}
+
+async fn open_for_generation(
+    local: &LocalDb,
+    owner: &ScratchOwner,
+    generation: Option<i64>,
+) -> DbResult<NodeScratch> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().timestamp_millis();
+    if let Some(generation) = generation {
+        local
+            .execute(
+                "UPDATE node_scratches
+             SET retired_at=CASE WHEN owner_generation IS NOT NULL
+                                 AND owner_generation<>?2 THEN ?3 ELSE retired_at END,
+                 owner_generation=COALESCE(owner_generation,?2)
+             WHERE owner_uri=?1 AND closed_at IS NULL AND retired_at IS NULL
+               AND owner_generation IS NOT ?2",
+                params![owner.uri.as_str(), generation, now],
+            )
+            .await?;
+    }
     // One statement, so two first batches racing for the same node create one
     // row; the partial unique index backs it.
     local
         .execute(
-            "INSERT INTO node_scratches(id, project_id, owner_uri, thread_id, issue_id, created_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+            "INSERT INTO node_scratches(id, project_id, owner_uri, thread_id, issue_id, created_at, owner_generation)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
              WHERE NOT EXISTS (
-                 SELECT 1 FROM node_scratches WHERE owner_uri = ?3 AND closed_at IS NULL)",
+                 SELECT 1 FROM node_scratches WHERE owner_uri = ?3 AND closed_at IS NULL AND retired_at IS NULL)",
             params![
                 id.as_str(),
                 owner.project_id.as_str(),
                 owner.uri.as_str(),
                 owner.thread_id.as_deref(),
                 owner.issue_id.as_deref(),
-                now
+                now,
+                generation
             ],
         )
         .await?;
@@ -155,7 +179,7 @@ pub async fn open_for_owner(local: &LocalDb, owner: &ScratchOwner) -> DbResult<N
         .query_opt(
             format!(
                 "SELECT {COLUMNS} FROM node_scratches
-                 WHERE owner_uri = ?1 AND closed_at IS NULL LIMIT 1"
+                 WHERE owner_uri = ?1 AND closed_at IS NULL AND retired_at IS NULL LIMIT 1"
             ),
             (owner.uri.clone(),),
             from_row,
@@ -170,7 +194,7 @@ pub async fn open_by_uri(local: &LocalDb, uri: &str) -> DbResult<Option<NodeScra
         .query_opt(
             format!(
                 "SELECT {COLUMNS} FROM node_scratches
-                 WHERE owner_uri = ?1 AND closed_at IS NULL LIMIT 1"
+                 WHERE owner_uri = ?1 AND closed_at IS NULL AND retired_at IS NULL LIMIT 1"
             ),
             (node_uri(uri).to_owned(),),
             from_row,
@@ -346,9 +370,25 @@ pub async fn resolve_scratch(
     let Some(owner) = owner_for_job(job_db, job_id).await? else {
         return Ok(None);
     };
-    let scratch = open_for_owner(&orch.db.local, &owner)
+    let (generation, guard) = if let Some(issue) = owner.issue_id.as_deref() {
+        let guard = crate::issues::crud::lock_resolution(job_db, issue).await;
+        let generation = job_db
+            .query_opt_i64(
+                "SELECT resolution_generation FROM issues
+             WHERE id=?1 AND status NOT IN ('merged','done','closed')",
+                (issue.to_owned(),),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("the node's issue is resolved or unreadable; it cannot open writable scratch")?;
+        (Some(generation), Some(guard))
+    } else {
+        (None, None)
+    };
+    let scratch = open_for_generation(&orch.db.local, &owner, generation)
         .await
         .map_err(|error| format!("open the node scratch of {}: {error}", owner.uri))?;
+    drop(guard);
     let ceiling_bytes = ceiling_bytes(orch, &owner.project_id).await;
     Ok(Some(ResolvedScratch {
         scratch,

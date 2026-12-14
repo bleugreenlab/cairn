@@ -122,6 +122,7 @@ async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), Stri
         {
             Some("settled") => deliver_settled(orch, intent).await,
             Some("withdrawn") => deliver_withdrawal(orch, intent).await,
+            Some("run_retained") => deliver_retained(orch, intent).await,
             _ => deliver_reference(orch, intent).await,
         },
         "dispatch" => {
@@ -565,12 +566,38 @@ async fn deliver_settled(orch: &Orchestrator, intent: &RequestOutbox) -> Result<
             gone.push(gone_notice(home, why));
         }
     }
+    if intent.payload.get("withdrawn_by_owner") == Some(&json!(true)) {
+        let content = format!(
+            "Operator request withdrawn by you before it was sent, filed by {}:\n{}\nNothing ran.",
+            filers
+                .iter()
+                .filter_map(|filer| filer.get("home").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join(", "),
+            lines.join("\n")
+        );
+        return notify_owner(
+            orch,
+            owner,
+            intent,
+            &super::scrub_text(content),
+            DeliveryUrgency::Passive,
+        )
+        .await;
+    }
+    // A request its filing issue's resolution settled or outlived belongs to
+    // the owner even when a reopen has made the filer look live again.
+    let force_owner = intent.payload.get("force_owner") == Some(&json!(true));
     let mut content = format!(
         "Operator request settled, filed by {}:\n{}",
         filed_by.join(", "),
         lines.join("\n")
     );
-    if gone.is_empty() {
+    if gone.is_empty() && force_owner {
+        content.push_str(
+            "\nIts filing issue resolved before it finished, so the outcome comes to you.",
+        );
+    } else if gone.is_empty() {
         content.push_str(if filers.len() == 1 {
             "\nIts filer has the outcome; this is for your information."
         } else {
@@ -641,6 +668,105 @@ async fn deliver_issue_notice(
             Ok(issue.issue_id)
         })
     }).await
+}
+
+/// The owner's one notice, per resolution edge, that an accepted raw run
+/// request outlived its filing issue's merge or done: still owed, with its
+/// inputs held. Withdrawal is offered only while no machine may have been
+/// sent the act; a request that settled first is told by its settlement.
+async fn deliver_retained(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
+    let owner = intent
+        .destination
+        .as_deref()
+        .ok_or("retained request notice lacks destination")?;
+    let edge: requests::RunRequestResolutionEdge = serde_json::from_value(
+        intent
+            .payload
+            .get("edge")
+            .cloned()
+            .ok_or("retained request notice lacks its resolution edge")?,
+    )
+    .map_err(|error| format!("retained request notice has an unreadable edge: {error}"))?;
+    let Some(request) = requests::get_request(&orch.db.local, &intent.request_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        request.state,
+        cairn_common::requests::RequestState::Accepted
+            | cairn_common::requests::RequestState::Acting
+    ) {
+        return Ok(());
+    }
+    // The intent belongs to the retained request, not one consumer claim.
+    // An authorized restart carry can replace that claim before replay.
+    let sent = requests::retained_unsent_attempt(&orch.db.local, &request.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_none();
+    let act = super::fenced_command::decode_act(request.target.as_deref())?;
+    let content = retained_notice(&request.uri, &act, &edge, sent);
+    notify_owner(
+        orch,
+        owner,
+        intent,
+        &super::scrub_text(content),
+        DeliveryUrgency::Queue,
+    )
+    .await
+}
+
+/// Enough of a command to recognise it: its first line, bounded.
+fn command_excerpt(command: &str) -> String {
+    const LIMIT: usize = 160;
+    let first = command
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut excerpt: String = first.chars().take(LIMIT).collect();
+    if excerpt.len() < first.len() || command.trim().lines().count() > 1 {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+fn retained_notice(
+    uri: &str,
+    act: &cairn_common::requests::FencedCommandAct,
+    edge: &requests::RunRequestResolutionEdge,
+    sent: bool,
+) -> String {
+    let issue = parse_uri(&act.node)
+        .and_then(|node| {
+            node.project_key()
+                .zip(node.issue_number())
+                .map(|(project, number)| cairn_uri::build_issue_uri(project, number))
+        })
+        .unwrap_or_else(|| act.node.clone());
+    let resolved = match edge.resolution {
+        requests::RunRequestResolution::Merged => "merged",
+        requests::RunRequestResolution::Done => "marked done",
+        requests::RunRequestResolution::Closed => "closed",
+        requests::RunRequestResolution::Deleted => "deleted",
+    };
+    let mut content = format!(
+        "Run request {uri}, filed by {node}, is still owed: its issue {issue} was {resolved} after the operator accepted it and before it ran. The acceptance stands and the scratch and commit it reads are held until it settles; its outcome comes to you.\nCommand: `{command}`",
+        node = act.node,
+        command = command_excerpt(&act.command),
+    );
+    if sent {
+        content.push_str(
+            "\nIt may already have been sent to a machine, so it can no longer be withdrawn.",
+        );
+    } else {
+        content.push_str(&format!(
+            "\nIf you no longer want it, withdraw it before a machine takes it: write {{target:\"{uri}\", mode:\"patch\", payload:{{withdraw:true, reason:\"...\"}}}}."
+        ));
+    }
+    content
 }
 
 async fn deliver_withdrawal(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
@@ -1200,6 +1326,44 @@ WHERE filed.project_id=?3"#,
             (4, 2),
             "cancelled and still-pending watches count only as filings"
         );
+    }
+
+    #[test]
+    fn retained_notice_names_the_request_and_offers_withdrawal_only_before_send() {
+        let act = cairn_common::requests::FencedCommandAct {
+            executor_id: "local".into(),
+            device_id: "device".into(),
+            project_id: "project".into(),
+            branch: "agent/x".into(),
+            commit: "a".repeat(40),
+            cwd: String::new(),
+            command: format!("\n  bun run eval {}\nsecond line", "q".repeat(200)),
+            timeout_ms: 1,
+            node: "cairn://p/cairn/9033/1/builder".into(),
+            declaration: None,
+            sandbox: None,
+        };
+        let edge = requests::RunRequestResolutionEdge {
+            generation: 1,
+            resolution: requests::RunRequestResolution::Merged,
+            at: 1,
+        };
+        let unsent = retained_notice("cairn://requests/285", &act, &edge, false);
+        for expected in [
+            "Run request cairn://requests/285",
+            "its issue cairn://p/cairn/9033 was merged",
+            "`bun run eval qqq",
+            "withdraw:true",
+        ] {
+            assert!(unsent.contains(expected), "{unsent}");
+        }
+        assert!(!unsent.contains("second line"), "{unsent}");
+        let excerpt = command_excerpt(&act.command);
+        assert_eq!(excerpt.chars().count(), 161);
+        assert!(excerpt.ends_with('…'));
+        let sent = retained_notice("cairn://requests/285", &act, &edge, true);
+        assert!(!sent.contains("withdraw:true"), "{sent}");
+        assert!(sent.contains("can no longer be withdrawn"), "{sent}");
     }
 
     #[test]

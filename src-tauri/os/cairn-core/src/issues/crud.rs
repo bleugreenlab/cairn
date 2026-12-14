@@ -1242,6 +1242,19 @@ pub(crate) async fn resolve_recording(
                     .await?
                 }
             };
+            // The request ledger can live on a different store. Keep the edge
+            // in this commit so reconciliation still sees it after a reopen.
+            if resolved > 0 {
+                conn.execute(
+                    "UPDATE issues SET run_request_resolution_edges =
+                         json_insert(run_request_resolution_edges, '$[#]', json_object(
+                             'generation', resolution_generation, 'resolution', status, 'at', ?2
+                         ))
+                     WHERE id = ?1",
+                    params![id.as_str(), now],
+                )
+                .await?;
+            }
             // Resolved now, every entry under the issue reads resolved by it.
             if resolved > 0 {
                 let _ =

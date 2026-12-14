@@ -442,7 +442,8 @@ async fn current_settlement(
                 COALESCE((SELECT json_extract(receipt.report_json, '$.outcome')
                           FROM request_report_receipts receipt
                           WHERE receipt.attempt_id=a.id AND receipt.claim_id<>''
-                          ORDER BY receipt.rowid LIMIT 1), a.outcome)
+                          ORDER BY receipt.rowid LIMIT 1), a.outcome),
+                json_extract(r.report_json, '$.not_run_reason')
          FROM requests r LEFT JOIN request_attempts a ON a.id=r.current_attempt
          WHERE r.id=?1",
             params![request],
@@ -464,6 +465,13 @@ async fn current_settlement(
                 SettlementOutcome::reported(&word(&outcome)?),
                 row.opt_text(2)?,
             ),
+            None if matches!(
+                row.opt_text(4)?.as_deref(),
+                Some("filing_issue_resolved_before_acceptance" | "filing_issue_deleted")
+            ) =>
+            {
+                (SettlementOutcome::Failed, None)
+            }
             None => return Ok(None),
         },
         _ => return Ok(None),
@@ -818,6 +826,22 @@ async fn changed_many(
         _ => None,
     };
     let lines = !matches!(told, Told::HandedBack { .. });
+    let mut resolution_settlements = BTreeSet::new();
+    if matches!(told, Told::Settled) {
+        for request in requests {
+            if records[request].kind == RequestKind::FencedCommand
+                && text(
+                    conn,
+                    "SELECT id FROM requests WHERE id=?1 AND run_request_filing_resolved=1",
+                    params![request.clone()],
+                )
+                .await?
+                .is_some()
+            {
+                resolution_settlements.insert(request.as_str());
+            }
+        }
+    }
     let snapshot = |id: &String| {
         let member = &records[id];
         json!({
@@ -921,6 +945,7 @@ async fn changed_many(
             Some(&destination),
             json!({
                 "phase":"settled","request_id":r.id,"request_uri":r.uri,
+                "force_owner":owner.members.iter().any(|id| resolution_settlements.contains(id.as_str())),
                 "requests":owner.members.iter().map(snapshot).collect::<Vec<_>>(),
                 "filers":owner.filers.into_values().collect::<Vec<_>>(),
             }),
@@ -1039,6 +1064,15 @@ pub async fn file_request(
     input: &NormalizedRequest,
     now: i64,
 ) -> DbResult<FiledOperatorRequest> {
+    file_request_from_issue(db, input, None, now).await
+}
+
+pub async fn file_request_from_issue(
+    db: &LocalDb,
+    input: &NormalizedRequest,
+    filing_generation: Option<i64>,
+    now: i64,
+) -> DbResult<FiledOperatorRequest> {
     let input_owned = input.clone();
 
     if !nonblank(&input.workspace_id)
@@ -1055,7 +1089,17 @@ pub async fn file_request(
     }
     db.exclusive(move |conn| {
         let input = input_owned.clone();
-        Box::pin(async move { file_conn(conn, &input, now).await })
+        Box::pin(async move {
+            let filed = file_conn(conn, &input, now).await?;
+            if let Some(generation) = filing_generation.filter(|_| filed.created) {
+                conn.execute(
+                    "UPDATE requests SET filing_issue_generation=?2 WHERE id=?1",
+                    params![filed.request.id.clone(), generation],
+                )
+                .await?;
+            }
+            Ok(filed)
+        })
     })
     .await
 }
@@ -1338,6 +1382,36 @@ async fn enqueue_withdrawal_notice(
     .await
 }
 
+/// The current attempt of a raw run request that outlived its filing issue's
+/// merge or done, while no machine may have been sent it. Withdrawal compares
+/// it again inside its own transaction, so it is only a precheck here.
+pub async fn retained_unsent_attempt(db: &LocalDb, request: &str) -> DbResult<Option<String>> {
+    let request = request.to_owned();
+    db.read(move |conn| {
+        let request = request.clone();
+        Box::pin(async move { retained_unsent_attempt_conn(conn, &request).await })
+    })
+    .await
+}
+
+async fn retained_unsent_attempt_conn(
+    conn: &TrackedConnection,
+    request: &str,
+) -> DbResult<Option<String>> {
+    text(
+        conn,
+        "SELECT r.current_attempt FROM requests r
+         JOIN request_attempts a ON a.id=r.current_attempt
+         WHERE r.id=?1 AND r.kind='fenced_command' AND r.state IN ('accepted','acting')
+           AND COALESCE(r.run_request_retained_edge,0)>0
+           AND json_extract(r.target,'$.declaration') IS NULL
+           AND a.cohort_id=r.cohort_id AND a.state=r.state
+           AND a.settled=0 AND a.granted_at IS NULL",
+        params![request],
+    )
+    .await
+}
+
 pub async fn withdraw_selected_request(
     db: &LocalDb,
     request: &str,
@@ -1352,15 +1426,40 @@ pub async fn withdraw_selected_request(
             let interrupted = match (r.state, selection.interrupted.as_ref()) {
                 (RequestState::Open, None) => None,
                 (RequestState::Accepted | RequestState::Acting, Some(carry))
-                    if selection.parent.is_none()
-                        && selection.attribution.withdrawer_uri == selection.origin
-                        && r.current_attempt.as_deref() == Some(carry.attempt.id.as_str()) =>
+                    if r.current_attempt.as_deref() == Some(carry.attempt.id.as_str()) =>
                 {
+                    let by_filer = selection.parent.is_none()
+                        && selection.attribution.withdrawer_uri == selection.origin;
+                    // An owning thread may withdraw only a raw request that
+                    // outlived its filing issue's merge or done, and only when
+                    // its child's contribution is all that stands on it.
+                    let by_owner = selection.parent.is_some()
+                        && retained_unsent_attempt_conn(conn, &request).await?.as_deref()
+                            == Some(carry.attempt.id.as_str());
+                    if !by_filer && !by_owner {
+                        return Err(error("withdrawal cannot revoke an accepted or terminal act; nothing was withdrawn"));
+                    }
+                    if by_owner {
+                        let issue_prefix = format!("{}/", selection.origin.to_ascii_lowercase());
+                        if !carry.attempt.acceptance.fenced_command.as_ref().is_some_and(|accepted| {
+                            accepted.act.declaration.is_none()
+                                && accepted.act.node.to_ascii_lowercase().starts_with(&issue_prefix)
+                        }) {
+                            return Err(error("this contribution's issue is not the frozen filer; nothing was withdrawn"));
+                        }
+                        if r.requesters.iter().any(|c| c.active && c.origin_uri != selection.origin) {
+                            return Err(error("another filer's contribution also stands on this request; nothing was withdrawn"));
+                        }
+                    }
                     let actual = attempt_conn(conn, &carry.attempt.authorization_event_id).await?;
                     if actual.as_ref() != Some(&carry.attempt) || attempt_granted_conn(conn, &carry.attempt.id).await? {
-                        return Err(error("the interrupted act changed or may have started; nothing was withdrawn"));
+                        return Err(error(if by_owner {
+                            "the command may already have been sent to a machine; nothing was withdrawn"
+                        } else {
+                            "the interrupted act changed or may have started; nothing was withdrawn"
+                        }));
                     }
-                    Some(carry)
+                    Some((carry, by_owner))
                 }
                 _ => return Err(error("withdrawal cannot revoke an accepted or terminal act; nothing was withdrawn")),
             };
@@ -1392,17 +1491,45 @@ pub async fn withdraw_selected_request(
                     enqueue_withdrawal_notice(conn, &r, c, now).await?;
                 }
             }
-            if let Some(carry) = interrupted {
+            if let Some((carry, by_owner)) = interrupted {
                 // The ordinary settlement signals and report go out after
                 // these contributions are inactive. Only the unaffected
                 // filers receive the attempt outcome.
                 let attempt = &carry.attempt;
-                let receipt = format!("carry:{}", attempt.id);
-                let report = json!({"phase": "carry", "error": carry.reason});
+                let (receipt, report) = if by_owner {
+                    (
+                        format!("owner-withdrawal:{}", attempt.id),
+                        json!({"phase": "before_dispatch", "error": carry.reason,
+                               "not_run_reason": "withdrawn_by_owner"}),
+                    )
+                } else {
+                    (format!("carry:{}", attempt.id), json!({"phase": "carry", "error": carry.reason}))
+                };
                 if let Some(claim) = attempt.claim_id.as_deref() {
                     report_request_conn(conn, &attempt.id, claim, &receipt, RequestAttemptOutcome::Failed, report, true, now).await?;
                 } else {
                     fail_unclaimed_request_conn(conn, &attempt.authorization_event_id, &attempt.acceptance, &receipt, report, now).await?;
+                }
+                if by_owner {
+                    // Every contribution is inactive now, so the ordinary
+                    // settlement names nobody. The owner gets the one
+                    // settlement line; passive, since its own call answered.
+                    let mut snapshots = Vec::new();
+                    for m in &r.member_request_ids {
+                        let member = get_conn(conn, m).await?.ok_or_else(|| error("missing withdrawn member"))?;
+                        snapshots.push(json!({
+                            "request_id":member.id,"request_uri":member.uri,"kind":member.kind,
+                            "state":member.state,"outcome":latest_outcome(&member),
+                        }));
+                    }
+                    let filers: Vec<_> = withdrawn.iter().map(|c| json!({
+                        "home":c.wake_destination,"origin_uri":c.origin_uri,"run_id":c.run_id,
+                        "by_call":c.answered_by_call,"withdrew":true,
+                    })).collect();
+                    enqueue(conn, &request, "reference", Some(&attribution.withdrawer_uri), json!({
+                        "phase":"settled","request_id":request,"request_uri":r.uri,
+                        "withdrawn_by_owner":true,"requests":snapshots,"filers":filers,
+                    }), now).await?;
                 }
             } else {
                 recompute(conn, &r.cohort_id, now).await?;
@@ -1733,7 +1860,16 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
     Ok(())
 }
 pub async fn accept_request(db: &LocalDb, a: &RequestAcceptance) -> DbResult<RequestAttempt> {
+    accept_request_with_inputs(db, a, None).await
+}
+
+pub async fn accept_request_with_inputs(
+    db: &LocalDb,
+    a: &RequestAcceptance,
+    inputs: Option<&HeldRunInputs>,
+) -> DbResult<RequestAttempt> {
     let a_owned = a.clone();
+    let inputs = inputs.cloned();
 
     validate_acceptance(a)?;
     if a.chained_from.is_some() {
@@ -1749,7 +1885,12 @@ pub async fn accept_request(db: &LocalDb, a: &RequestAcceptance) -> DbResult<Req
     refuse_unsettled_key_verification(&a.appearance)?;
     db.exclusive(move |conn| {
         let a = a_owned.clone();
-        Box::pin(async move { accept_conn(conn, &a).await })
+        let inputs = inputs.clone();
+        Box::pin(async move {
+            let attempt = accept_conn(conn, &a).await?;
+            record_run_inputs(conn, &a, inputs.as_ref()).await?;
+            Ok(attempt)
+        })
     })
     .await
 }
@@ -1837,6 +1978,15 @@ pub async fn accept_request_with_key_proof(
     a: &RequestAcceptance,
     settlement: &KeyProofSettlement,
 ) -> DbResult<RequestAttempt> {
+    accept_request_with_key_proof_and_inputs(db, a, settlement, None).await
+}
+
+pub async fn accept_request_with_key_proof_and_inputs(
+    db: &LocalDb,
+    a: &RequestAcceptance,
+    settlement: &KeyProofSettlement,
+    inputs: Option<&HeldRunInputs>,
+) -> DbResult<RequestAttempt> {
     validate_acceptance(a)?;
     if a.chained_from.is_some() || a.kind == RequestKind::SecretSlot {
         return Err(error(
@@ -1850,10 +2000,14 @@ pub async fn accept_request_with_key_proof(
             "the acceptance's security-key verification is not the proof it settles",
         ));
     }
-    let (a, settlement) = (a.clone(), settlement.clone());
+    let (a, settlement, inputs) = (a.clone(), settlement.clone(), inputs.cloned());
     db.exclusive(move |conn| {
-        let (a, settlement) = (a.clone(), settlement.clone());
-        Box::pin(async move { settle_key_proof_conn(conn, &a, &settlement).await })
+        let (a, settlement, inputs) = (a.clone(), settlement.clone(), inputs.clone());
+        Box::pin(async move {
+            let attempt = settle_key_proof_conn(conn, &a, &settlement).await?;
+            record_run_inputs(conn, &a, inputs.as_ref()).await?;
+            Ok(attempt)
+        })
     })
     .await
 }
@@ -2602,6 +2756,434 @@ async fn carried_provenance(
     Ok(root)
 }
 
+/// Private retention data, not a second approval. The exact input lifetime is
+/// the lifetime of the unsettled attempt; a carry copies it in that same write.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct HeldRunInputs {
+    pub request_id: String,
+    pub root_attempt_id: String,
+    pub project_id: String,
+    pub commit: String,
+    pub scratch: Option<HeldRunScratch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_issue: Option<(String, i64)>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct HeldRunScratch {
+    pub id: String,
+    pub head: Option<String>,
+    pub sequence: u64,
+}
+
+async fn record_run_inputs(
+    conn: &TrackedConnection,
+    a: &RequestAcceptance,
+    inputs: Option<&HeldRunInputs>,
+) -> DbResult<()> {
+    let Some(inputs) = inputs else { return Ok(()) };
+    if let Some((issue, generation)) = &inputs.local_issue {
+        if text(
+            conn,
+            "SELECT id FROM issues WHERE id=?1 AND resolution_generation=?2
+               AND status NOT IN ('merged','done','closed')",
+            params![issue.clone(), *generation],
+        )
+        .await?
+        .is_none()
+        {
+            return Err(error(
+                "The filing issue resolved before acceptance; nothing ran",
+            ));
+        }
+    }
+    let accepted = a
+        .fenced_command
+        .as_ref()
+        .ok_or_else(|| error("held inputs require a fenced command"))?;
+    if accepted.act.declaration.is_some()
+        || a.request_ids.first() != Some(&inputs.request_id)
+        || a.attempt_id != inputs.root_attempt_id
+        || accepted.act.project_id != inputs.project_id
+        || accepted.act.commit != inputs.commit
+        || accepted.scratch_head.as_ref() != inputs.scratch.as_ref().and_then(|s| s.head.as_ref())
+    {
+        return Err(error("held run inputs do not match the acceptance"));
+    }
+    let mut rows = conn.query(
+        "SELECT id,head_commit,head_seq FROM node_scratches WHERE owner_uri=?1 AND closed_at IS NULL AND retired_at IS NULL",
+        params![accepted.act.node.split_once("/task/").map_or(accepted.act.node.as_str(), |(node, _)| node)],
+    ).await?;
+    let matching = match (rows.next().await?, &inputs.scratch) {
+        (None, None) => true,
+        (Some(row), Some(scratch)) => {
+            row.text(0)? == scratch.id
+                && row.opt_text(1)? == scratch.head
+                && u64::try_from(row.i64(2)?).ok() == Some(scratch.sequence)
+        }
+        _ => false,
+    };
+    drop(rows);
+    if !matching {
+        return Err(error(
+            "The filing scratch changed before acceptance; nothing ran",
+        ));
+    }
+    conn.execute(
+        "UPDATE request_attempts SET held_run_inputs=?2 WHERE id=?1",
+        params![a.attempt_id.clone(), encode(inputs)?],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn install_legacy_run_inputs(db: &LocalDb, inputs: &HeldRunInputs) -> DbResult<()> {
+    let scratch = inputs
+        .scratch
+        .as_ref()
+        .ok_or_else(|| error("legacy scratch identity missing"))?;
+    let changed = db
+        .execute(
+            "UPDATE request_attempts SET held_run_inputs=?2
+         WHERE id=?1 AND granted_at IS NULL AND settled=0 AND held_run_inputs IS NULL
+           AND state IN ('accepted','acting')
+           AND EXISTS (SELECT 1 FROM requests r WHERE r.id=?3 AND r.current_attempt=?1)
+           AND EXISTS (SELECT 1 FROM node_scratches s
+                       WHERE s.id=?4 AND s.head_commit=?5 AND s.head_seq=?6
+                         AND s.closed_at IS NULL)",
+            params![
+                inputs.root_attempt_id.clone(),
+                encode(inputs)?,
+                inputs.request_id.clone(),
+                scratch.id.clone(),
+                scratch.head.clone(),
+                scratch.sequence as i64
+            ],
+        )
+        .await?;
+    if changed != 1 {
+        return Err(error(
+            "the legacy approval or its scratch moved before it could be protected",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn held_run_inputs(db: &LocalDb, attempt: &str) -> DbResult<Option<HeldRunInputs>> {
+    db.query_opt_text(
+        "SELECT held_run_inputs FROM request_attempts WHERE id=?1 AND held_run_inputs IS NOT NULL",
+        params![attempt.to_owned()],
+    )
+    .await?
+    .map(|data| decode(&data))
+    .transpose()
+}
+
+pub async fn run_commit_is_held(
+    db: &LocalDb,
+    request: &str,
+    root_attempt: &str,
+    commit: &str,
+) -> DbResult<bool> {
+    Ok(db
+        .query_opt_text(
+            "SELECT a.id FROM request_attempts a
+         WHERE a.settled=0 AND (
+           (json_extract(a.held_run_inputs,'$.request_id')=?1
+            AND json_extract(a.held_run_inputs,'$.root_attempt_id')=?2
+            AND json_extract(a.held_run_inputs,'$.commit')=?3)
+           OR (a.held_run_inputs IS NULL AND a.id=?2 AND a.granted_at IS NOT NULL
+               AND json_extract(a.acceptance_json,'$.kind')='fenced_command'
+               AND json_extract(a.acceptance_json,'$.fenced_command.act.declaration') IS NULL
+               AND json_extract(a.acceptance_json,'$.fenced_command.act.commit')=?3
+               AND EXISTS (SELECT 1 FROM request_attempt_members m
+                           WHERE m.request_id=?1 AND m.attempt_id=a.id))
+         ) LIMIT 1",
+            params![
+                request.to_owned(),
+                root_attempt.to_owned(),
+                commit.to_owned()
+            ],
+        )
+        .await?
+        .is_some())
+}
+
+pub async fn close_unheld_node_scratch(db: &LocalDb, scratch_id: &str, at: i64) -> DbResult<bool> {
+    let id = scratch_id.to_owned();
+    db.exclusive(move |conn| {
+        let id = id.clone();
+        Box::pin(async move {
+            conn.execute(
+                "UPDATE node_scratches SET retired_at=COALESCE(retired_at,?2)
+                 WHERE id=?1 AND closed_at IS NULL",
+                params![id.clone(), at],
+            ).await?;
+            let changed = conn.execute(
+                "UPDATE node_scratches SET closed_at=?2
+                 WHERE id=?1 AND closed_at IS NULL AND NOT EXISTS (
+                     SELECT 1 FROM request_attempts a
+                     WHERE a.settled=0 AND (
+                         json_extract(a.held_run_inputs,'$.scratch.id')=?1 OR (
+                             a.held_run_inputs IS NULL AND node_scratches.issue_id IS NOT NULL
+                             AND json_extract(a.acceptance_json,'$.kind')='fenced_command'
+                             AND json_extract(a.acceptance_json,'$.fenced_command.act.declaration') IS NULL
+                             AND (
+                                 json_extract(a.acceptance_json,'$.fenced_command.act.node')=node_scratches.owner_uri
+                                 OR substr(json_extract(a.acceptance_json,'$.fenced_command.act.node'),
+                                           1,length(node_scratches.owner_uri)+6)=node_scratches.owner_uri||'/task/'
+                             )
+                         )
+                     )
+                 )",
+                params![id, at],
+            ).await?;
+            Ok(changed == 1)
+        })
+    }).await
+}
+
+/// An issue-store edge, ordered by its position in the issue's durable history.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct RunRequestResolutionEdge {
+    pub generation: i64,
+    pub resolution: RunRequestResolution,
+    pub at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunRequestResolution {
+    Merged,
+    Done,
+    Closed,
+    /// The filing issue's row is gone. Never journaled on an issue: it is
+    /// applied once, when the owning store no longer has the issue, and is
+    /// final for every request the issue filed whatever its generation, since
+    /// a deleted issue cannot reopen.
+    Deleted,
+}
+
+/// Reconcile a frozen filing issue's committed edges. The attempt's grant
+/// marker, not its claim or in-memory queue standing, controls settlement.
+pub async fn reconcile_run_request_resolution(
+    db: &LocalDb,
+    issue_uri: &str,
+    edges: &[RunRequestResolutionEdge],
+    now: i64,
+) -> DbResult<Vec<String>> {
+    let prefix = format!("{}/", issue_uri.to_ascii_lowercase());
+    let edges = edges.to_vec();
+    db.exclusive(move |conn| {
+        let prefix = prefix.clone();
+        let edges = edges.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT r.id, r.filing_issue_generation, r.created_at
+                     FROM requests r
+                     WHERE r.kind='fenced_command'
+                       AND (r.state IN ('open','accepted','acting') OR (
+                           r.state='failed' AND EXISTS (
+                               SELECT 1 FROM request_attempts a
+                               WHERE a.id=r.current_attempt AND a.settled=0
+                                 AND a.granted_at IS NOT NULL
+                           )
+                       ))
+                       AND json_extract(r.target,'$.declaration') IS NULL
+                       AND substr(lower(json_extract(r.target,'$.node')),1,length(?1))=?1",
+                    params![prefix],
+                )
+                .await?;
+            let mut candidates = Vec::new();
+            while let Some(row) = rows.next().await? {
+                candidates.push((row.text(0)?, row.opt_i64(1)?, row.i64(2)?));
+            }
+            drop(rows);
+            let mut cancelled = Vec::new();
+            for (request, generation, filed_at) in candidates {
+                let r = get_conn(conn, &request)
+                    .await?
+                    .ok_or_else(|| error("resolution candidate disappeared"))?;
+                if !matches!(
+                    r.state,
+                    RequestState::Open
+                        | RequestState::Accepted
+                        | RequestState::Acting
+                        | RequestState::Failed
+                ) {
+                    continue;
+                }
+                let relevant = |edge: &&RunRequestResolutionEdge| {
+                    edge.resolution == RunRequestResolution::Deleted
+                        || generation.map_or(edge.at >= filed_at, |g| edge.generation >= g)
+                };
+                let mut applicable = edges.iter().enumerate().filter(|(_, edge)| relevant(edge));
+                let Some((first_index, first)) = applicable.next() else {
+                    continue;
+                };
+                if r.state == RequestState::Open {
+                    finish_resolved_run_request(conn, &r, None, first, true, now).await?;
+                    continue;
+                }
+                let a = r
+                    .attempts
+                    .iter()
+                    .find(|a| {
+                        r.current_attempt.as_deref() == Some(a.id.as_str()) && a.state == r.state
+                    })
+                    .ok_or_else(|| error("accepted resolution candidate has no current attempt"))?;
+                checked_membership(conn, a.clone(), &a.acceptance, true).await?;
+                if a.acceptance.cohort_id != r.cohort_id {
+                    return Err(error("resolution candidate changed cohorts"));
+                }
+                conn.execute(
+                    "UPDATE requests SET run_request_filing_resolved=1
+                     WHERE cohort_id=?1 AND current_attempt=?2 AND run_request_filing_resolved=0",
+                    params![r.cohort_id.clone(), a.id.clone()],
+                )
+                .await?;
+                if attempt_granted_conn(conn, &a.id).await? {
+                    continue;
+                }
+                // Older ledgers could record an approval after resolution.
+                // Only a strictly earlier edge establishes that ordering for
+                // them; the historical timestamps have second precision.
+                if generation.is_none() && first.at < a.acceptance.accepted_at {
+                    finish_resolved_run_request(conn, &r, Some(a), first, true, now).await?;
+                    cancelled.push(a.id.clone());
+                    continue;
+                }
+                if let Some(closed) = std::iter::once(first)
+                    .chain(applicable.clone().map(|(_, edge)| edge))
+                    .find(|edge| {
+                        matches!(
+                            edge.resolution,
+                            RunRequestResolution::Closed | RunRequestResolution::Deleted
+                        )
+                    })
+                {
+                    finish_resolved_run_request(conn, &r, Some(a), closed, false, now).await?;
+                    cancelled.push(a.id.clone());
+                    continue;
+                }
+                for (index, edge) in std::iter::once((first_index, first)).chain(applicable) {
+                    let index =
+                        i64::try_from(index + 1).map_err(|_| error("invalid edge position"))?;
+                    let changed = conn
+                        .execute(
+                            "UPDATE requests SET run_request_retained_edge=?2
+                             WHERE id=?1 AND COALESCE(run_request_retained_edge,0)<?2",
+                            params![r.id.clone(), index],
+                        )
+                        .await?;
+                    if changed == 0 {
+                        continue;
+                    }
+                    let owners: std::collections::BTreeSet<_> = r
+                        .requesters
+                        .iter()
+                        .filter(|c| c.active && !system_filed(c))
+                        .map(|c| c.owner_uri.as_str())
+                        .collect();
+                    for owner in owners {
+                        enqueue(
+                            conn,
+                            &r.id,
+                            "reference",
+                            Some(owner),
+                            json!({"phase":"run_retained","request_uri":r.uri,
+                                   "attempt_id":a.id,"edge":edge}),
+                            now,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Ok(cancelled)
+        })
+    })
+    .await
+}
+
+async fn finish_resolved_run_request(
+    conn: &TrackedConnection,
+    r: &OperatorRequest,
+    attempt: Option<&RequestAttempt>,
+    edge: &RunRequestResolutionEdge,
+    before_acceptance: bool,
+    now: i64,
+) -> DbResult<()> {
+    let (code, reason) = if edge.resolution == RunRequestResolution::Deleted {
+        (
+            "filing_issue_deleted",
+            "The filing issue was deleted before the command was sent.",
+        )
+    } else if !before_acceptance {
+        (
+            "filing_issue_closed",
+            "The filing issue closed before the command was sent.",
+        )
+    } else {
+        (
+            "filing_issue_resolved_before_acceptance",
+            "The filing issue resolved before this request was accepted.",
+        )
+    };
+    let report = encode(&json!({
+        "outcome":"failed","error":reason,"phase":"before_dispatch",
+        "not_run_reason":code,"resolution_edge":edge,
+    }))?;
+    if let Some(a) = attempt {
+        let n = conn
+            .execute(
+                "UPDATE request_attempts SET state='failed',settled=1,outcome='failed',
+                 report_json=?2,updated_at=?3
+             WHERE id=?1 AND state IN ('accepted','acting') AND granted_at IS NULL AND settled=0",
+                params![a.id.clone(), report.clone(), now],
+            )
+            .await?;
+        if n != 1 {
+            return Err(error("resolution lost the ungranted attempt"));
+        }
+    }
+    for m in &r.member_request_ids {
+        let n = conn
+            .execute(
+                "UPDATE requests SET state='failed',report_json=?2,updated_at=?3,run_request_filing_resolved=1
+             WHERE id=?1 AND cohort_id=?4 AND state=?5 AND current_attempt IS ?6",
+                params![
+                    m.clone(),
+                    report.clone(),
+                    now,
+                    r.cohort_id.clone(),
+                    r.state.as_str(),
+                    attempt.map(|a| a.id.clone())
+                ],
+            )
+            .await?;
+        if n != 1 {
+            return Err(error("resolution lost a current request member"));
+        }
+        let settlement = RequestSettlement {
+            uri: request_uri_conn(conn, m).await?,
+            outcome: SettlementOutcome::Failed,
+            attempt_id: attempt.map(|a| a.id.clone()),
+        };
+        assign_settlement(conn, m, &settlement, now).await?;
+    }
+    let n = conn
+        .execute(
+            "UPDATE request_cohorts SET state='failed',updated_at=?2 WHERE id=?1 AND state=?3",
+            params![r.cohort_id.clone(), now, r.state.as_str()],
+        )
+        .await?;
+    if n != 1 {
+        return Err(error("resolution lost the request cohort"));
+    }
+    changed_many(conn, &r.member_request_ids, Told::Settled, now).await
+}
+
 /// Record that `attempt`'s act is about to be sent to a machine, under the
 /// claim that holds it. Written before the send, so `granted_at IS NULL`
 /// proves no machine was ever sent the act.
@@ -2611,19 +3193,53 @@ pub async fn mark_attempt_granted(
     claim: &str,
     now: i64,
 ) -> DbResult<()> {
-    let (attempt, claim) = (attempt.to_string(), claim.to_string());
+    mark_attempt_granted_for_issue(db, attempt, claim, now, None).await
+}
+
+pub async fn mark_attempt_granted_for_issue(
+    db: &LocalDb,
+    attempt: &str,
+    claim: &str,
+    now: i64,
+    local_issue: Option<&str>,
+) -> DbResult<()> {
+    let (attempt, claim, local_issue) = (
+        attempt.to_string(),
+        claim.to_string(),
+        local_issue.map(str::to_owned),
+    );
     db.write(move |conn| {
-        let (attempt, claim) = (attempt.clone(), claim.clone());
+        let (attempt, claim, local_issue) = (attempt.clone(), claim.clone(), local_issue.clone());
         Box::pin(async move {
             let n = conn
                 .execute(
-                    "UPDATE request_attempts SET granted_at=?3 WHERE id=?1 AND claim_id=?2 AND state='acting' AND granted_at IS NULL",
-                    params![attempt, claim, now],
+                    "UPDATE request_attempts SET granted_at=?3
+                     WHERE id=?1 AND claim_id=?2 AND state='acting' AND settled=0
+                       AND granted_at IS NULL
+                       AND (?4 IS NULL OR EXISTS (
+                           SELECT 1 FROM issues i WHERE i.id=?4 AND i.status IS NOT 'closed'
+                       ))
+                       AND EXISTS (
+                           SELECT 1 FROM request_cohorts c
+                           WHERE c.id=request_attempts.cohort_id AND c.state='acting'
+                       )
+                       AND EXISTS (
+                           SELECT 1 FROM request_attempt_members m WHERE m.attempt_id=?1
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM request_attempt_members m
+                           JOIN requests r ON r.id=m.request_id
+                           WHERE m.attempt_id=?1 AND (
+                               r.current_attempt IS NOT ?1 OR r.state<>'acting'
+                               OR r.cohort_id<>request_attempts.cohort_id
+                           )
+                       )",
+                    params![attempt, claim, now, local_issue],
                 )
                 .await?;
             if n != 1 {
                 return Err(error(
-                    "the attempt is not acting under this claim, or was already sent",
+                    "the filing issue closed, or the attempt no longer owns the acting request under this claim, or was already sent",
                 ));
             }
             Ok(())
@@ -2863,6 +3479,12 @@ pub async fn carry_attempt(
             )
             .await?;
             conn.execute(
+                "UPDATE request_attempts SET held_run_inputs = (
+                     SELECT held_run_inputs FROM request_attempts WHERE id=?1
+                 ) WHERE id=?2",
+                params![parent.id.clone(), child.attempt_id.clone()],
+            ).await?;
+            conn.execute(
                 "INSERT INTO request_attempt_carries(parent_attempt_id,child_attempt_id,root_event_id,created_at) VALUES(?1,?2,?3,?4)",
                 params![parent.id.clone(), child.attempt_id.clone(), root, now],
             )
@@ -2959,6 +3581,16 @@ async fn reopen(conn: &TrackedConnection, a: &RequestAttempt, now: i64) -> DbRes
         params![a.acceptance.cohort_id.clone(), now],
     )
     .await?;
+    if text(conn,
+        "SELECT id FROM requests WHERE current_attempt=?1 AND run_request_filing_resolved=1 LIMIT 1",
+        params![a.id.clone()],
+    ).await?.is_some() {
+        conn.execute(
+            "UPDATE requests SET state='failed',updated_at=?2 WHERE current_attempt=?1",
+            params![a.id.clone(), now],
+        ).await?;
+        return Ok(());
+    }
     let successor=text(conn,"SELECT id FROM request_cohorts WHERE workspace_id=?1 AND coalescing_key=?2 AND state='open'",params![first.workspace_id.clone(),first.coalescing_key.clone()]).await?;
     let cohort = if let Some(s) = successor {
         s
@@ -4958,6 +5590,151 @@ mod tests {
             .all(|c| c.active && c.withdrawal.is_none()));
     }
 
+    /// An owning thread may withdraw only a retained raw run request, and only
+    /// before the grant marker: of the grant and the withdrawal, the first to
+    /// commit wins and the other changes nothing.
+    #[tokio::test]
+    async fn owner_withdrawal_of_a_retained_request_races_the_grant() {
+        const ISSUE: &str = "cairn://p/cairn/1";
+        /// A raw act its issue's builder filed, accepted and claimed, as
+        /// resolution reconciliation leaves it (`retained`) or not.
+        async fn claimed_retained(db: &LocalDb, retained: bool) -> (String, RequestAttempt) {
+            let mut act = chain::declared_then(None);
+            act.declaration = None;
+            act.command = "bun run eval".into();
+            act.node = format!("{ISSUE}/1/builder");
+            let a = chain::act_parent(db, ISSUE, act).await;
+            let id = a.request_ids[0].clone();
+            let attempt = accept_request(db, &a).await.unwrap();
+            claim_request(db, &attempt.authorization_event_id, &a, "claim", 3)
+                .await
+                .unwrap();
+            if retained {
+                let revoked = reconcile_run_request_resolution(db, ISSUE, &merged(), 5)
+                    .await
+                    .unwrap();
+                assert!(revoked.is_empty());
+                assert_eq!(continuations(db).await, 1);
+            }
+            let attempt = get_attempt(db, &attempt.id).await.unwrap().unwrap();
+            (id, attempt)
+        }
+        fn merged() -> Vec<RunRequestResolutionEdge> {
+            vec![RunRequestResolutionEdge {
+                generation: 0,
+                resolution: RunRequestResolution::Merged,
+                at: 5,
+            }]
+        }
+        async fn continuations(db: &LocalDb) -> usize {
+            pending_outbox(db, 200)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|i| i.payload["phase"] == "run_retained")
+                .count()
+        }
+        fn by_owner(r: &OperatorRequest, attempt: &RequestAttempt) -> WithdrawalSelection {
+            WithdrawalSelection {
+                origin: ISSUE.into(),
+                contribution_ids: r
+                    .requesters
+                    .iter()
+                    .filter(|c| c.active)
+                    .map(|c| c.id.clone())
+                    .collect(),
+                attribution: RequestWithdrawal {
+                    withdrawer_uri: "cairn://p/cairn/devops".into(),
+                    withdrawer_home: None,
+                    reason: Some("no longer wanted".into()),
+                    at: 9,
+                },
+                parent: Some(WithdrawalParent {
+                    thread_id: "devops".into(),
+                    local_issue: None,
+                }),
+                interrupted: Some(InterruptedWithdrawal {
+                    attempt: attempt.clone(),
+                    reason: "withdrawn by its owning thread".into(),
+                }),
+            }
+        }
+
+        // Not retained: an accepted act stays out of a parent's reach.
+        let db = db().await;
+        let (id, attempt) = claimed_retained(&db, false).await;
+        let r = get_request(&db, &id).await.unwrap().unwrap();
+        let before = count(&db, "request_outbox").await;
+        assert!(withdraw_selected_request(&db, &id, by_owner(&r, &attempt))
+            .await
+            .is_err());
+        assert_eq!(count(&db, "request_outbox").await, before);
+
+        // The grant commits first: nothing is withdrawn.
+        let db = super::super::migrated_test_db("granted.db").await;
+        let (id, attempt) = claimed_retained(&db, true).await;
+        let r = get_request(&db, &id).await.unwrap().unwrap();
+        assert_eq!(
+            retained_unsent_attempt(&db, &id).await.unwrap(),
+            Some(attempt.id.clone())
+        );
+        mark_attempt_granted(&db, &attempt.id, "claim", 8)
+            .await
+            .unwrap();
+        assert_eq!(retained_unsent_attempt(&db, &id).await.unwrap(), None);
+        let before = count(&db, "request_outbox").await;
+        let lost = withdraw_selected_request(&db, &id, by_owner(&r, &attempt))
+            .await
+            .unwrap_err();
+        assert!(lost.to_string().contains("nothing was withdrawn"), "{lost}");
+        assert_eq!(count(&db, "request_outbox").await, before);
+        let r = get_request(&db, &id).await.unwrap().unwrap();
+        assert_eq!(r.state, RequestState::Acting);
+        assert!(r
+            .requesters
+            .iter()
+            .all(|c| c.active && c.withdrawal.is_none()));
+
+        // The withdrawal commits first: the grant is refused and the owner
+        // gets one passive settlement line.
+        let db = super::super::migrated_test_db("withdrawn.db").await;
+        let (id, attempt) = claimed_retained(&db, true).await;
+        let r = get_request(&db, &id).await.unwrap().unwrap();
+        let withdrawn = withdraw_selected_request(&db, &id, by_owner(&r, &attempt))
+            .await
+            .unwrap();
+        assert_eq!(withdrawn.state, RequestState::Failed);
+        let c = &withdrawn.requesters[0];
+        assert!(!c.active);
+        let withdrawal = c.withdrawal.as_ref().unwrap();
+        assert_eq!(withdrawal.withdrawer_uri, "cairn://p/cairn/devops");
+        assert_eq!(withdrawal.reason.as_deref(), Some("no longer wanted"));
+        assert!(mark_attempt_granted(&db, &attempt.id, "claim", 10)
+            .await
+            .is_err());
+        let lines: Vec<_> = pending_outbox(&db, 200)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.payload["withdrawn_by_owner"] == json!(true))
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].destination.as_deref(),
+            Some("cairn://p/cairn/devops")
+        );
+        assert_eq!(lines[0].payload["requests"][0]["state"], "failed");
+        // Replaying the edge neither reopens the request nor notices it again.
+        reconcile_run_request_resolution(&db, ISSUE, &merged(), 11)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_request(&db, &id).await.unwrap().unwrap().state,
+            RequestState::Failed
+        );
+        assert_eq!(continuations(&db).await, 1);
+    }
+
     #[tokio::test]
     async fn closed_member_acceptance_rolls_back_without_journal_attempt_or_dispatch() {
         let db = db().await;
@@ -6413,7 +7190,7 @@ mod tests {
             act_parent(db, origin, declared(then)).await
         }
 
-        async fn act_parent(
+        pub(super) async fn act_parent(
             db: &LocalDb,
             origin: &str,
             act: FencedCommandAct,

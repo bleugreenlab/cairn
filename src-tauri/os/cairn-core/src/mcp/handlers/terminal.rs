@@ -4477,6 +4477,14 @@ async fn spawn_terminal_session(
         .lease
         .clone()
         .ok_or("terminal directory has no residency")?;
+    // A job terminal uses its node's scratch. Resolve it before creating a
+    // terminal row; a refusal must not leave a process or relay to roll back.
+    let node_scratch = match target.job_id.as_deref() {
+        Some(job_id) => {
+            crate::node_scratch::grant_for_run(orch, target.run_id.as_deref(), job_id).await?
+        }
+        None => None,
+    };
     // A recovery restart's replacement row is the terminal itself: when its start
     // fails, the row stays for recovery to settle, so its exit wake is delivered.
     let rollback = if target.replaces.is_some() {
@@ -4634,15 +4642,6 @@ async fn spawn_terminal_session(
             command.clone(),
         ],
         _ => Vec::new(),
-    };
-    // A job's terminal makes its node's scratch its `$TMPDIR`, wherever it
-    // runs. Another live process of the node on another machine is no reason
-    // to refuse it: their write-backs merge per path (`node_scratch::merge`).
-    let node_scratch = match target.job_id.as_deref() {
-        Some(job_id) => crate::node_scratch::grant_for_run(orch, target.run_id.as_deref(), job_id)
-            .await
-            .map(|(grant, _, _)| grant),
-        None => None,
     };
     let result = orch
         .fleet

@@ -93,8 +93,14 @@ impl StoreObjectLease {
     pub fn for_store(store: &Path) -> Result<Self, String> {
         let git_dir = super::store_git_dir(store)
             .ok_or_else(|| format!("resolve object lease store {}", store.display()))?;
+        Self::for_git_dir(&git_dir)
+    }
+
+    /// Acquire from the Git common directory when the caller already has the
+    /// project repository rather than its jj store.
+    pub fn for_git_dir(git_dir: &Path) -> Result<Self, String> {
         Ok(Self {
-            _lease: ObjectLease::acquire(&git_dir)?,
+            _lease: ObjectLease::acquire(git_dir)?,
         })
     }
 }

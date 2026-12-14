@@ -29,9 +29,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use cairn_common::executor_protocol::{
-    ScratchBlobsRequest, ScratchChange, ScratchSkeletonRequest, ScratchUploadBegin,
-    ScratchUploadComplete, ScratchUploadPlan, ScratchUploadResult, NODE_SCRATCH_MAX_FILE_BYTES,
-    NODE_SCRATCH_TRANSFER_BATCH_BYTES, SCRATCH_SERVED_HEADER, SCRATCH_UPLOAD_HEADER,
+    ScratchBlobsRequest, ScratchChange, ScratchHeadCheck, ScratchSkeletonRequest,
+    ScratchUploadBegin, ScratchUploadComplete, ScratchUploadPlan, ScratchUploadResult,
+    NODE_SCRATCH_MAX_FILE_BYTES, NODE_SCRATCH_TRANSFER_BATCH_BYTES, SCRATCH_SERVED_HEADER,
+    SCRATCH_UPLOAD_HEADER,
 };
 
 use super::owner::{self, NodeScratch};
@@ -209,6 +210,10 @@ fn uploads_root(config_dir: &Path) -> PathBuf {
 pub fn router(orch: Orchestrator) -> Router {
     Router::new()
         .route(
+            "/check-head",
+            post(check_head).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/skeleton",
             post(skeleton).layer(DefaultBodyLimit::max(64 * 1024)),
         )
@@ -331,6 +336,28 @@ fn into_response<T: IntoResponse>(result: Result<T, Refusal>) -> Response {
         Ok(response) => response.into_response(),
         Err(refusal) => refusal.into_response(),
     }
+}
+
+async fn check_head(
+    State(orch): State<Orchestrator>,
+    headers: HeaderMap,
+    Json(request): Json<ScratchHeadCheck>,
+) -> Response {
+    into_response(
+        async {
+            let (executor, generation) = authenticate(&orch, "/scratch/check-head", &headers)?;
+            let scratch =
+                authorized_scratch(&orch, &executor, generation, &request.scratch_id).await?;
+            if scratch.head_commit != request.head_commit || scratch.head_seq != request.head_seq {
+                return Err(refuse(
+                    StatusCode::CONFLICT,
+                    "the accepted scratch head changed",
+                ));
+            }
+            Ok(StatusCode::NO_CONTENT)
+        }
+        .await,
+    )
 }
 
 async fn skeleton(

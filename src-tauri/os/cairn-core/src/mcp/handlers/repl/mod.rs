@@ -777,8 +777,7 @@ pub async fn process_spec(
         run_context.map(|ctx| ctx.run_id.as_str()),
         job_id,
     )
-    .await
-    .map(|(grant, _, _)| grant);
+    .await?;
     Ok(ResidentProcessSpec {
         preview: None,
         stdout_framing: ResidentStreamFraming::Lines,
