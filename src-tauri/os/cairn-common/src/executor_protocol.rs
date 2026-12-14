@@ -11809,6 +11809,14 @@ pub struct LearnedResourceEstimate {
 /// reports over the ceremony's ssh session, never the link; an older executor
 /// omits them and they read as absent. No frame between runner and executor
 /// changes.
+///
+/// cairn/9358 does not move the number. The executor now recognizes a Cargo
+/// target Cargo left untagged (by its `.rustc_info.json` or a profile's
+/// `.fingerprint`) wherever it finds, counts, trims or skips targets, and tags
+/// the targets it places. Its storage report keeps every field and meaning;
+/// only the bytes it attributes to targets grow to include what was counted
+/// as other, so a runner gets nothing wrong from an older executor or a newer
+/// one.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 203;
 
 /// The version `build.rs` derived from the paragraphs above
