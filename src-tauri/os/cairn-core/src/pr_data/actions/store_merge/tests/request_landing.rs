@@ -691,6 +691,7 @@ mod declared_lands {
                     duration_ms: None,
                     environment: None,
                     profile_refusal: None,
+                    sandbox_denials: Vec::new(),
                     stopped: None,
                     teardown: None,
                     started_at_ms: None,

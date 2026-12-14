@@ -3032,9 +3032,11 @@ fn derive_range_keys(
     // build recorded are found under the keys that build made.
     let earlier_builds = timed(phases, "blocking.earlier_builds", || {
         match (&head_tree, &runner_refusal) {
-            (Some(tree_hash), None) => earlier_build_keys(db, project_id, tree_hash, hashes_under)
-                .inspect_err(|error| log::debug!("check status: {error}"))
-                .ok(),
+            (Some(tree_hash), None) => {
+                earlier_build_keys(db, project_id, tree_hash, head, hashes_under)
+                    .inspect_err(|error| log::debug!("check status: {error}"))
+                    .ok()
+            }
             _ => Some(Vec::new()),
         }
     });
@@ -3074,17 +3076,21 @@ pub(crate) fn earlier_build_keys(
     db: &Arc<LocalDb>,
     project_id: &str,
     tree_hash: &str,
+    commit_sha: &str,
     hashes_under: impl Fn(&str) -> HashMap<String, String>,
 ) -> Result<Vec<BuildInputHashes>, String> {
-    Ok(
-        crate::execution::cache::earlier_builds_at_tree(db.clone(), project_id, tree_hash)?
-            .into_iter()
-            .map(|build| BuildInputHashes {
-                input_hashes: hashes_under(&build),
-                build,
-            })
-            .collect(),
-    )
+    Ok(crate::execution::cache::earlier_builds_at_tree(
+        db.clone(),
+        project_id,
+        tree_hash,
+        commit_sha,
+    )?
+    .into_iter()
+    .map(|build| BuildInputHashes {
+        input_hashes: hashes_under(&build),
+        build,
+    })
+    .collect())
 }
 
 /// Current evidence has one authority. Missing coordinates or a failed lookup
@@ -5904,6 +5910,7 @@ pub(crate) mod complete_input_projection_tests {
         pub(crate) db: Arc<LocalDb>,
         pub(crate) checks: HashMap<String, CheckCommand>,
         pub(crate) tools: String,
+        pub(super) observation_platform: String,
         pub(crate) name: String,
     }
 
@@ -5941,6 +5948,7 @@ pub(crate) mod complete_input_projection_tests {
                 db,
                 checks: HashMap::from([(name.into(), check)]),
                 tools: TOOLS.into(),
+                observation_platform: crate::execution::check_identity::gating_platform().into(),
                 name: name.into(),
             }
         }
@@ -6034,7 +6042,7 @@ pub(crate) mod complete_input_projection_tests {
             self.observe_at_cadence(head, passed, id, "review");
         }
 
-        fn observe_at_cadence(
+        pub(super) fn observe_at_cadence(
             &self,
             head: &OwnedHeadVerdictKeys,
             passed: bool,
@@ -6080,7 +6088,7 @@ pub(crate) mod complete_input_projection_tests {
                 check_name: self.name.clone(),
                 input_hash: input.clone(),
                 environment_fingerprint: "fixture-environment".into(),
-                verdict_platform: Some(crate::execution::check_identity::gating_platform().into()),
+                verdict_platform: Some(self.observation_platform.clone()),
                 verdict_arch: Some(std::env::consts::ARCH.into()),
                 verdict_environment_hash: Some(self.environment()),
                 exit_code: if passed { 0 } else { 1 },
@@ -6621,7 +6629,7 @@ pub(crate) mod complete_input_projection_tests {
                 f.observe_recorded(&recorded_at(at, key), passed, id, "review", earlier);
             }
             let derive = || {
-                earlier_build_keys(&f.db, "project-a", "tree-head", |build| {
+                earlier_build_keys(&f.db, "project-a", "tree-head", "head", |build| {
                     f.hashes_under(&tree, "head", against(&authored), build)
                 })
                 .unwrap()
@@ -6822,7 +6830,9 @@ pub(crate) mod complete_input_projection_tests {
     /// The issue has resolved, so `/checks` answers from the recorded plan
     /// without a checkout; the live projection answers a planned head through
     /// the same verdict read.
-    async fn wake_head_fixture() -> (Fixture, OwnedHeadVerdictKeys, OwnedHeadVerdictKeys) {
+    async fn wake_head_fixture(
+        passing: &[&str],
+    ) -> (Fixture, OwnedHeadVerdictKeys, OwnedHeadVerdictKeys) {
         let config = "checks:\n\
             \x20 rust-fmt:\n    command: bun run fmt:check\n    when: write\n    policy: advisory\n\
             \x20 typecheck:\n    command: bunx tsc --noEmit\n    when: review\n    policy: advisory\n\
@@ -6880,7 +6890,7 @@ pub(crate) mod complete_input_projection_tests {
         )
         .await
         .unwrap();
-        for name in ["typecheck", "lint"] {
+        for &name in passing {
             f.name = name.into();
             f.observe(&head, true, &format!("{name}-head"));
         }
@@ -6950,13 +6960,7 @@ pub(crate) mod complete_input_projection_tests {
         use crate::execution::checks_base_compile::store::{
             self, HoldEvidence, HoldKey, HoldOrigin,
         };
-        let (f, _older, head) = wake_head_fixture().await;
-        f.db.execute(
-            "DELETE FROM check_result_cache WHERE check_name = 'lint'",
-            (),
-        )
-        .await
-        .unwrap();
+        let (f, _older, head) = wake_head_fixture(&["typecheck"]).await;
         let key = HoldKey {
             job_id: "job-a".into(),
             sealed_commit: head.commit_sha.clone(),
@@ -7004,7 +7008,7 @@ pub(crate) mod complete_input_projection_tests {
     /// as `/checks` does, not the job's stale green.
     #[tokio::test]
     async fn a_wake_reports_a_sibling_jobs_red_at_the_head_over_this_jobs_newer_green_elsewhere() {
-        let (mut f, older, head) = wake_head_fixture().await;
+        let (mut f, older, head) = wake_head_fixture(&["typecheck", "lint"]).await;
         record_as(&mut f, "rust-fmt", &head, false, "job-sibling", 50).await;
         record_as(&mut f, "rust-fmt", &older, true, "job-a", 300).await;
 
@@ -7021,7 +7025,7 @@ pub(crate) mod complete_input_projection_tests {
     /// the head. The wake says so rather than borrowing that tree's green.
     #[tokio::test]
     async fn a_lane_with_no_row_at_the_head_is_without_a_verdict_not_its_other_trees_green() {
-        let (mut f, older, _head) = wake_head_fixture().await;
+        let (mut f, older, _head) = wake_head_fixture(&["typecheck", "lint"]).await;
         record_as(&mut f, "rust-fmt", &older, true, "job-a", 300).await;
 
         let wake = wake_agreeing_with_checks(&f).await;
@@ -7046,7 +7050,7 @@ pub(crate) mod complete_input_projection_tests {
     /// pointer, and agrees with `/checks` about it.
     #[tokio::test]
     async fn a_newer_waves_durability_errors_without_a_plan_leave_the_wake_on_the_recorded_plan() {
-        let (mut f, _older, head) = wake_head_fixture().await;
+        let (mut f, _older, head) = wake_head_fixture(&["typecheck", "lint"]).await;
         record_as(&mut f, "rust-fmt", &head, false, "job-a", 50).await;
         f.db.execute(
             "INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
@@ -7219,6 +7223,144 @@ mod moved_wave_projection_tests {
         let rows = current_verdict_rows(f.db.clone(), "project-a", &f.checks, Some(keys.keys()));
         assert_eq!(rows.len(), 1, "the original green remains in history");
         assert!(rows[0].row.passed);
+    }
+
+    #[tokio::test]
+    async fn a_same_key_manual_run_cannot_displace_the_write_verdict_at_its_head() {
+        let Some(bin) = jj_bin() else { return };
+        let mut f = Fixture::new("validate").await;
+        f.orch.jj_binary_path = bin.clone();
+        let yaml = "command: echo ok\nwhen: write\ntree: impact\nbaseRelative: true\nimpact: [input.txt]\n";
+        f.checks = HashMap::from([("validate".into(), serde_yaml::from_str(yaml).unwrap())]);
+        let repo = f.root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+        init_project(&repo);
+        let config = yaml
+            .lines()
+            .map(|line| format!("    {line}\n"))
+            .collect::<String>();
+        std::fs::write(
+            repo.join(".cairn/config.yaml"),
+            format!("checks:\n  validate:\n{config}"),
+        )
+        .unwrap();
+        std::fs::write(repo.join("input.txt"), "base").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "contract"]);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-qb", "review-branch"]);
+        std::fs::write(repo.join("input.txt"), "head").unwrap();
+        git(&repo, &["commit", "-qam", "the judged change"]);
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+        git(&repo, &["checkout", "-qb", "landing", &base]);
+        std::fs::write(repo.join("unrelated.txt"), "other change").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "the target advanced"]);
+        let target = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["cherry-pick", &head]);
+        let landed = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        f.db.execute(
+            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
+            (repo.to_string_lossy().into_owned(),),
+        )
+        .await
+        .unwrap();
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
+        f.db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('issue-a','project-a',1,'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('exec-a','r','issue-a','project-a','running',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
+               VALUES('job-a','project-a','issue-a','exec-a','running','builder','builder','review-branch','main',1,1);",
+        ).await.unwrap();
+
+        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
+        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
+        let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let judged = captured_keys(&f, &jj, &store, &head, &base);
+        let carried = captured_keys(&f, &jj, &store, &landed, &target);
+        assert_eq!(judged.input_hashes, carried.input_hashes);
+        assert_ne!(judged.tree_hash, carried.tree_hash);
+        f.observe_at_cadence(&judged, true, "write-pass", "write");
+        for (passed, id) in [(true, "manual-pass"), (false, "manual-fail")] {
+            // Like the original carry, it overwrites the content-keyed row
+            // but answers no reuse lookup under the head's runtime.
+            let expected = std::mem::replace(&mut f.tools, "rustc=foreign;bun=foreign".into());
+            f.observe_at_cadence(&carried, passed, id, "manual");
+            f.tools = expected;
+            let cached = f.db.query_one(
+                "SELECT source_observation_id FROM check_result_cache WHERE check_name='validate'",
+                (),
+                |row| row.text(0),
+            ).await.unwrap();
+            assert_eq!(cached, id);
+            f.orch
+                .invalidate_node_check_status("job-a", "test-same-key-overwrite");
+            let statuses = node_check_statuses_at_head(&f.orch, "job-a", &head)
+                .await
+                .unwrap();
+            let settlement =
+                crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
+                    .await
+                    .unwrap();
+            let snapshot = crate::pr_data::actions::resolution::lane_snapshot_for_test(
+                &f.orch, &f.db, "job-a", &head, &landed,
+            )
+            .await;
+            for projected in [&statuses, &settlement.statuses] {
+                assert_eq!(projected.len(), 1);
+                assert_eq!(projected[0].state, NodeCheckState::Passed);
+                assert_eq!(projected[0].observation_id.as_deref(), Some("write-pass"));
+            }
+            assert_eq!(snapshot["unverified"], serde_json::json!([]));
+            assert_eq!(snapshot["systematicChecks"][0]["state"], "passed");
+            assert_eq!(
+                snapshot["systematicChecks"][0]["observation"]["id"],
+                "write-pass"
+            );
+        }
+
+        let mut different_inputs = judged.clone();
+        different_inputs
+            .input_hashes
+            .insert("validate".into(), "another-key".into());
+        f.observe_at_cadence(&different_inputs, true, "different-key-pass", "write");
+        f.orch
+            .invalidate_node_check_status("job-a", "test-alias-key-mismatch");
+        let status = node_check_statuses_at_head(&f.orch, "job-a", &head)
+            .await
+            .unwrap();
+        assert_eq!(status[0].state, NodeCheckState::Pending);
+        assert!(status[0].observation_id.is_none());
+        let snapshot = crate::pr_data::actions::resolution::lane_snapshot_for_test(
+            &f.orch, &f.db, "job-a", &head, &landed,
+        )
+        .await;
+        assert_eq!(
+            snapshot["systematicChecks"][0]["noVerdict"]["reason"],
+            "neverRan"
+        );
+        assert_eq!(snapshot["unverified"], serde_json::json!(["validate"]));
+
+        // The runner that planned the key is not necessarily the machine that
+        // executed it. A same-key run on an excluded platform cannot answer.
+        f.observation_platform = "plan9".into();
+        f.observe_at_cadence(&judged, true, "foreign-platform-pass", "write");
+        for cache_present in [true, false] {
+            if !cache_present {
+                f.db.execute(
+                    "DELETE FROM check_result_cache WHERE source_observation_id='foreign-platform-pass'",
+                    (),
+                ).await.unwrap();
+            }
+            let status = node_check_statuses_at_head(&f.orch, "job-a", &head)
+                .await
+                .unwrap();
+            assert_eq!(status[0].state, NodeCheckState::Pending);
+            assert!(status[0].observation_id.is_none());
+        }
     }
 
     /// The order cairn/6681 resolved in. A review wave is submitted at the

@@ -1,6 +1,6 @@
 //! `tree: impact` lanes: a check whose inputs are a bounded set of files runs
 //! on the runner, with no cell and no placement, in a scratch directory holding
-//! exactly the files its `impact` globs select at the commit under test.
+//! the files its `impact` globs select and the root toolchain pin at the commit under test.
 //!
 //! The command runs unchanged; only what it can see changes. The slice is built
 //! from the same [`selected_entries`] the check's cache key hashes, read from
@@ -13,7 +13,7 @@
 //! batch's reservation, so suppression budgets, retries, and recording are the
 //! cell path's own; only the execution differs. The result carries a
 //! colocated-executor account, so its observation names the runner's machine
-//! and environment exactly as a check the coordinator ran itself.
+//! and the environment and toolchain measured in the slice.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -210,7 +210,8 @@ pub(crate) enum SliceError {
 }
 
 /// Write the entries `selector` takes from `commit`'s tree under `root`,
-/// keeping file modes and symlinks, and return how many were written.
+/// keeping file modes and symlinks, and return the number of selected inputs.
+/// The root toolchain pin is runtime configuration, not a selected input.
 pub(crate) fn materialize(
     repository: &Path,
     commit: &str,
@@ -246,7 +247,11 @@ pub(crate) fn materialize(
     }
     std::fs::create_dir_all(root).map_err(|error| SliceError::Read(error.to_string()))?;
     let mut total: u64 = 0;
-    for (path, oid) in &selected {
+    let toolchain_pins = entries.iter().filter(|(path, _)| {
+        matches!(path.as_str(), "rust-toolchain" | "rust-toolchain.toml")
+            && !selected.iter().any(|entry| entry.0 == *path)
+    });
+    for (path, oid) in selected.iter().copied().chain(toolchain_pins) {
         let bytes = store
             .blob(oid, &limits)
             .map_err(|error| SliceError::Read(format!("{path}: {error}")))?;
@@ -421,9 +426,25 @@ async fn spawn(
         .stderr(stderr)
         .kill_on_drop(true);
     let footprint = EnvFootprint::of(&env);
-    for (key, value) in env {
-        command.env(key, value);
-    }
+    command.envs(env.iter().map(|(key, value)| (key, value)));
+    let declared_environment =
+        cairn_checkenv::verdict_environment_hash(item.verdict_environment_names.clone(), |name| {
+            env.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+                .or_else(|| std::env::var(name).ok())
+        });
+    let probe_root = root.to_path_buf();
+    let toolchain = tokio::task::spawn_blocking(move || {
+        cairn_checkenv::toolchain_identity_in(&probe_root, env)
+    })
+    .await
+    .map_err(|error| {
+        CheckExecutionFailure::substrate(
+            SubstrateFailureShape::Preparation,
+            format!("measure the slice toolchain: {error}"),
+        )
+    })?;
     #[cfg(unix)]
     command.process_group(0);
     let timeout = if item.timeout_ms == 0 {
@@ -463,7 +484,12 @@ async fn spawn(
         output: header + &body,
         timed_out,
         duration_ms: Some(duration_ms as i64),
-        provenance: Some(runner_account(started_at, duration_ms)),
+        provenance: Some(runner_account(
+            started_at,
+            duration_ms,
+            toolchain,
+            declared_environment,
+        )),
         publication: None,
     })
 }
@@ -493,10 +519,13 @@ fn unix_ms() -> u64 {
 }
 
 /// The account a slice lane records: the runner's own machine, as the
-/// colocated executor. Environment, toolchain, and verdict-environment fields
-/// are left for the recorder, which fills them from this process when the
-/// executor is the coordinator itself.
-fn runner_account(started_at: u64, duration_ms: u64) -> CellExecutionMeta {
+/// colocated executor, with the toolchain measured in the slice itself.
+fn runner_account(
+    started_at: u64,
+    duration_ms: u64,
+    toolchain: String,
+    declared_environment: String,
+) -> CellExecutionMeta {
     CellExecutionMeta {
         executor_protocol_version: None,
         commands_exited_at_unix_ms: None,
@@ -521,9 +550,9 @@ fn runner_account(started_at: u64, duration_ms: u64) -> CellExecutionMeta {
         environment_fingerprint: String::new(),
         verdict_platform: Some(std::env::consts::OS.to_string()),
         verdict_arch: Some(std::env::consts::ARCH.to_string()),
-        verdict_environment_hash: None,
+        verdict_environment_hash: Some(declared_environment),
         sandbox: None,
-        toolchain_fingerprint: None,
+        toolchain_fingerprint: Some(toolchain),
         containment: None,
         stop: None,
         test_phase: None,

@@ -48,7 +48,7 @@ use async_trait::async_trait;
 use cairn_common::executor_protocol::{
     CellOutcome, CellRequest, CellUnavailableReason, CommandStop, CommandTeardown, MutationPolicy,
     NodeScratchGrant, OperatorEnvironment, ProcessBatchItemOutcome, ProcessSandboxMode,
-    ProfileRefusal, ScratchWriteBackOutcome,
+    ProfileRefusal, SandboxDenialEvidence, ScratchWriteBackOutcome,
 };
 use cairn_common::requests::{
     DeclaredPublish, FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport,
@@ -325,7 +325,9 @@ pub(crate) enum Observed {
         environment: Option<OperatorEnvironment>,
         /// The sandbox refusal the executor recognised in the output, when
         /// the spawn carried a profile.
-        profile_refusal: Option<ProfileRefusal>,
+        profile_refusal: Option<Box<ProfileRefusal>>,
+        /// What the command's own sandbox refused it.
+        sandbox_denials: Vec<SandboxDenialEvidence>,
         /// Why the executor ended the command, when it did.
         stopped: Option<Box<CommandStop>>,
         /// How the executor's teardown ended it, when it ended it.
@@ -347,6 +349,7 @@ struct ActItem {
     output: String,
     environment: Option<OperatorEnvironment>,
     profile_refusal: Option<ProfileRefusal>,
+    sandbox_denials: Vec<SandboxDenialEvidence>,
     stopped: Option<CommandStop>,
     teardown: Option<CommandTeardown>,
     started_at_ms: Option<u64>,
@@ -354,8 +357,8 @@ struct ActItem {
 
 /// The act's one item as the batch reported it: a batch's `Completed` output
 /// is its items' outcomes as JSON, and its exit code only says whether every
-/// item succeeded. The item's own exit code, body, environment and refusal are
-/// the command's. Output that is not one item outcome is kept as it came.
+/// item succeeded. The item's own exit code, body, environment, refusal and
+/// sandbox denials are the command's. Output that is not one item outcome is kept as it came.
 fn act_item(exit_code: Option<i32>, timed_out: bool, output: &str) -> ActItem {
     match serde_json::from_str::<Vec<ProcessBatchItemOutcome>>(output) {
         Ok(items) if items.len() == 1 => {
@@ -366,6 +369,7 @@ fn act_item(exit_code: Option<i32>, timed_out: bool, output: &str) -> ActItem {
                 output: item.body,
                 environment: item.operator_environment,
                 profile_refusal: item.profile_refusal,
+                sandbox_denials: item.sandbox_denials,
                 stopped: item.stop,
                 teardown: item.teardown,
                 started_at_ms: (item.started_at_unix_ms > 0).then_some(item.started_at_unix_ms),
@@ -377,6 +381,7 @@ fn act_item(exit_code: Option<i32>, timed_out: bool, output: &str) -> ActItem {
             output: output.to_string(),
             environment: None,
             profile_refusal: None,
+            sandbox_denials: Vec::new(),
             stopped: None,
             teardown: None,
             started_at_ms: None,
@@ -391,10 +396,19 @@ fn observe(outcome: &CellOutcome) -> Observed {
             output,
             timed_out,
             metadata,
+            sandbox_denials,
             ..
         } => {
             let item = act_item(*exit_code, *timed_out, output);
+            // The act is the batch's one item, so the cell's evidence is the
+            // item's when the item outcome itself could not be read.
+            let sandbox_denials = if item.sandbox_denials.is_empty() {
+                sandbox_denials.clone()
+            } else {
+                item.sandbox_denials
+            };
             Observed::Ran {
+                sandbox_denials,
                 exit_code: item.exit_code,
                 timed_out: item.timed_out,
                 output: item.output,
@@ -402,7 +416,7 @@ fn observe(outcome: &CellOutcome) -> Observed {
                 device_id: metadata.executor_device_id.clone(),
                 connection_generation: metadata.executor_connection_generation,
                 environment: item.environment,
-                profile_refusal: item.profile_refusal,
+                profile_refusal: item.profile_refusal.map(Box::new),
                 stopped: item.stopped.map(Box::new),
                 teardown: item.teardown.map(Box::new),
                 started_at_ms: item.started_at_ms,
@@ -547,6 +561,7 @@ fn empty_report(attempt_id: &str) -> FencedCommandReport {
         sealed_commit: None,
         base: None,
         sandbox_refusal: None,
+        sandbox_denials: Vec::new(),
         stopped: None,
         teardown: None,
         started_at_ms: None,
@@ -574,11 +589,13 @@ fn apply_observed(
             connection_generation,
             environment,
             profile_refusal: _,
+            sandbox_denials,
             stopped,
             teardown,
             started_at_ms,
         } => {
             report.started_at_ms = started_at_ms;
+            report.sandbox_denials = sandbox_denials;
             // A pinned request cannot land on another machine id, but a
             // re-enrolled machine keeps its id; a different device is not the
             // machine the operator accepted, so success is not claimed.
@@ -1236,7 +1253,7 @@ fn rerun_refusal(
         (Some(0), false) => Err(Some(format!(
             "the output contains a sandbox refusal (`{line}`) but the command exited 0, so it was not rerun; file it again with `sandbox:\"none\"` if that part mattered"
         ))),
-        (Some(_), false) => Ok(refusal.clone()),
+        (Some(_), false) => Ok((**refusal).clone()),
         (None, false) => Err(None),
     }
 }
@@ -1296,6 +1313,7 @@ fn refused_attempt(first: &ActRun, attempt_id: &str) -> Option<FencedCommandRefu
         output,
         duration_ms,
         profile_refusal: Some(refusal),
+        sandbox_denials,
         ..
     } = &first.observed
     else {
@@ -1305,11 +1323,12 @@ fn refused_attempt(first: &ActRun, attempt_id: &str) -> Option<FencedCommandRefu
         sandbox: ProcessSandboxMode::CredentialFloor,
         exit_code: *exit_code,
         timed_out: *timed_out,
-        refusal: refusal.clone(),
+        refusal: (**refusal).clone(),
         duration_ms: *duration_ms,
         output: head_and_tail(output, REFUSED_OUTPUT_BYTES, REFUSED_OUTPUT_HEAD_BYTES),
         output_bytes: Some(output.len() as u64),
         cell_attempt_id: attempt_id.to_string(),
+        sandbox_denials: sandbox_denials.clone(),
     })
 }
 
@@ -2072,6 +2091,7 @@ mod tests {
             connection_generation: generation,
             environment: None,
             profile_refusal: None,
+            sandbox_denials: Vec::new(),
             stopped: None,
             teardown: None,
             started_at_ms: Some(5_000),
@@ -2094,12 +2114,13 @@ mod tests {
             device_id: "device-1".into(),
             connection_generation: 4,
             environment: None,
-            profile_refusal: Some(ProfileRefusal {
+            profile_refusal: Some(Box::new(ProfileRefusal {
                 signature:
                     cairn_common::executor_protocol::ProfileRefusalSignature::CannotRunWhileSandboxed,
                 line: LOG_REFUSAL.into(),
                 tool: None,
-            }),
+            })),
+            sandbox_denials: Vec::new(),
             stopped: None,
             teardown: None,
             started_at_ms: Some(1_000),
@@ -2178,9 +2199,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_run_is_run_again_with_no_sandbox_and_reported_once_with_both() {
+        let denial = SandboxDenialEvidence {
+            denial: cairn_common::executor_protocol::SandboxDenial::Path(
+                "/Users/op/.config/gh/hosts.yml".into(),
+            ),
+            operation: Some("file-read-data".into()),
+            command: "log".into(),
+            stream_id: "s:0".into(),
+        };
+        let mut first = refused(64, false);
+        if let Observed::Ran {
+            sandbox_denials, ..
+        } = &mut first
+        {
+            sandbox_denials.push(denial.clone());
+        }
         let (events, report) = perform(
             &accepted(),
-            vec![act_run(refused(64, false)), act_run(ran(0, "device-1", 4))],
+            vec![act_run(first), act_run(ran(0, "device-1", 4))],
             Ok(()),
         )
         .await;
@@ -2199,6 +2235,9 @@ mod tests {
         assert_eq!(first.duration_ms, Some(400));
         assert!(first.output.contains(LOG_REFUSAL));
         assert_eq!(first.cell_attempt_id, "att");
+        // The floor's denial stays with the run it refused, not the rerun.
+        assert_eq!(first.sandbox_denials, [denial]);
+        assert!(body.sandbox_denials.is_empty());
     }
 
     #[tokio::test]
@@ -2409,6 +2448,51 @@ mod tests {
             assert_eq!(executor.connection_generation, 4);
             assert_eq!(body.detail, None);
         }
+    }
+
+    /// The executor's record of what the act's sandbox refused reaches the
+    /// report from the cell outcome, and a run with none adds no key.
+    #[test]
+    fn the_report_carries_the_sandbox_denials_the_item_recorded() {
+        let output = json!([{
+            "header": "fenced_command", "body": "cat: ~/.ssh/id_ed25519: Operation not permitted",
+            "succeeded": false, "suspended": false, "exitCode": 1, "timedOut": false,
+            "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1,
+            "sandboxDenials": [{
+                "denial": {"scope": "path", "path": "/Users/op/.ssh/id_ed25519"},
+                "operation": "file-read-data", "command": "cat", "streamId": "s:0"
+            }]
+        }])
+        .to_string();
+        let mut metadata = crate::fleet::Fleet::default().execution_meta_for_test();
+        metadata.executor_device_id = "device-1".into();
+        metadata.executor_connection_generation = 4;
+        let outcome = CellOutcome::Completed {
+            request_id: "fenced_command:att".into(),
+            attempt_id: "att".into(),
+            exit_code: Some(1),
+            output,
+            timed_out: false,
+            metadata,
+            mutation_delta: None,
+            sandbox_denials: Vec::new(),
+            tracked_modifications: None,
+            node_scratch: None,
+        };
+        let report = report_for(observe(&outcome), &accepted(), "mac", "att", None);
+        let denials = read(&report).sandbox_denials;
+        assert_eq!(denials.len(), 1, "{:?}", report.document);
+        assert_eq!(
+            denials[0].describe(),
+            "Sandbox denied: file-read-data on /Users/op/.ssh/id_ed25519"
+        );
+
+        let clean = report_for(ran(0, "device-1", 4), &accepted(), "mac", "att", None);
+        assert!(
+            clean.document.get("sandboxDenials").is_none(),
+            "{}",
+            clean.document
+        );
     }
 
     #[test]
@@ -2721,6 +2805,7 @@ mod tests {
                 output: "plain".into(),
                 environment: None,
                 profile_refusal: None,
+                sandbox_denials: Vec::new(),
                 stopped: None,
                 teardown: None,
                 started_at_ms: None,

@@ -8,7 +8,11 @@
 //! directly. A preview's target lives under `{buildRoot}/previews`, which is no
 //! routed build-service root, so the cache wrapper would compile directly
 //! anyway; and the confined steps cannot even read the wrapper, so naming it as
-//! `RUSTC_WRAPPER` would fail the build before rustc ran.
+//! `RUSTC_WRAPPER` would fail the build before rustc ran. It is withheld here,
+//! not by the batch rule an operator act's goes through
+//! (`dispatch::takes_build_service_env`), because a preview's dependency fetch
+//! runs as ordinary branch code with nothing on the batch to mark it a
+//! preview's.
 
 use cairn_common::executor_protocol::{CellOutcome, CellRequest, ProcessBatch};
 

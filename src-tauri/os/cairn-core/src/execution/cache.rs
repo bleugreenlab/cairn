@@ -106,6 +106,7 @@ pub(crate) struct CheckResultIdentity {
 pub(crate) async fn list_check_results_for_inputs_conn(
     conn: &crate::storage::TrackedConnection,
     project_id: &str,
+    checks: &std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
     head: HeadVerdictKeys<'_>,
 ) -> DbResult<Vec<crate::execution::checks_status::LaneRow>> {
     let scope = infra_suppression_scope(head.job_id, head.commit_sha);
@@ -114,8 +115,16 @@ pub(crate) async fn list_check_results_for_inputs_conn(
     let sql = head_rows_sql();
     let mut out = Vec::new();
     for (check_name, input_hash) in lanes {
+        let platforms = checks
+            .get(check_name)
+            .map(crate::execution::check_identity::verdict_platforms)
+            .unwrap_or_default();
+        let scope = OwnLaneScope {
+            suppression: &scope,
+            platforms: &platforms,
+        };
         let rows =
-            own_lane_rows(conn, &sql, project_id, check_name, input_hash, head, &scope).await?;
+            own_lane_rows(conn, &sql, project_id, check_name, input_hash, head, scope).await?;
         let current = crate::execution::checks_status::select_lane_row(rows);
         let answered = current.as_ref().is_some_and(|lane| {
             crate::execution::checks_status::entry_existence(&lane.row).answers_the_lane()
@@ -124,7 +133,7 @@ pub(crate) async fn list_check_results_for_inputs_conn(
             out.extend(current);
             continue;
         }
-        let earlier = earlier_build_lane(conn, &sql, project_id, check_name, head, &scope).await?;
+        let earlier = earlier_build_lane(conn, &sql, project_id, check_name, head, scope).await?;
         match (earlier, current) {
             (Some(mut earlier), current)
                 if crate::execution::checks_status::entry_existence(&earlier.row)
@@ -145,6 +154,25 @@ pub(crate) async fn list_check_results_for_inputs_conn(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+struct OwnLaneScope<'a> {
+    suppression: &'a str,
+    platforms: &'a [String],
+}
+
+impl OwnLaneScope<'_> {
+    fn accepts_platform(self, platform: Option<&str>) -> bool {
+        // Legacy own rows may lack an attestation. That does not make them
+        // reusable; reuse requires its own platform and environment proof.
+        self.platforms.is_empty()
+            || platform.is_none_or(|platform| {
+                self.platforms
+                    .iter()
+                    .any(|trusted| trusted.eq_ignore_ascii_case(platform))
+            })
+    }
+}
+
 /// The lane rows `head` holds at its own tree under one `(check, input hash)`.
 async fn own_lane_rows(
     conn: &crate::storage::TrackedConnection,
@@ -153,16 +181,25 @@ async fn own_lane_rows(
     check_name: &str,
     input_hash: &str,
     head: HeadVerdictKeys<'_>,
-    scope: &str,
+    scope: OwnLaneScope<'_>,
 ) -> DbResult<Vec<CheckResultCacheEntry>> {
     let mut rows = conn
         .query(
             sql,
-            params![project_id, check_name, input_hash, head.tree_hash, scope],
+            params![
+                project_id,
+                check_name,
+                input_hash,
+                head.tree_hash,
+                scope.suppression
+            ],
         )
         .await?;
     let mut lane = Vec::new();
     while let Some(row) = rows.next().await? {
+        if !scope.accepts_platform(row.opt_text(25)?.as_deref()) {
+            continue;
+        }
         let entry = row_to_check_result(&row)?;
         let infrastructure = entry
             .failure_kind
@@ -181,6 +218,36 @@ async fn own_lane_rows(
         }
         lane.push(entry);
     }
+    drop(rows);
+    let mut aliases = conn
+        .query(
+            &own_alias_rows_sql(),
+            params![
+                project_id,
+                head.commit_sha,
+                check_name,
+                input_hash,
+                head.tree_hash,
+                crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+                revision_source(head.governing_revision),
+                head.governing_revision
+                    .workspace_commit()
+                    .map(|(_, sha)| sha),
+            ],
+        )
+        .await?;
+    while let Some(row) = aliases.next().await? {
+        if !scope.accepts_platform(row.opt_text(25)?.as_deref()) {
+            continue;
+        }
+        let entry = row_to_check_result(&row)?;
+        if !lane
+            .iter()
+            .any(|known| known.source_observation_id == entry.source_observation_id)
+        {
+            lane.push(entry);
+        }
+    }
     Ok(lane)
 }
 
@@ -197,7 +264,7 @@ async fn earlier_build_lane(
     project_id: &str,
     check_name: &str,
     head: HeadVerdictKeys<'_>,
-    scope: &str,
+    scope: OwnLaneScope<'_>,
 ) -> DbResult<Option<crate::execution::checks_status::LaneRow>> {
     use crate::execution::checks_status::{entry_existence, select_lane_row};
     let mut attempt = None;
@@ -222,29 +289,40 @@ async fn earlier_build_lane(
 /// The runner builds other than this one that recorded a verdict row at
 /// `tree_hash`, newest first, at most [`EARLIER_BUILDS_LIMIT`].
 ///
-/// It seeks the cache's `(project_id, tree_hash)` index and then each source
+/// It seeks the cache by tree and fresh aliases by commit, then each source
 /// observation by its key, so it never walks the observation history.
 pub(crate) fn earlier_builds_at_tree(
     db: Arc<LocalDb>,
     project_id: &str,
     tree_hash: &str,
+    commit_sha: &str,
 ) -> Result<Vec<String>, String> {
-    let (project_id, tree_hash) = (project_id.to_string(), tree_hash.to_string());
+    let (project_id, tree_hash, commit_sha) = (
+        project_id.to_string(),
+        tree_hash.to_string(),
+        commit_sha.to_string(),
+    );
     let judged = tree_hash.clone();
     let current = cairn_checkenv::implementation_identity().to_string();
     run_checkpoint_cache_db(async move {
         db.read(move |conn| {
             Box::pin(async move {
+                let aliases = check_aliases_sql(
+                    "project_id = ?1 AND commit_sha = ?3 AND tree_hash = ?2 AND disposition = 'fresh'",
+                    "",
+                );
                 let mut rows = conn
                     .query(
                         &format!(
                             "SELECT DISTINCT source_observation_id
                                FROM check_result_cache INDEXED BY idx_check_result_cache_project_tree
                               WHERE project_id = ?1 AND tree_hash = ?2 AND {}
-                                AND source_observation_id IS NOT NULL",
+                                AND source_observation_id IS NOT NULL
+                              UNION
+                             SELECT source_observation_id FROM {aliases}",
                             RowFamily::Verdict.predicate("row_family"),
                         ),
-                        params![project_id.as_str(), tree_hash.as_str()],
+                        params![project_id.as_str(), tree_hash.as_str(), commit_sha.as_str()],
                     )
                     .await?;
                 let mut sources = Vec::new();
@@ -579,7 +657,8 @@ fn head_rows_sql() -> String {
                 r.job_id, r.cached, r.failure_kind, r.executor_id, r.executor_device_id,
                 r.executor_connection_generation, r.executor_slot_id, r.executor_lease_epoch,
                 r.executor_started_at_unix_ms, r.executor_finished_at_unix_ms,
-                r.toolchain_fingerprint, r.infra_failure_streak, json_object('source',r.config_source,'commit',r.defined_by_commit_sha,'project',r.config_project_id,'store',r.config_store_sha), r.source_observation_id, r.source_observation_evicted
+                r.toolchain_fingerprint, r.infra_failure_streak, json_object('source',r.config_source,'commit',r.defined_by_commit_sha,'project',r.config_project_id,'store',r.config_store_sha), r.source_observation_id, r.source_observation_evicted,
+                r.verdict_platform
            FROM check_result_cache r INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
           WHERE r.project_id = ?1 AND r.check_name = ?2 AND r.input_hash = ?3
             AND (({} AND r.tree_hash = ?4)
@@ -587,6 +666,32 @@ fn head_rows_sql() -> String {
           ORDER BY r.ran_at DESC, r.rowid DESC",
         RowFamily::Verdict.predicate("r.row_family"),
         RowFamily::InfraSuppression.predicate("r.row_family"),
+    )
+}
+
+/// A fresh verdict survives replacement of the same input key in the reuse
+/// cache. A reuse alias is not an own verdict: it still needs the reuse checks.
+fn own_alias_rows_sql() -> String {
+    let aliases = check_aliases_sql(
+        "project_id = ?1 AND commit_sha = ?2 AND check_name = ?3
+         AND input_hash = ?4 AND tree_hash = ?5 AND result_schema_version = ?6
+         AND disposition = 'fresh'",
+        "AND config_store_sha = ?8",
+    );
+    format!(
+        "SELECT o.project_id, o.tree_hash, o.input_hash, o.check_name, o.exit_code,
+                o.verdict = 'passed', o.output_tail, o.duration_ms, o.ran_at, o.verdict_result_json,
+                o.job_id, 0, o.failure_kind, o.executor_id, o.executor_device_id,
+                o.executor_connection_generation, o.executor_slot_id, o.executor_lease_epoch,
+                o.executor_started_at_unix_ms, o.executor_finished_at_unix_ms,
+                o.toolchain_fingerprint, NULL,
+                json_object('source',o.config_source,'commit',o.defined_by_commit_sha,'project',o.config_project_id,'store',o.config_store_sha),
+                o.id, 0, o.verdict_platform
+           FROM {aliases} a
+           JOIN check_result_observations o ON o.id = a.source_observation_id
+          WHERE {}
+          ORDER BY a.evaluated_at DESC, o.id",
+        config_source_family_sql("?7", "a.config_source"),
     )
 }
 
@@ -696,7 +801,7 @@ impl CheckResultIdentity {
 /// empty environment fingerprint, which deliberately cannot match a requesting
 /// machine's key. The recorder is the only reliable source of which row a run
 /// wrote, including those diagnostic-only legacy rows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RecordedCheckObservation {
     pub id: String,
     /// The number the row took within its project: its citation,
@@ -3040,13 +3145,23 @@ fn projected_verdict_row_sql() -> String {
     )
 }
 
-const CHECK_ALIASES: &str = "(SELECT project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
-    source_observation_id,tree_hash,input_hash,disposition,evaluated_at,defined_by_commit_sha,
-    CASE WHEN defined_by_commit_sha IS NOT NULL THEN 'in_tree' END AS config_source,
-    NULL AS config_project_id,NULL AS config_store_sha FROM check_result_commit_aliases
-    UNION ALL SELECT project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
-    source_observation_id,tree_hash,input_hash,disposition,evaluated_at,NULL,'workspace',project_id,config_store_sha
-    FROM check_result_workspace_aliases)";
+/// Put the key predicates in each arm: Turso does not push outer filters
+/// through this union when it joins the observation table.
+fn check_aliases_sql(predicate: &str, workspace_suffix: &str) -> String {
+    format!(
+        "(SELECT project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
+            source_observation_id,tree_hash,input_hash,disposition,evaluated_at,defined_by_commit_sha,
+            CASE WHEN defined_by_commit_sha IS NOT NULL THEN 'in_tree' END AS config_source,
+            NULL AS config_project_id,NULL AS config_store_sha FROM check_result_commit_aliases
+           WHERE {predicate}
+         UNION ALL SELECT project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
+            source_observation_id,tree_hash,input_hash,disposition,evaluated_at,NULL,'workspace',project_id,config_store_sha
+           FROM check_result_workspace_aliases
+          WHERE {predicate} {workspace_suffix})"
+    )
+}
+const ALIAS_ENVIRONMENT_KEY: &str = "project_id = ?1 AND commit_sha = ?2 AND check_name = ?3
+    AND environment_fingerprint = ?4 AND result_schema_version = ?5";
 
 /// Whether `column`'s configuration source belongs to the family `param` names
 /// (`'in_tree'` or `'workspace'`). InTree is every source that is not Workspace:
@@ -3062,13 +3177,12 @@ fn config_source_family_sql(param: &str, column: &str) -> String {
 /// The observation one commit alias names: its verdict, failure kind, and the
 /// input hash it judged.
 fn aliased_observation_sql() -> String {
+    let aliases = check_aliases_sql(ALIAS_ENVIRONMENT_KEY, "AND config_store_sha = ?7");
     format!(
         "SELECT o.id, o.verdict, o.failure_kind, o.input_hash
-       FROM {CHECK_ALIASES} a
+       FROM {aliases} a
        JOIN check_result_observations o ON o.id = a.source_observation_id
-      WHERE a.project_id = ?1 AND a.commit_sha = ?2 AND a.check_name = ?3
-        AND a.environment_fingerprint = ?4 AND a.result_schema_version = ?5
-        AND {} AND a.config_store_sha IS ?7",
+      WHERE {} AND a.config_store_sha IS ?7",
         config_source_family_sql("?6", "a.config_source"),
     )
 }
@@ -4102,6 +4216,7 @@ pub fn get_check_result_observation_at_revision(
             Box::pin(async move {
                 let alias_family = config_source_family_sql("?6", "a.config_source");
                 let source_family = config_source_family_sql("?6", "o.config_source");
+                let aliases = check_aliases_sql(ALIAS_ENVIRONMENT_KEY, "");
                 let mut rows = conn.query(
                     format!("SELECT a.disposition,a.tree_hash,a.input_hash,a.evaluated_at,
                             o.id,o.project_id,o.commit_sha,o.tree_hash,o.check_name,o.input_hash,
@@ -4116,11 +4231,9 @@ pub fn get_check_result_observation_at_revision(
                             {OBSERVATION_PHASE_COLUMNS},o.verdict_result_json,o.number,
                             o.plan_audit_state,o.plan_audit_note,o.nested_sandbox_lane,
                             o.cell_class_age_ms,o.executor_protocol_version
-                       FROM {CHECK_ALIASES} a
+                       FROM {aliases} a
                        JOIN check_result_observations o ON o.id=a.source_observation_id
-                      WHERE a.project_id=?1 AND a.commit_sha=?2 AND a.check_name=?3
-                        AND a.environment_fingerprint=?4 AND a.result_schema_version=?5
-                        AND (?6 IS NULL
+                      WHERE (?6 IS NULL
                              OR ({alias_family} AND {source_family} AND a.config_store_sha IS ?7))
                       ORDER BY a.evaluated_at DESC, o.ran_at DESC LIMIT 1"),
                     params![keys.0.as_str(),keys.1.as_str(),keys.2.as_str(),keys.3.as_str(),result_schema_version, revision.as_ref().map(revision_source), revision.as_ref().and_then(ConfigRevision::workspace_commit).map(|(_,s)|s)]
@@ -6761,7 +6874,13 @@ pub(crate) mod tests {
         run_checkpoint_cache_db(async move {
             db.read(move |conn| {
                 Box::pin(async move {
-                    list_check_results_for_inputs_conn(conn, "project-a", head.keys()).await
+                    list_check_results_for_inputs_conn(
+                        conn,
+                        "project-a",
+                        &Default::default(),
+                        head.keys(),
+                    )
+                    .await
                 })
             })
             .await
@@ -9034,7 +9153,13 @@ pub(crate) mod tests {
             reader
                 .read(move |conn| {
                     Box::pin(async move {
-                        list_check_results_for_inputs_conn(conn, "project-a", head.keys()).await
+                        list_check_results_for_inputs_conn(
+                            conn,
+                            "project-a",
+                            &Default::default(),
+                            head.keys(),
+                        )
+                        .await
                     })
                 })
                 .await
@@ -9468,6 +9593,7 @@ pub(crate) mod tests {
                     list_check_results_for_inputs_conn(
                         conn,
                         "project-a",
+                        &Default::default(),
                         HeadVerdictKeys {
                             base_lint: None,
                             tree_hash: "tree",

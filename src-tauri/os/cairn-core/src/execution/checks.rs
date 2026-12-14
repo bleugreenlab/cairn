@@ -3406,7 +3406,7 @@ pub(crate) async fn head_verdicts_conn(
 ) -> crate::storage::DbResult<Vec<crate::execution::checks_status::LaneRow>> {
     use crate::execution::checks_status::{select_lane_row, LaneRow};
     let mut by_name: HashMap<String, LaneRow> =
-        crate::execution::cache::list_check_results_for_inputs_conn(conn, project_id, head)
+        crate::execution::cache::list_check_results_for_inputs_conn(conn, project_id, checks, head)
             .await?
             .into_iter()
             .map(|lane| (lane.row.check_name.clone(), lane))

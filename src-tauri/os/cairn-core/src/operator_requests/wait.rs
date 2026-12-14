@@ -883,6 +883,7 @@ pub fn render_fenced_command(
             "Ran twice. The first attempt, under the credential floor, {ended} with `{}`{after}; Cairn ran the whole command again from the start with no sandbox, so anything before that point ran twice. The result below is the second run.",
             first.refusal.line
         ));
+        lines.extend(first.sandbox_denials.iter().map(|denial| denial.describe()));
         let output = match output_view {
             FencedCommandOutput::Window => first.output.trim_end_matches('\n'),
             FencedCommandOutput::Whole { .. } => &first.output,
@@ -918,6 +919,12 @@ pub fn render_fenced_command(
     if let Some(detail) = report.detail.as_deref().filter(|detail| !detail.is_empty()) {
         lines.push(format!("Detail: {detail}"));
     }
+    lines.extend(
+        report
+            .sandbox_denials
+            .iter()
+            .map(|denial| denial.describe()),
+    );
     let output = match output_view {
         FencedCommandOutput::Window => report.output.trim_end_matches('\n'),
         FencedCommandOutput::Whole { .. } => &report.output,
@@ -1139,6 +1146,7 @@ mod tests {
             sealed_commit: None,
             base: None,
             sandbox_refusal: None,
+            sandbox_denials: Vec::new(),
             stopped: None,
             teardown: None,
             started_at_ms: None,
@@ -1216,6 +1224,11 @@ mod tests {
         let mut report = fenced(true, Some(0), "Logged in\n\nstderr:\nwarn");
         report["evidence"]["environment"] =
             json!({"source":"login shell /bin/zsh","names":["GH_HOST","PATH","SHELL"]});
+        report["evidence"]["sandboxDenials"] = json!([
+            {"denial": {"scope": "path", "path": "/Users/op/.aws/credentials"},
+             "operation": "file-read-data", "command": "aws", "streamId": "s:0"},
+            {"denial": {"scope": "command"}, "command": "aws", "streamId": "s:0"}
+        ]);
         let done = with_attempt(
             request(RequestKind::FencedCommand, RequestState::Done),
             "a1",
@@ -1229,6 +1242,10 @@ mod tests {
         );
         assert!(text.contains("Output (stdout, then stderr"), "{text}");
         assert!(text.contains("Logged in\n\nstderr:\nwarn"), "{text}");
+        let denied = text
+            .find("Sandbox denied: file-read-data on /Users/op/.aws/credentials\nSandbox denied: access (no path recovered)\n")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(denied < text.find("Output (stdout").unwrap(), "{text}");
         assert!(
             text.contains("Ran in: bash, login shell /bin/zsh; passed GH_HOST, PATH, SHELL"),
             "{text}"

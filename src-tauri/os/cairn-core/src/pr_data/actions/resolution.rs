@@ -1084,6 +1084,32 @@ async fn lane_snapshot_for_job(
     snapshot
 }
 
+#[cfg(test)]
+pub(crate) async fn lane_snapshot_for_test(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    head: &str,
+    landed: &str,
+) -> serde_json::Value {
+    serde_json::to_value(
+        lane_snapshot_for_job(
+            orch,
+            db,
+            job_id,
+            "mr-a",
+            Some(landed),
+            Some(head),
+            LaneSnapshotContext {
+                wave: None,
+                agent_merge: false,
+            },
+        )
+        .await,
+    )
+    .unwrap()
+}
+
 /// How long a resolution waits to read the lanes it records. The landing is
 /// already authoritative, but the claim, the cascade and the merge's reply
 /// wait on this read. Chosen above the slowest read the orchestrator logged

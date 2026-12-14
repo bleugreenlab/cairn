@@ -294,6 +294,9 @@ struct Context {
     returned: Option<Returned>,
     #[serde(default)]
     recorded: bool,
+    /// The publication of an already recorded lane with no fleet identity.
+    #[serde(default)]
+    local_observation: Option<crate::execution::cache::RecordedCheckObservation>,
     #[serde(default)]
     fold: Option<Result<Fold, String>>,
     #[serde(default)]
@@ -305,6 +308,32 @@ struct Context {
     /// never delivered again.
     #[serde(default)]
     delivery_refused: Option<String>,
+}
+
+impl Context {
+    fn outcome_for_wave(
+        &self,
+        returned: &Returned,
+        orch: &Orchestrator,
+        id: &str,
+    ) -> PlannedCheckBatchOutcome {
+        let mut outcome = returned.outcome(orch, id, &self.write_lane);
+        // The wave can cite the request's local observation without recording
+        // it again. If none was recorded, leave recording to the wave so a
+        // refusal does not turn into an unexplained verdict without evidence.
+        if let Some(observation) = self
+            .local_observation
+            .as_ref()
+            .filter(|_| self.recorded && returned.identity.is_none())
+        {
+            for result in outcome.results.values_mut().filter_map(|r| r.as_mut().ok()) {
+                result.publication = Some(
+                    crate::fleet::PublicationCoordination::already_published(observation.clone()),
+                );
+            }
+        }
+        outcome
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -338,7 +367,7 @@ pub(crate) const SETTLED_CONTEXT: &str = "CASE WHEN consumer='write' \
 /// only by a wave replay, and a delivered wave never replays; the request's
 /// answer itself is `outcome_json`.
 const RETIRED_CONTEXT: &str = "json_remove(context_json,'$.write_lane.transport',\
-     '$.write_lane.transport_ref','$.returned.results','$.returned.delta','$.fold','$.terminal')";
+     '$.write_lane.transport_ref','$.returned.results','$.returned.delta','$.fold','$.terminal','$.local_observation')";
 
 /// Whether a write request's context still holds something [`RETIRED_CONTEXT`]
 /// drops, so a retirement pass rewrites only rows it shrinks.
@@ -664,7 +693,7 @@ pub(crate) async fn file_planned_check_request(
             .await?
             .ok_or("write request lost its immutable context")?;
         if let Some(answer) = lane.answer() {
-            return answer.map(|r| r.outcome(orch, &filed.id, &lane.context.write_lane));
+            return answer.map(|r| lane.context.outcome_for_wave(r, orch, &filed.id));
         }
         settled
             .changed()
@@ -705,6 +734,7 @@ pub(super) async fn file(
         write_lane: snapshot.clone(),
         returned: None,
         recorded: false,
+        local_observation: None,
         fold: None,
         final_recording: None,
         terminal: None,
@@ -1256,6 +1286,9 @@ async fn drive_inner(
         super::leave_for_next_boot(orch, &db, id).await;
         return Ok(());
     }
+    if returned.identity.is_none() {
+        checkpoint(&db, id, "local_observation", &outcome.recorded).await?;
+    }
     let manual = super::super::manual::manual_configured_check_result(
         &row.suite,
         &c.write_lane.project_key,
@@ -1477,10 +1510,7 @@ pub(crate) async fn finalize_planned_check_request(
     if !c.recorded {
         return Err("write phase did not finish recording".into());
     }
-    Ok(c.returned
-        .as_ref()
-        .unwrap()
-        .outcome(orch, &id, &c.write_lane))
+    Ok(c.outcome_for_wave(c.returned.as_ref().unwrap(), orch, &id))
 }
 
 /// A later fold invalidated this phase, or the wave ended before it could
@@ -1651,6 +1681,7 @@ pub(crate) async fn install_granted_write_for_test(
         write_lane: snapshot,
         returned: None,
         recorded: false,
+        local_observation: None,
         fold: None,
         final_recording: None,
         terminal: None,

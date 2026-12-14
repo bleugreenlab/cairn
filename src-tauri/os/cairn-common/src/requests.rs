@@ -757,6 +757,11 @@ pub struct FencedCommandReport {
     /// above are then that second attempt's: the one that counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_refusal: Option<FencedCommandRefusedAttempt>,
+    /// What the run's own sandbox refused, as the executor recorded it: under
+    /// the credential floor, a read of an operator credential. It cannot name
+    /// a refusal made to another process the command handed work to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_denials: Vec<crate::wire_vocabulary::SandboxDenialEvidence>,
     /// Why the executor ended the command, when it did rather than the
     /// command ending itself or reaching its timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -794,6 +799,9 @@ pub struct FencedCommandRefusedAttempt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_bytes: Option<u64>,
     pub cell_attempt_id: String,
+    /// What its sandbox refused, as [`FencedCommandReport::sandbox_denials`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_denials: Vec<crate::wire_vocabulary::SandboxDenialEvidence>,
 }
 
 /// Mandatory, versioned authority inputs. No field is inferred from prose.

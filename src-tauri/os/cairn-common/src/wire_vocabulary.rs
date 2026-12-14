@@ -129,6 +129,30 @@ pub struct ProfileRefusal {
     pub tool: Option<String>,
 }
 
+/// What a sandbox refused one subprocess: a path, or a denial the executor
+/// could tie only to the command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "scope", content = "path", rename_all = "camelCase")]
+pub enum SandboxDenial {
+    Path(String),
+    Command,
+}
+
+/// A sandbox denial observed while executing one concrete subprocess.
+///
+/// Pure-verdict callers keep this evidence without replacing the subprocess's
+/// own exit-code verdict. Interactive callers continue to adjudicate `denial`
+/// through the runner callback.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxDenialEvidence {
+    pub denial: SandboxDenial,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    pub command: String,
+    pub stream_id: String,
+}
+
 /// Which login-shell environment an operator act ran with: where it came
 /// from, and the names (never the values) of the variables passed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

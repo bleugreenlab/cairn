@@ -72,6 +72,64 @@ fn the_slice_matches_the_listing_the_key_is_hashed_from() {
     assert_eq!(keyed.len(), 3);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slice_uses_the_sealed_pin_and_attests_the_lane_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let pin = "[toolchain]\nchannel = \"slice-fixture\"\n";
+    write_file(repo.path(), "rust-toolchain.toml", pin.as_bytes());
+    write_file(repo.path(), "input.txt", b"selected");
+    let commit = commit_all(repo.path(), "seal the pin");
+    write_file(repo.path(), "rust-toolchain.toml", b"different checkout");
+    let bin = tempfile::tempdir().unwrap();
+    for (name, script) in [
+        ("rustc", "#!/bin/sh\ncase $(/bin/cat rust-toolchain.toml) in *slice-fixture*) echo 'rustc 1.99.1';; *) exit 1;; esac\necho 'host: fixture'\n"),
+        ("bun", "#!/bin/sh\necho 1.4.4\n"),
+    ] {
+        write_file(bin.path(), name, script.as_bytes());
+        std::fs::set_permissions(bin.path().join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("tree");
+    let files = materialize(repo.path(), &commit, &selector(&["input.txt"]), &root).unwrap();
+    let cleanup = LaneCleanup {
+        scratch: root.clone(),
+        group: std::sync::Mutex::new(None),
+    };
+    let (_, mut item) = lane_with_env(vec![], vec![]);
+    item.timeout_ms = 5_000;
+    item.command = "test -f input.txt && test -f rust-toolchain.toml && bun --version".into();
+    // Inject the probe tools at spawn; lane_env supplies the real agent PATH.
+    let result = spawn(
+        &root,
+        scratch.path(),
+        &item,
+        vec![var("PATH", &path)],
+        files,
+        &cleanup,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.output);
+    let provenance = result.provenance.unwrap();
+    let identity = provenance.toolchain_fingerprint.as_deref().unwrap();
+    assert_eq!(
+        cairn_checkenv::instrument_version(identity, "rustc"),
+        Some("rustc 1.99.1")
+    );
+    assert_eq!(
+        cairn_checkenv::instrument_version(identity, "bun"),
+        Some("1.4.4")
+    );
+}
+
 fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {

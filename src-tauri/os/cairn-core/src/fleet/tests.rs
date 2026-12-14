@@ -14937,12 +14937,15 @@ async fn granted_batch(
     }
 }
 
-/// A branch preview's batch reaches the colocated machine without the
-/// machine's build-service client env, while an ordinary cell batch on the
-/// same machine carries it: the confined runner build cannot read the cache
-/// wrapper `RUSTC_WRAPPER` would name.
+/// A branch preview's batch and an operator act's batch reach the colocated
+/// machine without the machine's build-service client env, while an ordinary
+/// cell batch on the same machine carries it. The confined runner build cannot
+/// read the cache wrapper `RUSTC_WRAPPER` would name; an operator act loses
+/// the wrapper's `CAIRN_*` routing gate to the executor, so its compiles would
+/// go to a daemon that cannot write the act's target directory.
 #[tokio::test]
-async fn a_preview_batch_reaches_the_colocated_machine_without_the_build_service_env() {
+async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_the_build_service_env(
+) {
     let temp = tempfile::tempdir().unwrap();
     let state_dir = temp.path().join("sccache-state").display().to_string();
     std::fs::write(
@@ -15043,20 +15046,86 @@ async fn a_preview_batch_reaches_the_colocated_machine_without_the_build_service
             orch.fleet.submit_preview_batch(&orch, request, batch).await
         })
     };
-    let delivered = granted_batch(&orch, generation, &mut machine).await;
-    let env = &delivered.items[0].env;
-    assert!(
-        !env.iter().any(|(key, _)| {
-            matches!(
-                key.as_str(),
-                "RUSTC_WRAPPER" | "CARGO_BUILD_RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER"
-            ) || key.starts_with("SCCACHE_")
-                || key.starts_with("CAIRN_BUILD_SERVICE_")
-        }),
-        "{env:?}"
-    );
-    assert_eq!(env, &vec![("CARGO_TARGET_DIR".to_string(), target)]);
+    let only_its_own_env = |delivered: &ProcessBatch| {
+        let env = &delivered.items[0].env;
+        assert!(
+            !env.iter().any(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    "RUSTC_WRAPPER" | "CARGO_BUILD_RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER"
+                ) || key.starts_with("SCCACHE_")
+                    || key.starts_with("CAIRN_BUILD_SERVICE_")
+            }),
+            "{env:?}"
+        );
+        assert_eq!(env, &vec![("CARGO_TARGET_DIR".to_string(), target.clone())]);
+    };
+    only_its_own_env(&granted_batch(&orch, generation, &mut machine).await);
     preview.abort();
+
+    let mut request = colocated_request("operator-act");
+    let prepared = orch
+        .fleet
+        .prepare_execution(&orch, &mut request)
+        .await
+        .unwrap_or_else(|outcome| panic!("a colocated request prepares: {outcome:?}"));
+    // The batch an operator act sends, built by the function its submission
+    // uses. The act itself is not submitted here: its cell request selects
+    // only a machine whose credential floor is measured refused, which this
+    // fake machine does not report.
+    let act = crate::operator_requests::fenced_command::OperatorAct::for_test(
+        cairn_common::requests::FencedCommandAct {
+            executor_id: COLOCATED_EXECUTOR_ID.into(),
+            device_id: "device".into(),
+            project_id: "p".into(),
+            branch: "main".into(),
+            commit: "a".repeat(40),
+            cwd: String::new(),
+            command: "cargo build".into(),
+            timeout_ms: 60_000,
+            node: "cairn://p/p/1/1/builder".into(),
+            sandbox: Some(cairn_common::requests::FencedCommandSandbox::Unsandboxed),
+            declaration: None,
+        },
+    );
+    // Registered as the act's submission registers it: dispatch refuses a
+    // batch naming a runner context it does not know.
+    let runner_context_id = "operator-act-context".to_string();
+    orch.fleet.runner_contexts.lock().unwrap().insert(
+        runner_context_id.clone(),
+        RunnerContextEntry::new(
+            &runner_context_id,
+            "operator-act",
+            RunnerCallbackContext {
+                request: None,
+                run_context: None,
+                check_status_board: None,
+                run_batch_request_id: None,
+                live_checkout: false,
+                executor_binding: None,
+                output: output_guard::RelayedOutput::shared(),
+            },
+        ),
+    );
+    let (_, mut act_batch) = super::operator_act::operator_act_submission(&act, runner_context_id);
+    act_batch.items[0]
+        .env
+        .push(("CARGO_TARGET_DIR".to_string(), target.clone()));
+    let mut act = {
+        let orch = orch.clone();
+        let batch = act_batch;
+        cairn_common::task::spawn(async move {
+            orch.fleet
+                .execute_prepared_accounted(&orch, request, Some(batch), prepared, None, None)
+                .await
+        })
+    };
+    let delivered = tokio::select! {
+        delivered = granted_batch(&orch, generation, &mut machine) => delivered,
+        settled = &mut act => panic!("the act settled before a grant: {:?}", settled.map(|executed| executed.outcome)),
+    };
+    only_its_own_env(&delivered);
+    act.abort();
 }
 
 /// Route this fleet's queue journal to the test, so the terminal row each

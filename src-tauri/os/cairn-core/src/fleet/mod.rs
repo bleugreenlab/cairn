@@ -1008,6 +1008,15 @@ impl PublicationCoordination {
         }
     }
 
+    pub(crate) fn already_published(
+        observation: crate::execution::cache::RecordedCheckObservation,
+    ) -> Self {
+        let coordination = Self::new().delivered_by_durable_request();
+        *coordination.state.observation.lock().unwrap() = Some(observation);
+        coordination.state.published.store(true, Ordering::Release);
+        coordination
+    }
+
     pub(crate) fn delivered_by_durable_request(mut self) -> Self {
         self.delivered_by_request = true;
         self

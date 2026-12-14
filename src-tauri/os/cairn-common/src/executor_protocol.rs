@@ -13,7 +13,7 @@ use crate::wire_vocabulary::{
 /// environment an act ran under, and how the executor stopped it.
 pub use crate::wire_vocabulary::{
     CommandStop, CommandTeardown, OperatorEnvironment, ProcessSandboxMode, ProfileRefusal,
-    ProfileRefusalSignature, StoppedProcess, TeardownSignal,
+    ProfileRefusalSignature, SandboxDenial, SandboxDenialEvidence, StoppedProcess, TeardownSignal,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11594,6 +11594,20 @@ pub struct LearnedResourceEstimate {
 /// cannot make a temporary file and fails. Preview work is placed only on a
 /// peer at this version.
 /// Older executors: gated by [`PeerFeature::PreviewTemp`].
+///
+/// cairn/9322 does not move the number. The runner measures its own impact
+/// slices locally and reuses their published observations in the write wave.
+/// No executor sends or receives a different frame, including an older peer.
+///
+/// cairn/9230 does not move the number. The runner no longer adds the
+/// machine's build-service client env to an operator act's batch (one with an
+/// item in [`ProcessEnvironment::OperatorLoginShell`]), so that item carries
+/// only its own `env`, as cairn/9127 did for previews. [`SandboxDenial`] and
+/// [`SandboxDenialEvidence`] move to `wire_vocabulary.rs` with their serde
+/// attributes verbatim, so an operator request's report can carry the evidence,
+/// and gain [`SandboxDenialEvidence::describe`], which only the runner calls.
+/// No frame or field changes, so a runner gets nothing wrong talking to an
+/// older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 202;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -32926,13 +32940,6 @@ pub enum ExecutorMessage {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "scope", content = "path", rename_all = "camelCase")]
-pub enum SandboxDenial {
-    Path(String),
-    Command,
-}
-
 /// The access an approved fence crossing adds to the denied path for the
 /// item's rerun. It is the only thing the approval adds.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -32974,19 +32981,21 @@ pub enum CrossingRerun {
     Refused { reason: String },
 }
 
-/// A sandbox denial observed while executing one concrete subprocess.
-///
-/// Pure-verdict callers keep this evidence without replacing the subprocess's
-/// own exit-code verdict. Interactive callers continue to adjudicate `denial`
-/// through the runner callback.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SandboxDenialEvidence {
-    pub denial: SandboxDenial,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation: Option<String>,
-    pub command: String,
-    pub stream_id: String,
+impl SandboxDenialEvidence {
+    /// The denial as one line for a reader: `Sandbox denied: <operation> on
+    /// <path>`. An unrecorded operation reads as `access`; a denial the
+    /// executor could not tie to a path says so.
+    pub fn describe(&self) -> String {
+        let operation = self
+            .operation
+            .as_deref()
+            .filter(|operation| !operation.is_empty())
+            .unwrap_or("access");
+        match &self.denial {
+            SandboxDenial::Path(path) => format!("Sandbox denied: {operation} on {path}"),
+            SandboxDenial::Command => format!("Sandbox denied: {operation} (no path recovered)"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

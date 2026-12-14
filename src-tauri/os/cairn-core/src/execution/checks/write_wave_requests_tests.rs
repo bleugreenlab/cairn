@@ -1267,6 +1267,44 @@ async fn run_wave(project: &Project) -> Option<String> {
     .expect("the wave finishes: a fold publication is never retried forever")
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn the_impact_slice_request_and_wave_cite_one_observation() {
+    let Some(bin) = jj_bin() else { return };
+    let project = project(&bin, "slice-job",
+        "checks:\n  slice:\n    command: test -f a.txt\n    when: write\n    tree: impact\n    baseRelative: true\n    impact: [a.txt]\n"
+    ).await;
+    let summary = run_wave(&project).await.expect("wave summary");
+    let db = &project.orch.db.local;
+    let count = db
+        .query_opt(
+            "SELECT COUNT(*) FROM check_result_observations WHERE check_name='slice'",
+            (),
+            |row| row.get::<i64>(0).map_err(Into::into),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count, Some(1), "{summary}");
+    let number = db
+        .query_opt(
+            "SELECT o.number FROM check_result_observations o
+           JOIN check_requests q ON q.id=o.run_id AND q.observation_id=o.id
+           JOIN check_result_commit_aliases a ON a.source_observation_id=o.id
+           JOIN check_result_cache c ON c.source_observation_id=o.id
+          WHERE o.check_name='slice' AND o.verdict='passed' AND o.cadence='write'
+            AND o.executor_slot_id='impact-slice'",
+            (),
+            |row| row.get::<i64>(0).map_err(Into::into),
+        )
+        .await
+        .unwrap()
+        .expect("request, alias and cache cite the slice pass");
+    assert!(
+        summary.contains(&format!("check-observations/{number}")),
+        "{summary}"
+    );
+}
+
 fn branch_head(project: &Project) -> String {
     git_stdout(
         &project.repo,

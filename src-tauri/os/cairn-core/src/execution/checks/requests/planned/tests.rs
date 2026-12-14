@@ -171,6 +171,7 @@ async fn file_fixture(
         write_lane: snapshot,
         returned: None,
         recorded: false,
+        local_observation: None,
         fold: None,
         final_recording: None,
         terminal: None,

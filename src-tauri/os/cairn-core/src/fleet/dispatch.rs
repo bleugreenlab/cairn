@@ -31,9 +31,9 @@ use cairn_common::executor_protocol::{
     ExecutorMessage, ExecutorSubstrateEvidence, ExecutorSubstrateState, FleetSnapshot,
     MaterializationReadFailureKind, MaterializationReadResult, MutationPolicy,
     ObjectTransferCoordinate, PlacementOutcome, PlacementWorkClass, ProcessBatch,
-    ProcessBatchExecution, ProcessBatchFile, ProcessBatchItem, ProcessSandboxMode,
-    ProjectCapability, ProjectPlacementRequirements, RepositoryLocator, ResidencyFailureKind,
-    RunnerCallback, RunnerCallbackResult, EXECUTOR_LINK_STALL_REMEDIATION_MS,
+    ProcessBatchExecution, ProcessBatchFile, ProcessBatchItem, ProcessEnvironment,
+    ProcessSandboxMode, ProjectCapability, ProjectPlacementRequirements, RepositoryLocator,
+    ResidencyFailureKind, RunnerCallback, RunnerCallbackResult, EXECUTOR_LINK_STALL_REMEDIATION_MS,
     EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME, RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
 use cairn_common::toolchain_requirements::project_placement_requirements;
@@ -255,8 +255,10 @@ impl ActivePlacementPolicy {
 /// build whose `target/` its sandbox does not cover fails outright with
 /// `Operation not permitted`. That is the split the Cairn-specific sccache port
 /// exists to keep: the developer's own checkout starts its own unconfined server
-/// on sccache's default port instead. A branch preview's batches are the other
-/// exception: `Fleet::submit_preview_batch` withholds this env from them.
+/// on sccache's default port instead. Two kinds of cell batch are withheld it
+/// as well, and compile directly: a branch preview's, by
+/// `Fleet::submit_preview_batch`, and an operator act's, by
+/// [`takes_build_service_env`].
 pub(super) fn cell_build_service_env(
     orch: &Orchestrator,
     repository: &RepositoryLocator,
@@ -267,6 +269,28 @@ pub(super) fn cell_build_service_env(
     let mut env: Vec<(String, String)> = orch.cell_build_service_client_env().into_iter().collect();
     env.sort();
     env
+}
+
+/// Whether a batch bound for a colocated cell is given the machine's
+/// build-service client env ([`cell_build_service_env`]).
+///
+/// An operator act's is not. The executor strips every `CAIRN_*` variable from
+/// an item in [`ProcessEnvironment::OperatorLoginShell`], which removes the
+/// cache wrapper's routing gate (`CAIRN_BUILD_SERVICE_CLIENT` and
+/// `CAIRN_BUILD_SERVICE_ROOTS`) but leaves `RUSTC_WRAPPER` and the daemon's
+/// port. The wrapper then takes the act for a developer's own checkout and
+/// sends its dependency compiles to the confined daemon, which cannot write the
+/// act's target directory, so the build fails on its first crate with
+/// `Operation not permitted` in a process the act cannot see.
+///
+/// A branch preview's batches are withheld the env by
+/// `Fleet::submit_preview_batch` instead: not every one of them is marked as a
+/// preview (its dependency fetch runs as ordinary branch code).
+pub(super) fn takes_build_service_env(batch: &ProcessBatch) -> bool {
+    !batch
+        .items
+        .iter()
+        .any(|item| item.environment == ProcessEnvironment::OperatorLoginShell)
 }
 
 /// Add the machine's build-service client env to every item of a batch bound for
@@ -3985,7 +4009,11 @@ impl Fleet {
             // batch placed on a remote executor keeps whatever cache that host
             // configured for itself.
             let attempt_batch = match batch.clone() {
-                Some(batch) if selected.colocated && !cell_client_env.is_empty() => {
+                Some(batch)
+                    if selected.colocated
+                        && !cell_client_env.is_empty()
+                        && takes_build_service_env(&batch) =>
+                {
                     Some(with_cell_client_env(batch, &cell_client_env))
                 }
                 batch => batch,

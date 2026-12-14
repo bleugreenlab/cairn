@@ -8175,6 +8175,20 @@ async fn a_bun_declared_check_is_answered_only_under_its_own_bun() {
     );
 }
 
+#[tokio::test]
+async fn an_impact_slice_verdict_misses_when_its_measured_bun_differs() {
+    let yaml = "command: bun run check:migrations\ntree: impact\nbaseRelative: true\nimpact: [migrations/**]\nexecutor:\n  requiredToolchains: [bun]\n";
+    let db = cache_db().await;
+    let plan = runtime_plan(yaml, BUN_1_4_4);
+    let observed = green_measured_under(&plan, "slice-bun", BUN_1_3_14, 100);
+    record_fresh_check_observation(db.clone(), observed).unwrap();
+    assert_eq!(
+        answered_by(&db, yaml, BUN_1_3_14).as_deref(),
+        Some("slice-bun")
+    );
+    assert_eq!(answered_by(&db, yaml, BUN_1_4_4), None);
+}
+
 /// The other half of the ruling: only declared instruments separate
 /// verdicts. A rustc check's two rows, identical but for the Bun beside
 /// them, are interchangeable, so either expectation is answered by the
