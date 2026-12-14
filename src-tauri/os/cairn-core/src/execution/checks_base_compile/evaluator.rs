@@ -2516,7 +2516,7 @@ error: script \"test:rust:full\" exited with code 101
 
         // A wave in flight keeps the rearm from spawning.
         let slot = orch.try_begin_turn_end_checks("j", "a1").ok().unwrap();
-        super::super::recheck_compile_holds(&orch, Some("p"), None).await;
+        let _ = super::super::recheck_compile_holds(&orch, Some("p"), None).await;
         let held = store::held_for_head(&db, "j", &head).await.unwrap();
         assert_eq!(
             held.iter()
