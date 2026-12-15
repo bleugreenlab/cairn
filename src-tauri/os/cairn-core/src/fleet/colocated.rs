@@ -435,6 +435,20 @@ impl Fleet {
             .map(|entry| entry.generation)
     }
 
+    /// A strong clone of one link's outbound sender, as a dispatch holds one
+    /// across its result wait, for tests that end a link with work in flight.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn link_sender_for_test(
+        &self,
+        executor_id: &str,
+        generation: u64,
+    ) -> Option<tokio::sync::mpsc::UnboundedSender<ExecutorMessage>> {
+        self.lock_connections()
+            .get(executor_id)
+            .filter(|entry| entry.generation == generation)
+            .map(|entry| entry.sender.clone())
+    }
+
     pub fn link_clock(
         &self,
         executor_id: &str,

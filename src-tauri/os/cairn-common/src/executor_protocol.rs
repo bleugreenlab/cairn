@@ -11946,6 +11946,14 @@ pub struct LearnedResourceEstimate {
 /// runner's lookup exactly as it did when the coordinator stamped its own
 /// build id, before this change; what the executor itself does to a run is
 /// governed by this version, not by either identity.
+///
+/// cairn/9503 does not move the number. The runner now ends a link with a
+/// WebSocket Close once its fleet drops the connection (a disconnect, a
+/// revocation, a removal, or a newer attach), delivering a Shutdown the fleet
+/// queued first, and never sends Ready to a generation the fleet dropped
+/// before its pre-Ready check. Every executor already reads a runner Close as
+/// a lost link and redials, obeys a pre-Ready Shutdown, and retries a link
+/// that ends before Ready. No frame or field changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above
