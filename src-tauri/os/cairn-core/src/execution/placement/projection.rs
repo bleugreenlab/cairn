@@ -4,10 +4,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// A fact that orders entries above value, without teaching the value scorer
-/// to infer facts from prose: derived demand first, then exact endorsement
-/// support. Pairwise placement permutes only within an equal (demand, support) tier.
+/// to infer facts from prose: head of line first, then derived demand, then
+/// exact endorsement support. Pairwise placement permutes only within an equal
+/// (head, demand, support) tier.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FactTier {
+    /// A head-of-line fact holds (`placement::head_of_line`). Leads the
+    /// derived order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head: bool,
     pub demand: u32,
     pub support: super::endorsement::Support,
 }
@@ -188,6 +193,7 @@ mod tests {
         entries[5].known = false;
         entries[6].parked = true;
         entries[7].tier = FactTier {
+            head: false,
             demand: 1,
             support: Default::default(),
         };
@@ -196,6 +202,7 @@ mod tests {
             .permute(
                 &a,
                 FactTier {
+                    head: false,
                     demand: 0,
                     support: Default::default(),
                 },
@@ -215,6 +222,7 @@ mod tests {
             .permute(
                 &a,
                 FactTier {
+                    head: false,
                     demand: 0,
                     support: Default::default()
                 },
@@ -232,10 +240,12 @@ mod tests {
             entry("lo2", a.clone()),
         ];
         entries[0].tier = FactTier {
+            head: false,
             demand: 0,
             support: "1/3".parse().unwrap(),
         };
         entries[1].tier = FactTier {
+            head: false,
             demand: 0,
             support: "1/3".parse().unwrap(),
         };
@@ -257,6 +267,7 @@ mod tests {
         assert_eq!(
             p.lease_tier(Some("hi1")),
             FactTier {
+                head: false,
                 demand: 0,
                 support: "1/3".parse().unwrap()
             }
@@ -264,6 +275,7 @@ mod tests {
         assert_eq!(
             p.lease_tier(None),
             FactTier {
+                head: false,
                 demand: 0,
                 support: Default::default()
             }
@@ -283,6 +295,7 @@ mod tests {
             p.movable_positions(
                 &a,
                 FactTier {
+                    head: false,
                     demand: 0,
                     support: Default::default()
                 }

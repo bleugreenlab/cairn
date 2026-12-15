@@ -237,6 +237,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     owned("thread_db_grants", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     spec("main_incident_budget", "project_id = ?1"),
     spec("main_incidents", "project_id = ?1"),
+    spec("main_incident_fixes", "project_id = ?1"),
     spec("main_incident_evidence", "project_id = ?1"),
     // Merge queue: entries before the batches that name them, members and
     // lanes after their batches.

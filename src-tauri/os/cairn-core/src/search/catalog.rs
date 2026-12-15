@@ -534,6 +534,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "main_cadence_interruptions",
             "main_cadence_restart_streaks",
             "main_incident_budget",
+            "main_incident_fixes",
             "main_incident_sources",
             "main_incidents",
             "merge_attempt_events",

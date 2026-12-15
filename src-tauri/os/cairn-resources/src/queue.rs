@@ -1,4 +1,5 @@
 //! Presentation of the runner's single ordered queue.
+use cairn_core::internal::execution::placement::head_of_line::HeadOfLine;
 #[cfg(test)]
 use cairn_core::internal::execution::queue::QueuePlace;
 use cairn_core::internal::execution::queue::{self, Activity, QueueItem};
@@ -25,6 +26,8 @@ pub struct QueueRow {
     /// last settle derived it; `None` when no one waits.
     pub demand_threads: Option<u32>,
     pub endorsed_by: Vec<String>,
+    /// Why the entry leads the line, as the last settle derived it.
+    pub head_of_line: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -63,6 +66,7 @@ async fn view_items(
             placement_reason: None,
             demand_threads: None,
             endorsed_by: Vec::new(),
+            head_of_line: None,
         };
         for db in orch.db.all_dbs().await {
             let id = row.item.execution_id.clone();
@@ -192,7 +196,7 @@ async fn view_items(
             }
         }
         let id = row.item.execution_id.clone();
-        let (pinned, reason, demand, endorsed_by) = orch.db.local.read(move |conn| {
+        let (pinned, reason, demand, endorsed_by, head) = orch.db.local.read(move |conn| {
             let id = id.clone();
             Box::pin(async move {
                 let mut pins = conn.query(
@@ -201,9 +205,12 @@ async fn view_items(
                 let pinned = pins.next().await?.is_some();
                 drop(pins);
                 let mut demands = conn.query(
-                    "SELECT demand, endorsed_by FROM run_queue WHERE execution_id=?1",
+                    "SELECT demand, endorsed_by, head_of_line FROM run_queue WHERE execution_id=?1",
                     [id.as_str()]).await?;
                 let stored = demands.next().await?;
+                let head = stored.as_ref().map(|row| row.text(2)).transpose()?
+                    .and_then(|text| HeadOfLine::decode(&text))
+                    .map(|head| head.phrase());
                 let demand = stored.as_ref().map(|row| row.i64(0)).transpose()?
                     .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
                 let endorsed_by: Vec<String> = stored.map(|row| row.text(1)).transpose()?
@@ -221,21 +228,22 @@ async fn view_items(
                 let ranking_pending = pending.next().await?.is_some();
                 drop(pending);
                 if ranking_pending {
-                    return Ok((pinned, Some("ranking pending".to_string()), demand, endorsed_by));
+                    return Ok((pinned, Some("ranking pending".to_string()), demand, endorsed_by, head));
                 }
                 // The value reason only: demand is a fact read from the row.
                 let mut reasons = conn.query(
                     "SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1
                      AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
-                     AND p.status='applied' AND p.scorer NOT IN (?2, ?3) ORDER BY p.sequence DESC LIMIT 1",
-                    [id.as_str(), queue::FACT_SCORERS[0], queue::FACT_SCORERS[1]]).await?;
+                     AND p.status='applied' AND p.scorer NOT IN (?2, ?3, ?4) ORDER BY p.sequence DESC LIMIT 1",
+                    [id.as_str(), queue::FACT_SCORERS[0], queue::FACT_SCORERS[1], queue::FACT_SCORERS[2]]).await?;
                 let reason = reasons.next().await?.map(|row| row.text(0)).transpose()?.filter(|s| !s.is_empty());
-                Ok((pinned, reason, demand, endorsed_by))
+                Ok((pinned, reason, demand, endorsed_by, head))
             })
         }).await.map_err(|e| e.to_string())?;
         row.pinned = pinned;
         row.placement_reason = reason;
         row.demand_threads = demand;
+        row.head_of_line = head;
         for thread_id in endorsed_by {
             let mut label = thread_id.clone();
             for db in orch.db.all_dbs().await {
@@ -505,6 +513,9 @@ pub(super) fn render(view: &QueueView) -> String {
                 execution_label(row)
             ));
             let mut facts = Vec::new();
+            if let Some(head) = &row.head_of_line {
+                facts.push(format!("head of line: {head}"));
+            }
             if let Some(count) = row.demand_threads.filter(|count| *count > 0) {
                 facts.push(cairn_core::internal::execution::placement::demand::phrase(
                     count,
@@ -599,6 +610,7 @@ mod tests {
             placement_reason: None,
             demand_threads: None,
             endorsed_by: Vec::new(),
+            head_of_line: None,
         }
     }
 
@@ -744,6 +756,22 @@ mod tests {
         );
         assert!(
             text.contains("/executions/2\n  2 threads waiting; ranking pending\n"),
+            "{text}"
+        );
+    }
+
+    /// The head-of-line reason leads an entry's facts line.
+    #[test]
+    fn a_head_of_line_entry_says_why_first() {
+        let mut fix = row("fix", 1, Some(1), false, Activity::Wanting);
+        fix.head_of_line = Some("fixes main compile break cairn/9544 (rust-tests:linux)".into());
+        fix.demand_threads = Some(1);
+        let text = render(&QueueView {
+            items: vec![fix],
+            global_cap: 0,
+        });
+        assert!(
+            text.contains("/executions/1\n  head of line: fixes main compile break cairn/9544 (rust-tests:linux); 1 thread waiting\n"),
             "{text}"
         );
     }

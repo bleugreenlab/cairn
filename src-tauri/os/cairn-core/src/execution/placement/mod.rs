@@ -8,6 +8,7 @@ pub mod protection;
 pub mod context;
 pub mod demand;
 pub mod endorsement;
+pub mod head_of_line;
 pub mod scorer;
 pub mod store;
 

@@ -282,6 +282,202 @@ struct OpenIdentityIncident {
     signature: String,
 }
 
+/// One active owning-fix link on a main incident's issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixLinkRow {
+    pub fix_issue_id: String,
+    /// `cairn/9542`, as notes write an issue.
+    pub label: String,
+    /// Who stamped it: a thread's name, or `the operator`.
+    pub by: String,
+}
+
+/// Who stamps a fix link, kept immutably on the row.
+#[derive(Clone)]
+pub(crate) struct FixStamp {
+    pub by: String,
+    pub authorship: IssueAuthorship,
+}
+
+impl FixStamp {
+    fn json(&self) -> DbResult<String> {
+        let (author, appearance) = crud::encode_issue_authorship(&self.authorship)?;
+        let value = |json: &str| {
+            serde_json::from_str::<serde_json::Value>(json)
+                .map_err(|error| DbError::internal(error.to_string()))
+        };
+        Ok(serde_json::json!({
+            "by": self.by,
+            "author": value(&author)?,
+            "appearance": value(&appearance)?,
+        })
+        .to_string())
+    }
+}
+
+/// What a fix-link write changed, by `PROJECT/N` label.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FixLinkChange {
+    pub added: Vec<String>,
+    pub kept: Vec<String>,
+    pub cleared: Vec<String>,
+}
+
+/// Replace the active owning-fix links on `incident_issue_id` with `fixes`
+/// (`(issue id, label)` pairs), in one transaction. A link is accepted only
+/// onto an issue with an open main incident the head-of-line tier serves,
+/// from a fix issue of the same project that is open and is not the incident
+/// itself; a refusal names why and applies nothing. An empty `fixes` clears.
+pub(crate) async fn set_fix_links_conn(
+    conn: &TrackedConnection,
+    incident_issue_id: &str,
+    incident_label: &str,
+    fixes: &[(String, String)],
+    stamp: &FixStamp,
+    now: i64,
+) -> DbResult<Result<FixLinkChange, String>> {
+    use crate::execution::placement::head_of_line::{self, FixLink, HeadOfLine};
+    let nothing = "nothing was applied";
+    if !fixes.is_empty() {
+        let own = head_of_line::main_break_conn(conn, &[incident_issue_id.to_string()])
+            .await?
+            .remove(incident_issue_id)
+            .unwrap_or_default();
+        if !own.iter().any(|head| {
+            matches!(
+                head,
+                HeadOfLine::MainBreakFix {
+                    link: FixLink::IncidentIssue,
+                    ..
+                }
+            )
+        }) {
+            return Ok(Err(format!(
+                "{incident_label} has no open main incident the run queue leads for (a no-verdict, or a lane failure with compiler diagnostics); {nothing}."
+            )));
+        }
+    }
+    let project = crate::storage::query_opt_text_conn(
+        conn,
+        "SELECT project_id FROM issues WHERE id = ?1",
+        params![incident_issue_id],
+    )
+    .await?
+    .ok_or_else(|| DbError::internal(format!("{incident_label} not found")))?;
+    for (fix, label) in fixes {
+        if fix == incident_issue_id {
+            return Ok(Err(format!(
+                "{label} is the incident itself; its own work already leads while the incident is open. {nothing}."
+            )));
+        }
+        let mut rows = conn
+            .query(
+                "SELECT project_id, status, closed_at IS NOT NULL OR merged_at IS NOT NULL OR done_at IS NOT NULL
+                   FROM issues WHERE id = ?1",
+                params![fix.as_str()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(Err(format!(
+                "{label} is not an issue of {incident_label}'s project; a fix is linked within one project. {nothing}."
+            )));
+        };
+        let (fix_project, status, ended) = (row.text(0)?, row.text(1)?, row.i64(2)? != 0);
+        drop(rows);
+        if fix_project != project {
+            return Ok(Err(format!(
+                "{label} is not an issue of {incident_label}'s project; a fix is linked within one project. {nothing}."
+            )));
+        }
+        if ended || matches!(status.as_str(), "merged" | "closed" | "done") {
+            return Ok(Err(format!(
+                "{label} is resolved; only open work is linked as a fix. {nothing}."
+            )));
+        }
+    }
+    let mut active: Vec<(String, String)> = Vec::new();
+    let mut rows = conn
+        .query(
+            "SELECT f.fix_issue_id, p.key, i.number FROM main_incident_fixes f
+               JOIN issues i ON i.id = f.fix_issue_id JOIN projects p ON p.id = i.project_id
+              WHERE f.incident_issue_id = ?1 AND f.cleared_at IS NULL",
+            params![incident_issue_id],
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        let key = cairn_uri::canonical_project(&row.text(1)?);
+        active.push((row.text(0)?, format!("{key}/{}", row.i64(2)?)));
+    }
+    drop(rows);
+    let stamp_json = stamp.json()?;
+    let mut change = FixLinkChange::default();
+    for (fix, label) in &active {
+        if fixes.iter().any(|(id, _)| id == fix) {
+            change.kept.push(label.clone());
+            continue;
+        }
+        conn.execute(
+            "UPDATE main_incident_fixes SET cleared_at = ?1, cleared_by_json = ?2
+              WHERE incident_issue_id = ?3 AND fix_issue_id = ?4 AND cleared_at IS NULL",
+            params![now, stamp_json.as_str(), incident_issue_id, fix.as_str()],
+        )
+        .await?;
+        change.cleared.push(label.clone());
+    }
+    for (fix, label) in fixes {
+        if active.iter().any(|(id, _)| id == fix) || change.added.contains(label) {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO main_incident_fixes
+               (id, project_id, incident_issue_id, fix_issue_id, stamped_by_json, stamped_at)
+             VALUES (?6, ?1, ?2, ?3, ?4, ?5)",
+            params![
+                project.as_str(),
+                incident_issue_id,
+                fix.as_str(),
+                stamp_json.as_str(),
+                now,
+                uuid::Uuid::new_v4().to_string()
+            ],
+        )
+        .await?;
+        change.added.push(label.clone());
+    }
+    Ok(Ok(change))
+}
+
+/// The active owning-fix links on a main incident's issue, lowest number first.
+pub async fn fix_links(db: &LocalDb, incident_issue_id: &str) -> DbResult<Vec<FixLinkRow>> {
+    db.query_all(
+        "SELECT f.fix_issue_id, p.key, i.number, f.stamped_by_json FROM main_incident_fixes f
+           JOIN issues i ON i.id = f.fix_issue_id JOIN projects p ON p.id = i.project_id
+          WHERE f.incident_issue_id = ?1 AND f.cleared_at IS NULL
+          ORDER BY i.number",
+        params![incident_issue_id.to_string()],
+        |row| {
+            let key = cairn_uri::canonical_project(&row.text(1)?);
+            let by = serde_json::from_str::<serde_json::Value>(&row.text(3)?)
+                .ok()
+                .and_then(|stamp| stamp["by"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            Ok(FixLinkRow {
+                fix_issue_id: row.text(0)?,
+                label: format!("{key}/{}", row.i64(2)?),
+                by,
+            })
+        },
+    )
+    .await
+}
+
+/// An incident is open while its issue, aliased `i`, is unresolved.
+pub(crate) const OPEN_INCIDENT_ISSUE_SQL: &str = concat!(
+    "i.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ") AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL"
+);
+
 /// The oldest unresolved issue holding an incident of this class and identity,
 /// with the most recent signature recorded on it.
 async fn open_identity_incident_conn(
@@ -295,14 +491,11 @@ async fn open_identity_incident_conn(
     }
     let mut rows = conn
         .query(
-            concat!(
+            &format!(
                 "SELECT m.issue_id, m.fingerprint, m.signature FROM main_incidents m
              JOIN issues i ON i.id=m.issue_id AND i.project_id=m.project_id
              WHERE m.project_id=?1 AND m.class=?2 AND m.identity=?3
-               AND i.status NOT IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ")
-               AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
+               AND {OPEN_INCIDENT_ISSUE_SQL}
              ORDER BY i.number, m.created_at DESC, m.generation DESC LIMIT 1"
             ),
             params![project_id, class, identity],

@@ -1,20 +1,33 @@
 //! Derived facts' reorder: the one place the settle pass changes the order
 //! of waiting entries by fact rather than by hand or by value.
 //!
-//! Demand counts distinct other threads whose held work waits on an issue;
-//! support is the exact sum of its endorsers' shares. Both are recorded on
-//! every known entry, including seated and parked ones. Only movable slots are reordered:
-//! entries that are known, were not seated before this pass, are not parked
-//! and are not pinned. Those entries are stable-sorted by demand then exact
-//! support, both descending,
-//! back into the same slots; every other index keeps its entry. Seated work is
-//! never displaced and the fleet cap never bypassed, and because the pass
-//! decides after this step, a seat freed this pass goes to the highest (demand, support)
-//! waiting entry.
+//! Head of line says the entry's work unblocks everyone else's
+//! (`placement::head_of_line`); demand counts distinct other threads whose
+//! held work waits on an issue; support is the exact sum of its endorsers'
+//! shares. All three are recorded on every known entry, including seated and
+//! parked ones. Only movable slots are reordered: entries that are known, were
+//! not seated before this pass, are not parked and are not pinned. Those
+//! entries are stable-sorted by their fact tier ([`StoredRow::fact_tier`]:
+//! head, then demand, then exact support, all descending) back into the same
+//! slots; every other index keeps its entry. Seated work is never displaced and
+//! the fleet cap never bypassed, and because the pass decides after this step,
+//! a seat freed this pass goes to the highest (head, demand, support) waiting
+//! entry.
 
 use std::collections::{HashMap, HashSet};
 
 use super::{ExecutionFact, StoredRow};
+use crate::execution::placement::endorsement::Support;
+use crate::execution::placement::head_of_line::HeadOfLine;
+
+/// What one settle pass derived for each known entry, by execution id.
+/// Absent means none: zero demand, no support, not head of line.
+#[derive(Debug, Default, Clone)]
+pub struct DerivedFacts {
+    pub demand: HashMap<String, u32>,
+    pub endorsement: HashMap<String, (Support, Vec<String>)>,
+    pub head: HashMap<String, HeadOfLine>,
+}
 
 /// What one facts step did to the list.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -68,8 +81,8 @@ pub fn previously_seated(
     seated
 }
 
-/// Record each live entry's demand and exact support (absent means zero),
-/// then stable-sort movable slots by (demand, support), descending. `rows` are this pass's
+/// Record each live entry's derived facts (absent means none), then
+/// stable-sort movable slots by fact tier, descending. `rows` are this pass's
 /// rows after membership; `before` the stored rows it started from; `pins`
 /// the entries an explicit move protects.
 #[allow(clippy::too_many_arguments)]
@@ -80,25 +93,24 @@ pub fn plan_facts(
     known: &HashSet<String>,
     inherited: &HashMap<String, String>,
     pins: &HashSet<String>,
-    demand: &HashMap<String, u32>,
-    endorsement: &HashMap<
-        String,
-        (
-            crate::execution::placement::endorsement::Support,
-            Vec<String>,
-        ),
-    >,
+    derived: &DerivedFacts,
     cap: usize,
 ) -> DemandStep {
     let mut step = DemandStep::default();
     // An entry no open database can read keeps its last recorded facts.
     for row in rows.iter_mut() {
         if facts.contains_key(&row.execution_id) {
-            let count = demand.get(&row.execution_id).copied().unwrap_or(0);
-            let (support, endorsed_by) = endorsement
+            let count = derived.demand.get(&row.execution_id).copied().unwrap_or(0);
+            let (support, endorsed_by) = derived
+                .endorsement
                 .get(&row.execution_id)
                 .cloned()
                 .unwrap_or_default();
+            let head = derived.head.get(&row.execution_id).cloned();
+            if row.head_of_line != head {
+                row.head_of_line = head;
+                step.changed = true;
+            }
             if row.support != support || row.endorsed_by != endorsed_by {
                 row.support = support;
                 row.endorsed_by = endorsed_by;
@@ -123,12 +135,7 @@ pub fn plan_facts(
         .map(|(at, _)| at)
         .collect();
     let mut movers: Vec<StoredRow> = slots.iter().map(|&at| rows[at].clone()).collect();
-    movers.sort_by_key(|row| {
-        (
-            std::cmp::Reverse(row.demand),
-            std::cmp::Reverse(row.support.clone()),
-        )
-    });
+    movers.sort_by_key(|row| std::cmp::Reverse(row.fact_tier()));
     for (&at, mut row) in slots.iter().zip(movers) {
         step.movable.insert(row.execution_id.clone());
         if rows[at].execution_id != row.execution_id {
@@ -163,7 +170,42 @@ mod tests {
                 demand: 0,
                 support: Default::default(),
                 endorsed_by: Vec::new(),
+                head_of_line: None,
             })
+            .collect()
+    }
+
+    fn derived(
+        demand: HashMap<String, u32>,
+        endorsement: HashMap<String, (Support, Vec<String>)>,
+    ) -> DerivedFacts {
+        DerivedFacts {
+            demand,
+            endorsement,
+            head: HashMap::new(),
+        }
+    }
+
+    fn break_fix(n: u32) -> HeadOfLine {
+        use crate::execution::placement::head_of_line::{BreakClass, FixLink};
+        HeadOfLine::MainBreakFix {
+            incident: format!("cairn/{n}"),
+            class: BreakClass::CompileBreak,
+            lane: "rust-tests:linux".into(),
+            link: FixLink::IncidentIssue,
+        }
+    }
+
+    fn queue_fix() -> HeadOfLine {
+        HeadOfLine::QueueFix {
+            entry_id: "entry".into(),
+            fix_round: 0,
+        }
+    }
+
+    fn heads(spec: &[(&str, HeadOfLine)]) -> HashMap<String, HeadOfLine> {
+        spec.iter()
+            .map(|(id, head)| ((*id).to_string(), head.clone()))
             .collect()
     }
 
@@ -198,8 +240,7 @@ mod tests {
             &known(&facts),
             &HashMap::new(),
             &pins,
-            &counts(demand),
-            &HashMap::new(),
+            &derived(counts(demand), HashMap::new()),
             cap,
         );
         Run { rows, step }
@@ -234,8 +275,7 @@ mod tests {
             &known(&facts),
             &HashMap::new(),
             &HashSet::new(),
-            &counts(&[("seated", 1), ("parked", 2)]),
-            &HashMap::new(),
+            &derived(counts(&[("seated", 1), ("parked", 2)]), HashMap::new()),
             1,
         );
         assert_eq!(order(&rows), ["seated", "a", "parked"]);
@@ -291,8 +331,7 @@ mod tests {
             &known(&facts),
             &HashMap::new(),
             &HashSet::new(),
-            &counts(&[("still", 1)]),
-            &HashMap::new(),
+            &derived(counts(&[("still", 1)]), HashMap::new()),
             0,
         );
         assert_eq!(order(&rows), ["still", "was", "a", "b"]);
@@ -319,8 +358,7 @@ mod tests {
             &known,
             &HashMap::new(),
             &HashSet::new(),
-            &counts(&[("b", 1)]),
-            &HashMap::new(),
+            &derived(counts(&[("b", 1)]), HashMap::new()),
             30,
         );
         let state = super::super::decide(&rows, &facts, 30);
@@ -353,8 +391,7 @@ mod tests {
             &known,
             &HashMap::new(),
             &HashSet::new(),
-            &counts(&[("low", 1), ("high", 2)]),
-            &HashMap::new(),
+            &derived(counts(&[("low", 1), ("high", 2)]), HashMap::new()),
             1,
         );
         assert!(super::super::decide(&rows, &facts, 1).runs("high"));
@@ -387,8 +424,7 @@ mod tests {
             &known,
             &membership.inherited,
             &HashSet::new(),
-            &counts(&[("a", 1)]),
-            &HashMap::new(),
+            &derived(counts(&[("a", 1)]), HashMap::new()),
             1,
         );
         assert!(!step.movable.contains("new"));
@@ -427,8 +463,10 @@ mod tests {
             &known(&facts),
             &HashMap::new(),
             &HashSet::new(),
-            &counts(&[("d", 1)]),
-            &supported(&[("a2", "5/1"), ("b2", "5/1"), ("seat", "9/1")]),
+            &derived(
+                counts(&[("d", 1)]),
+                supported(&[("a2", "5/1"), ("b2", "5/1"), ("seat", "9/1")]),
+            ),
             1,
         );
         assert_eq!(order(&rows), ["seat", "d", "a2", "b2", "a1", "b1"]);
@@ -446,8 +484,7 @@ mod tests {
             &known(&facts),
             &HashMap::new(),
             &HashSet::new(),
-            &counts(&[("d", 1)]),
-            &supported(&[("b2", "5/1")]),
+            &derived(counts(&[("d", 1)]), supported(&[("b2", "5/1")])),
             1,
         );
         assert_eq!(order(&rows), ["seat", "d", "b2", "a2", "a1", "b1"]);
@@ -467,8 +504,7 @@ mod tests {
             &all,
             &HashMap::new(),
             &HashSet::from(["pin".into()]),
-            &HashMap::new(),
-            &supported(&[("b", "1/1"), ("park", "4/1")]),
+            &derived(HashMap::new(), supported(&[("b", "1/1"), ("park", "4/1")])),
             1,
         );
         assert_eq!(order(&rows), ["seat", "b", "pin", "unknown", "park", "a"]);
@@ -488,13 +524,153 @@ mod tests {
             &all,
             &HashMap::new(),
             &HashSet::new(),
-            &HashMap::new(),
-            &supported(&[("b", "1/1")]),
+            &derived(HashMap::new(), supported(&[("b", "1/1")])),
             30,
         );
         assert!(super::super::decide(&next, &facts, 30).runs("b"));
         assert!(!super::super::decide(&next, &facts, 30).runs("a"));
         assert_eq!(step.seated_before.len(), 29);
         assert_eq!(order(&next)[29], "b");
+    }
+
+    /// A head entry passes demanded and endorsed waiting entries, but never a
+    /// previously seated entry or a pinned index.
+    #[test]
+    fn a_head_entry_passes_demand_and_support_but_no_seat_or_pin() {
+        let list = ["s1", "a", "pin", "b", "h"];
+        let before = rows(&list);
+        let facts = live(&list);
+        let mut rows = before.clone();
+        let mut derived = derived(counts(&[("a", 2)]), supported(&[("b", "1/1")]));
+        derived.head = heads(&[("h", break_fix(9544))]);
+        let step = plan_facts(
+            &mut rows,
+            &before,
+            &facts,
+            &known(&facts),
+            &HashMap::new(),
+            &HashSet::from(["pin".to_string()]),
+            &derived,
+            1,
+        );
+        assert_eq!(order(&rows), ["s1", "h", "pin", "a", "b"]);
+        assert_eq!(rows[1].head_of_line, Some(break_fix(9544)));
+        assert!(step.changed);
+    }
+
+    /// Cap 30: rank 10 finishes; a demanded entry waits at cap+1 and a head
+    /// entry at cap+2. The head entry takes the freed seat and no seated entry
+    /// moves.
+    #[test]
+    fn the_freed_seat_goes_to_the_head_entry_before_demand() {
+        let mut ids: Vec<String> = (1..=30).map(|n| format!("s{n}")).collect();
+        ids.extend(["d".to_string(), "h".to_string()]);
+        let list: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let before = rows(&list);
+        let mut facts = live(&list);
+        facts.remove("s10");
+        let known: HashSet<String> = list.iter().map(|id| (*id).to_string()).collect();
+        let mut rows = plan_membership(before.clone(), &facts, &known).rows;
+        let mut derived = derived(counts(&[("d", 1)]), HashMap::new());
+        derived.head = heads(&[("h", queue_fix())]);
+        plan_facts(
+            &mut rows,
+            &before,
+            &facts,
+            &known,
+            &HashMap::new(),
+            &HashSet::new(),
+            &derived,
+            30,
+        );
+        let state = super::super::decide(&rows, &facts, 30);
+        assert!(state.runs("h"), "h takes seat 30");
+        assert!(!state.runs("d"));
+        assert_eq!(order(&rows)[29..], ["h", "d"]);
+        let expected: Vec<&str> = list[..30]
+            .iter()
+            .copied()
+            .filter(|id| *id != "s10")
+            .collect();
+        assert_eq!(order(&rows)[..29], expected, "no seated entry moved");
+    }
+
+    /// Both sources share one band: inside it demand then support decide, and
+    /// equal facts keep their prior order.
+    #[test]
+    fn the_head_band_breaks_ties_on_demand_then_keeps_order() {
+        let list = ["x", "q", "m", "m2", "q2"];
+        let before = rows(&list);
+        let facts = live(&list);
+        let mut rows = before.clone();
+        let mut derived = derived(counts(&[("m", 1)]), HashMap::new());
+        derived.head = heads(&[
+            ("q", queue_fix()),
+            ("m", break_fix(1)),
+            ("m2", break_fix(2)),
+            ("q2", queue_fix()),
+        ]);
+        plan_facts(
+            &mut rows,
+            &before,
+            &facts,
+            &known(&facts),
+            &HashMap::new(),
+            &HashSet::new(),
+            &derived,
+            0,
+        );
+        assert_eq!(order(&rows), ["m", "q", "m2", "q2", "x"]);
+    }
+
+    /// When the read no longer names an entry, it leaves the head band on that
+    /// same pass and lands at the head of its (demand, support) band.
+    #[test]
+    fn an_entry_that_loses_its_head_fact_lands_at_the_head_of_its_band() {
+        let mut before = rows(&["was", "a", "d", "b"]);
+        before[0].head_of_line = Some(break_fix(9544));
+        before[2].demand = 1;
+        let facts = live(&["was", "a", "d", "b"]);
+        let mut rows = before.clone();
+        let step = plan_facts(
+            &mut rows,
+            &before,
+            &facts,
+            &known(&facts),
+            &HashMap::new(),
+            &HashSet::new(),
+            &derived(counts(&[("d", 1)]), HashMap::new()),
+            0,
+        );
+        assert_eq!(order(&rows), ["d", "was", "a", "b"]);
+        assert_eq!(rows[1].head_of_line, None);
+        assert!(step.changed);
+    }
+
+    /// A parked, unknown or pinned head entry carries its recorded reason
+    /// without moving; the unknown one keeps the reason it last had.
+    #[test]
+    fn parked_unknown_and_pinned_head_entries_keep_their_slots() {
+        let mut before = rows(&["a", "pin", "unknown", "park", "b"]);
+        before[2].head_of_line = Some(queue_fix());
+        before[3].parked = true;
+        let facts = live(&["a", "pin", "park", "b"]);
+        let mut rows = before.clone();
+        let mut derived = derived(HashMap::new(), HashMap::new());
+        derived.head = heads(&[("pin", break_fix(1)), ("park", break_fix(2))]);
+        plan_facts(
+            &mut rows,
+            &before,
+            &facts,
+            &known(&facts),
+            &HashMap::new(),
+            &HashSet::from(["pin".to_string()]),
+            &derived,
+            0,
+        );
+        assert_eq!(order(&rows), ["a", "pin", "unknown", "park", "b"]);
+        assert_eq!(rows[1].head_of_line, Some(break_fix(1)));
+        assert_eq!(rows[2].head_of_line, Some(queue_fix()));
+        assert_eq!(rows[3].head_of_line, Some(break_fix(2)));
     }
 }

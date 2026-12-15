@@ -171,7 +171,7 @@ pub async fn record_conn(
     for id in mutation.ids() {
         let mut rows = conn
             .query(
-                "SELECT membership_id, project_id, owner_key, demand, support FROM run_queue WHERE execution_id=?1",
+                "SELECT membership_id, project_id, owner_key, demand, support, head_of_line FROM run_queue WHERE execution_id=?1",
                 params![id],
             )
             .await?;
@@ -183,6 +183,7 @@ pub async fn record_conn(
         let project: String = row.text(1)?;
         let owner: String = row.text(2)?;
         let tier = super::projection::FactTier {
+            head: !row.text(5)?.is_empty(),
             demand: u32::try_from(row.i64(3)?).unwrap_or_default(),
             support: row.text(4)?.parse().unwrap_or_default(),
         };

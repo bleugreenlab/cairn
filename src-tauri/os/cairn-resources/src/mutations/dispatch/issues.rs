@@ -397,11 +397,34 @@ pub(super) async fn dispatch(
                 format!("Deleted comment {comment_seq} on issue {project}/{number}")
             }
         }
-        (CairnResource::Issue { project, number }, ChangeMode::Patch) => {
+        (CairnResource::Issue { project, number }, ChangeMode::Patch) => 'patch: {
             let payload = item
                 .payload
                 .as_ref()
                 .ok_or_else(|| build_failure(index, item, "mode=patch requires payload"))?;
+            if let Some(fixed_by) =
+                parse_string_array_field(index, item, payload, "fixedBy", &["fixed_by"])?
+            {
+                if payload.as_object().is_some_and(|object| object.len() > 1) {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        "fixedBy links fixes to a main incident and is sent alone; send the other keys as their own change. Nothing was applied.",
+                    ));
+                }
+                break 'patch if dry_run {
+                    format!(
+                        "Would link {project}/{number}'s fixes to [{}]",
+                        fixed_by.join(", ")
+                    )
+                } else {
+                    cairn_core::issues::incident_fix::set(
+                        orch, request, project, *number, &fixed_by,
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?
+                };
+            }
             if let Some(title) = payload.get("title") {
                 if !title.is_string() {
                     return Err(build_failure(index, item, "payload.title must be a string"));

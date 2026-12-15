@@ -327,6 +327,7 @@ const OPERATIONAL: &[&str] = &[
     "main_cadence_restart_streaks",
     "main_incident_budget",
     "main_incident_evidence",
+    "main_incident_fixes",
     "main_incident_sources",
     "main_incidents",
     "memory_kill_events",

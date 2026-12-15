@@ -37,6 +37,12 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                         KeyType::Str,
                         "close this issue as a duplicate of an earlier issue of its project, by address (cairn://p/PROJECT/N) or number (N or #N): recorded with the closure and shown on both issues' reads; status may be omitted, or \"closed\"",
                     ),
+                    KeySpec::with_aliases(
+                        "fixedBy",
+                        &["fixed_by"],
+                        KeyType::Array(&KeyType::Str),
+                        "on a main incident's issue (an open no-verdict, or a lane failure with compiler diagnostics): the issues that fix it, by address or PROJECT/N, replacing the current links ([] clears). Their queued work leads the run queue while the incident is open. Written only by the incident's owning thread or the operator, and sent alone",
+                    ),
                     KeySpec::new(
                         "parent",
                         KeyType::Str,

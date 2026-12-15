@@ -691,6 +691,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
             (
                 "s",
                 FactTier {
+                    head: false,
                     demand: 0,
                     support: Default::default()
                 }
@@ -698,6 +699,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
             (
                 "a1",
                 FactTier {
+                    head: false,
                     demand: 1,
                     support: Default::default()
                 }
@@ -705,6 +707,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
             (
                 "a3",
                 FactTier {
+                    head: false,
                     demand: 1,
                     support: Default::default()
                 }
@@ -712,6 +715,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
             (
                 "a2",
                 FactTier {
+                    head: false,
                     demand: 0,
                     support: Default::default()
                 }
@@ -728,6 +732,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
     };
     assert_eq!(
         band(FactTier {
+            head: false,
             demand: 1,
             support: Default::default()
         }),
@@ -735,6 +740,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
     );
     assert_eq!(
         band(FactTier {
+            head: false,
             demand: 0,
             support: Default::default()
         }),
@@ -743,6 +749,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
     assert_eq!(
         snapshot.projection.lease_tier(Some("a3")),
         FactTier {
+            head: false,
             demand: 1,
             support: Default::default()
         }
@@ -752,6 +759,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
         .permute(
             &owner,
             FactTier {
+                head: false,
                 demand: 1,
                 support: Default::default()
             },
@@ -799,6 +807,7 @@ async fn a_waiter_in_another_database_counts() {
         demand: 0,
         support: Default::default(),
         endorsed_by: Vec::new(),
+        head_of_line: None,
     }];
     let mut fact = queue::testing::fact("i-x", Some("p-ta"), false, 1);
     fact.project_id = "p".into();
@@ -1260,6 +1269,7 @@ async fn support_tier_change_reinserts_only_into_equal_support_bands() {
     };
     let snapshot = queue::placement_snapshot(&orch, &owner).await.unwrap();
     let tier = FactTier {
+        head: false,
         demand: 0,
         support: "1/1".parse().unwrap(),
     };
@@ -1293,4 +1303,81 @@ async fn support_tier_change_reinserts_only_into_equal_support_bands() {
     .await;
     settle(&orch).await;
     assert_eq!(listed(&db).await, ["s", "a1", "a3", "a2"]);
+}
+
+async fn heads_of(db: &LocalDb, id: &str) -> Vec<(String, serde_json::Value)> {
+    db.query_all(
+        "SELECT reason, payload FROM queue_placements
+          WHERE execution_id = ?1 AND scorer = 'head_of_line' AND status = 'applied'
+          ORDER BY sequence",
+        params![id],
+        |row| Ok((row.text(0)?, serde_json::from_str(&row.text(1)?).unwrap())),
+    )
+    .await
+    .unwrap()
+}
+
+/// A stamped fix of an open no-verdict incident passes ordinary waiting work
+/// but no seat; resolving the incident drops the fact on the next settle,
+/// and each change leaves a `head_of_line` receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_main_break_fix_leads_until_its_incident_resolves() {
+    let orch = fixture(1).await;
+    let db = orch.db.local.clone();
+    entry(&db, 1, "s", Some("ta")).await;
+    entry(&db, 2, "a", Some("tb")).await;
+    entry(&db, 3, "fix", Some("tc")).await;
+    settle(&orch).await;
+    assert_eq!(listed(&db).await, ["s", "a", "fix"]);
+
+    write(
+        &db,
+        "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at)
+           VALUES('i-inc','p',9,'Incident','backlog','p-td',1,1);
+         INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+           VALUES('p','fp',1,'rust-tests:linux','sig','no-verdict','i-inc',1);
+         INSERT INTO main_incident_fixes(id,project_id,incident_issue_id,fix_issue_id,stamped_by_json,stamped_at)
+           VALUES('stamp','p','i-inc','i-fix','{}',1);",
+    )
+    .await;
+    settle(&orch).await;
+    assert_eq!(listed(&db).await, ["s", "fix", "a"]);
+    let stored = db
+        .query_opt_text(
+            "SELECT head_of_line FROM run_queue WHERE execution_id = 'fix'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.contains("main_break_fix"), "{stored}");
+    let receipts = heads_of(&db, "fix").await;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        receipts[0].0,
+        "fixes main no-verdict p/9 (rust-tests:linux)"
+    );
+    assert_eq!(receipts[0].1["from"], serde_json::Value::Null);
+    assert_eq!(receipts[0].1["to"]["link"], "stamped");
+
+    write(
+        &db,
+        "UPDATE issues SET status='closed', closed_at=2 WHERE id='i-inc';",
+    )
+    .await;
+    settle(&orch).await;
+    assert_eq!(
+        db.query_opt_text(
+            "SELECT head_of_line FROM run_queue WHERE execution_id = 'fix'",
+            (),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("")
+    );
+    let receipts = heads_of(&db, "fix").await;
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[1].0, "");
+    assert_eq!(receipts[1].1["to"], serde_json::Value::Null);
 }

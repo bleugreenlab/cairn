@@ -51,7 +51,7 @@
 pub mod demand;
 
 /// Derived facts are not value-placement reasons.
-pub const FACT_SCORERS: [&str; 2] = ["demand", "endorsement"];
+pub const FACT_SCORERS: [&str; 3] = ["demand", "endorsement", "head_of_line"];
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -95,6 +95,20 @@ pub struct StoredRow {
     pub demand: u32,
     pub support: super::placement::endorsement::Support,
     pub endorsed_by: Vec<String>,
+    /// Why the entry leads the line, as the last settle derived it.
+    pub head_of_line: Option<super::placement::head_of_line::HeadOfLine>,
+}
+
+impl StoredRow {
+    /// The entry's fact tier: the one ordering definition the facts step,
+    /// the placement projection and reinsertion all use.
+    pub fn fact_tier(&self) -> super::placement::projection::FactTier {
+        super::placement::projection::FactTier {
+            head: self.head_of_line.is_some(),
+            demand: self.demand,
+            support: self.support.clone(),
+        }
+    }
 }
 
 /// What the owning database says about one execution on this runner.
@@ -324,6 +338,7 @@ pub fn plan_membership(
             demand: 0,
             support: Default::default(),
             endorsed_by: Vec::new(),
+            head_of_line: None,
         };
         match kept
             .iter()
@@ -1209,7 +1224,7 @@ pub fn cap(orch: &Orchestrator) -> usize {
 // ---------------------------------------------------------------------------
 
 const STORED_ROWS_SQL: &str =
-    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id, demand, support, endorsed_by, seat_place, move_intent, admitted_at, external_wait, observed_group FROM run_queue ORDER BY rank, execution_id";
+    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id, demand, support, endorsed_by, seat_place, move_intent, admitted_at, external_wait, observed_group, head_of_line FROM run_queue ORDER BY rank, execution_id";
 
 /// The live executions on this runner (`?1`) in one database that `$source`
 /// names: each one's issue, its thread, and whether it is runnable now. A held
@@ -1323,6 +1338,7 @@ async fn stored_state_conn(
             demand: u32::try_from(row.i64(7)?).unwrap_or(0),
             support: row.text(8)?.parse().unwrap_or_default(),
             endorsed_by: serde_json::from_str(&row.text(9)?).unwrap_or_default(),
+            head_of_line: super::placement::head_of_line::HeadOfLine::decode(&row.text(15)?),
         });
     }
     Ok((out, memberships))
@@ -1643,12 +1659,13 @@ pub(super) async fn write_rows_conn(
         // A fact change bumps the version like a move: it changes the
         // entry's tier, so an in-flight placement must retry.
         conn.execute(
-            "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at, demand, support, endorsed_by, seat_place, move_intent, external_wait, observed_group)
-                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at, demand, support, endorsed_by, seat_place, move_intent, external_wait, observed_group, head_of_line)
+                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                      ON CONFLICT(execution_id) DO UPDATE SET
-                       version = run_queue.version + CASE WHEN run_queue.rank<>excluded.rank OR (run_queue.parked_at IS NULL)<> (?4=0) OR run_queue.demand<>excluded.demand OR run_queue.support<>excluded.support OR run_queue.endorsed_by<>excluded.endorsed_by THEN 1 ELSE 0 END,
+                       version = run_queue.version + CASE WHEN run_queue.rank<>excluded.rank OR (run_queue.parked_at IS NULL)<> (?4=0) OR run_queue.demand<>excluded.demand OR run_queue.support<>excluded.support OR run_queue.endorsed_by<>excluded.endorsed_by OR run_queue.head_of_line<>excluded.head_of_line THEN 1 ELSE 0 END,
                        rank = excluded.rank,
                        demand = excluded.demand,
+                       head_of_line = excluded.head_of_line,
                        support = excluded.support,
                        endorsed_by = excluded.endorsed_by,
                        seat_epoch = run_queue.seat_epoch + CASE WHEN
@@ -1672,6 +1689,7 @@ pub(super) async fn write_rows_conn(
                 i64::from(row.move_intent),
                 row.external_wait.as_deref(),
                 row.observed_group.as_deref(),
+                super::placement::head_of_line::HeadOfLine::encode(row.head_of_line.as_ref()),
             ],
         )
         .await?;
@@ -3337,7 +3355,7 @@ async fn placement_snapshot_locked(
 ) -> Result<PlacementSnapshot, String> {
     use super::placement::{
         context::{hash, ContextSnapshot},
-        projection::{Entry, FactTier, Owner, Projection},
+        projection::{Entry, Owner, Projection},
         scorer::IssueText,
     };
     let rows = stored_rows(&orch.db.local)
@@ -3401,10 +3419,7 @@ async fn placement_snapshot_locked(
             execution_id: row.execution_id.clone(),
             membership_id: membership_id.clone(),
             owner: entry_owner,
-            tier: FactTier {
-                demand: row.demand,
-                support: row.support.clone(),
-            },
+            tier: row.fact_tier(),
             known: fact.is_some(),
             seated: row.seat_place > 0 || (row.seat_place < 0 && state.runs(&row.execution_id)),
             parked: row.parked,
@@ -3712,8 +3727,8 @@ pub async fn filing_snapshot(
         .query_opt(
             "SELECT p.id,p.membership_id,p.status,p.reason FROM queue_placements p
          WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
-         AND p.scorer NOT IN (?2, ?3) ORDER BY p.sequence DESC LIMIT 1",
-            params![execution_id, FACT_SCORERS[0], FACT_SCORERS[1]],
+         AND p.scorer NOT IN (?2, ?3, ?4) ORDER BY p.sequence DESC LIMIT 1",
+            params![execution_id, FACT_SCORERS[0], FACT_SCORERS[1], FACT_SCORERS[2]],
             |r| {
                 Ok(FilingPlacement {
                     id: r.text(0)?,

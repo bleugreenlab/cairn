@@ -343,6 +343,18 @@ pub(super) async fn read_issue_with_sections(
             Ok(endorsers) => endorsers,
             Err(error) => return Err(format!("Failed to read endorsements: {error}")),
         };
+    let fixes = cairn_core::internal::execution::main_incidents_store::fix_links(db, &issue_id)
+        .await
+        .map_err(|error| format!("Failed to read fix links: {error}"))?;
+    let fixed_by = if fixes.is_empty() {
+        String::new()
+    } else {
+        let links: Vec<String> = fixes
+            .iter()
+            .map(|fix| format!("{} (linked by {})", fix.label, fix.by))
+            .collect();
+        format!("Fixed by: {}\n", links.join(", "))
+    };
     let mut endorsements = String::new();
     if !endorsers.is_empty() {
         endorsements.push_str("## endorsed by\n\n");
@@ -356,7 +368,7 @@ pub(super) async fn read_issue_with_sections(
         endorsements.push('\n');
     }
     Ok(format!(
-        "{head}Created by: {created_by}\n{before_endorsements}{upstream}{endorsements}{tail}"
+        "{head}Created by: {created_by}\n{fixed_by}{before_endorsements}{upstream}{endorsements}{tail}"
     ))
 }
 

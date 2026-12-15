@@ -5577,3 +5577,73 @@ async fn success_prose_is_filed_and_patched_without_criterion_rows() {
         Some(0)
     );
 }
+
+/// `fixedBy` reaches the incident-fix door through the issue patch: it is
+/// sent alone, refused for a caller who is neither the owning thread nor the
+/// operator, and applied for the operator.
+#[cfg(test)]
+#[tokio::test]
+async fn fixed_by_is_a_standalone_operator_or_owner_patch() {
+    let orch = seeded_orch().await;
+    let (incident, number) = seed_issue(&orch).await;
+    let project = project_id_for_key(&orch, "cairn").await;
+    let fix = number + 1;
+    orch.db
+        .local
+        .execute_script(format!(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('fix-issue','{project}',{fix},'Fix','active',1,1);
+             INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+               VALUES('{project}','fp',1,'rust-tests:linux','sig','no-verdict','{incident}',1);"
+        ))
+        .await
+        .unwrap();
+    let target = format!("cairn://p/cairn/{number}");
+    let item = |payload| change_item(&target, ChangeMode::Patch, Some(payload));
+    let alone = apply(
+        &orch,
+        &item(serde_json::json!({"fixedBy": [fix.to_string()], "title": "x"})),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{alone:?}").contains("sent alone"), "{alone:?}");
+    let refused = apply(
+        &orch,
+        &item(serde_json::json!({"fixedBy": [fix.to_string()]})),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("only the operator links a fix"),
+        "{refused:?}"
+    );
+    let operator = McpCallbackRequest {
+        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+        ..request()
+    };
+    let applied = dispatch_resource_change(
+        &orch,
+        &operator,
+        0,
+        &item(serde_json::json!({"fixed_by": [format!("cairn/{fix}")]})),
+        false,
+    )
+    .await
+    .unwrap()
+    .summary;
+    assert!(
+        applied.contains(&format!("Linked cairn/{fix} as fixing cairn/{number}")),
+        "{applied}"
+    );
+    let active = orch
+        .db
+        .local
+        .query_one(
+            "SELECT COUNT(*) FROM main_incident_fixes WHERE cleared_at IS NULL",
+            (),
+            |row| cairn_core::internal::storage::RowExt::i64(row, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(active, 1);
+}

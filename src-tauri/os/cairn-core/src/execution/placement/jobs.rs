@@ -1159,6 +1159,7 @@ mod tests {
                 (
                     id.to_string(),
                     crate::execution::placement::projection::FactTier {
+                        head: false,
                         demand: t,
                         support: Default::default(),
                     },
@@ -1190,6 +1191,7 @@ mod tests {
         );
         assert_eq!(progress.next(), Some(("b".into(), "a".into())));
         let tier = crate::execution::placement::projection::FactTier {
+            head: false,
             demand: 1,
             support: "1/3".parse().unwrap(),
         };

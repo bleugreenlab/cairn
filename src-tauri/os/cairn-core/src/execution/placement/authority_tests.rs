@@ -838,6 +838,7 @@ async fn membership_and_its_obligation_commit_together_and_expired_leases_are_re
             demand: 0,
             support: Default::default(),
             endorsed_by: Vec::new(),
+            head_of_line: None,
         })
         .collect();
     let facts: HashMap<String, ExecutionFact> = rows

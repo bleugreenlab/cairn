@@ -49,6 +49,11 @@ text_enum!(
     }
 );
 
+/// How many queue-fix rounds an ejected head gets before the breaker stops
+/// repairing it (tenet 1547). An ejected entry whose `fix_round` is below this
+/// still has a repair owed, which the run queue's head-of-line tier reads.
+pub const MERGE_QUEUE_FIX_ROUNDS: i64 = 2;
+
 impl EntryPriority {
     /// Lower is admitted first.
     pub fn rank(self) -> u8 {

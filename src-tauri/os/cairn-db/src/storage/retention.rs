@@ -206,6 +206,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("main_incident_sources", "projects"),
     owned("main_incident_budget", "projects"),
     owned("main_incidents", "projects"),
+    owned("main_incident_fixes", "projects"),
     owned("main_incident_evidence", "projects"),
     // The merge queue: a few rows per landed PR, and one state row per project.
     owned("merge_queue_entries", "projects"),

@@ -22,8 +22,13 @@ use cairn_db::turso::{params, Value};
 use serde::Serialize;
 
 use super::endorsement::{self, Endorser, Support};
+use super::head_of_line::{self, HeadOfLine};
 use super::projection::Owner;
-use crate::execution::queue::{self, demand::DemandStep, ExecutionFact, QueueState, StoredRow};
+use crate::execution::queue::{
+    self,
+    demand::{DemandStep, DerivedFacts},
+    ExecutionFact, QueueState, StoredRow,
+};
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
@@ -385,6 +390,18 @@ pub struct EndorsementReceipt {
     pub reason: String,
 }
 
+/// One entry whose head-of-line fact changed, or that a head entry passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadReceipt {
+    pub execution_id: String,
+    pub from: Option<HeadOfLine>,
+    pub to: Option<HeadOfLine>,
+    pub seated: bool,
+    pub seated_after: bool,
+    pub from_rank: i64,
+    pub to_rank: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EndorsementShare {
     pub id: String,
@@ -406,6 +423,8 @@ pub struct Effects {
     pub receipts: Vec<Receipt>,
     pub endorsements: Vec<EndorsementReceipt>,
     pub endorsement_reinsertions: Vec<String>,
+    pub heads: Vec<HeadReceipt>,
+    pub head_reinsertions: Vec<String>,
     /// Passive notes to blockers' owners whose count rose above zero.
     pub notes: Vec<(Owner, String)>,
     /// Owners of entries the step passed: their existing summary republishes.
@@ -420,6 +439,8 @@ impl Effects {
         self.receipts.is_empty()
             && self.endorsements.is_empty()
             && self.endorsement_reinsertions.is_empty()
+            && self.heads.is_empty()
+            && self.head_reinsertions.is_empty()
             && self.notes.is_empty()
             && self.passed.is_empty()
             && self.reinsertions.is_empty()
@@ -475,29 +496,72 @@ pub fn effects(
             .unwrap_or(row.rank);
         let previous = old.get(row.execution_id.as_str());
         let from_support = previous.map(|row| row.support.clone()).unwrap_or_default();
+        let from_head = previous.and_then(|row| row.head_of_line.clone());
         let demand_changed = was != row.demand;
         let support_changed = from_support != row.support;
+        let head_changed = from_head != row.head_of_line;
         let rank_changed = from_rank != row.rank;
         // Attribute a merely passed entry by actual relative-order flips, not
-        // by whether some unrelated demand happened to change in this pass.
-        let passed_by_demand = rank_changed
-            && rows.iter().any(|other| {
-                if other.execution_id == row.execution_id {
-                    return false;
-                }
-                let other_from = ranks
-                    .get(other.execution_id.as_str())
-                    .copied()
-                    .unwrap_or(other.rank);
-                let flipped = (other_from < from_rank) != (other.rank < row.rank);
-                flipped
-                    && recorded
+        // by whether some unrelated fact happened to change in this pass.
+        let passed_by = |changed: &dyn Fn(&StoredRow) -> bool| {
+            rank_changed
+                && rows.iter().any(|other| {
+                    if other.execution_id == row.execution_id {
+                        return false;
+                    }
+                    let other_from = ranks
                         .get(other.execution_id.as_str())
                         .copied()
-                        .unwrap_or(0)
-                        != other.demand
+                        .unwrap_or(other.rank);
+                    let flipped = (other_from < from_rank) != (other.rank < row.rank);
+                    flipped && changed(other)
+                })
+        };
+        let passed_by_head = passed_by(&|other| {
+            old.get(other.execution_id.as_str())
+                .and_then(|row| row.head_of_line.as_ref())
+                != other.head_of_line.as_ref()
+        });
+        let passed_by_demand = !passed_by_head
+            && passed_by(&|other| {
+                recorded
+                    .get(other.execution_id.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    != other.demand
             });
-        let only_passed = !demand_changed && !support_changed && rank_changed;
+        let only_passed = !demand_changed && !support_changed && !head_changed && rank_changed;
+        let seated = step.seated_before.contains(&row.execution_id);
+        let seated_after = state.runs(&row.execution_id);
+        // A receipt records the entry's own reason changing; an entry a head
+        // entry merely passed gets none, so a non-empty `to` with an empty
+        // `from` is exactly one gain.
+        if head_changed {
+            out.heads.push(HeadReceipt {
+                execution_id: row.execution_id.clone(),
+                from: from_head.clone(),
+                to: row.head_of_line.clone(),
+                seated,
+                seated_after,
+                from_rank,
+                to_rank: row.rank,
+            });
+        }
+        if let (None, Some(head)) = (&from_head, &row.head_of_line) {
+            let label = read
+                .labels
+                .get(&row.execution_id)
+                .cloned()
+                .unwrap_or_else(|| row.issue_id.clone());
+            let place = state
+                .item(&row.execution_id)
+                .map(|item| item.state(None))
+                .unwrap_or_default();
+            out.notes.push((
+                owner_of(fact),
+                format!("{label}: head of line, {}; {place}", head.phrase()),
+            ));
+        }
         let endorsement = endorsers.get(&row.issue_id);
         let names: Vec<String> = endorsement
             .into_iter()
@@ -509,7 +573,7 @@ pub fn effects(
         } else {
             endorsement_phrase(&names)
         };
-        if support_changed || (only_passed && !passed_by_demand) {
+        if support_changed || (only_passed && !passed_by_demand && !passed_by_head) {
             out.endorsements.push(EndorsementReceipt {
                 execution_id: row.execution_id.clone(),
                 from_support,
@@ -547,8 +611,6 @@ pub fn effects(
             ));
         }
         let demand = read.demand.get(&row.execution_id);
-        let seated = step.seated_before.contains(&row.execution_id);
-        let seated_after = state.runs(&row.execution_id);
         if demand_changed || (only_passed && passed_by_demand) {
             out.receipts.push(Receipt {
                 execution_id: row.execution_id.clone(),
@@ -591,19 +653,23 @@ pub fn effects(
                 ),
             ));
         }
-        if (demand_changed || support_changed) && step.movable.contains(&row.execution_id) {
+        if (demand_changed || support_changed || head_changed)
+            && step.movable.contains(&row.execution_id)
+        {
             let owner = owner_of(fact);
+            let tier = row.fact_tier();
             let shares_tier = rows.iter().any(|other| {
                 other.execution_id != row.execution_id
-                    && other.demand == row.demand
-                    && other.support == row.support
+                    && other.fact_tier() == tier
                     && step.movable.contains(&other.execution_id)
                     && facts
                         .get(&other.execution_id)
                         .is_some_and(|fact| owner_of(fact) == owner)
             });
             if shares_tier {
-                if support_changed {
+                if head_changed {
+                    out.head_reinsertions.push(row.execution_id.clone());
+                } else if support_changed {
                     out.endorsement_reinsertions.push(row.execution_id.clone());
                 } else {
                     out.reinsertions.push(row.execution_id.clone());
@@ -667,23 +733,18 @@ pub async fn derive(
             (row.execution_id.clone(), (support, ids))
         })
         .collect();
-    let counts: HashMap<String, u32> = read
-        .demand
-        .iter()
-        .map(|(id, demand)| (id.clone(), demand.count()))
-        .collect();
+    let derived = DerivedFacts {
+        demand: read
+            .demand
+            .iter()
+            .map(|(id, demand)| (id.clone(), demand.count()))
+            .collect(),
+        endorsement,
+        head: head_of_line::read(&dbs, rows, facts, located).await?,
+    };
     let pre = rows.to_vec();
-    let step = queue::demand::plan_facts(
-        rows,
-        before,
-        facts,
-        known,
-        inherited,
-        &pins,
-        &counts,
-        &endorsement,
-        cap,
-    );
+    let step =
+        queue::demand::plan_facts(rows, before, facts, known, inherited, &pins, &derived, cap);
     let state = queue::decide(rows, facts, cap);
     Ok(effects(
         &pre, rows, before, &read, &endorsers, &step, &state, facts,
@@ -691,7 +752,8 @@ pub async fn derive(
 }
 
 /// Write `effects` in the transaction that stores the list: one
-/// `scorer='demand'` receipt per changed entry, the owners' passive notes
+/// `scorer='demand'`, `'endorsement'` or `'head_of_line'` receipt per changed
+/// entry, the owners' passive notes
 /// (never a wake), the passed owners' summary republication, and the
 /// reinsertion requests.
 pub async fn record_conn(conn: &TrackedConnection, effects: &Effects, now: i64) -> DbResult<()> {
@@ -766,6 +828,47 @@ pub async fn record_conn(conn: &TrackedConnection, effects: &Effects, now: i64) 
                 membership.as_str(), receipt.reason.as_str(), now, payload.to_string()],
         ).await?;
     }
+    for receipt in &effects.heads {
+        let mut rows = conn
+            .query(
+                "SELECT membership_id, project_id, owner_key FROM run_queue WHERE execution_id = ?1",
+                params![receipt.execution_id.as_str()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            continue;
+        };
+        let (membership, project, owner_key) = (row.text(0)?, row.text(1)?, row.text(2)?);
+        drop(rows);
+        let id = format!("head_of_line:{}", uuid::Uuid::new_v4());
+        let payload = serde_json::json!({
+            "from": receipt.from, "to": receipt.to,
+            "seated": receipt.seated, "seated_after": receipt.seated_after,
+            "from_rank": receipt.from_rank, "to_rank": receipt.to_rank,
+        });
+        let reason = receipt
+            .to
+            .as_ref()
+            .map(HeadOfLine::phrase)
+            .unwrap_or_default();
+        conn.execute(
+            "INSERT INTO queue_placements
+             (id, project_id, owner_key, execution_id, membership_id, job_id, status, scorer,
+              scorer_version, reason, application_key, applied_at, created_at, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'head_of_line', 'applied', 'head_of_line', 1, ?6, ?1, ?7, ?7, ?8)",
+            params![
+                id.as_str(),
+                project.as_str(),
+                owner_key.as_str(),
+                receipt.execution_id.as_str(),
+                membership.as_str(),
+                reason.as_str(),
+                now,
+                payload.to_string()
+            ],
+        )
+        .await?;
+    }
     for (owner, note) in &effects.notes {
         super::passive::queue_note(conn, owner, note, now).await?;
     }
@@ -777,12 +880,23 @@ pub async fn record_conn(conn: &TrackedConnection, effects: &Effects, now: i64) 
         )
         .await?;
     }
-    for (execution_id, cause) in effects.reinsertions.iter().map(|id| (id, "demand")).chain(
-        effects
-            .endorsement_reinsertions
-            .iter()
-            .map(|id| (id, "endorsement")),
-    ) {
+    for (execution_id, cause) in effects
+        .reinsertions
+        .iter()
+        .map(|id| (id, "demand"))
+        .chain(
+            effects
+                .endorsement_reinsertions
+                .iter()
+                .map(|id| (id, "endorsement")),
+        )
+        .chain(
+            effects
+                .head_reinsertions
+                .iter()
+                .map(|id| (id, "head_of_line")),
+        )
+    {
         let membership = crate::storage::query_opt_text_conn(
             conn,
             "SELECT membership_id FROM run_queue WHERE execution_id = ?1",
