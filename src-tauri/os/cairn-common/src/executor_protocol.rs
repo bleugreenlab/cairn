@@ -11929,6 +11929,19 @@ pub struct LearnedResourceEstimate {
 /// helper changed: it now hands a batch's `grant_widening` to each item as the
 /// executor's own dispatch already does. No frame, field or production path
 /// changes, so a runner gets nothing wrong from an older executor.
+///
+/// cairn/9517 does not move the number. The executor composes a check's
+/// `environment_fingerprint` with the check-semantics identity
+/// (`cairn_checkenv::check_semantics_identity`) where it used the whole-build
+/// implementation identity; the field and its type are unchanged. The
+/// fingerprint is recorded with the verdict and partitions the cache row, but
+/// reuse admission does not compare it: a verdict is admitted by the
+/// coordinator's input key, the check-semantics identity the coordinator
+/// stamps (it planned, keyed, shipped and parsed the run), and the declared
+/// verdict environment. So an older executor's verdict answers a newer
+/// runner's lookup exactly as it did when the coordinator stamped its own
+/// build id, before this change; what the executor itself does to a run is
+/// governed by this version, not by either identity.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above

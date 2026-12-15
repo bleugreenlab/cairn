@@ -2563,12 +2563,15 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
                     "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
                          environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,
                          result_schema_version,ran_at,duration_ms,cadence,output_tail,verdict_platform,selection,
-                         deferred_count,runner_build_id,verdict_environment_hash,config_source,defined_by_commit_sha,verdict_result_json)
+                         deferred_count,runner_build_id,check_semantics_id,verdict_environment_hash,config_source,defined_by_commit_sha,verdict_result_json)
                        VALUES('main-full','p','main-commit','{tree}','{suite}','whole-suite-key','env',0,'passed',
-                         1,1,1,1,1000,10,'main','all passed','{}','full',{deferred},'{}','{environment}','in_tree','main-commit',
+                         1,1,1,1,1000,10,'main','all passed','{}','full',{deferred},'{}','{}','{environment}','in_tree','main-commit',
                          '{{\"parser\":\"nextest\",\"complete\":true,\"selection\":\"full\",\"passed\":{passed},\"failed\":0,\"skipped\":0,\"failures\":[]}}');",
                     crate::execution::check_identity::gating_platform(),
-                    cairn_checkenv::implementation_identity(),
+                    // Recorded by another build with this build's check
+                    // semantics, which must still answer.
+                    "source-v1:another-build",
+                    cairn_checkenv::check_semantics_identity(),
                 ))
                 .await
                 .unwrap();

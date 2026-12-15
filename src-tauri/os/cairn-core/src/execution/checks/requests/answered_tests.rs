@@ -195,9 +195,9 @@ async fn observe_reusable(
             "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
                 environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
                 ran_at,duration_ms,cadence,output_tail,public_handle,verdict_platform,job_id,number,
-                runner_build_id,verdict_environment_hash,config_source,defined_by_commit_sha)
+                runner_build_id,check_semantics_id,verdict_environment_hash,config_source,defined_by_commit_sha)
              VALUES(?1,'p',?2,?3,'rust-lint',?4,'env',0,'passed',1,1,1,?5,10,1,'review','ok',?1,'linux','x',?6,
-                ?7,?8,'in_tree',?2)",
+                ?7,?9,?8,'in_tree',?2)",
             cairn_db::turso::params![
                 id.as_str(),
                 format!("{tree}-commit"),
@@ -205,8 +205,11 @@ async fn observe_reusable(
                 input,
                 schema,
                 number as i64,
-                cairn_checkenv::implementation_identity(),
-                environment
+                // Another build with this build's check semantics: its
+                // verdicts answer exactly as this build's own would.
+                "source-v1:another-build",
+                environment,
+                cairn_checkenv::check_semantics_identity()
             ],
         )
         .await

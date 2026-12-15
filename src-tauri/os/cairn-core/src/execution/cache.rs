@@ -286,12 +286,17 @@ async fn earlier_build_lane(
     Ok(attempt)
 }
 
-/// The runner builds other than this one that recorded a verdict row at
-/// `tree_hash`, newest first, at most [`EARLIER_BUILDS_LIMIT`].
+/// The check-semantics identities other than this build's under which a
+/// verdict row at `tree_hash` was keyed, newest first, at most
+/// [`EARLIER_SEMANTICS_LIMIT`].
+///
+/// A row recorded before observations carried the identity was keyed under its
+/// runner build id in the same slot, so that id stands in for it: deriving
+/// keys under it reproduces the key the row was stored by.
 ///
 /// It seeks the cache by tree and fresh aliases by commit, then each source
 /// observation by its key, so it never walks the observation history.
-pub(crate) fn earlier_builds_at_tree(
+pub(crate) fn earlier_semantics_at_tree(
     db: Arc<LocalDb>,
     project_id: &str,
     tree_hash: &str,
@@ -303,7 +308,7 @@ pub(crate) fn earlier_builds_at_tree(
         commit_sha.to_string(),
     );
     let judged = tree_hash.clone();
-    let current = cairn_checkenv::implementation_identity().to_string();
+    let current = cairn_checkenv::check_semantics_identity().to_string();
     run_checkpoint_cache_db(async move {
         db.read(move |conn| {
             Box::pin(async move {
@@ -333,8 +338,10 @@ pub(crate) fn earlier_builds_at_tree(
                 for source in sources {
                     let mut rows = conn
                         .query(
-                            "SELECT runner_build_id, ran_at FROM check_result_observations
-                              WHERE id = ?1 AND runner_build_id IS NOT NULL",
+                            "SELECT COALESCE(check_semantics_id, runner_build_id), ran_at
+                               FROM check_result_observations
+                              WHERE id = ?1
+                                AND COALESCE(check_semantics_id, runner_build_id) IS NOT NULL",
                             params![source.as_str()],
                         )
                         .await?;
@@ -351,7 +358,7 @@ pub(crate) fn earlier_builds_at_tree(
                     }
                 }
                 builds.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
-                builds.truncate(EARLIER_BUILDS_LIMIT);
+                builds.truncate(EARLIER_SEMANTICS_LIMIT);
                 Ok::<_, crate::storage::DbError>(
                     builds.into_iter().map(|(build, _)| build).collect(),
                 )
@@ -362,10 +369,11 @@ pub(crate) fn earlier_builds_at_tree(
     })
 }
 
-/// How many earlier runner builds a head projection looks back through. A head
-/// rarely outlives more than a few rebuilds before it moves; each build costs a
-/// key derivation and a lookup per lane still unanswered.
-pub(crate) const EARLIER_BUILDS_LIMIT: usize = 4;
+/// How many earlier check-semantics identities a head projection looks back
+/// through. A head rarely outlives more than a few rebuilds that change check
+/// semantics before it moves; each costs a key derivation and a lookup per lane
+/// still unanswered.
+pub(crate) const EARLIER_SEMANTICS_LIMIT: usize = 4;
 
 /// `?first, ?first+1, …` for `n` numbered placeholders.
 fn numbered_placeholders(first: usize, n: usize) -> String {
@@ -732,10 +740,12 @@ pub(crate) struct HeadVerdictKeys<'a> {
     pub expected_toolchain: &'a str,
 }
 
-/// The input hashes one earlier runner build made for a head's checks
-/// ([`crate::execution::checks::check_input_hashes_under_build`]).
+/// The input hashes an earlier build made for a head's checks
+/// ([`crate::execution::checks::check_input_hashes_under_semantics`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuildInputHashes {
+    /// The check-semantics identity the hashes were made under, or a legacy
+    /// row's runner build id ([`earlier_semantics_at_tree`]).
     pub build: String,
     pub input_hashes: std::collections::HashMap<String, String>,
 }
@@ -945,7 +955,10 @@ pub(crate) struct ReusableCheckLookup<'a> {
     /// request that named a machine wants that machine's answer, not a
     /// sibling's on the same platform.
     pub executor_ids: Option<&'a [String]>,
-    pub implementation_identity: &'a str,
+    /// The check-semantics identity a stored verdict must have been recorded
+    /// under (`cairn_checkenv::check_semantics_identity`). A row recorded
+    /// before the identity existed carries none and never answers.
+    pub check_semantics_id: &'a str,
     pub verdict_environment_hash: &'a str,
     pub result_schema_version: i64,
     pub governing_revision: &'a ConfigRevision,
@@ -957,7 +970,7 @@ impl ReusableCheckLookup<'_> {
     fn is_answerable(&self) -> bool {
         !(self.verdict_platforms.is_empty()
             || self.executor_ids.is_some_and(<[String]>::is_empty)
-            || self.implementation_identity.is_empty()
+            || self.check_semantics_id.is_empty()
             || self.verdict_environment_hash.is_empty()
             || self.result_schema_version <= 0)
     }
@@ -971,7 +984,7 @@ struct OwnedReusableCheckLookup {
     input_hash: String,
     verdict_platforms: Vec<String>,
     executor_ids: Option<Vec<String>>,
-    implementation_identity: String,
+    check_semantics_id: String,
     verdict_environment_hash: String,
     result_schema_version: i64,
     governing_revision: ConfigRevision,
@@ -985,7 +998,7 @@ impl OwnedReusableCheckLookup {
             input_hash: lookup.input_hash.to_string(),
             verdict_platforms: lookup.verdict_platforms.to_vec(),
             executor_ids: lookup.executor_ids.map(<[String]>::to_vec),
-            implementation_identity: lookup.implementation_identity.to_string(),
+            check_semantics_id: lookup.check_semantics_id.to_string(),
             verdict_environment_hash: lookup.verdict_environment_hash.to_string(),
             result_schema_version: lookup.result_schema_version,
             governing_revision: lookup.governing_revision.clone(),
@@ -999,7 +1012,7 @@ impl OwnedReusableCheckLookup {
             input_hash: &self.input_hash,
             verdict_platforms: &self.verdict_platforms,
             executor_ids: self.executor_ids.as_deref(),
-            implementation_identity: &self.implementation_identity,
+            check_semantics_id: &self.check_semantics_id,
             verdict_environment_hash: &self.verdict_environment_hash,
             result_schema_version: self.result_schema_version,
             governing_revision: &self.governing_revision,
@@ -1058,7 +1071,7 @@ pub(crate) fn get_exact_check_observation(
                            FROM check_result_observations
                           WHERE project_id=?1 AND commit_sha=?2 AND check_name=?3
                             AND input_hash=?4 AND tree_hash=?5 AND result_schema_version=?6
-                            AND runner_build_id=?7 AND verdict_environment_hash=?8
+                            AND check_semantics_id=?7 AND verdict_environment_hash=?8
                             AND complete=1 AND failure_kind IS NULL
                             AND (selection IS NULL OR selection NOT IN ('partial','filtered','empty','fast'))
                           ORDER BY ran_at DESC, rowid DESC",
@@ -1069,7 +1082,7 @@ pub(crate) fn get_exact_check_observation(
                             owned.input_hash,
                             tree_hash,
                             owned.result_schema_version,
-                            owned.implementation_identity,
+                            owned.check_semantics_id,
                             owned.verdict_environment_hash
                         ],
                     )
@@ -1129,7 +1142,7 @@ fn reusable_check_result_sql(
            FROM check_result_cache c INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
            JOIN check_result_observations o ON o.id=c.source_observation_id
           WHERE c.project_id=?1 AND c.check_name=?2 AND c.input_hash=?3
-            AND c.result_schema_version=?4 AND o.runner_build_id=?5
+            AND c.result_schema_version=?4 AND o.check_semantics_id=?5
             AND o.verdict_environment_hash=?6
             AND o.verdict_platform IN ({placeholders})
             {executor_predicate}
@@ -1167,7 +1180,7 @@ pub(crate) async fn get_reusable_check_result_conn(
         Value::Text(lookup.check_name.to_string()),
         Value::Text(lookup.input_hash.to_string()),
         Value::Integer(lookup.result_schema_version),
-        Value::Text(lookup.implementation_identity.to_string()),
+        Value::Text(lookup.check_semantics_id.to_string()),
         Value::Text(lookup.verdict_environment_hash.to_string()),
     ];
     values.extend(
@@ -2654,7 +2667,10 @@ pub struct FreshCheckObservationWrite {
     pub executor_lease_epoch: Option<i64>,
     pub executor_started_at_unix_ms: Option<i64>,
     pub executor_finished_at_unix_ms: Option<i64>,
+    /// The implementation identity of the build that recorded it: provenance.
     pub runner_build_id: Option<String>,
+    /// The check-semantics identity it was keyed under, which reuse matches.
+    pub check_semantics_id: Option<String>,
     pub toolchain_fingerprint: Option<String>,
     pub output_tail: String,
     pub target_results_json: Option<String>,
@@ -3470,6 +3486,7 @@ async fn write_fresh_check_observation(
                     "planAuditNote": observation.plan_audit_note,
                     "nestedSandboxLane": observation.nested_sandbox_lane,
                     "executorProtocolVersion": observation.executor_protocol_version,
+                    "checkSemanticsId": observation.check_semantics_id,
                     "number": number,
                 })
                 .to_string();
@@ -3521,7 +3538,8 @@ async fn write_fresh_check_observation(
                            AND plan_audit_state IS json_extract(?31,'$.planAuditState')
                            AND plan_audit_note IS json_extract(?31,'$.planAuditNote')
                            AND nested_sandbox_lane IS json_extract(?31,'$.nestedSandboxLane')
-                           AND executor_protocol_version IS json_extract(?31,'$.executorProtocolVersion')",
+                           AND executor_protocol_version IS json_extract(?31,'$.executorProtocolVersion')
+                           AND check_semantics_id IS json_extract(?31,'$.checkSemanticsId')",
                         params![observation.id.as_str(), observation.project_id.as_str(),
                             observation.commit_sha.as_str(), observation.tree_hash.as_str(),
                             observation.check_name.as_str(), observation.input_hash.as_str(),
@@ -3588,7 +3606,8 @@ async fn write_fresh_check_observation(
                         cell_origin_distance_crates, build_jobs, build_jobs_json,
                         failure_signature, compile_diagnostic_json, placement_facts, substrate_shape, verdict_result_json, publication_id,
                         plan_audit_state, plan_audit_note, nested_sandbox_lane, number,
-                        cell_class_age_ms, executor_protocol_version, config_source, config_project_id, config_store_sha
+                        cell_class_age_ms, executor_protocol_version, config_source, config_project_id, config_store_sha,
+                        check_semantics_id
                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,
                               ?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,
                               json_extract(?31,'$.definedByCommitSha'),
@@ -3626,7 +3645,8 @@ async fn write_fresh_check_observation(
                               json_extract(?31,'$.executorProtocolVersion'),
                               json_extract(?31,'$.configSource'),
                               json_extract(?31,'$.configProjectId'),
-                              json_extract(?31,'$.configStoreSha'))
+                              json_extract(?31,'$.configStoreSha'),
+                              json_extract(?31,'$.checkSemanticsId'))
                        ON CONFLICT(id) DO NOTHING",
                     Vec::<cairn_db::turso::Value>::from([
                         observation.id.as_str().into(), observation.project_id.as_str().into(),
@@ -4586,7 +4606,7 @@ fn get_exact_reusable_check_result(
             input_hash,
             verdict_platforms: &["linux".into()],
             executor_ids: None,
-            implementation_identity: cairn_checkenv::implementation_identity(),
+            check_semantics_id: cairn_checkenv::check_semantics_identity(),
             verdict_environment_hash: environment,
             result_schema_version,
         },
@@ -4612,7 +4632,7 @@ fn get_reusable_check_observation_id(
             input_hash,
             verdict_platforms: &["linux".into()],
             executor_ids: None,
-            implementation_identity: cairn_checkenv::implementation_identity(),
+            check_semantics_id: cairn_checkenv::check_semantics_identity(),
             verdict_environment_hash: environment,
             result_schema_version,
         },
@@ -4921,6 +4941,7 @@ pub mod testing {
             executor_started_at_unix_ms: Some(90),
             executor_finished_at_unix_ms: Some(100),
             runner_build_id: Some(cairn_checkenv::implementation_identity().to_string()),
+            check_semantics_id: Some(cairn_checkenv::check_semantics_identity().to_string()),
             toolchain_fingerprint: Some("tools-1".to_string()),
             output_tail: "ok".to_string(),
             target_results_json: None,
@@ -8516,7 +8537,7 @@ pub(crate) mod tests {
                     input_hash: &source.input_hash,
                     verdict_platforms: &platforms,
                     executor_ids: None,
-                    implementation_identity: cairn_checkenv::implementation_identity(),
+                    check_semantics_id: cairn_checkenv::check_semantics_identity(),
                     verdict_environment_hash: "env-w",
                     result_schema_version: 1,
                     governing_revision: revision,
@@ -9858,7 +9879,7 @@ pub(crate) mod tests {
                 input_hash: "input-rust",
                 verdict_platforms: &["macos".into(), "linux".into()],
                 executor_ids: None,
-                implementation_identity: cairn_checkenv::implementation_identity(),
+                check_semantics_id: cairn_checkenv::check_semantics_identity(),
                 verdict_environment_hash: "declared-env",
                 result_schema_version: 1,
             },
@@ -9868,6 +9889,80 @@ pub(crate) mod tests {
         assert_eq!(reused.source_observation_id, "obs-trust");
         assert_eq!(reused.environment_fingerprint, "declared-env");
     }
+    /// Reuse by key and the exact-head gate both read the stored verdict's
+    /// check-semantics identity, never the build that recorded it.
+    async fn reused_by_key_and_exactly(
+        runner_build: Option<&str>,
+        semantics: Option<&str>,
+    ) -> (Arc<LocalDb>, Option<String>, bool) {
+        let db = cache_db().await;
+        let mut source = observation("obs-build", "commit-a", "declared-env");
+        // An executor's own environment fingerprint, which admission never
+        // compares: the coordinator that planned, keyed and parsed the run
+        // stamps the check-semantics identity it is admitted by.
+        source.environment_fingerprint = "older-executor-fingerprint".into();
+        source.runner_build_id = runner_build.map(str::to_string);
+        source.check_semantics_id = semantics.map(str::to_string);
+        record_fresh_check_observation(db.clone(), source).unwrap();
+        let revision = ConfigRevision::InTreeCommit("commit-a".into());
+        let platforms = ["linux".to_string()];
+        let lookup = || ReusableCheckLookup {
+            governing_revision: &revision,
+            project_id: "project-a",
+            check_name: "rust",
+            input_hash: "input-rust",
+            verdict_platforms: &platforms,
+            executor_ids: None,
+            check_semantics_id: cairn_checkenv::check_semantics_identity(),
+            verdict_environment_hash: "declared-env",
+            result_schema_version: 1,
+        };
+        let by_key = get_reusable_check_result(db.clone(), lookup())
+            .unwrap()
+            .map(|reused| reused.source_observation_id);
+        let exact = get_exact_check_observation(db.clone(), lookup(), "commit-a", "tree-commit-a")
+            .unwrap()
+            .is_some();
+        (db, by_key, exact)
+    }
+
+    #[tokio::test]
+    async fn another_build_with_the_same_check_semantics_answers() {
+        let (_, by_key, exact) = reused_by_key_and_exactly(
+            Some("source-v1:another-build"),
+            Some(cairn_checkenv::check_semantics_identity()),
+        )
+        .await;
+        assert_eq!(by_key.as_deref(), Some("obs-build"));
+        assert!(exact, "the exact-head gate reads the same identity");
+    }
+
+    #[tokio::test]
+    async fn the_same_build_under_other_check_semantics_does_not_answer() {
+        let (_, by_key, exact) = reused_by_key_and_exactly(
+            Some(cairn_checkenv::implementation_identity()),
+            Some("semantics-v1:other"),
+        )
+        .await;
+        assert_eq!(by_key, None);
+        assert!(!exact);
+    }
+
+    /// A row recorded before the column existed never answers by key, but the
+    /// head projection still finds it under the runner build id its key was
+    /// made with.
+    #[tokio::test]
+    async fn a_row_without_check_semantics_is_surfaced_only_through_its_build() {
+        let (db, by_key, exact) =
+            reused_by_key_and_exactly(Some("source-v1:legacy-build"), None).await;
+        assert_eq!(by_key, None);
+        assert!(!exact);
+        assert_eq!(
+            earlier_semantics_at_tree(db, "project-a", "tree-commit-a", "commit-a").unwrap(),
+            vec!["source-v1:legacy-build".to_string()]
+        );
+    }
+
     /// A request narrowed to one platform, or to one machine, reuses only what
     /// that platform or machine produced: asking for a Linux verdict must never
     /// be answered by a cached macOS one, and naming a machine must never be
@@ -9890,7 +9985,7 @@ pub(crate) mod tests {
                     input_hash: "input-rust",
                     verdict_platforms: &platforms,
                     executor_ids: ids.as_deref(),
-                    implementation_identity: cairn_checkenv::implementation_identity(),
+                    check_semantics_id: cairn_checkenv::check_semantics_identity(),
                     verdict_environment_hash: "declared-env",
                     result_schema_version: 1,
                 },

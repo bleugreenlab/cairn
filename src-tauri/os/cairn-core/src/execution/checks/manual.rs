@@ -1864,17 +1864,17 @@ async fn recorded_whole_suite_green_at_tree(
         contract.context.tree_hash.clone(),
         contract.plan.name.clone(),
     );
-    let build = cairn_checkenv::implementation_identity().to_string();
+    let semantics = cairn_checkenv::check_semantics_identity().to_string();
     let environment = super::planning::effective_verdict_environment_hash(&contract.plan, &[]);
     let platforms = contract.placement.verdict_platforms.clone();
     let lane = format!("{suite} at tree {tree}");
     let found = db
         .read(|conn| {
-            let (project, tree, suite, build, environment, platforms) = (
+            let (project, tree, suite, semantics, environment, platforms) = (
                 project.clone(),
                 tree.clone(),
                 suite.clone(),
-                build.clone(),
+                semantics.clone(),
                 environment.clone(),
                 platforms.clone(),
             );
@@ -1887,14 +1887,14 @@ async fn recorded_whole_suite_green_at_tree(
                                 AND complete=1 AND reusable=1 AND failure_kind IS NULL
                                 AND number IS NOT NULL AND selection='full' AND verdict='passed'
                                 AND deferred_count=0 AND config_source='in_tree'
-                                AND runner_build_id=?4 AND verdict_environment_hash=?5
+                                AND check_semantics_id=?4 AND verdict_environment_hash=?5
                               ORDER BY ran_at DESC, number DESC LIMIT 32"
                         ),
                         cairn_db::turso::params![
                             project.as_str(),
                             tree.as_str(),
                             suite.as_str(),
-                            build.as_str(),
+                            semantics.as_str(),
                             environment.as_str()
                         ],
                     )

@@ -2756,6 +2756,7 @@ fn fresh_observation_write(
         executor_started_at_unix_ms: provenance.map(|meta| meta.started_at_unix_ms as i64),
         executor_finished_at_unix_ms: provenance.map(|meta| meta.finished_at_unix_ms as i64),
         runner_build_id: Some(cairn_checkenv::implementation_identity().to_string()),
+        check_semantics_id: Some(cairn_checkenv::check_semantics_identity().to_string()),
         toolchain_fingerprint,
         output_tail: output_tail.to_string(),
         target_results_json: parsed.and_then(|result| serde_json::to_string(result).ok()),
@@ -2998,10 +2999,11 @@ pub(crate) fn key_base_entries(
         .flatten()
 }
 
-/// `build` is the runner implementation identity the key is made under: the
-/// running build's for every key this process plans or reuses by, an earlier
-/// build's only to find what that build recorded
-/// ([`check_input_hashes_under_build`]).
+/// `check_semantics` is the check-semantics identity the key is made under
+/// (`cairn_checkenv::check_semantics_identity`): the running build's for every
+/// key this process plans or reuses by, an earlier one only to find what a
+/// build with other check semantics recorded
+/// ([`check_input_hashes_under_semantics`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_command_identity(
     check: &CheckCommand,
@@ -3011,7 +3013,7 @@ pub(crate) fn check_command_identity(
     platform: &str,
     toolchain: &str,
     change: CheckChange<'_>,
-    build: &str,
+    check_semantics: &str,
 ) -> String {
     let (os, arch) = platform.split_once('-').unwrap_or((platform, "unknown"));
     let against_a_base = judged_against_a_base(change);
@@ -3036,7 +3038,7 @@ pub(crate) fn check_command_identity(
                 toolchain,
                 crate::execution::check_identity::verdict_runtime(check).instruments(),
             )],
-            runner_build_id: Some(build.to_string()),
+            check_semantics_id: Some(check_semantics.to_string()),
             variable_names: crate::execution::check_identity::verdict_environment_names(check),
         },
         |name| std::env::var(name).ok(),
@@ -3061,7 +3063,7 @@ pub(crate) fn check_result_key(
         platform,
         toolchain,
         change,
-        cairn_checkenv::implementation_identity(),
+        cairn_checkenv::check_semantics_identity(),
     )
 }
 
@@ -3110,29 +3112,31 @@ pub(crate) fn check_input_hashes(
     tree_hash: &str,
     basis: ChangeBasis<'_>,
 ) -> HashMap<String, String> {
-    check_input_hashes_under_build(
+    check_input_hashes_under_semantics(
         checks,
         inputs,
         entries,
         tree_hash,
         basis,
-        cairn_checkenv::implementation_identity(),
+        cairn_checkenv::check_semantics_identity(),
     )
 }
 
-/// [`check_input_hashes`] as the runner build `build` made them.
+/// [`check_input_hashes`] as a build with check-semantics identity
+/// `check_semantics` made them.
 ///
-/// Every key names the build that planned it, so a verdict an earlier build
-/// recorded at a head is found again only under the key that build made. The
-/// head projection asks with this to recognise its own evaluations across a
-/// rebuild; nothing plans or reuses by a key it returns.
-pub(crate) fn check_input_hashes_under_build(
+/// Every key names the check semantics that planned it, so a verdict a build
+/// with other check semantics recorded at a head is found again only under the
+/// key that build made. The head projection asks with this to recognise its
+/// own evaluations across such a rebuild; nothing plans or reuses by a key it
+/// returns.
+pub(crate) fn check_input_hashes_under_semantics(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     entries: Option<&[(String, String)]>,
     tree_hash: &str,
     basis: ChangeBasis<'_>,
-    build: &str,
+    check_semantics: &str,
 ) -> HashMap<String, String> {
     let platform = check_platform_identity();
     checks
@@ -3148,7 +3152,7 @@ pub(crate) fn check_input_hashes_under_build(
                     &platform,
                     check_toolchain_identity(),
                     CheckChange { name, basis },
-                    build,
+                    check_semantics,
                 ),
             )
         })
@@ -3339,7 +3343,7 @@ async fn reusable_verdict_conn(
             input_hash,
             verdict_platforms,
             executor_ids,
-            implementation_identity: cairn_checkenv::implementation_identity(),
+            check_semantics_id: cairn_checkenv::check_semantics_identity(),
             verdict_environment_hash,
             result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
                 as i64,

@@ -3526,7 +3526,7 @@ pub(super) fn needs_execution(
             input_hash,
             verdict_platforms: &plan.verdict_platforms,
             executor_ids: plan.verdict_executor_ids.as_deref(),
-            implementation_identity: cairn_checkenv::implementation_identity(),
+            check_semantics_id: cairn_checkenv::check_semantics_identity(),
             verdict_environment_hash: &effective_verdict_environment_hash(plan, effective_env),
             result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
                 as i64,

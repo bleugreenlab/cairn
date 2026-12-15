@@ -11,7 +11,7 @@ use crate::execution::check_parsers::{
     VerdictFacts, MAX_FAILURE_NAMES, PLAN_AUDIT_FAILURE_PREFIX,
 };
 use crate::execution::checks::{
-    check_input_hashes_under_build, head_verdicts, head_verdicts_conn,
+    check_input_hashes_under_semantics, head_verdicts, head_verdicts_conn,
     load_checks_contract_at_revision, ChangeBasis, CheckFailureKind, CommitChecksContract,
 };
 use crate::execution::checks_base::{attribute_lanes, failing_tests, BaseAttribution};
@@ -3278,17 +3278,17 @@ fn derive_range_keys(
         },
         None => ChangeBasis::Unknown,
     };
-    let hashes_under = |build: &str| {
+    let hashes_under = |semantics: &str| {
         let (Some(tree_hash), None) = (&head_tree, &runner_refusal) else {
             return HashMap::new();
         };
-        let mut input_hashes = check_input_hashes_under_build(
+        let mut input_hashes = check_input_hashes_under_semantics(
             checks,
             &inputs,
             entries.as_deref(),
             tree_hash,
             basis,
-            build,
+            semantics,
         );
         // Workspace lanes are keyed by the sealed effective policy and runner
         // declarations the review wave keys them by; the store revision itself
@@ -3306,14 +3306,15 @@ fn derive_range_keys(
         input_hashes
     };
     let input_hashes = timed(phases, "blocking.input_hashes", || {
-        hashes_under(cairn_checkenv::implementation_identity())
+        hashes_under(cairn_checkenv::check_semantics_identity())
     });
-    // A rebuild re-keys every check, so the head's own evaluations an earlier
-    // build recorded are found under the keys that build made.
+    // A rebuild that changes check semantics re-keys every check, so the
+    // head's own evaluations an earlier build recorded are found under the
+    // keys that build made.
     let earlier_builds = timed(phases, "blocking.earlier_builds", || {
         match (&head_tree, &runner_refusal) {
             (Some(tree_hash), None) => {
-                earlier_build_keys(db, project_id, tree_hash, head, hashes_under)
+                earlier_semantics_keys(db, project_id, tree_hash, head, hashes_under)
                     .inspect_err(|error| log::debug!("check status: {error}"))
                     .ok()
             }
@@ -3348,18 +3349,18 @@ fn derive_range_keys(
     }
 }
 
-/// The keys each earlier runner build that recorded a verdict at `tree_hash`
-/// made for a head's checks, newest build first. `hashes_under` is the
-/// derivation the current build's keys come from, asked under another build,
-/// so an earlier key differs from the current one in the build alone.
-pub(crate) fn earlier_build_keys(
+/// The keys each earlier check-semantics identity that recorded a verdict at
+/// `tree_hash` made for a head's checks, newest first. `hashes_under` is the
+/// derivation the current build's keys come from, asked under another
+/// identity, so an earlier key differs from the current one in that alone.
+pub(crate) fn earlier_semantics_keys(
     db: &Arc<LocalDb>,
     project_id: &str,
     tree_hash: &str,
     commit_sha: &str,
     hashes_under: impl Fn(&str) -> HashMap<String, String>,
 ) -> Result<Vec<BuildInputHashes>, String> {
-    Ok(crate::execution::cache::earlier_builds_at_tree(
+    Ok(crate::execution::cache::earlier_semantics_at_tree(
         db.clone(),
         project_id,
         tree_hash,
@@ -6250,7 +6251,7 @@ pub(crate) mod complete_input_projection_tests {
                     tree,
                     head,
                     basis,
-                    cairn_checkenv::implementation_identity(),
+                    cairn_checkenv::check_semantics_identity(),
                 ),
                 job_id: "job-a".into(),
                 commit_sha: head.into(),
@@ -6261,7 +6262,7 @@ pub(crate) mod complete_input_projection_tests {
             }
         }
 
-        /// The keys the runner build `build` makes for `head` at `tree`.
+        /// The keys check-semantics identity `build` makes for `head` at `tree`.
         fn hashes_under(
             &self,
             tree: &TreeFixture,
@@ -6272,7 +6273,7 @@ pub(crate) mod complete_input_projection_tests {
             let entries = tree.entries();
             let snapshot = TreeSnapshot::new(Some(&entries), tree);
             let inputs = ResolvedInputs::resolve(&self.checks, &HashMap::new(), &snapshot);
-            check_input_hashes_under_build(
+            check_input_hashes_under_semantics(
                 &self.checks,
                 &inputs,
                 Some(&entries),
@@ -6341,11 +6342,12 @@ pub(crate) mod complete_input_projection_tests {
                 passed,
                 id,
                 cadence,
-                cairn_checkenv::implementation_identity(),
+                cairn_checkenv::check_semantics_identity(),
             );
         }
 
-        /// Record a verdict as the runner build `build` recorded it.
+        /// Record a verdict as a build with check-semantics identity `build`
+        /// recorded it.
         fn observe_recorded(
             &self,
             head: &OwnedHeadVerdictKeys,
@@ -6353,6 +6355,27 @@ pub(crate) mod complete_input_projection_tests {
             id: &str,
             cadence: &str,
             build: &str,
+        ) {
+            self.observe_recorded_as(
+                head,
+                passed,
+                id,
+                cadence,
+                &format!("runner-{build}"),
+                Some(build),
+            );
+        }
+
+        /// Record a verdict with explicit provenance: `semantics` `None` is a
+        /// row recorded before observations carried the identity.
+        fn observe_recorded_as(
+            &self,
+            head: &OwnedHeadVerdictKeys,
+            passed: bool,
+            id: &str,
+            cadence: &str,
+            runner_build: &str,
+            semantics: Option<&str>,
         ) {
             let input = &head.input_hashes[&self.name];
             record_fresh_check_observation(self.db.clone(), FreshCheckObservationWrite {
@@ -6398,7 +6421,8 @@ pub(crate) mod complete_input_projection_tests {
                 executor_lease_epoch: None,
                 executor_started_at_unix_ms: None,
                 executor_finished_at_unix_ms: None,
-                runner_build_id: Some(build.into()),
+                runner_build_id: Some(runner_build.into()),
+                check_semantics_id: semantics.map(str::to_string),
                 toolchain_fingerprint: Some(self.tools.clone()),
                 output_tail: format!("original evidence on {}", head.commit_sha),
                 target_results_json: Some(r#"{"parser":"tsc","complete":true,"passed":0,"failed":0,"skipped":0,"failures":[]}"#.into()),
@@ -6871,8 +6895,26 @@ pub(crate) mod complete_input_projection_tests {
     #[tokio::test]
     async fn a_verdict_an_earlier_build_recorded_at_the_head_answers_it_after_a_rebuild() {
         use crate::execution::checks::{check_platform_identity, check_toolchain_identity};
-        let earlier = "source-v1:earlier-build";
-        for passed in [true, false] {
+        let record = |f: &Fixture,
+                      at: &OwnedHeadVerdictKeys,
+                      passed: bool,
+                      id: &str,
+                      earlier: &str,
+                      legacy: bool| {
+            if legacy {
+                f.observe_recorded_as(at, passed, id, "review", earlier, None);
+            } else {
+                f.observe_recorded(at, passed, id, "review", earlier);
+            }
+        };
+        // A row from an earlier check-semantics identity, and a legacy row
+        // that carries only the runner build id its key was made with.
+        for (passed, legacy) in [(true, false), (false, false), (true, true), (false, true)] {
+            let earlier = if legacy {
+                "source-v1:earlier-build"
+            } else {
+                "semantics-v1:earlier"
+            };
             let f = Fixture::new("migrations").await;
             let authored = [changed(ADDED)];
             let tree = TreeFixture::new().file(ADDED, "branch");
@@ -6917,10 +6959,10 @@ pub(crate) mod complete_input_projection_tests {
                     "other-toolchain",
                 ),
             ] {
-                f.observe_recorded(&recorded_at(at, key), passed, id, "review", earlier);
+                record(&f, &recorded_at(at, key), passed, id, earlier, legacy);
             }
             let derive = || {
-                earlier_build_keys(&f.db, "project-a", "tree-head", "head", |build| {
+                earlier_semantics_keys(&f.db, "project-a", "tree-head", "head", |build| {
                     f.hashes_under(&tree, "head", against(&authored), build)
                 })
                 .unwrap()
@@ -6929,12 +6971,13 @@ pub(crate) mod complete_input_projection_tests {
             assert_eq!(head.earlier_builds.len(), 1);
             assert_eq!(f.snapshot(Some(&head), false).verdict(), "incomplete");
 
-            f.observe_recorded(
+            record(
+                &f,
                 &recorded_at("head", earlier_key),
                 passed,
                 "earlier-verdict",
-                "review",
                 earlier,
+                legacy,
             );
             head.earlier_builds = derive();
             let snapshot = f.snapshot(Some(&head), false);

@@ -182,6 +182,11 @@ struct Recorded {
     passed: bool,
     cadence: String,
     selection: Option<String>,
+    /// The check-semantics identity the verdict was keyed under, or a row's
+    /// runner build id when it predates the identity: what the comparison
+    /// reads.
+    check_semantics: Option<String>,
+    /// The build that recorded it: what the explanation names.
     runner_build: Option<String>,
     config_source: Option<String>,
     job_id: Option<String>,
@@ -193,7 +198,8 @@ struct Recorded {
 /// Only a complete, reusable verdict with no failure kind answers anything:
 /// an infrastructure stop, a timeout or an incomplete run is not a verdict.
 const RECORDED: &str = "SELECT number,check_name,commit_sha,tree_hash,input_hash,verdict,cadence,
-        selection,runner_build_id,config_source,job_id,ran_at,verdict_platform,executor_id
+        selection,COALESCE(check_semantics_id,runner_build_id),config_source,job_id,ran_at,
+        verdict_platform,executor_id,runner_build_id
    FROM check_result_observations
   WHERE complete=1 AND reusable=1 AND failure_kind IS NULL AND number IS NOT NULL";
 
@@ -207,12 +213,13 @@ fn recorded(row: &cairn_db::turso::Row) -> crate::storage::DbResult<Recorded> {
         passed: row.text(5)? == "passed",
         cadence: row.text(6)?,
         selection: row.opt_text(7)?,
-        runner_build: row.opt_text(8)?,
+        check_semantics: row.opt_text(8)?,
         config_source: row.opt_text(9)?,
         job_id: row.opt_text(10)?,
         ran_at: row.i64(11)?,
         platform: row.opt_text(12)?,
         executor_id: row.opt_text(13)?,
+        runner_build: row.opt_text(14)?,
     })
 }
 
@@ -268,7 +275,7 @@ fn assess(row: &CheckRequestRow, facts: &RequestFacts, recorded: Recorded) -> An
         "workspace" => "by the workspace",
         _ => "in the tree",
     };
-    let build = cairn_checkenv::implementation_identity();
+    let semantics = cairn_checkenv::check_semantics_identity();
     let difference = if facts.input_hash.as_deref() == Some(recorded.input_hash.as_str()) {
         KeyDifference::SameKey
     } else if relation == Relation::OwnHeadSince {
@@ -286,12 +293,12 @@ fn assess(row: &CheckRequestRow, facts: &RequestFacts, recorded: Recorded) -> An
             requested: requested_selection,
         }
     } else if let Some(other) = recorded
-        .runner_build
+        .check_semantics
         .as_deref()
-        .filter(|recorded| *recorded != build)
+        .filter(|recorded| *recorded != semantics)
     {
         KeyDifference::RunnerBuild {
-            recorded: other.to_string(),
+            recorded: recorded.runner_build.clone().unwrap_or(other.to_string()),
         }
     } else if let Some(source) = recorded
         .config_source
@@ -625,7 +632,7 @@ async fn reusable_under_own_key(
             input_hash: &input_hash,
             verdict_platforms: &platforms,
             executor_ids: executors.as_deref(),
-            implementation_identity: cairn_checkenv::implementation_identity(),
+            check_semantics_id: cairn_checkenv::check_semantics_identity(),
             verdict_environment_hash: &environment,
             result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
                 as i64,

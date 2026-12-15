@@ -39,7 +39,10 @@ pub struct CheckEnvironmentIdentity {
     pub executor_id: Option<String>,
     pub device_id: Option<String>,
     pub capabilities: Vec<String>,
-    pub runner_build_id: Option<String>,
+    /// The check-semantics identity the key is made under
+    /// (`cairn_checkenv::check_semantics_identity`), never the whole-build
+    /// implementation identity: builds whose check semantics agree share keys.
+    pub check_semantics_id: Option<String>,
     pub variables: Vec<HashedEnvironmentVariable>,
 }
 
@@ -395,7 +398,7 @@ pub struct CheckEnvironmentInput {
     pub executor_id: Option<String>,
     pub device_id: Option<String>,
     pub capabilities: Vec<String>,
-    pub runner_build_id: Option<String>,
+    pub check_semantics_id: Option<String>,
     pub variable_names: Vec<String>,
 }
 
@@ -409,7 +412,7 @@ pub fn environment_identity(
         executor_id,
         device_id,
         mut capabilities,
-        runner_build_id,
+        check_semantics_id,
         variable_names,
     } = input;
 
@@ -442,7 +445,7 @@ pub fn environment_identity(
             &os,
             &arch,
             capabilities.clone(),
-            runner_build_id.as_deref(),
+            check_semantics_id.as_deref(),
             names,
             &read_variable,
         )
@@ -455,7 +458,7 @@ pub fn environment_identity(
         option(&mut hasher, executor_id.as_deref());
         option(&mut hasher, device_id.as_deref());
         strings(&mut hasher, &capabilities);
-        option(&mut hasher, runner_build_id.as_deref());
+        option(&mut hasher, check_semantics_id.as_deref());
         for variable in &variables {
             field(&mut hasher, &variable.name);
             field(&mut hasher, &variable.value_hash);
@@ -469,7 +472,7 @@ pub fn environment_identity(
         executor_id,
         device_id,
         capabilities,
-        runner_build_id,
+        check_semantics_id,
         variables,
     }
 }
@@ -485,7 +488,7 @@ pub fn local_environment_identity(
             executor_id: None,
             device_id: None,
             capabilities: capabilities.into_iter().collect(),
-            runner_build_id: Some(cairn_checkenv::implementation_identity().to_string()),
+            check_semantics_id: Some(cairn_checkenv::check_semantics_identity().to_string()),
             variable_names: variable_names.into_iter().collect(),
         },
         |name| std::env::var(name).ok(),
@@ -695,7 +698,7 @@ mod tests {
                         executor_id: None,
                         device_id: None,
                         capabilities: vec![cairn_checkenv::keyed_identity(base)],
-                        runner_build_id: Some("build".into()),
+                        check_semantics_id: Some("build".into()),
                         variable_names: vec![],
                     },
                     |_| None,
@@ -769,7 +772,7 @@ mod tests {
                 executor_id: Some("executor".into()),
                 device_id: Some("device".into()),
                 capabilities: vec!["rust=1.80".into(), "bun=1.2".into(), "rust=1.80".into()],
-                runner_build_id: Some("build-1".into()),
+                check_semantics_id: Some("build-1".into()),
                 variable_names: vec!["TOKEN".into(), "MODE".into()],
             },
             |name| secrets.get(name).map(|value| (*value).to_string()),
@@ -796,7 +799,7 @@ mod tests {
                     executor_id: None,
                     device_id: None,
                     capabilities: Vec::new(),
-                    runner_build_id: None,
+                    check_semantics_id: None,
                     variable_names: vec!["FLAG".into()],
                 },
                 |_| value.map(str::to_string),

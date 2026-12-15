@@ -1462,6 +1462,10 @@ checks:
       - cairn-vcs
   frontend-tests:
     command: bun run test:frontend:scoped
+    # The scoped form selects workspaces from the changed files it is shipped,
+    # so two evaluations of one tree against different bases can run different
+    # tests: the change is part of the verdict, and the key must name it.
+    baseRelative: true
     # What the main cadence and manual runs execute. The scoped form selects
     # from the branch's changed files; on main's tip there are none, and its
     # empty selection would never qualify as main's row.

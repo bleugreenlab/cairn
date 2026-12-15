@@ -295,3 +295,158 @@ fn a_rust_lint_key_reads_only_its_own_entry() {
         "shipping no set keys as the base's own whole-tree row, which the lookup names"
     );
 }
+
+/// The key under an explicit check-semantics identity, with `command` as the
+/// command that actually executed (placeholders expanded).
+fn key_under(
+    name: &str,
+    check: &CheckCommand,
+    command: &str,
+    basis: ChangeBasis<'_>,
+    semantics: &str,
+) -> String {
+    let mut executed = check.clone();
+    executed.command = command.to_string();
+    let selector = InputSelector::from_globs(check.impact.as_deref().unwrap_or(&[]));
+    let entries = vec![(MIGRATION.to_string(), "blob".to_string())];
+    check_command_identity(
+        &executed,
+        &selector,
+        Some(&entries),
+        "tree",
+        "macos-aarch64",
+        "rustc=1;bun=1",
+        CheckChange { name, basis },
+        semantics,
+    )
+}
+
+/// With the check-semantics identity held fixed, every lane-specific input
+/// still separates keys: the identity replaced only the build slot, which was
+/// one constant per build and so never told two evaluations apart.
+#[test]
+fn lane_inputs_separate_keys_under_one_check_semantics_identity() {
+    const FIXED: &str = "semantics-v1:fixed";
+    // Base-relative lanes name the changed paths their inputs select.
+    for (name, yaml, inside, other, outside) in [
+        (
+            "rust-fmt",
+            "command: bun run fmt:check\nbaseRelative: true\nimpact: ['src-tauri/**/*.rs']\n",
+            "src-tauri/os/a/src/lib.rs",
+            "src-tauri/os/b/src/lib.rs",
+            "src/app.tsx",
+        ),
+        (
+            "dead-code",
+            "command: bun run check:dead\nbaseRelative: true\nimpact: ['src/**']\n",
+            "src/a.tsx",
+            "src/b.tsx",
+            "src-tauri/os/a/src/lib.rs",
+        ),
+        (
+            "migrations",
+            "command: bun run check:migrations\nbaseRelative: true\nimpact: [src-tauri/turso_migrations/**]\n",
+            MIGRATION,
+            "src-tauri/turso_migrations/0337_x.sql",
+            "src/a.tsx",
+        ),
+    ] {
+        let lane = check(yaml);
+        let at = |paths: &[&str]| {
+            let changed: Vec<_> = paths.iter().map(|path| change(path)).collect();
+            key_under(name, &lane, &lane.command, against(&changed), FIXED)
+        };
+        assert_ne!(at(&[inside]), at(&[other]), "{name}: changed paths");
+        assert_eq!(
+            at(&[inside]),
+            at(&[inside, outside]),
+            "{name}: paths outside its inputs"
+        );
+    }
+
+    // rust-tests runs its placeholder expansion, and a whole-suite fallback
+    // runs another command: what executed is in the key.
+    let rust_tests = check(
+        "command: bun run test:rust {changedFiles}\nfullCommand: bun run test:rust:full\nimpact: ['src-tauri/**']\n",
+    );
+    let ran = |command: &str| key_under("rust-tests", &rust_tests, command, against(&[]), FIXED);
+    assert_ne!(
+        ran("bun run test:rust src-tauri/os/a/src/lib.rs"),
+        ran("bun run test:rust src-tauri/os/b/src/lib.rs")
+    );
+    assert_ne!(
+        ran("bun run test:rust src-tauri/os/a/src/lib.rs"),
+        ran("bun run test:rust:full")
+    );
+
+    // And the identity itself still separates: the same lane input under two
+    // check-semantics identities never shares a key.
+    assert_ne!(
+        key_under(
+            "rust-tests",
+            &rust_tests,
+            "bun run test:rust:full",
+            against(&[]),
+            "semantics-v1:other"
+        ),
+        ran("bun run test:rust:full")
+    );
+}
+
+/// The lanes whose runner selects from the changed-file transport declare
+/// `baseRelative` in this repository's own configuration, so the change they
+/// were shipped is in their key and two different selections of one tree never
+/// share a verdict.
+#[test]
+fn the_repository_lanes_that_read_the_change_key_it() {
+    use crate::execution::inputs::{fixtures::real_workspace, resolve_one, TreeSnapshot};
+
+    let config = include_str!("../../../../../../.cairn/config.yaml");
+    let (settings, _) = crate::config::project_settings::parse_project_settings(config)
+        .expect("repository project config must parse");
+    let contract = crate::config::project_settings::checks_contract_from(settings)
+        .expect("repository must declare checks");
+    let lane = |name: &str| contract.checks.get(name).expect(name).clone();
+    for name in ["frontend-tests", "rust-fmt", "dead-code", "migrations"] {
+        assert!(
+            is_base_relative(name, &lane(name)),
+            "{name} reads the change it is shipped and must declare baseRelative"
+        );
+    }
+
+    // The lane's inputs as production resolves them: its `scope` closure over
+    // the repository's real workspace manifests, with the declared extraInputs.
+    let frontend = lane("frontend-tests");
+    let fixture = real_workspace();
+    let entries = fixture.entries();
+    let selector = resolve_one(
+        &frontend,
+        &contract.extra_inputs,
+        &TreeSnapshot::new(Some(&entries), &fixture),
+    );
+    assert!(selector.narrows(), "the scope resolves to a closure");
+    let (app, ui) = ("src/app.tsx", "packages/ui/src/button.tsx");
+    assert!(selector.matches(app) && selector.matches(ui));
+
+    let selected = |path: &str| {
+        check_command_identity(
+            &frontend,
+            &selector,
+            Some(&entries),
+            "tree",
+            "macos-aarch64",
+            "rustc=1;bun=1",
+            CheckChange {
+                name: "frontend-tests",
+                basis: against(&[change(path)]),
+            },
+            "semantics-v1:fixed",
+        )
+    };
+    assert_ne!(
+        selected(app),
+        selected(ui),
+        "different changed files select different workspaces"
+    );
+    assert_eq!(selected(app), selected(app));
+}

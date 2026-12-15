@@ -45,4 +45,10 @@ fn main() {
     let identity = source_identity::source_identity(&workspace, &inputs)
         .unwrap_or_else(|error| panic!("{error}"));
     println!("cargo:rustc-env=CAIRN_CHECK_IMPLEMENTATION_ID={identity}");
+
+    // A subset of `inputs`, so the watches above already cover it.
+    let semantics = source_identity::check_semantics_inputs(&workspace)
+        .and_then(|inputs| source_identity::check_semantics_identity(&workspace, &inputs))
+        .unwrap_or_else(|error| panic!("{error}"));
+    println!("cargo:rustc-env=CAIRN_CHECK_SEMANTICS_ID={semantics}");
 }

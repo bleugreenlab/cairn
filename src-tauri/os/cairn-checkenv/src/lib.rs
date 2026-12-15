@@ -1,10 +1,15 @@
 //! Check execution provenance shared by the runner and executor.
 //!
-//! Its source-sensitive build identity lives above the shared protocol and
+//! Its source-sensitive build identities live above the shared protocol and
 //! storage crates, so a workload implementation edit cannot invalidate them.
-//! The identity itself is computed in `cairn-build-id`, which only binary
-//! packages link, and installed here at startup: no library compiles against
-//! it. The walk and hash it computes live in [`source_identity`].
+//! The identities themselves are computed in `cairn-build-id`, which only
+//! binary packages link, and installed here at startup: no library compiles
+//! against them. The walks and hashes they compute live in [`source_identity`].
+//!
+//! Two are installed. The implementation identity names the whole build and is
+//! recorded as the runner build id. The check-semantics identity covers only
+//! the sources that decide what a verdict means, and is what verdict reuse keys
+//! and environment fingerprints carry.
 
 pub mod source_identity;
 
@@ -31,6 +36,7 @@ pub const KEYED_INSTRUMENTS: &[&str] = &["rustc", "bun"];
 const UNRECORDED: &str = "unrecorded";
 
 static IMPLEMENTATION_IDENTITY: OnceLock<&'static str> = OnceLock::new();
+static CHECK_SEMANTICS_IDENTITY: OnceLock<&'static str> = OnceLock::new();
 
 /// Install this process's source-sensitive implementation identity. Binaries
 /// call it through `cairn_build_id::install()`, first in `main`; examples
@@ -75,6 +81,10 @@ pub fn install_checkout_identity(manifest_dir: impl AsRef<Path>) {
         .and_then(|inputs| source_identity::source_identity(workspace, &inputs))
         .unwrap_or_else(|error| panic!("{error}"));
     set_implementation_identity(Box::leak(identity.into_boxed_str()));
+    let semantics = source_identity::check_semantics_inputs(workspace)
+        .and_then(|inputs| source_identity::check_semantics_identity(workspace, &inputs))
+        .unwrap_or_else(|error| panic!("{error}"));
+    set_check_semantics_identity(Box::leak(semantics.into_boxed_str()));
 }
 
 /// The identity [`set_implementation_identity`] installed.
@@ -91,15 +101,54 @@ pub fn implementation_identity() -> &'static str {
     })
 }
 
+/// Install this process's check-semantics identity, the hash of the sources
+/// that decide what a check verdict means
+/// ([`source_identity::CHECK_SEMANTICS_ROOTS`]). Installed beside the
+/// implementation identity by `cairn_build_id::install()` and
+/// [`install_checkout_identity`], under the same rules: never a literal, and a
+/// second install of a different value panics.
+///
+/// Verdict reuse keys and environment fingerprints carry this value, not the
+/// implementation identity, so two builds whose check semantics agree share
+/// verdicts while each still records its own runner build id.
+pub fn set_check_semantics_identity(identity: &'static str) {
+    let installed = *CHECK_SEMANTICS_IDENTITY.get_or_init(|| identity);
+    assert_eq!(
+        installed, identity,
+        "a second, different check-semantics identity was installed"
+    );
+}
+
+/// The identity [`set_check_semantics_identity`] installed.
+///
+/// Panics when nothing installed it, for the reason
+/// [`implementation_identity`] does.
+pub fn check_semantics_identity() -> &'static str {
+    CHECK_SEMANTICS_IDENTITY.get().copied().unwrap_or_else(|| {
+        panic!(
+            "the check-semantics identity was read before it was installed: \
+             call cairn_build_id::install() first in main (a test binary calls \
+             cairn_checkenv::install_test_identity() from its constructor)"
+        )
+    })
+}
+
 /// The fixed identity test binaries run under. It is not a source hash, so no
 /// verdict a real lane records can ever match one keyed under it.
 #[cfg(feature = "test-utils")]
 pub const TEST_IMPLEMENTATION_IDENTITY: &str = "test-implementation-identity";
 
-/// Install [`TEST_IMPLEMENTATION_IDENTITY`], from a test binary's constructor.
+/// The fixed check-semantics identity test binaries run under; like
+/// [`TEST_IMPLEMENTATION_IDENTITY`], no real build produces it.
+#[cfg(feature = "test-utils")]
+pub const TEST_CHECK_SEMANTICS_IDENTITY: &str = "test-check-semantics-identity";
+
+/// Install [`TEST_IMPLEMENTATION_IDENTITY`] and
+/// [`TEST_CHECK_SEMANTICS_IDENTITY`], from a test binary's constructor.
 #[cfg(feature = "test-utils")]
 pub fn install_test_identity() {
     set_implementation_identity(TEST_IMPLEMENTATION_IDENTITY);
+    set_check_semantics_identity(TEST_CHECK_SEMANTICS_IDENTITY);
 }
 
 /// Hash only the environment variables a check declares as verdict inputs.
@@ -304,11 +353,15 @@ fn digest(hasher: Sha256) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// The environment fingerprint that partitions stored verdicts. `check_semantics`
+/// is the check-semantics identity of the build that ran or looks up the
+/// verdict ([`check_semantics_identity`]), so builds whose check semantics
+/// agree land in one partition.
 pub fn fingerprint(
     os: &str,
     arch: &str,
     capabilities: impl IntoIterator<Item = String>,
-    runner_build_id: Option<&str>,
+    check_semantics: Option<&str>,
     variable_names: impl IntoIterator<Item = String>,
     read_variable: impl Fn(&str) -> Option<String>,
 ) -> String {
@@ -326,7 +379,7 @@ pub fn fingerprint(
     option(&mut hasher, None);
     option(&mut hasher, None);
     strings(&mut hasher, &capabilities);
-    option(&mut hasher, runner_build_id);
+    option(&mut hasher, check_semantics);
     for name in names {
         let mut value = Sha256::new();
         match read_variable(&name) {
@@ -622,7 +675,7 @@ pub fn local_fingerprint(variable_names: impl IntoIterator<Item = String>) -> St
         std::env::consts::OS,
         std::env::consts::ARCH,
         [keyed_toolchain_identity().to_string()],
-        Some(implementation_identity()),
+        Some(check_semantics_identity()),
         variable_names,
         |name| std::env::var(name).ok(),
     )
@@ -639,19 +692,132 @@ mod tests {
         implementation_identity();
     }
 
+    /// Nothing installs a check-semantics identity either.
     #[test]
-    fn shared_build_identity_participates_in_the_fingerprint() {
-        let compose = |build: &str| {
+    #[should_panic(expected = "the check-semantics identity was read before it was installed")]
+    fn reading_the_semantics_identity_before_it_is_installed_fails() {
+        check_semantics_identity();
+    }
+
+    /// `touches_check_semantics` over the changed paths of recorded rebuild
+    /// boundaries (cairn/9397), repo-relative as `git diff --name-only` lists
+    /// them. Only `src-tauri/` paths can move a build identity at all.
+    fn moved_by(paths: &[&str]) -> Vec<String> {
+        paths
+            .iter()
+            .filter_map(|path| path.strip_prefix("src-tauri/"))
+            .filter(|path| source_identity::touches_check_semantics(path))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// 97e0482da42f..cb57d8ab5550 rebuilt for a version bump and test-only
+    /// edits: every verdict must survive it.
+    #[test]
+    fn a_version_bump_and_test_edits_leave_check_semantics_alone() {
+        assert!(moved_by(&[
+            "docs/backends.md",
+            "package.json",
+            "src-tauri/Cargo.lock",
+            "src-tauri/Cargo.toml",
+            "src-tauri/os/cairn-models/tests/codex_contract/env.rs",
+            "src-tauri/os/cairn-models/tests/codex_contract/fake_responses.rs",
+            "src-tauri/os/cairn-models/tests/codex_contract/main.rs",
+            "src-tauri/tauri.conf.json",
+        ])
+        .is_empty());
+    }
+
+    /// ecd98eb006c4..9d7457543d83 and 9d7457543d83..97e0482da42f changed the
+    /// runner itself (a sample of each diff), so they re-key, and their
+    /// unrelated paths do not count towards it.
+    #[test]
+    fn the_earlier_rebuild_boundaries_changed_check_semantics() {
+        assert_eq!(
+            moved_by(&[
+                "src-tauri/os/cairn-config/src/project_settings.rs",
+                "src-tauri/os/cairn-core/src/execution/check_identity.rs",
+                "src-tauri/os/cairn-core/src/execution/checks/requests/answered.rs",
+                "src-tauri/os/cairn-core/src/execution/checks/requests/answered_tests.rs",
+                "src-tauri/os/cairn-core/src/execution/checks_status.rs",
+                "src-tauri/os/cairn-models/src/lib.rs",
+            ]),
+            [
+                "os/cairn-config/src/project_settings.rs",
+                "os/cairn-core/src/execution/check_identity.rs",
+                "os/cairn-core/src/execution/checks/requests/answered.rs",
+            ]
+        );
+        assert_eq!(
+            moved_by(&[
+                "src-tauri/os/cairn-core/src/execution/checks/write_wave/durable.rs",
+                "src-tauri/os/cairn-core/src/execution/inputs.rs",
+                "src-tauri/os/cairn-core/src/execution/wire.rs",
+                "src-tauri/cairn-exec/src/lib.rs",
+            ]),
+            [
+                "os/cairn-core/src/execution/checks/write_wave/durable.rs",
+                "os/cairn-core/src/execution/inputs.rs",
+                "os/cairn-core/src/execution/wire.rs",
+            ]
+        );
+    }
+
+    /// One path per kind of check semantics moves the identity; test-only
+    /// files inside the roots and look-alike neighbours do not.
+    #[test]
+    fn each_semantics_category_moves_the_identity() {
+        for path in [
+            "os/cairn-checkenv/src/source_identity.rs",
+            "os/cairn-domain/src/project.rs",
+            "os/cairn-config/src/project_settings.rs",
+            "os/cairn-core/src/execution/checks.rs",
+            "os/cairn-core/src/execution/checks/planning.rs",
+            "os/cairn-core/src/execution/check_identity.rs",
+            "os/cairn-core/src/execution/check_parsers.rs",
+            "os/cairn-core/src/execution/check_evidence.rs",
+            "os/cairn-core/src/execution/selection.rs",
+            "os/cairn-core/src/execution/inputs.rs",
+            "os/cairn-core/src/execution/impact_slice.rs",
+            "os/cairn-core/src/execution/lint_baseline.rs",
+            "os/cairn-core/src/execution/checks_turn_end.rs",
+            "os/cairn-core/src/execution/wire.rs",
+            "os/cairn-db/src/storage/check_transports.rs",
+        ] {
+            assert!(source_identity::touches_check_semantics(path), "{path}");
+        }
+        for path in [
+            "os/cairn-core/src/execution/checks/tests.rs",
+            "os/cairn-core/src/execution/checks/base_relative_key_tests.rs",
+            "os/cairn-core/src/execution/checks/host_ended_compile_specimens.rs",
+            "os/cairn-core/src/execution/impact_slice/tests.rs",
+            "os/cairn-core/src/execution/checks_status.rs",
+            "os/cairn-core/src/execution/checks_turn_end_lifecycle_tests.rs",
+            "os/cairn-core/src/execution/cache.rs",
+            "os/cairn-core/src/execution/checks.md",
+            "os/cairn-db/src/storage/check_transports/tests.rs",
+            "Cargo.toml",
+        ] {
+            assert!(!source_identity::touches_check_semantics(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn check_semantics_identity_participates_in_the_fingerprint() {
+        let compose = |semantics: &str| {
             fingerprint(
                 "linux",
                 "x86_64",
                 ["rustc=example;bun=example;node=example".to_string()],
-                Some(build),
+                Some(semantics),
                 Vec::<String>::new(),
                 |_| None,
             )
         };
-        assert_ne!(compose("source-v1:first"), compose("source-v1:second"));
+        assert_ne!(
+            compose("semantics-v1:first"),
+            compose("semantics-v1:second")
+        );
     }
 
     #[test]

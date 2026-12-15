@@ -6384,7 +6384,7 @@ async fn remote_executor_without_environment_identity_is_not_reusable() {
                     crate::execution::check_identity::gating_platform().to_string()
                 ],
                 executor_ids: None,
-                implementation_identity: cairn_checkenv::implementation_identity(),
+                check_semantics_id: cairn_checkenv::check_semantics_identity(),
                 verdict_environment_hash: &cairn_checkenv::verdict_environment_hash(
                     Vec::<String>::new(),
                     |_| None,
@@ -6989,6 +6989,7 @@ fn reusable_observation_for(
         executor_started_at_unix_ms: None,
         executor_finished_at_unix_ms: None,
         runner_build_id: Some(cairn_checkenv::implementation_identity().to_string()),
+        check_semantics_id: Some(cairn_checkenv::check_semantics_identity().to_string()),
         toolchain_fingerprint: Some(test_expected_toolchain().to_string()),
         output_tail: "cached".to_string(),
         target_results_json: None,
@@ -7176,7 +7177,7 @@ async fn matching_remote_environment_is_reused_without_running_again() {
         std::env::consts::OS,
         std::env::consts::ARCH,
         [cairn_checkenv::keyed_toolchain_identity().to_string()],
-        Some(cairn_checkenv::implementation_identity()),
+        Some(cairn_checkenv::check_semantics_identity()),
         Vec::<String>::new(),
         |_| None,
     );
@@ -8970,7 +8971,7 @@ async fn retry_bypasses_a_reusable_verdict_and_dispatches() {
             input_hash: "ih-frontend",
             verdict_platforms: &check.verdict_platforms,
             executor_ids: None,
-            implementation_identity: cairn_checkenv::implementation_identity(),
+            check_semantics_id: cairn_checkenv::check_semantics_identity(),
             verdict_environment_hash: &effective_verdict_environment_hash(&check, &[]),
             result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
                 as i64,

@@ -1810,9 +1810,9 @@ pub(crate) enum CheckVerdictScope {
 /// Whether the store holds an authoritative verdict for this coordinate.
 ///
 /// The reuse guard supplies `reusable`, `complete`, `failure_kind IS NULL`,
-/// the declared platform set, `result_schema_version`, `runner_build_id`, and
-/// `verdict_environment_hash` (declared variables and runtime-instrument
-/// versions). Lanes that cannot reuse by key require an observation on the
+/// the declared platform set, `result_schema_version`, `check_semantics_id`
+/// (the check-semantics identity), and `verdict_environment_hash` (declared
+/// variables and runtime-instrument versions). Lanes that cannot reuse by key require an observation on the
 /// exact head and governing revision instead. Neither path admits a narrowed
 /// selection.
 ///
@@ -1853,7 +1853,7 @@ pub(crate) fn check_verdict_evidence(
         input_hash: &coordinate.input_hash,
         verdict_platforms: &coordinate.verdict_platforms,
         executor_ids: None,
-        implementation_identity: cairn_checkenv::implementation_identity(),
+        check_semantics_id: cairn_checkenv::check_semantics_identity(),
         verdict_environment_hash: &coordinate.verdict_environment_hash,
         result_schema_version: CHECK_RESULT_SCHEMA_VERSION as i64,
         governing_revision: &coordinate.governing_revision,
@@ -2224,6 +2224,7 @@ pub(crate) mod test_support {
             executor_started_at_unix_ms: None,
             executor_finished_at_unix_ms: None,
             runner_build_id: Some(cairn_checkenv::implementation_identity().to_string()),
+            check_semantics_id: Some(cairn_checkenv::check_semantics_identity().to_string()),
             toolchain_fingerprint: Some("tools".to_string()),
             output_tail: "ok".to_string(),
             target_results_json: None,

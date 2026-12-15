@@ -2646,6 +2646,7 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         executor_started_at_unix_ms: None,
         executor_finished_at_unix_ms: None,
         runner_build_id: Some(cairn_checkenv::implementation_identity().to_string()),
+        check_semantics_id: Some(cairn_checkenv::check_semantics_identity().to_string()),
         toolchain_fingerprint: Some(check_toolchain_identity().to_string()),
         output_tail: "cached".into(),
         target_results_json: None,
