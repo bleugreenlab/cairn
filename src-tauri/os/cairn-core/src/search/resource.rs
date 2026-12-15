@@ -2474,7 +2474,10 @@ mod local_time_tests {
             "{}",
             blended.body
         );
-        assert_eq!(blended.total, None, "a blended read has no total");
+        assert_eq!(
+            blended.total, read.total,
+            "a text-only fallback counts as plain search does"
+        );
         assert_eq!(read.total, Some(hits(&read.body).len()));
         assert_eq!(hits(&blended.body), hits(&read.body));
 
