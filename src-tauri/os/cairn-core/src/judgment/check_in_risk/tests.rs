@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::models::decision::{
-    input_usage, Decision, DecisionAnswer, MeasuredBy, OptionProbability,
+    decision_usage, Decision, DecisionAnswer, MeasuredBy, OptionProbability,
 };
 use crate::orchestrator::decide::OfferView;
 use crate::orchestrator::DecideOutcome;
@@ -459,7 +459,8 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
                     ],
                 },
             ],
-            usage: input_usage(None, None),
+            prompt_tokens: None,
+            usage: decision_usage(None, None, None),
         },
         offer: OfferView {
             provider: "openrouter".to_string(),
