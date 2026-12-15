@@ -199,7 +199,7 @@ fn request() -> ForecastRequest {
         text_hash: "h".into(),
         filing_maker: Some("anthropic".into()),
         filing_model: Some("opus".into()),
-        recipe: Some("build".into()),
+        recipe: Some("chore".into()),
         first_step_role: Some("Build".into()),
         snapshot_at: 1_792_400_000,
         deadline: Instant::now() + Duration::from_secs(5),
@@ -260,6 +260,39 @@ async fn an_applicable_issue_gets_the_calibrated_p50_and_p90_with_provenance() {
     let labels = store.labels.lock().unwrap();
     assert_eq!(labels[0].source, store::LabelSource::Filing);
     assert_eq!(labels[0].filing_maker.as_deref(), Some("anthropic"));
+}
+
+/// Recipe ids are user vocabulary that can be renamed under stored history
+/// (cairn/9027 swapped `build` to mean planned), so the recipe is provenance
+/// only: it never reaches the answerer and never moves p50 or p90, only the
+/// input hash that records what was asked.
+#[tokio::test]
+async fn the_recipe_named_changes_only_the_input_hash() {
+    let mut outcomes = Vec::new();
+    for recipe in [Some("chore"), Some("build"), Some("a-project-recipe"), None] {
+        let answerer = FakeAnswerer::new(Behaviour::Score(0.5));
+        let (forecaster, _) = forecaster_for(answerer.clone(), Some(fixture_calibration()));
+        let ForecastOutcome::Available(forecast) = forecaster
+            .forecast(ForecastRequest {
+                recipe: recipe.map(str::to_string),
+                ..request()
+            })
+            .await
+        else {
+            panic!("expected a forecast for recipe {recipe:?}");
+        };
+        let seen = answerer.seen.lock().unwrap()[0].rendered.clone();
+        outcomes.push((forecast, seen));
+    }
+    let (first, first_seen) = &outcomes[0];
+    for (forecast, seen) in &outcomes[1..] {
+        assert_eq!(seen, first_seen, "the answerer saw the recipe");
+        assert_eq!(forecast.p50_tokens, first.p50_tokens);
+        assert_eq!(forecast.p90_tokens, first.p90_tokens);
+        assert_eq!(forecast.flags, first.flags);
+        assert_eq!(forecast.calibration, first.calibration);
+        assert_ne!(forecast.input_hash, first.input_hash);
+    }
 }
 
 #[tokio::test]
