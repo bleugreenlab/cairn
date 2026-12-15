@@ -157,36 +157,44 @@ impl WarmProcessGC {
         job_status: Option<&str>,
         seconds_since_activity: u64,
     ) -> i32 {
-        let mut score: i32 = 0;
+        let bonuses = self.relevance_bonuses(session_id, job_id, job_status);
+        Self::score_from_bonuses(bonuses, seconds_since_activity)
+    }
 
-        // Check if job is blocked (+100)
-        if job_status == Some("blocked") {
-            if let Some(jid) = job_id {
-                score += 100;
+    fn score_from_bonuses(bonuses: RelevanceBonuses, seconds_since_activity: u64) -> i32 {
+        // Blocked +100, viewed recently +50, time decay -10 per minute.
+        let minutes_since_activity = (seconds_since_activity / 60) as i32;
+        100 * i32::from(bonuses.blocked) + 50 * i32::from(bonuses.viewed)
+            - minutes_since_activity * 10
+    }
+
+    fn relevance_bonuses(
+        &self,
+        session_id: Option<&str>,
+        job_id: Option<&str>,
+        job_status: Option<&str>,
+    ) -> RelevanceBonuses {
+        let blocked = match job_id {
+            Some(jid) if job_status == Some("blocked") => {
                 log::debug!(
                     "Job {} is blocked, +100 relevance",
                     &jid[..jid.len().min(8)]
                 );
+                true
             }
-        }
-
-        // Check if user viewed recently (+50)
-        if let Some(sid) = session_id {
-            if self.was_viewed_recently(sid) {
-                score += 50;
+            _ => false,
+        };
+        let viewed = match session_id {
+            Some(sid) if self.was_viewed_recently(sid) => {
                 log::debug!(
                     "Session {} viewed recently, +50 relevance",
                     &sid[..sid.len().min(8)]
                 );
+                true
             }
-        }
-
-        // Time decay (-10 per minute)
-        let minutes_since_activity = (seconds_since_activity / 60) as i32;
-        let decay = minutes_since_activity * 10;
-        score -= decay;
-
-        score
+            _ => false,
+        };
+        RelevanceBonuses { blocked, viewed }
     }
 
     async fn load_job_status(&self, db: &LocalDb, job_id: &str) -> Option<String> {
@@ -299,11 +307,18 @@ impl WarmProcessGC {
             .collect();
         let weight = |run_id: &str| weights.get(run_id).copied().unwrap_or_default();
         let idle_bytes: u64 = warm.iter().map(|process| weight(&process.run_id)).sum();
-        let candidates: Vec<PipeScoredCandidate> = self
-            .scored_candidates(dbs, &warm)
-            .await
+        let scored = self.scored_candidates_with_bonuses(dbs, &warm).await;
+        let candidate_bytes: u64 = scored
+            .iter()
+            .map(|(candidate, _)| weight(&candidate.run_id))
+            .sum();
+        let bonuses: HashMap<String, RelevanceBonuses> = scored
+            .iter()
+            .map(|(candidate, bonuses)| (candidate.run_id.clone(), *bonuses))
+            .collect();
+        let candidates: Vec<PipeScoredCandidate> = scored
             .into_iter()
-            .map(|candidate| PipeScoredCandidate {
+            .map(|(candidate, _)| PipeScoredCandidate {
                 pipe_bytes: weight(&candidate.run_id),
                 run_id: candidate.run_id,
                 score: candidate.score,
@@ -311,15 +326,25 @@ impl WarmProcessGC {
             .collect();
         let runs = choose_pipe_budget_evictions(candidates, idle_bytes, budget);
         let freed: u64 = runs.iter().map(|run_id| weight(run_id)).sum();
-        let idle_secs = warm
+        let chosen = warm
             .iter()
             .filter(|process| runs.contains(&process.run_id))
-            .map(|process| (process.run_id.clone(), process.seconds_since_activity))
+            .map(|process| {
+                let bonuses = bonuses.get(&process.run_id).copied().unwrap_or_default();
+                let idle = ChosenIdle {
+                    idle_secs: process.seconds_since_activity,
+                    blocked: bonuses.blocked,
+                    viewed: bonuses.viewed,
+                };
+                (process.run_id.clone(), idle)
+            })
             .collect();
         PipeBudgetEvictions {
-            idle_secs,
+            chosen,
             idle_count: warm.len(),
             idle_bytes,
+            protected_bytes: idle_bytes.saturating_sub(candidate_bytes),
+            candidate_bytes,
             over_after: idle_bytes.saturating_sub(freed).saturating_sub(budget),
             runs,
         }
@@ -355,10 +380,23 @@ impl WarmProcessGC {
 
     /// Score every unprotected process in `warm` and measure its RSS.
     async fn scored_candidates(&self, dbs: &DbState, warm: &[WarmProcess]) -> Vec<ScoredCandidate> {
+        self.scored_candidates_with_bonuses(dbs, warm)
+            .await
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect()
+    }
+
+    /// [`Self::scored_candidates`], each with the bonuses its score carries.
+    async fn scored_candidates_with_bonuses(
+        &self,
+        dbs: &DbState,
+        warm: &[WarmProcess],
+    ) -> Vec<(ScoredCandidate, RelevanceBonuses)> {
         let metadata = self.load_relevance_metadata(dbs, warm).await;
 
         // Score the unprotected candidates and measure their RSS.
-        let mut candidates: Vec<ScoredCandidate> = Vec::new();
+        let mut candidates = Vec::new();
         for wp in warm {
             if metadata.is_protected(&wp.run_id, wp.job_id.as_deref()) {
                 log::debug!(
@@ -375,18 +413,17 @@ impl WarmProcessGC {
                 .job_id
                 .as_ref()
                 .and_then(|jid| metadata.job_statuses.get(jid).map(|status| status.as_str()));
-            let score = self.score_relevance_from_metadata(
-                session_id,
-                wp.job_id.as_deref(),
-                job_status,
-                wp.seconds_since_activity,
-            );
+            let bonuses = self.relevance_bonuses(session_id, wp.job_id.as_deref(), job_status);
+            let score = Self::score_from_bonuses(bonuses, wp.seconds_since_activity);
             let rss = wp.pid.and_then(|pid| self.probe.process_rss_bytes(pid));
-            candidates.push(ScoredCandidate {
-                run_id: wp.run_id.clone(),
-                score,
-                rss,
-            });
+            candidates.push((
+                ScoredCandidate {
+                    run_id: wp.run_id.clone(),
+                    score,
+                    rss,
+                },
+                bonuses,
+            ));
         }
         candidates
     }
@@ -607,14 +644,35 @@ pub(crate) struct PipeBudgetEvictions {
     pub idle_count: usize,
     /// The idle pool's pipe buffers, protected processes included.
     pub idle_bytes: u64,
+    /// What the pool's protected processes hold: never chosen.
+    pub protected_bytes: u64,
+    /// What the pool's unprotected processes hold: the evictable part.
+    pub candidate_bytes: u64,
     /// Least relevant first.
     pub runs: Vec<String>,
     /// How far over budget the pool stays once every chosen run is gone:
     /// nonzero when protected processes alone exceed it.
     pub over_after: u64,
-    /// Each chosen run's idle seconds, so a retire's log says which idle-age
-    /// group the budget is taking from.
-    pub idle_secs: HashMap<String, u64>,
+    /// Each chosen run's idle age and relevance bonuses, so a retire's log
+    /// says which sessions the budget is taking and why they ranked low.
+    pub chosen: HashMap<String, ChosenIdle>,
+}
+
+/// One chosen run, as the collector saw it when it chose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChosenIdle {
+    pub idle_secs: u64,
+    /// Its job is blocked (+100 relevance).
+    pub blocked: bool,
+    /// Its session was viewed in the last ten minutes (+50 relevance).
+    pub viewed: bool,
+}
+
+/// The relevance bonuses a warm process's score carries.
+#[derive(Clone, Copy, Debug, Default)]
+struct RelevanceBonuses {
+    blocked: bool,
+    viewed: bool,
 }
 
 /// A seam for tests that must order a memory eviction's stop against work
@@ -1215,9 +1273,21 @@ mod tests {
             "the parent is protected"
         );
         assert_eq!(found.over_after, 0);
+        assert_eq!(found.protected_bytes, 100 * 1024);
+        assert_eq!(found.candidate_bytes, 200 * 1024);
+        assert_eq!(
+            found.chosen["run-old"],
+            ChosenIdle {
+                idle_secs: 900,
+                blocked: false,
+                viewed: false
+            }
+        );
 
         // A budget the protected parent alone exceeds: both others go and
-        // the pool stays over by what the parent holds beyond it.
+        // the pool stays over by what the parent holds beyond it. A viewed
+        // session still goes, and its pick says it was viewed.
+        gc.record_view("session-run-new");
         let found = gc
             .find_pipe_budget_evictions(&state, &dbs, &weights, 40 * 1024)
             .await;
@@ -1226,5 +1296,8 @@ mod tests {
             vec!["run-old".to_string(), "run-new".to_string()]
         );
         assert_eq!(found.over_after, 60 * 1024);
+        assert!(found.chosen["run-new"].viewed);
+        assert!(!found.chosen["run-new"].blocked);
+        assert!(!found.chosen["run-old"].viewed);
     }
 }
