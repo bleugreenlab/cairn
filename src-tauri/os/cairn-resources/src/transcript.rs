@@ -831,8 +831,11 @@ fn metric_from_section(header_inner: &str, body: &str) -> Option<String> {
     figure_for_read_result(body)
 }
 
+/// Each call's result. A settlement's synthetic answer (`raw.synthetic`) never
+/// replaces a real result, whichever arrived first.
 fn collect_results(events: &[EventRow]) -> HashMap<String, ToolOutcome> {
     let mut map: HashMap<String, ToolOutcome> = HashMap::new();
+    let mut real: HashSet<String> = HashSet::new();
     for event in events {
         if !matches!(event.event_type.as_str(), "result" | "tool_result") {
             continue;
@@ -851,6 +854,13 @@ fn collect_results(events: &[EventRow]) -> HashMap<String, ToolOutcome> {
             .get("toolResult")
             .map(json_value_to_display)
             .unwrap_or_default();
+        let synthetic = data.pointer("/raw/synthetic").and_then(|v| v.as_bool()) == Some(true);
+        if synthetic && real.contains(&id) {
+            continue;
+        }
+        if !synthetic {
+            real.insert(id.clone());
+        }
         map.insert(id, ToolOutcome { content, is_error });
     }
     map

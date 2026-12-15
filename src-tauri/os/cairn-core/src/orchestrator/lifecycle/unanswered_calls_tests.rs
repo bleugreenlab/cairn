@@ -79,7 +79,7 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
             let note = lost_calls_note(&db, &run, turn, reasons).await.unwrap();
             assert_eq!(
                 note,
-                render_lost_calls(&whole, &whole, reasons),
+                render_lost_calls(&whole, &whole, &whole, reasons),
                 "{turn} {reasons:?}: the answers alone decide what the whole turn did"
             );
             assert_eq!(note.is_some(), reasons != [HOST_RESTART_REASON]);
@@ -121,4 +121,40 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
             && !calls.contains("SCAN"),
         "the calls are a seek on the turn: {calls}"
     );
+}
+
+#[test]
+fn a_late_real_result_outranks_the_turn_ended_answer_in_either_order() {
+    let event =
+        |json: serde_json::Value| -> TranscriptEvent { serde_json::from_value(json).unwrap() };
+    let call = event(
+        serde_json::json!({"eventType":"assistant","isError":false,"toolUses":[
+        {"id":"w1","name":"mcp__cairn__write","input":{"changes":[{"target":"file:a.rs"}]}}]}),
+    );
+    let synthetic = event(serde_json::json!({"eventType":"tool_result","isError":true,
+        "toolUseId":"w1","toolName":"mcp__cairn__write","toolResult":"It was still finishing; it may yet take effect.",
+        "raw":{"synthetic":true,"reason":"turn_ended"}}));
+    let real = event(
+        serde_json::json!({"eventType":"tool_result","isError":false,
+        "toolUseId":"w1","toolResult":"Committed abc123"}),
+    );
+    for events in [
+        vec![call.clone(), synthetic.clone(), real.clone()],
+        vec![call.clone(), real.clone(), synthetic.clone()],
+    ] {
+        let note = render_lost_calls(&events, &events, &events, &["turn_ended"]).unwrap();
+        assert_eq!(
+            note.lines().filter(|line| line.starts_with("- ")).count(),
+            1,
+            "{note}"
+        );
+        assert!(
+            note.contains("`write` on `file:a.rs`: its result arrived after your turn ended: Committed abc123"),
+            "{note}"
+        );
+        assert!(!note.contains("may yet take effect"), "{note}");
+    }
+    let unanswered = [call, synthetic];
+    let note = render_lost_calls(&unanswered, &unanswered, &unanswered, &["turn_ended"]).unwrap();
+    assert!(note.contains("may yet take effect"), "{note}");
 }

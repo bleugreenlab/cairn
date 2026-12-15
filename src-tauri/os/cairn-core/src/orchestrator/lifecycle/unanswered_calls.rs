@@ -1544,29 +1544,38 @@ pub(crate) const TURN_ASSISTANT_EVENTS_SQL: &str = "SELECT data
        AND +event_type = 'assistant'
      ORDER BY sequence ASC, rowid ASC";
 
+/// The results the provider itself reported on a turn for the calls named in
+/// the JSON array `?3`, as opposed to a settlement's synthetic answers. A seek
+/// on `idx_events_turn_id`, spelled like [`TURN_ASSISTANT_EVENTS_SQL`].
+pub(crate) const TURN_REAL_RESULTS_SQL: &str = "SELECT data
+     FROM events
+     WHERE turn_id = ?2
+       AND +run_id = ?1
+       AND +event_type = 'tool_result'
+       AND CASE WHEN json_valid(data) THEN json_extract(data, '$.toolUseId') END
+           IN (SELECT value FROM json_each(?3))
+       AND CASE WHEN json_valid(data) THEN json_extract(data, '$.raw.synthetic') END IS NOT 1
+     ORDER BY sequence ASC, rowid ASC";
+
+/// The events `sql` selects, bound as `?1` run, `?2` turn, then `extra`.
 async fn turn_transcript_events(
     db: &LocalDb,
     sql: &'static str,
     run_id: &str,
     turn_id: &str,
+    extra: &[&str],
 ) -> DbResult<Vec<TranscriptEvent>> {
-    let run_id = run_id.to_string();
-    let turn_id = turn_id.to_string();
-    db.read(|conn| {
-        let run_id = run_id.clone();
-        let turn_id = turn_id.clone();
-        Box::pin(async move {
-            let mut rows = conn.query(sql, (run_id.as_str(), turn_id.as_str())).await?;
-            let mut events = Vec::new();
-            while let Some(row) = rows.next().await? {
-                if let Ok(event) = serde_json::from_str::<TranscriptEvent>(&row.text(0)?) {
-                    events.push(event);
-                }
-            }
-            Ok(events)
-        })
-    })
-    .await
+    use cairn_db::turso::Value;
+    let binds: Vec<Value> = [run_id, turn_id]
+        .iter()
+        .chain(extra)
+        .map(|bind| Value::Text((*bind).to_string()))
+        .collect();
+    let rows = db.query_all(sql, binds, |row| row.text(0)).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|data| serde_json::from_str::<TranscriptEvent>(data).ok())
+        .collect())
 }
 
 /// Whether `event` is an answer a settlement wrote for one of `reasons`.
@@ -1595,23 +1604,51 @@ pub(crate) async fn lost_calls_note(
     turn_id: &str,
     reasons: &[&str],
 ) -> DbResult<Option<String>> {
-    let answers = turn_transcript_events(db, CALL_ANSWERS_SQL, run_id, turn_id).await?;
+    let answers = turn_transcript_events(db, CALL_ANSWERS_SQL, run_id, turn_id, &[]).await?;
     if !answers.iter().any(|event| {
         answers_for(event, reasons) && event.tool_use_id.is_some() && event.tool_result.is_some()
     }) {
         return Ok(None);
     }
-    let calls = turn_transcript_events(db, TURN_ASSISTANT_EVENTS_SQL, run_id, turn_id).await?;
-    Ok(render_lost_calls(&answers, &calls, reasons))
+    let calls = turn_transcript_events(db, TURN_ASSISTANT_EVENTS_SQL, run_id, turn_id, &[]).await?;
+    let answered: Vec<&str> = answers
+        .iter()
+        .filter(|event| answers_for(event, reasons))
+        .filter_map(|event| event.tool_use_id.as_deref())
+        .collect();
+    let ids = serde_json::to_string(&answered).unwrap_or_else(|_| "[]".to_string());
+    let results =
+        turn_transcript_events(db, TURN_REAL_RESULTS_SQL, run_id, turn_id, &[&ids]).await?;
+    Ok(render_lost_calls(&answers, &calls, &results, reasons))
+}
+
+fn is_synthetic(event: &TranscriptEvent) -> bool {
+    event
+        .raw
+        .as_ref()
+        .and_then(|raw| raw.get("synthetic"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 /// The note for the `answers` among `events` that are for `reasons`, naming
-/// each by the input its call recorded in `calls`.
+/// each by the input its call recorded in `calls`. A call's own result among
+/// `results`, which can only have arrived after the settlement answered it,
+/// outranks that answer: it is what the call actually did.
 pub(crate) fn render_lost_calls(
     answers: &[TranscriptEvent],
     calls: &[TranscriptEvent],
+    results: &[TranscriptEvent],
     reasons: &[&str],
 ) -> Option<String> {
+    let real_result_of = |id: &str| {
+        results
+            .iter()
+            .filter(|event| event.event_type == "tool_result" && !is_synthetic(event))
+            .find(|event| event.tool_use_id.as_deref() == Some(id))
+            .and_then(|event| event.tool_result.as_deref())
+    };
+    let mut listed = HashSet::new();
     let input_of = |id: &str| {
         calls
             .iter()
@@ -1624,7 +1661,14 @@ pub(crate) fn render_lost_calls(
         .filter(|event| answers_for(event, reasons))
         .filter_map(|event| {
             let id = event.tool_use_id.as_deref()?;
-            let text = event.tool_result.as_deref()?;
+            let settled = event.tool_result.as_deref()?;
+            if !listed.insert(id) {
+                return None;
+            }
+            let (lead, text) = match real_result_of(id) {
+                Some(real) => ("its result arrived after your turn ended: ", real),
+                None => ("", settled),
+            };
             let name = normalized_tool_name(event.tool_name.as_deref().unwrap_or("tool"));
             let named = match input_of(id).and_then(call_subject) {
                 Some(subject) => format!("`{name}` on `{subject}`"),
@@ -1634,7 +1678,7 @@ pub(crate) fn render_lost_calls(
                 Some(cut) => format!("{cut}… (cut short here)"),
                 None => text.to_string(),
             };
-            Some(format!("- {named}: {quoted}"))
+            Some(format!("- {named}: {lead}{quoted}"))
         })
         .collect();
     (!lines.is_empty()).then(|| {

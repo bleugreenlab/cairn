@@ -74,6 +74,27 @@ pub fn store_event(
     );
 }
 
+/// Store `event` on Cairn turn `turn_id`, or on no turn when the provider turn
+/// it belongs to was untracked, rather than on whichever turn is current.
+pub(crate) fn store_event_for_turn(
+    host: &CodexRuntime,
+    run_id: &str,
+    session_id: Option<&str>,
+    event: &TranscriptEvent,
+    turn_id: Option<&str>,
+) {
+    let event_id = ids::mint_child(run_id);
+    store_event_with_id_for_turn(
+        host,
+        run_id,
+        session_id,
+        &event_id,
+        event,
+        TokenCounts::default(),
+        Some(turn_id),
+    );
+}
+
 /// Emit a true-delta `streaming-update`: only the newly-produced scalar tail
 /// plus current absolute lengths so the frontend can detect gaps and self-heal.
 pub fn emit_streaming_delta(

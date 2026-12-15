@@ -153,7 +153,7 @@ impl CodexRuntime {
 use super::events::{
     build_codex_compaction_event, emit_codex_command_complete, emit_codex_command_output_delta,
     finalize_agent_message, finalize_streaming, handle_agent_message_delta, handle_reasoning_delta,
-    store_event, terminal_tool_called_for_run,
+    store_event, store_event_for_turn, terminal_tool_called_for_run,
 };
 use super::json_string;
 use super::protocol::StreamingState;
@@ -1078,6 +1078,97 @@ pub(crate) fn codex_tool_result_event(
     }
 }
 
+/// A tool call this reader saw start and has not yet seen complete, with the
+/// provider turn and Cairn turn it started in. A code-mode cell's call can
+/// outlive its turn, so its completion may arrive after both have moved on.
+struct OpenToolCall {
+    provider_turn: Option<String>,
+    cairn_turn: Option<String>,
+}
+
+fn is_tool_item(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("commandExecution" | "fileChange" | "mcpToolCall")
+    )
+}
+
+/// Remember the tool call `id` that `msg` started, bound to the turns it
+/// started in. Says whether the call is new.
+fn track_tool_call(
+    open: &mut HashMap<String, OpenToolCall>,
+    owners: &CodexReaderOwners,
+    msg: &Value,
+    id: &str,
+) -> bool {
+    if open.contains_key(id) {
+        return false;
+    }
+    let provider_turn = notification_turn_id(msg);
+    // Captured now: the provider turn's binding is consumed at its end.
+    let cairn_turn = owners
+        .peek(provider_turn)
+        .flatten()
+        .map(|owner| owner.turn_id().to_string());
+    open.insert(
+        id.to_string(),
+        OpenToolCall {
+            provider_turn: provider_turn.map(str::to_string),
+            cairn_turn,
+        },
+    );
+    true
+}
+
+/// Record a completed tool item's result and close its call. `late_turn` is
+/// `Some` for a completion that arrived after its provider turn stopped being
+/// the live one: it is stored on the Cairn turn the call started in (`None`
+/// inside for an untracked turn) instead of the current one. Returns the
+/// call's id.
+#[allow(clippy::too_many_arguments)]
+fn record_tool_completion(
+    host: &CodexRuntime,
+    emitter: &Arc<dyn cairn_platform::services::emitter::EventEmitter>,
+    run_id: &str,
+    session_id: Option<&str>,
+    item: &Value,
+    tool_output_chars: &mut HashMap<String, i32>,
+    open_tool_calls: &mut HashMap<String, OpenToolCall>,
+    late_turn: Option<Option<&str>>,
+) -> Option<String> {
+    let tool_use_id = json_string(item.pointer("/id"));
+    let (result_text, is_error, raw) = match item.get("type").and_then(Value::as_str) {
+        Some("commandExecution") => {
+            let (text, is_error) = summarize_command_result(item);
+            if let Some(id) = tool_use_id.as_deref() {
+                let output_chars = tool_output_chars.remove(id);
+                emit_codex_command_complete(emitter, run_id, id, output_chars);
+            }
+            (text, is_error, None)
+        }
+        Some("fileChange") => {
+            let (text, is_error) = summarize_file_change_result(item);
+            (text, is_error, None)
+        }
+        _ => summarize_mcp_tool_call(item),
+    };
+    let event = codex_tool_result_event(
+        session_id.map(str::to_string),
+        tool_use_id.clone(),
+        result_text,
+        is_error,
+        raw,
+    );
+    match late_turn {
+        None => store_event(host, run_id, session_id, &event),
+        Some(turn) => store_event_for_turn(host, run_id, session_id, &event, turn),
+    }
+    if let Some(id) = tool_use_id.as_deref() {
+        open_tool_calls.remove(id);
+    }
+    tool_use_id
+}
+
 pub(crate) fn codex_compaction_event_from_completed_item(msg: &Value) -> Option<TranscriptEvent> {
     let Notification::ItemCompleted { item, .. } = Notification::parse(msg) else {
         return None;
@@ -1735,7 +1826,7 @@ impl CodexRuntime {
         // a start. A host may already have sent S while P's reports are queued.
         let mut accounting_provider_id = current_turn_id.lock().ok().and_then(|id| id.clone());
         let mut last_agent_message_text: Option<String> = None;
-        let mut pending_tool_ids: HashSet<String> = HashSet::new();
+        let mut open_tool_calls: HashMap<String, OpenToolCall> = HashMap::new();
         let mut tool_output_chars: HashMap<String, i32> = HashMap::new();
         let mut terminal_tool_suspended = false;
         // `false` means the provider completed a response after returning a tool
@@ -1828,6 +1919,64 @@ impl CodexRuntime {
                     continue;
                 }
             }
+            // A tool call's completion outlives the gate below: a code-mode
+            // cell keeps running after its turn ends, and its result belongs
+            // to the Cairn turn the call started in. Everything else from a
+            // turn that is no longer live is still dropped.
+            // A call this reader saw start completes only under the turn it
+            // started in, so a completion naming another turn (even the live
+            // one) cannot take it away from its own.
+            if let Notification::ItemCompleted { item, .. } = &notification {
+                let id = is_tool_item(item)
+                    .then(|| json_string(item.pointer("/id")))
+                    .flatten();
+                let named = notification_turn_id(&msg);
+                let known = id.as_deref().and_then(|id| open_tool_calls.get(id));
+                let mismatched = known.is_some_and(|call| call.provider_turn.as_deref() != named);
+                if mismatched {
+                    log::warn!(
+                        "codex_late_tool_completion_dropped run={run_id} item_id={id:?} item_turn={named:?} current_turn={:?} reason=turn_mismatch",
+                        current_turn_id.lock().ok().and_then(|id| id.clone()),
+                    );
+                    continue;
+                }
+            }
+            if let Notification::ItemCompleted { item, .. } = &notification {
+                if is_tool_item(item)
+                    && !owners.accepts_content(
+                        &host.process_state,
+                        notification_turn_id(&msg),
+                        &current_turn_id,
+                    )
+                {
+                    let id = json_string(item.pointer("/id"));
+                    let named = notification_turn_id(&msg);
+                    let call = id.as_deref().and_then(|id| open_tool_calls.get(id));
+                    match call {
+                        Some(call) => {
+                            let cairn_turn = call.cairn_turn.clone();
+                            log::info!(
+                                "codex_late_tool_completion_recorded run={run_id} item_id={id:?} provider_turn={named:?} cairn_turn={cairn_turn:?}"
+                            );
+                            record_tool_completion(
+                                host,
+                                emitter,
+                                run_id,
+                                session_id.as_deref(),
+                                item,
+                                &mut tool_output_chars,
+                                &mut open_tool_calls,
+                                Some(cairn_turn.as_deref()),
+                            );
+                        }
+                        None => log::warn!(
+                            "codex_late_tool_completion_dropped run={run_id} item_id={id:?} item_turn={named:?} current_turn={:?} reason=unknown_id",
+                            current_turn_id.lock().ok().and_then(|id| id.clone()),
+                        ),
+                    }
+                    continue;
+                }
+            }
             if matches!(
                 notification,
                 Notification::AgentMessageDelta { .. }
@@ -1864,7 +2013,14 @@ impl CodexRuntime {
             macro_rules! interrupt_terminal_tool_at_boundary {
                 () => {
                     if !terminal_tool_suspended
-                        && pending_tool_ids.is_empty()
+                        && {
+                            // Calls left open by an earlier turn do not hold
+                            // this one's boundary.
+                            let current = current_turn_id.lock().ok().and_then(|id| id.clone());
+                            !open_tool_calls
+                                .values()
+                                .any(|call| call.provider_turn == current)
+                        }
                         && terminal_tool_called_for_run(host, run_id)
                     {
                         log::info!(
@@ -2028,7 +2184,12 @@ impl CodexRuntime {
                                 );
                                 let tool_use_id = json_string(item.pointer("/id"))
                                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                                let new_tool = pending_tool_ids.insert(tool_use_id.clone());
+                                let new_tool = track_tool_call(
+                                    &mut open_tool_calls,
+                                    &owners,
+                                    &msg,
+                                    &tool_use_id,
+                                );
                                 if let Ok(mut watchdog) = progress_watchdog.lock() {
                                     let now = Instant::now();
                                     if new_tool && watchdog.retry.is_some() {
@@ -2078,7 +2239,12 @@ impl CodexRuntime {
                                 );
                                 let tool_use_id = json_string(item.pointer("/id"))
                                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                                let new_tool = pending_tool_ids.insert(tool_use_id.clone());
+                                let new_tool = track_tool_call(
+                                    &mut open_tool_calls,
+                                    &owners,
+                                    &msg,
+                                    &tool_use_id,
+                                );
                                 if let Ok(mut watchdog) = progress_watchdog.lock() {
                                     let now = Instant::now();
                                     if new_tool && watchdog.retry.is_some() {
@@ -2127,7 +2293,12 @@ impl CodexRuntime {
                                 );
                                 let tool_use_id = json_string(item.pointer("/id"))
                                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                                let new_tool = pending_tool_ids.insert(tool_use_id.clone());
+                                let new_tool = track_tool_call(
+                                    &mut open_tool_calls,
+                                    &owners,
+                                    &msg,
+                                    &tool_use_id,
+                                );
                                 if let Ok(mut watchdog) = progress_watchdog.lock() {
                                     let now = Instant::now();
                                     if new_tool && watchdog.retry.is_some() {
@@ -2210,66 +2381,18 @@ impl CodexRuntime {
                                     last_agent_message_text = Some(text.to_string());
                                 }
                             }
-                            "commandExecution" => {
-                                let tool_use_id = json_string(item.pointer("/id"));
-                                let (result_text, is_error) = summarize_command_result(item);
-                                if let Some(id) = tool_use_id.as_deref() {
-                                    let output_chars = tool_output_chars.remove(id);
-                                    emit_codex_command_complete(emitter, run_id, id, output_chars);
-                                }
-                                let event = codex_tool_result_event(
-                                    session_id.clone(),
-                                    tool_use_id.clone(),
-                                    result_text,
-                                    is_error,
+                            "commandExecution" | "fileChange" | "mcpToolCall" => {
+                                let tool_use_id = record_tool_completion(
+                                    host,
+                                    emitter,
+                                    run_id,
+                                    session_id.as_deref(),
+                                    item,
+                                    &mut tool_output_chars,
+                                    &mut open_tool_calls,
                                     None,
                                 );
-                                store_event(host, run_id, session_id.as_deref(), &event);
                                 recorded_item_after_tool_result = false;
-                                if let Some(id) = tool_use_id.as_deref() {
-                                    pending_tool_ids.remove(id);
-                                }
-                                if let Ok(mut watchdog) = progress_watchdog.lock() {
-                                    watchdog.complete_tool(tool_use_id.as_deref(), Instant::now());
-                                }
-                                interrupt_terminal_tool_at_boundary!();
-                            }
-                            "fileChange" => {
-                                let tool_use_id = json_string(item.pointer("/id"));
-                                let (result_text, is_error) = summarize_file_change_result(item);
-                                let event = codex_tool_result_event(
-                                    session_id.clone(),
-                                    tool_use_id.clone(),
-                                    result_text,
-                                    is_error,
-                                    None,
-                                );
-                                store_event(host, run_id, session_id.as_deref(), &event);
-                                recorded_item_after_tool_result = false;
-                                if let Some(id) = tool_use_id.as_deref() {
-                                    pending_tool_ids.remove(id);
-                                }
-                                if let Ok(mut watchdog) = progress_watchdog.lock() {
-                                    watchdog.complete_tool(tool_use_id.as_deref(), Instant::now());
-                                }
-                                interrupt_terminal_tool_at_boundary!();
-                            }
-                            "mcpToolCall" => {
-                                let tool_use_id = json_string(item.pointer("/id"));
-                                let (result_text, is_err, raw_value) =
-                                    summarize_mcp_tool_call(item);
-                                let event = codex_tool_result_event(
-                                    session_id.clone(),
-                                    tool_use_id.clone(),
-                                    result_text,
-                                    is_err,
-                                    raw_value,
-                                );
-                                store_event(host, run_id, session_id.as_deref(), &event);
-                                recorded_item_after_tool_result = false;
-                                if let Some(id) = tool_use_id.as_deref() {
-                                    pending_tool_ids.remove(id);
-                                }
                                 if let Ok(mut watchdog) = progress_watchdog.lock() {
                                     watchdog.complete_tool(tool_use_id.as_deref(), Instant::now());
                                 }
@@ -2327,11 +2450,17 @@ impl CodexRuntime {
                     let Some(owner) = owners.accept(completed_provider_turn_id.as_deref()) else {
                         continue;
                     };
-                    // Codex closed the turn over tool calls it never completed.
+                    // Codex closed the turn over tool calls it has not completed.
                     // The host sets aside whatever of them is still open on its
                     // side; this line is the provider's half of that evidence.
-                    if !pending_tool_ids.is_empty() {
-                        let mut open: Vec<&String> = pending_tool_ids.iter().collect();
+                    // They stay tracked, so a completion that arrives later is
+                    // still recorded on this turn.
+                    let mut open: Vec<&String> = open_tool_calls
+                        .iter()
+                        .filter(|(_, call)| call.provider_turn == completed_provider_turn_id)
+                        .map(|(id, _)| id)
+                        .collect();
+                    if !open.is_empty() {
                         open.sort();
                         log::info!(
                             "Codex turn {:?} completed with {} tool call(s) it never completed: {:?}",

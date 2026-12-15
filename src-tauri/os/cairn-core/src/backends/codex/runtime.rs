@@ -3105,6 +3105,318 @@ mod tests {
             );
         }
     }
+    fn mcp_call_started(turn: &str, id: &str) -> Value {
+        json!({"method":"item/started","params":{"turnId":turn,"item":{
+            "type":"mcpToolCall","id":id,"server":"cairn","tool":"run",
+            "arguments":{"commands":[{"command":"bun run test"}]}
+        }}})
+    }
+    fn mcp_call_completed(turn: &str, id: &str, result: &str) -> Value {
+        json!({"method":"item/completed","params":{"turnId":turn,"item":{
+            "type":"mcpToolCall","id":id,"server":"cairn","tool":"run","status":"completed",
+            "result":{"content":[{"type":"text","text":result}]}
+        }}})
+    }
+    fn agent_message(turn: &str, text: &str) -> Value {
+        json!({"method":"item/completed","params":{"turnId":turn,
+            "item":{"id":format!("msg-{text}"),"type":"agentMessage","text":text}}})
+    }
+    async fn count(db: &LocalDb, sql: &str) -> i64 {
+        db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
+    }
+    /// Tool results Codex itself reported for `id`, as opposed to a
+    /// settlement's synthetic answer, on Cairn turn `turn`.
+    async fn real_results(db: &LocalDb, id: &str, turn: &str) -> i64 {
+        count(
+            db,
+            &format!(
+                "SELECT COUNT(*) FROM events WHERE event_type='tool_result' AND turn_id='{turn}'
+                   AND json_extract(data,'$.toolUseId')='{id}'
+                   AND COALESCE(json_extract(data,'$.raw.synthetic'),0)=0"
+            ),
+        )
+        .await
+    }
+    /// A turn ending in Codex while one of its code-mode cell's calls is still
+    /// running, followed by an admitted goal continuation P2 as Cairn turn
+    /// `t2`. Returns `t2`.
+    async fn goal_rollover_over_an_open_call(
+        db: &Arc<LocalDb>,
+        orch: &Orchestrator,
+        late: Vec<Value>,
+    ) -> String {
+        let _requests = register_goal_provider(orch);
+        let mut frames = vec![
+            mcp_call_started("p1", "exec-late"),
+            agent_message("p1", "OLD_FINAL"),
+            json!({"method":"turn/completed","params":{"turn":{"id":"p1","status":"completed"}}}),
+            json!({"method":"turn/started","params":{"turn":{"id":"p2"}}}),
+            agent_message("p2", "NEW_TURN_TEXT"),
+        ];
+        frames.extend(late);
+        read_notifications(orch, db, frames);
+        text(db, "SELECT id FROM turns WHERE id<>'t'")
+            .await
+            .expect("the goal continuation is admitted as a second Cairn turn")
+    }
+    /// A code-mode cell's call can finish after Codex completed its turn and
+    /// a goal continuation started. Its completion is recorded on the Cairn
+    /// turn the call started in, never on the continuation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_tool_completion_lands_on_its_original_turn_after_a_goal_continuation_starts() {
+        let (db, orch) = persistent_codex_turn("codex-late-tool-completion", "").await;
+        let t2 = goal_rollover_over_an_open_call(
+            &db,
+            &orch,
+            vec![mcp_call_completed("p1", "exec-late", "LATE_RESULT")],
+        )
+        .await;
+        assert_eq!(
+            real_results(&db, "exec-late", "t").await,
+            1,
+            "the late completion is the call's one real answer, on its own turn"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM events WHERE turn_id='t' AND event_type='tool_result'
+                   AND json_extract(data,'$.toolUseId')='exec-late'
+                   AND json_extract(data,'$.toolResult') LIKE '%LATE_RESULT%'"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT COUNT(*) FROM events WHERE turn_id='{t2}' AND event_type='tool_result'"
+                )
+            )
+            .await,
+            0,
+            "the continuation gets no result for a call it never made"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM events WHERE turn_id='t' AND data LIKE '%NEW_TURN_TEXT%'"
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT COUNT(*) FROM events WHERE turn_id='{t2}' AND data LIKE '%NEW_TURN_TEXT%'"
+                )
+            )
+            .await,
+            1
+        );
+        // The end of `t` answered the open call before its completion could
+        // arrive; the real result now outranks that answer where it is read.
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM events WHERE turn_id='t' AND event_type='tool_result'
+                   AND json_extract(data,'$.toolUseId')='exec-late'
+                   AND json_extract(data,'$.raw.reason')='turn_ended'"
+            )
+            .await,
+            1,
+            "the turn's end answered the call it left open"
+        );
+        let note = crate::orchestrator::lifecycle::lost_calls_note(&db, "r", "t", &["turn_ended"])
+            .await
+            .unwrap()
+            .expect("the resume note lists the call");
+        assert!(
+            note.contains("its result arrived after your turn ended: LATE_RESULT"),
+            "{note}"
+        );
+        crate::orchestrator::lifecycle::set_aside_calls_open_at_turn_end(&orch, "r", "t");
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM events WHERE turn_id='t' AND event_type='tool_result'
+                   AND json_extract(data,'$.toolUseId')='exec-late'"
+            )
+            .await,
+            2,
+            "a second settlement of `t` writes nothing"
+        );
+    }
+    /// Only a tool item's completion crosses the content gate late, and only
+    /// for a call this reader started, named with the turn it started in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_frames_the_gate_must_still_drop() {
+        let (db, orch) = persistent_codex_turn("codex-late-frames-dropped", "").await;
+        let t2 = goal_rollover_over_an_open_call(
+            &db,
+            &orch,
+            vec![
+                mcp_call_started("p1", "exec-p1-again"),
+                agent_message("p1", "STALE_P1_TEXT"),
+                json!({"method":"item/reasoning/delta","params":{"turnId":"p1","delta":"STALE_REASONING"}}),
+                mcp_call_completed("p1", "exec-ghost", "GHOST_RESULT"),
+                mcp_call_completed("p0", "exec-late", "WRONG_TURN_RESULT"),
+                mcp_call_completed("p2", "exec-late", "LIVE_TURN_RESULT"),
+                mcp_call_completed("p1", "exec-late", "LATE_RESULT"),
+                mcp_call_completed("p1", "exec-late", "DUPLICATE_RESULT"),
+            ],
+        )
+        .await;
+        for dropped in [
+            "exec-p1-again",
+            "STALE_P1_TEXT",
+            "STALE_REASONING",
+            "GHOST_RESULT",
+            "WRONG_TURN_RESULT",
+            "LIVE_TURN_RESULT",
+            "DUPLICATE_RESULT",
+        ] {
+            assert_eq!(
+                count(
+                    &db,
+                    &format!("SELECT COUNT(*) FROM events WHERE data LIKE '%{dropped}%'")
+                )
+                .await,
+                0,
+                "{dropped} is not transcribed"
+            );
+        }
+        assert_eq!(real_results(&db, "exec-late", "t").await, 1);
+        assert_eq!(real_results(&db, "exec-late", &t2).await, 0);
+    }
+    /// The dedicated-session reader on its own thread, fed one frame at a
+    /// time, so a test can act between frames.
+    fn spawn_reader(
+        orch: &Orchestrator,
+        db: &Arc<LocalDb>,
+    ) -> (
+        crossbeam_channel::Sender<Value>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (orch, db) = (orch.clone(), db.clone());
+        let reader = std::thread::spawn(move || {
+            CodexBackend::reader_thread_app_server(
+                &orch,
+                &orch.services.emitter,
+                "r",
+                Some("s".into()),
+                rx,
+                Arc::new(AppServerClient::for_test_scripted(
+                    vec![],
+                    Arc::new(Mutex::new(Vec::new())),
+                )),
+                Arc::new(Mutex::new(Some("p1".into()))),
+                None,
+                "codex".into(),
+                db,
+                None,
+            );
+        });
+        (tx, reader)
+    }
+    async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(found) = probe().await {
+                return found;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    /// A call an earlier turn left open does not hold the terminal-tool
+    /// boundary of the goal continuation that follows it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_left_open_by_an_earlier_turn_does_not_hold_the_terminal_boundary() {
+        let (db, orch) = persistent_codex_turn("codex-late-call-terminal-boundary", "").await;
+        let _requests = register_goal_provider(&orch);
+        let (tx, reader) = spawn_reader(&orch, &db);
+        for frame in [
+            mcp_call_started("p1", "exec-late"),
+            json!({"method":"turn/completed","params":{"turn":{"id":"p1","status":"completed"}}}),
+            json!({"method":"turn/started","params":{"turn":{"id":"p2"}}}),
+        ] {
+            tx.send(frame).unwrap();
+        }
+        let t2 = eventually(async || {
+            orch.process_state
+                .get_current_turn_id("r")
+                .filter(|turn| turn != "t")
+        })
+        .await;
+        orch.process_state
+            .processes
+            .lock()
+            .unwrap()
+            .get("r")
+            .unwrap()
+            .terminal_tool_called
+            .store(true, std::sync::atomic::Ordering::Release);
+        tx.send(mcp_call_started("p2", "exec-final")).unwrap();
+        tx.send(mcp_call_completed("p2", "exec-final", "returned"))
+            .unwrap();
+        drop(tx);
+        tokio::task::spawn_blocking(move || reader.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            text(
+                &db,
+                &format!(
+                    "SELECT state || '/' || COALESCE(end_reason,'') FROM turns WHERE id='{t2}'"
+                )
+            )
+            .await
+            .as_deref(),
+            Some("complete/artifact_handoff"),
+            "P2's own tool boundary hands off although exec-late is still open"
+        );
+    }
+    /// A replaced run's reader is retired with its registration, so a call it
+    /// saw start records nothing when its completion arrives afterwards. The
+    /// corrected delivery runs on another reader, which never tracked it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retired_reader_records_no_late_completion() {
+        let (db, orch) = persistent_codex_turn("codex-late-call-retired-reader", "").await;
+        let (tx, reader) = spawn_reader(&orch, &db);
+        tx.send(mcp_call_started("p1", "exec-old")).unwrap();
+        eventually(async || {
+            (count(
+                &db,
+                "SELECT COUNT(*) FROM events WHERE event_type='assistant' AND data LIKE '%exec-old%'",
+            )
+            .await
+                == 1)
+                .then_some(())
+        })
+        .await;
+        orch.process_state
+            .processes
+            .lock()
+            .unwrap()
+            .register("r".into(), RunHandle::test_handle(Some("s"), Some("j")));
+        tx.send(mcp_call_completed("p1", "exec-old", "OLD_RESULT"))
+            .unwrap();
+        drop(tx);
+        tokio::task::spawn_blocking(move || reader.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM events WHERE data LIKE '%OLD_RESULT%'"
+            )
+            .await,
+            0
+        );
+    }
     #[tokio::test(flavor = "multi_thread")]
     async fn a_native_successor_after_the_terminal_handoff_is_fenced() {
         let (db, orch) = persistent_codex_turn("codex-terminal-boundary-owner", "").await;
