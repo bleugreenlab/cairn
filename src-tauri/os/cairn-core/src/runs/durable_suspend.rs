@@ -89,6 +89,21 @@ pub enum Condition {
         job_id: String,
         /// The single suite watched, or `None` for the whole node.
         suite: Option<String>,
+        /// The waiter is the node whose lanes it watches. Such a wait is armed
+        /// only while a wave is in flight, and its own parked turn is read as
+        /// idle, because the turn it suspends is the one holding it open.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        own: bool,
+    },
+    /// A run batch settling: its detached row leaving `parked`/`running`, or
+    /// the call that carried it ending. `job_id` owns the batch, and its
+    /// project's database holds the rows. Level-triggered from those rows, so
+    /// a restart re-arms it like any `waitFor`.
+    Batch {
+        uri: String,
+        request_id: String,
+        job_id: String,
+        project: String,
     },
     /// A `run` batch that outlived its grace window. Unlike the wait conditions
     /// there is nothing to poll: the trigger is the awaited executor result,
@@ -1068,6 +1083,7 @@ impl Condition {
                 | Condition::Terminal { .. }
                 | Condition::Checks { .. }
                 | Condition::CheckRequests { .. }
+                | Condition::Batch { .. }
         )
     }
 
@@ -1079,6 +1095,7 @@ impl Condition {
             Condition::Terminal { .. } => "terminal",
             Condition::Checks { .. } => "checks",
             Condition::CheckRequests { .. } => "check_requests",
+            Condition::Batch { .. } => "batch",
             Condition::McpContinuation { .. } => "mcp_continuation",
             Condition::RunBatch { .. } => "run_batch",
             Condition::OperatorRequest { .. } => "operator_request",
@@ -1103,6 +1120,7 @@ impl Condition {
                 format!("waitFor: terminal {slug} {on}")
             }
             Condition::CheckRequests { uri, .. } => format!("waitFor: check requests {uri}"),
+            Condition::Batch { uri, .. } => format!("waitFor: batch {uri}"),
             Condition::Checks { suite: None, .. } => "waitFor: checks settled".to_string(),
             Condition::Checks {
                 suite: Some(suite), ..
@@ -4846,7 +4864,8 @@ async fn resolution_after_restart(
         Condition::Duration
         | Condition::Terminal { .. }
         | Condition::Checks { .. }
-        | Condition::CheckRequests { .. } => {
+        | Condition::CheckRequests { .. }
+        | Condition::Batch { .. } => {
             match owned_wait::trigger(orch.clone(), db.clone(), record.clone()).await {
                 Ok(result) => result,
                 Err(error) => serde_json::json!({"outcome":"error","error":error}).to_string(),
@@ -5911,6 +5930,64 @@ mod tests {
             tool_use_id: "tool-2".into(),
             ..base.clone()
         }
+    }
+    /// A batch wait parked when the host stopped is re-armed by startup
+    /// reconciliation from its row: it stays pending while the batch runs, and
+    /// resolves with the batch's result once it settles.
+    #[tokio::test]
+    async fn a_pending_batch_wait_rearms_after_a_restart_and_resolves_on_settlement() {
+        let (orch, base, _) = durable_env().await;
+        register_warm(&orch);
+        let batch = crate::runs::batches::detached::DetachedBatch {
+            job_id: "job-1".into(),
+            run_id: "run-1".into(),
+            ..crate::runs::batches::detached::testing::running("req-r")
+        };
+        crate::runs::batches::detached::insert(&orch.db.local, &batch)
+            .await
+            .unwrap();
+        let record = Record {
+            condition: Condition::Batch {
+                uri: "cairn://p/prj/1/1/builder/batches/req-r".into(),
+                request_id: "req-r".into(),
+                job_id: "job-1".into(),
+                project: "prj".into(),
+            },
+            deadline: None,
+            ..base
+        };
+        insert(&orch.db.local, &record).await.unwrap();
+
+        reconcile(&orch).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(wait_state(&orch).await, "pending");
+
+        crate::runs::batches::detached::settle_and_deliver(
+            &orch,
+            &orch.db.local,
+            "req-r",
+            crate::runs::batches::detached::SUCCEEDED_VERDICT,
+            "ok",
+        )
+        .await;
+        for _ in 0..200 {
+            if wait_state(&orch).await != "pending" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let resolution: Option<String> = orch
+            .db
+            .local
+            .query_one(
+                "SELECT resolution_json FROM agent_waits WHERE id='wait-1'",
+                (),
+                |row| row.opt_text(0),
+            )
+            .await
+            .unwrap();
+        let resolution = resolution.expect("the re-armed wait resolved");
+        assert!(resolution.contains("settled: succeeded"), "{resolution}");
     }
     /// A restart is not evidence a remote batch died: its machine may still be
     /// running it, and retains its result until a runner acknowledges it. So
@@ -7054,6 +7131,18 @@ mod tests {
                 uri: "cairn:~/checks".into(),
                 job_id: "job-1".into(),
                 suite: None,
+                own: false,
+            },
+            Condition::CheckRequests {
+                uri: "cairn:~/checks/requests".into(),
+                project_id: "p".into(),
+                ids: vec![],
+            },
+            Condition::Batch {
+                uri: "cairn:~/batches/3".into(),
+                request_id: "request-1".into(),
+                job_id: "job-1".into(),
+                project: "prj".into(),
             },
             Condition::McpContinuation { state: mcp_state() },
             run_batch_condition(false, None),
@@ -10839,6 +10928,7 @@ mod tests {
                     uri: "cairn://p/prj/1/1/reviewer/checks".into(),
                     job_id: "job-other".into(),
                     suite: Some("rust-tests".into()),
+                    own: false,
                 },
                 "waitFor: checks verdict rust-tests",
             ),

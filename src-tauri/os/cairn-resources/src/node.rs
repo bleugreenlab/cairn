@@ -1262,10 +1262,13 @@ async fn open_batch_waits(db: &LocalDb, job_id: &str) -> Result<Vec<OpenBatchWai
     .map_err(|error| error.to_string())
 }
 
-/// The cancel a batch page ends with, on its numbered handle.
-pub(super) fn cancel_line(home: &str, segment: &str) -> String {
+/// The cancel and the wait an unsettled batch page ends with, on its numbered
+/// handle.
+pub(super) fn unsettled_lines(home: &str, segment: &str) -> String {
+    let handle = format!("{home}/batches/{segment}");
     format!(
-        "\nCancel this batch only: `write({{changes:[{{target:\"{home}/batches/{segment}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})`. A call waiting on it resumes with a cancelled result, and it releases its branch; a commit it is already writing stands. One that no runner task or machine holds (an earlier runner placed it) is settled as lost, with its outcome unknown.\n"
+        "\nCancel this batch only: `write({{changes:[{{target:\"{handle}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})`. A call waiting on it resumes with a cancelled result, and it releases its branch; a commit it is already writing stands. One that no runner task or machine holds (an earlier runner placed it) is settled as lost, with its outcome unknown.\n\n{}\n",
+        cairn_core::internal::runs::batches::detached::wait_line(&handle)
     )
 }
 
@@ -1279,8 +1282,10 @@ async fn render_batch(
     cancellable: bool,
 ) -> Result<String, String> {
     let mut out = super::request_lifecycle::read_request(orch, project, request_id, false).await?;
+    // A batch that can still be cancelled has not settled, so it can still be
+    // waited on.
     if cancellable {
-        out.push_str(&cancel_line(home, shown));
+        out.push_str(&unsettled_lines(home, shown));
     }
     Ok(out)
 }
@@ -1635,6 +1640,16 @@ pub(super) async fn read_node_checks(
     {
         out.push_str(&thread_checks_body(orch, project_key, &home.path(), &job.id).await);
         return Ok(out);
+    }
+    // While a wave is in flight, any reader may wait on it, the node itself
+    // included; with none, only another node may, so the line is left out.
+    if cairn_core::internal::execution::checks_settlement::wave_in_flight(orch, &job.id)
+        .await
+        .unwrap_or(false)
+    {
+        out.push_str(&format!(
+            "\nA check wave is in flight. Wait for it to settle instead of re-reading: `run({{commands:[{{waitFor:{{kind:\"checks\",ref:\"{uri}\",on:\"settled\"}}}}]}})`.\n"
+        ));
     }
     match cairn_core::internal::execution::checks_turn_end::render_turn_end_checks_section(
         orch,

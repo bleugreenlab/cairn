@@ -446,14 +446,18 @@ pub struct RunItemInput {
     /// to the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
-    /// Suspend this turn without polling until a duration elapses, a terminal
-    /// exits/prints a phrase, or another node's project check lanes settle. A
-    /// checks wait whose work no machine has taken for 20 minutes resumes with
-    /// `outcome:"not_placed"` and the reasons, leaving the work queued; its
-    /// verdict then arrives as a wake. Must
-    /// be the sole item in the batch. Examples: `{waitFor:{duration:"3m"}}`,
+    /// Suspend this turn without polling until a run batch settles, check
+    /// lanes or check requests settle, a terminal exits or prints a phrase, or
+    /// a duration elapses. Must be the sole item in the batch. Examples, in the
+    /// order to reach for them:
+    /// `{waitFor:{kind:"batch",ref:"cairn:~/batches/3"}}` (any batch handle),
+    /// `{waitFor:{kind:"checks",ref:"cairn://p/CAIRN/123/1/builder/checks",on:"settled"}}`
+    /// (any node's lanes, your own while a wave is in flight, or a check
+    /// request),
     /// `{waitFor:{kind:"terminal",ref:"cairn:~/terminal/dev",on:"output",phrase:"ready"}}`,
-    /// `{waitFor:{kind:"checks",ref:"cairn://p/CAIRN/123/1/builder/checks",on:"settled"}}`.
+    /// and `{waitFor:{duration:"3m"}}` for a state that is only about time. A
+    /// checks wait whose work no machine has taken for 20 minutes resumes with
+    /// `outcome:"not_placed"` and the reasons, leaving the work queued.
     #[serde(default, rename = "waitFor", skip_serializing_if = "Option::is_none")]
     pub wait_for: Option<WaitForInput>,
     /// `admission` states what Cairn cannot see inside inline code or a
@@ -518,6 +522,17 @@ pub enum WaitForInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         suite: Option<String>,
     },
+    Batch {
+        kind: BatchWaitKindInput,
+        #[serde(rename = "ref")]
+        reference: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchWaitKindInput {
+    Batch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -838,6 +853,8 @@ mod tests {
             serde_json::json!({"duration":25}),
             serde_json::json!({"kind":"terminal","ref":"cairn:~/terminal/tests","on":"exit"}),
             serde_json::json!({"kind":"terminal","ref":"cairn:~/terminal/dev","on":"output","phrase":"ready"}),
+            serde_json::json!({"kind":"checks","ref":"cairn:~/checks","on":"settled"}),
+            serde_json::json!({"kind":"batch","ref":"cairn:~/batches/3"}),
         ] {
             let input = run_input(serde_json::json!({"commands":[{"waitFor":wait_for}]}));
             assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());

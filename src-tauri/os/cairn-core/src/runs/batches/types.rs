@@ -166,6 +166,21 @@ pub enum WaitFor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         suite: Option<String>,
     },
+    /// A run batch settling, named by the handle a detached or backgrounded
+    /// call answered with (`cairn:~/batches/3`, any node's or task's batch
+    /// address, or the project request address). A batch only ever settles,
+    /// so there is no `on`.
+    Batch {
+        kind: BatchWaitKind,
+        #[serde(rename = "ref")]
+        reference: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchWaitKind {
+    Batch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -523,6 +538,7 @@ mod tests {
             serde_json::json!({"kind":"terminal","ref":"cairn:~/terminal/dev","on":"output","phrase":"ready"}),
             serde_json::json!({"kind":"checks","ref":"cairn://p/cairn/3427/1/builder/checks","on":"settled"}),
             serde_json::json!({"kind":"checks","ref":"cairn:~/checks","on":"verdict","suite":"rust-tests"}),
+            serde_json::json!({"kind":"batch","ref":"cairn:~/batches/3"}),
         ] {
             let parsed: WaitFor = serde_json::from_value(wire.clone()).unwrap();
             assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);

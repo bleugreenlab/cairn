@@ -1273,10 +1273,20 @@ pub(crate) async fn handle_for(orch: &Orchestrator, request_id: &str) -> String 
     batch_handle(None, None, request_id)
 }
 
+/// The sentence every handle text ends with: the exact call that pauses until
+/// the batch settles. It names `handle` as given, so a reader of another
+/// node's batch waits on the same address it was told about.
+pub fn wait_line(handle: &str) -> String {
+    format!(
+        "To pause until it settles, wait on it: `run({{commands:[{{waitFor:{{kind:\"batch\",ref:\"{handle}\"}}}}]}})`."
+    )
+}
+
 /// What a call that detached answers with.
 pub fn detach_answer_text(handle: &str, reason: &str) -> String {
     format!(
-        "This batch is still running. Cairn could not suspend this call ({reason}), so the call answers now instead. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and you can read it and its whole lifecycle any time at `{handle}`. Do not re-run it."
+        "This batch is still running. Cairn could not suspend this call ({reason}), so the call answers now instead. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and you can read it and its whole lifecycle any time at `{handle}`. Do not re-run it. {}",
+        wait_line(handle)
     )
 }
 
@@ -1287,7 +1297,8 @@ pub fn detach_answer_text(handle: &str, reason: &str) -> String {
 /// would duplicate it.
 pub fn steered_answer_text(handle: &str, from: &str) -> String {
     format!(
-        "This batch is still running: this call answered early so a message from {from} could reach you, and that message follows this result. Its result arrives in this job as a notice when the batch settles, and `{handle}` shows where it stands now. Running it again would start the same work a second time beside this one; if the message means you no longer need it, cancel it at `{handle}`."
+        "This batch is still running: this call answered early so a message from {from} could reach you, and that message follows this result. Its result arrives in this job as a notice when the batch settles, and `{handle}` shows where it stands now. Running it again would start the same work a second time beside this one; if the message means you no longer need it, cancel it at `{handle}`. {}",
+        wait_line(handle)
     )
 }
 
@@ -1295,7 +1306,8 @@ pub fn steered_answer_text(handle: &str, from: &str) -> String {
 /// in the queue rather than running.
 pub fn steered_unplaced_answer_text(handle: &str, from: &str, waiting: &str) -> String {
     format!(
-        "This batch has not started yet: it is {waiting} and keeps its place in the queue, and this call answered early so a message from {from} could reach you; that message follows this result. Its result arrives in this job as a notice when the batch settles, and `{handle}` shows where it stands now. Running it again would start the same work a second time beside this one; if the message means you no longer need it, cancel it at `{handle}`."
+        "This batch has not started yet: it is {waiting} and keeps its place in the queue, and this call answered early so a message from {from} could reach you; that message follows this result. Its result arrives in this job as a notice when the batch settles, and `{handle}` shows where it stands now. Running it again would start the same work a second time beside this one; if the message means you no longer need it, cancel it at `{handle}`. {}",
+        wait_line(handle)
     )
 }
 
@@ -1305,7 +1317,8 @@ pub fn steered_unplaced_answer_text(handle: &str, from: &str, waiting: &str) -> 
 /// socket nobody reads, and says the same.
 pub fn turn_ended_answer_text(handle: &str) -> String {
     format!(
-        "Your turn ended before this call answered. Cairn kept its batch running; its result arrives in this job as a notice when it settles, and `{handle}` shows where it stands now. Do not run it again."
+        "Your turn ended before this call answered. Cairn kept its batch running; its result arrives in this job as a notice when it settles, and `{handle}` shows where it stands now. Do not run it again. {}",
+        wait_line(handle)
     )
 }
 
@@ -1325,7 +1338,8 @@ pub fn turn_suspended_answer_text(handle: &str) -> String {
 /// starts the same work a second time.
 pub fn background_answer_text(handle: &str, reason: &str) -> String {
     format!(
-        "This batch is still running in the background ({reason}), so the call answers now and your turn continues. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not call the tool again: a second call starts the same work over beside this one. To stop it, write {{target:\"{handle}\", mode:\"patch\", payload:{{action:\"cancel\"}}}}. To have a call wait for an MCP-tool or response item's answer instead, give the item `background: false` or a `timeout`."
+        "This batch is still running in the background ({reason}), so the call answers now and your turn continues. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not call the tool again: a second call starts the same work over beside this one. To stop it, write {{target:\"{handle}\", mode:\"patch\", payload:{{action:\"cancel\"}}}}. To have a call wait for an MCP-tool or response item's answer instead, give the item `background: false` or a `timeout`. {}",
+        wait_line(handle)
     )
 }
 
@@ -1338,7 +1352,8 @@ const RAN_INSIDE_CAIRN: &str = "it was running inside Cairn itself rather than o
 /// What a call that detached a batch no machine has yet answers with.
 pub fn detach_answer_parked_text(handle: &str, reason: &str, waiting: &str) -> String {
     format!(
-        "This batch has not started yet: it is {waiting}. Cairn could not suspend this call ({reason}), so the call answers now instead. Nothing was cancelled, and it holds no branch until it starts. When it settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not re-run it."
+        "This batch has not started yet: it is {waiting}. Cairn could not suspend this call ({reason}), so the call answers now instead. Nothing was cancelled, and it holds no branch until it starts. When it settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not re-run it. {}",
+        wait_line(handle)
     )
 }
 
@@ -1346,8 +1361,9 @@ pub fn detach_answer_parked_text(handle: &str, reason: &str, waiting: &str) -> S
 /// it is, where it stands now, and how to wait on it.
 pub fn reissue_refusal_text(handle: &str, live: &LiveState) -> String {
     format!(
-        "This batch is already in flight as `{handle}`, detached from the call that issued it: {}. Nothing new was started. Wait on it instead of re-running it: its result reaches this job as a notice when it settles, and `{handle}` shows where it stands now.",
+        "This batch is already in flight as `{handle}`, detached from the call that issued it: {}. Nothing new was started. Wait on it instead of re-running it: its result reaches this job as a notice when it settles, and `{handle}` shows where it stands now. {}",
         live.sentence(),
+        wait_line(handle),
     )
 }
 
@@ -2023,6 +2039,44 @@ pub(crate) async fn note_waiting(db: &LocalDb, request_id: &str, waiting: &str) 
     }
 }
 
+/// Up to `limit` of the job's batches, newest first, that were unsettled at
+/// `since_ms`: received by then, and still unsettled or settled since.
+pub(crate) async fn overlapping(
+    db: &LocalDb,
+    job_id: &str,
+    since_ms: i64,
+    limit: usize,
+) -> Result<Vec<DetachedBatch>, String> {
+    let batches = db
+        .query_all(
+            format!(
+                "SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE job_id=?1 AND created_ms<=?2 \
+                 AND (state IN ('parked','running') OR settled_ms>=?2) ORDER BY created_ms DESC LIMIT ?3"
+            ),
+            params![job_id.to_string(), since_ms, limit as i64],
+            from_row,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(with_owner_homes(db, batches).await)
+}
+
+/// Batches leaving `parked`/`running`, and calls that carried a batch ending,
+/// so a `waitFor` on a batch learns of either without polling.
+static SETTLED: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// A receiver that changes whenever any batch settles or its call ends.
+pub fn subscribe_settlements() -> tokio::sync::watch::Receiver<u64> {
+    SETTLED.subscribe()
+}
+
+/// Tell every batch waiter to re-read its rows. Sent after the write that
+/// moved one has committed, so a waiter woken by it reads the new state.
+pub(crate) fn note_settlement() {
+    SETTLED.send_modify(|count| *count = count.wrapping_add(1));
+}
+
 /// The job's batches still unsettled detached: parked or running.
 pub async fn running_for_job(db: &LocalDb, job_id: &str) -> Result<Vec<DetachedBatch>, String> {
     let batches = db
@@ -2245,6 +2299,7 @@ async fn end(
     let Some((batch, held_branch)) = finish(db, request_id, how, notify).await? else {
         return Ok(None);
     };
+    note_settlement();
     if held_branch {
         crate::orchestrator::base_advance::on_branch_hold_released(orch, &batch.job_id);
     }
@@ -2253,7 +2308,7 @@ async fn end(
 
 /// Settle a running batch as lost, naming the evidence that it can no longer
 /// report, and queue the notice that says so. `None` when it was not running.
-pub(crate) async fn mark_lost(
+pub async fn mark_lost(
     orch: &Orchestrator,
     db: &LocalDb,
     request_id: &str,
@@ -3402,6 +3457,27 @@ mod tests {
         assert!(refusal.contains("running `batch-1`"), "{refusal}");
         assert!(refusal.contains("holds no branch"), "{refusal}");
     }
+    /// Every text that hands an agent a batch handle names the one call that
+    /// waits on that handle, so a timer is never the only way it is offered.
+    #[test]
+    fn every_handle_text_names_the_batch_wait_for_its_handle() {
+        let handle = "cairn://p/x/1/1/builder/batches/4";
+        let line = "waitFor:{kind:\"batch\",ref:\"cairn://p/x/1/1/builder/batches/4\"}";
+        let queued = LiveState::Placed { on: "m".into() };
+        for text in [
+            detach_answer_text(handle, "r"),
+            detach_answer_parked_text(handle, "r", "waiting for room"),
+            steered_answer_text(handle, "system"),
+            steered_unplaced_answer_text(handle, "system", "waiting for room"),
+            turn_ended_answer_text(handle),
+            background_answer_text(handle, "r"),
+            reissue_refusal_text(handle, &queued),
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+        // A batch that already finished has nothing left to wait for.
+        assert!(!turn_suspended_answer_text(handle).contains("waitFor"));
+    }
     #[test]
     fn the_detach_answer_says_nothing_was_cancelled_and_names_the_handle() {
         assert_eq!(
@@ -3409,7 +3485,7 @@ mod tests {
                 &batch_handle(None, Some(1), "req"),
                 "the project store was busy past its answer deadline"
             ),
-            "This batch is still running. Cairn could not suspend this call (the project store was busy past its answer deadline), so the call answers now instead. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and you can read it and its whole lifecycle any time at `cairn:~/batches/1`. Do not re-run it."
+            "This batch is still running. Cairn could not suspend this call (the project store was busy past its answer deadline), so the call answers now instead. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and you can read it and its whole lifecycle any time at `cairn:~/batches/1`. Do not re-run it. To pause until it settles, wait on it: `run({commands:[{waitFor:{kind:\"batch\",ref:\"cairn:~/batches/1\"}}]})`."
         );
         assert!(
             !crate::runs::batches::records::envelope_reports_run_failure(&detach_answer_text(

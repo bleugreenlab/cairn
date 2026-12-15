@@ -679,6 +679,27 @@ pub async fn node_checks_settlement(
     job_id: &str,
     suite: Option<&str>,
 ) -> Result<ChecksSnapshot, String> {
+    node_checks_settlement_reading(orch, job_id, suite, TurnReading::Live).await
+}
+
+/// How a settlement snapshot reads the node's own turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnReading {
+    /// A turn in progress holds the lanes open: the node may still commit.
+    Live,
+    /// The reader is the node itself, waiting on its own lanes from inside the
+    /// turn it parks. That turn cannot commit while it waits, so it is read as
+    /// idle; read live it would hold the wait open forever.
+    OwnWaiter,
+}
+
+/// [`node_checks_settlement`] with the node's own turn read as `reading` says.
+pub async fn node_checks_settlement_reading(
+    orch: &Orchestrator,
+    job_id: &str,
+    suite: Option<&str>,
+    reading: TurnReading,
+) -> Result<ChecksSnapshot, String> {
     let retired = node_retirement(orch, job_id).await;
     let lanes_on_record = retired
         .as_ref()
@@ -738,7 +759,7 @@ pub async fn node_checks_settlement(
     // A retired node's turn can no longer change the tree its lanes describe:
     // that tree's branch is gone. Holding the wait open for the turn would wait
     // on something with no bearing on the answer.
-    let turn = if retired.is_some() {
+    let turn = if retired.is_some() || reading == TurnReading::OwnWaiter {
         HeadTurn::Idle
     } else {
         crate::messages::delivery::head_turn_for_job_async(orch, job_id).await
@@ -764,10 +785,7 @@ pub async fn node_checks_settlement(
     });
     // Retirement is final even while cancellation is still unwinding the
     // attempt's durable or in-memory state.
-    let wave_in_flight = retired.is_none()
-        && (durable_moving
-            || orch.turn_end_checks_in_flight(job_id)
-            || orch.write_checks_in_flight(job_id));
+    let wave_in_flight = retired.is_none() && (durable_moving || wave_running_here(orch, job_id));
     let settlement = classify(&statuses, turn, wave_in_flight);
     let platform_gaps = if suite.is_none() && settlement.is_settled() {
         tokio::time::timeout(
@@ -790,6 +808,25 @@ pub async fn node_checks_settlement(
         retired: retired.as_ref().map(Retirement::from),
         platform_gaps,
     })
+}
+
+/// A turn-end or write wave of the node running in this process.
+fn wave_running_here(orch: &Orchestrator, job_id: &str) -> bool {
+    orch.turn_end_checks_in_flight(job_id) || orch.write_checks_in_flight(job_id)
+}
+
+/// Whether a check wave of the node is in flight: a turn-end or write wave
+/// running here, or a review attempt durably requested and not yet ended. A
+/// `deferred` attempt is not in flight: it waits on the node's own turn.
+pub async fn wave_in_flight(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
+    if wave_running_here(orch, job_id) {
+        return Ok(true);
+    }
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let attempt = crate::execution::checks_turn_end::current_turn_end_attempt(&db, job_id).await?;
+    Ok(attempt.is_some_and(|attempt| durable_moving_state(&attempt.state)))
 }
 
 /// The attempt states in which a review wave is still expected to move its

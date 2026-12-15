@@ -7374,6 +7374,137 @@ mod moved_wave_projection_tests {
         assert!(rows[0].row.passed);
     }
 
+    /// cairn/9551. A node waits on its own lanes from inside the turn it parks.
+    /// With nothing in flight and a lane owed a verdict, the wait is refused,
+    /// since only that turn's end arms the lane's wave. While a wave is in
+    /// flight it arms, and it resolves when the wave lands, though the node's
+    /// own turn still reads as running (which holds any other waiter open).
+    /// With every verdict in hand and nothing in flight, it answers at once.
+    #[tokio::test]
+    async fn an_own_checks_wait_follows_its_wave_through_its_own_open_turn() {
+        use crate::execution::checks_settlement::{ChecksTarget, Settlement};
+        use crate::runs::durable_suspend::{Condition, Record};
+        use crate::runs::owned_wait::{own_checks_condition, trigger};
+        let Some(bin) = jj_bin() else { return };
+        let mut f = Fixture::new("validate").await;
+        f.orch.jj_binary_path = bin.clone();
+        let yaml = "command: echo ok\nwhen: review\ntree: impact\nbaseRelative: true\nimpact: [input.txt]\nexecutor: {requiredToolchains: [bun]}\n";
+        f.checks = HashMap::from([("validate".into(), serde_yaml::from_str(yaml).unwrap())]);
+        let repo = f.root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+        init_project(&repo);
+        let config = yaml
+            .lines()
+            .map(|line| format!("    {line}\n"))
+            .collect::<String>();
+        std::fs::write(
+            repo.join(".cairn/config.yaml"),
+            format!("checks:\n  validate:\n{config}"),
+        )
+        .unwrap();
+        std::fs::write(repo.join("input.txt"), "base").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "contract"]);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-qb", "review-branch"]);
+        std::fs::write(repo.join("input.txt"), "head").unwrap();
+        git(&repo, &["commit", "-qam", "the judged change"]);
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        f.db.execute(
+            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
+            (repo.to_string_lossy().into_owned(),),
+        )
+        .await
+        .unwrap();
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
+        // The node is mid-turn: its head turn is running.
+        f.db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('issue-a','project-a',1,'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('exec-a','r','issue-a','project-a','running',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
+               VALUES('job-a','project-a','issue-a','exec-a','running','builder','builder','review-branch','main',1,1);
+             INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at)
+               VALUES ('session-a','job-a','open','handle-a',1,1);
+             INSERT INTO runs (id,issue_id,project_id,job_id,status,session_id,created_at,updated_at)
+               VALUES ('run-a','issue-a','project-a','job-a','live','session-a',1,1);
+             INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES ('turn-a','session-a','run-a','job-a',1,'running','initial',1,1);
+             UPDATE jobs SET current_session_id='session-a', current_turn_id='turn-a' WHERE id='job-a';",
+        ).await.unwrap();
+        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
+        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
+        let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let keys = captured_keys(&f, &jj, &store, &head, &base);
+        let target = ChecksTarget {
+            uri: "cairn://p/P/1/1/builder/checks".into(),
+            job_id: "job-a".into(),
+            label: "builder".into(),
+        };
+        let record = |condition: Condition| Record {
+            id: "wait-own".into(),
+            job_id: "job-a".into(),
+            run_id: "run-a".into(),
+            session_id: "session-a".into(),
+            turn_id: "turn-a".into(),
+            tool_use_id: "tool-a".into(),
+            condition,
+            deadline: None,
+            created: chrono::Utc::now().timestamp_millis(),
+        };
+
+        let Err(refusal) = own_checks_condition(&f.orch, target.clone(), None, None).await else {
+            panic!("a lane owed a verdict with no wave in flight must be refused");
+        };
+        assert!(
+            refusal.starts_with("Nothing is armed on your own check lanes yet: validate"),
+            "{refusal}"
+        );
+
+        f.orch.begin_write_checks("job-a");
+        let Ok((condition, ..)) = own_checks_condition(&f.orch, target.clone(), None, None).await
+        else {
+            panic!("a wave in flight arms the own wait");
+        };
+        assert!(matches!(condition, Condition::Checks { own: true, .. }));
+        let waiting =
+            cairn_common::task::spawn(trigger(f.orch.clone(), f.db.clone(), record(condition)));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!waiting.is_finished(), "the wave is still in flight");
+
+        f.observe(&keys, true, "review-pass");
+        f.orch.end_write_checks("job-a");
+        f.orch
+            .invalidate_node_check_status("job-a", "test-own-wait");
+        // Any other waiter is still held open by the node's running turn.
+        let live =
+            crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
+                .await
+                .unwrap();
+        assert!(matches!(live.settlement, Settlement::Moving(_)));
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+            .await
+            .expect("the own wait resolves once its wave lands")
+            .unwrap()
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["verdict"], "passed", "{answer}");
+
+        let Ok((condition, ..)) = own_checks_condition(&f.orch, target, None, None).await else {
+            panic!("every verdict in hand arms the own wait");
+        };
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            trigger(f.orch.clone(), f.db.clone(), record(condition)),
+        )
+        .await
+        .expect("with every verdict in hand the first poll answers")
+        .unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["verdict"], "passed", "{answer}");
+    }
+
     #[tokio::test]
     async fn a_same_key_manual_run_cannot_displace_the_write_verdict_at_its_head() {
         let Some(bin) = jj_bin() else { return };

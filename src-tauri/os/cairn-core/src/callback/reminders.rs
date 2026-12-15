@@ -218,17 +218,21 @@ async fn augment_with_checks_poll_nudge(
         if checks_wake_active(orch, &job_id, &coords.canonical).await {
             continue;
         }
-        // A node reading its OWN lanes cannot wait on them inline: the wave is
-        // armed by its turn ENDING. The wake is the only shape that serves it,
-        // so that is the only one offered.
+        // A node reading its OWN lanes can wait on them inline only while a
+        // wave is in flight; with none, the next wave is armed by its turn
+        // ENDING, and the wake is the shape that serves it.
         let own = home
             .as_deref()
             .is_some_and(|home| coords.canonical == format!("{home}/checks"));
+        let waitable = !own
+            || crate::execution::checks_settlement::wave_in_flight(orch, &job_id)
+                .await
+                .unwrap_or(false);
         log::info!(
             "checks_poll_nudge: run={run_id} checks={} count={count}",
             coords.canonical
         );
-        reminders.push(build_checks_poll_nudge(&coords.canonical, own, count));
+        reminders.push(build_checks_poll_nudge(&coords.canonical, waitable, count));
     }
 }
 
@@ -263,14 +267,16 @@ async fn checks_wake_active(
 }
 
 /// Build the checks-poll nudge: name the node and the poll count, then give the
-/// copy-pasteable call that actually waits.
-fn build_checks_poll_nudge(checks_uri: &str, own: bool, count: u32) -> String {
+/// copy-pasteable call that actually waits. `waitable` is false only for a
+/// node's own lanes with no wave in flight, whose next wave its turn's end arms.
+fn build_checks_poll_nudge(checks_uri: &str, waitable: bool, count: u32) -> String {
     let head = format!(
         "You've read `{checks_uri}` {count} times this turn and its lanes haven't settled. Polling spends the current turn waiting."
     );
-    if own {
+    if !waitable {
         return format!(
-            "{head}\n\nThese are your OWN lanes, and your turn-end wave is armed by this turn ENDING \u{2014} so no inline wait can ever see it settle. Subscribe and end your turn:\n  write({{changes:[{{target:\"cairn:~/wakes\",mode:\"append\",payload:{{subscribe:{{kind:\"checks\"}}}}}}]}})"
+            "{head}\n\nThese are your OWN lanes and no wave is in flight: the next one is armed by this turn ENDING, so a wait inside this turn would never see it settle. Subscribe and end your turn:\n  write({{changes:[{{target:\"cairn:~/wakes\",mode:\"append\",payload:{{subscribe:{{kind:\"checks\"}}}}}}]}})\n\n{}",
+            crate::runs::owned_wait::OWN_CHECKS_NEXT_TURN
         );
     }
     format!(

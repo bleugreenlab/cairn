@@ -4633,9 +4633,10 @@ async fn reissue_refusal(orch: &Orchestrator, request: &McpCallbackRequest) -> O
         );
         if twin.reason == detached::INLINE_CAPTURE {
             return Some(format!(
-                "This batch is already in flight as `{}`; its call still owns delivery of the result. Nothing new was started. Do not re-run it: `{}` shows where it stands and its whole lifecycle.",
+                "This batch is already in flight as `{}`; its call still owns delivery of the result. Nothing new was started. Do not re-run it: `{}` shows where it stands and its whole lifecycle. {}",
                 twin.handle(),
                 twin.handle(),
+                detached::wait_line(&twin.handle()),
             ));
         }
         return Some(detached::reissue_refusal_text(

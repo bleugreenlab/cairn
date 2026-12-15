@@ -1256,7 +1256,8 @@ pub(super) fn pending_write_checks_summary(why: &str) -> String {
     format!(
         "Checks: \u{22EF} pending ({why}) \u{2014} the commit above landed; its when:write checks continue \
          in the background. Their verdicts (and any formatter fix, which lands as its own commit) appear \
-         at cairn:~/checks, and a [Write checks] message follows when they finish."
+         at cairn:~/checks, and a [Write checks] message follows when they finish. Wait for them with \
+         `run({{commands:[{{waitFor:{{kind:\"checks\",ref:\"cairn:~/checks\",on:\"settled\"}}}}]}})`."
     )
 }
 

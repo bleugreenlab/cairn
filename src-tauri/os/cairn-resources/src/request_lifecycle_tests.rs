@@ -208,7 +208,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         let expected = if matches!(state, "parked" | "running") {
             format!(
                 "{adjusted}{request_page}{}",
-                super::super::node::cancel_line("cairn://p/prj/builder", "1")
+                super::super::node::unsettled_lines("cairn://p/prj/builder", "1")
             )
         } else {
             format!("{adjusted}{request_page}")
@@ -319,7 +319,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         );
         let cancellable = segment == "3";
         assert_eq!(
-            page.contains(&super::super::node::cancel_line(home, segment)),
+            page.contains(&super::super::node::unsettled_lines(home, segment)),
             cancellable,
             "batches/{segment}: {page}"
         );
@@ -526,7 +526,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             batch_page,
             format!(
                 "{adjusted}{project_page}{}",
-                super::super::node::cancel_line("cairn://p/prj/builder", "1")
+                super::super::node::unsettled_lines("cairn://p/prj/builder", "1")
             )
         );
         assert!(

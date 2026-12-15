@@ -19,9 +19,11 @@ use cairn_core::internal::runs::batches::types::{
     ChecksWaitEvent, TerminalWaitEvent, WaitDuration, WaitFor,
 };
 use cairn_core::internal::runs::durable_suspend::{self, Condition, Record};
-use cairn_core::internal::runs::owned_wait::check_requests_condition;
 use cairn_core::internal::runs::owned_wait::terminal_wait_recovery_note;
 pub(crate) use cairn_core::internal::runs::owned_wait::trigger;
+use cairn_core::internal::runs::owned_wait::{
+    batch_condition, check_requests_condition, job_project_key, own_checks_condition,
+};
 use cairn_core::internal::runs::tool_use_correlation::{claim_tool_use_id, Claim};
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -635,17 +637,8 @@ async fn normalize(
             }
             let (suite, adjustment) = checks_suite(on, suite.as_deref())?;
             let target = resolve_checks_target(orch, reference, home.as_deref()).await?;
-            // Your own lanes are the one thing this cannot answer. Turn-end
-            // checks are armed by the END of a turn, so a node waiting on its
-            // own would be waiting for a wave its own live turn is what
-            // prevents — a guaranteed hang, and the wake surface is the shape
-            // that actually serves the intent.
             if target.job_id == caller_job_id {
-                return Err(format!(
-                    "a node cannot wait on its own check lanes: the turn-end wave is armed by this turn ENDING, so the wait would never fire. \
-                     End your turn with a wake instead: write({{changes:[{{target:\"cairn:~/wakes\",mode:\"append\",payload:{{subscribe:{{kind:\"checks\",ref:\"{}\"}}}}}}]}})",
-                    target.uri
-                ));
+                return own_checks_condition(orch, target, suite, adjustment).await;
             }
             // Arm-time validation, so a target that can never settle is refused
             // now rather than parking a turn on it. Past this point the poller
@@ -665,9 +658,25 @@ async fn normalize(
                     uri: target.uri,
                     job_id: target.job_id,
                     suite,
+                    own: false,
                 },
                 None,
                 adjustment,
+            ))
+        }
+        WaitFor::Batch { reference, .. } => {
+            let home = cairn_core::internal::callback::run_context::lookup_home_uri_routed(
+                &orch.db, request,
+            )
+            .await
+            .ok();
+            let project = job_project_key(db, caller_job_id)
+                .await?
+                .ok_or_else(|| "a batch wait needs a caller in a project".to_string())?;
+            Ok((
+                batch_condition(orch, reference, home.as_deref(), &project).await?,
+                None,
+                None,
             ))
         }
     }
@@ -955,6 +964,7 @@ mod tests {
             uri: "cairn://p/prj/2/1/builder/checks".into(),
             job_id: "job-2".into(),
             suite: None,
+            own: false,
         };
         arm_row(db, "wait-checks", "current-turn", &checks, None).await;
         arm_row(
@@ -1007,6 +1017,7 @@ mod tests {
             uri: "cairn://p/prj/3/1/builder/checks".into(),
             job_id: "job-3".into(),
             suite: None,
+            own: false,
         };
         assert!(!already_armed(db, "run-1", "current-turn", &other, None).await);
         // A row from an earlier turn does not refuse this turn's wait.
@@ -1281,6 +1292,7 @@ mod tests {
                 uri: "cairn://p/prj/2/1/builder/checks".into(),
                 job_id: "child".into(),
                 suite: suite.map(str::to_string),
+                own: false,
             },
             None,
         );
@@ -2041,5 +2053,371 @@ mod tests {
         )
         .await
         .unwrap_err();
+    }
+
+    use cairn_core::internal::runs::batches::detached;
+
+    /// A detached batch of `job`, unsettled, as a call that answered with its
+    /// handle leaves it.
+    async fn running_batch(orch: &Orchestrator, request_id: &str, job: &str) {
+        let batch = detached::DetachedBatch {
+            job_id: job.into(),
+            run_id: "run-1".into(),
+            ..detached::testing::running(request_id)
+        };
+        detached::insert(&orch.db.local, &batch).await.unwrap();
+    }
+
+    fn batch_condition_of(request_id: &str, job: &str) -> Condition {
+        Condition::Batch {
+            uri: format!("cairn://p/prj/1/1/builder/batches/{request_id}"),
+            request_id: request_id.into(),
+            job_id: job.into(),
+            project: "prj".into(),
+        }
+    }
+
+    async fn notice_delivered(orch: &Orchestrator, request_id: &str) -> Option<bool> {
+        orch.db
+            .local
+            .query_opt(
+                "SELECT delivered_at IS NOT NULL FROM suppressed_wakes WHERE id=?1",
+                (cairn_attention::wakes::side_channel::run_batch_notice_id(
+                    request_id,
+                ),),
+                |row| Ok(row.i64(0)? != 0),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// A batch that settled before anyone waited answers on the first pass,
+    /// with the output its row stores, and the waiter's own result notice is
+    /// marked delivered so the result does not arrive a second time.
+    #[tokio::test]
+    async fn a_batch_wait_on_a_settled_batch_answers_with_its_output_once() {
+        let orch = test_orchestrator().await;
+        running_batch(&orch, "req-a", "job-1").await;
+        assert!(
+            detached::settle_and_deliver(
+                &orch,
+                &orch.db.local,
+                "req-a",
+                "failed",
+                "1 of 1 items failed: item 1 exited 2.\nboom",
+            )
+            .await
+        );
+        assert_eq!(notice_delivered(&orch, "req-a").await, Some(false));
+
+        let answer = trigger(
+            orch.clone(),
+            orch.db.local.clone(),
+            record(batch_condition_of("req-a", "job-1"), None),
+        )
+        .await
+        .unwrap();
+        assert!(
+            answer.starts_with(
+                "Batch cairn://p/prj/1/1/builder/batches/req-a settled: failed, committed nothing."
+            ),
+            "{answer}"
+        );
+        assert!(answer.ends_with("item 1 exited 2.\nboom"), "{answer}");
+        assert_eq!(notice_delivered(&orch, "req-a").await, Some(true));
+    }
+
+    /// A parked batch wait is woken by the settlement itself, not by its
+    /// heartbeat, so it resumes within moments of the batch settling.
+    #[tokio::test]
+    async fn a_batch_wait_resumes_when_its_batch_settles() {
+        let orch = test_orchestrator().await;
+        running_batch(&orch, "req-b", "job-1").await;
+        let waiting = cairn_common::task::spawn(trigger(
+            orch.clone(),
+            orch.db.local.clone(),
+            record(batch_condition_of("req-b", "job-1"), None),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished(), "a running batch must not answer");
+        detached::settle_and_deliver(
+            &orch,
+            &orch.db.local,
+            "req-b",
+            detached::SUCCEEDED_VERDICT,
+            "ok",
+        )
+        .await;
+        let answer = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the settlement wakes the wait well before its heartbeat")
+            .unwrap()
+            .unwrap();
+        assert!(answer.contains("settled: succeeded"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_batch_answers_lost_with_its_evidence() {
+        let orch = test_orchestrator().await;
+        running_batch(&orch, "req-c", "job-1").await;
+        detached::mark_lost(
+            &orch,
+            &orch.db.local,
+            "req-c",
+            "its machine's enrolment is gone",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let answer = trigger(
+            orch.clone(),
+            orch.db.local.clone(),
+            record(batch_condition_of("req-c", "job-1"), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer,
+            "Batch cairn://p/prj/1/1/builder/batches/req-c lost: its machine's enrolment is gone. Its outcome is unknown."
+        );
+    }
+
+    /// A batch another job owns (a sub-agent's) may be waited on, and its
+    /// notice stays that job's to read.
+    #[tokio::test]
+    async fn a_wait_on_another_jobs_batch_leaves_its_notice_queued() {
+        let orch = test_orchestrator().await;
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO jobs (id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment,parent_job_id) VALUES ('task-1','e','i','p','probe','running',1,1,'probe','job-1')",
+                (),
+            )
+            .await
+            .unwrap();
+        running_batch(&orch, "req-d", "task-1").await;
+        detached::settle_and_deliver(
+            &orch,
+            &orch.db.local,
+            "req-d",
+            detached::SUCCEEDED_VERDICT,
+            "ok",
+        )
+        .await;
+        let answer = trigger(
+            orch.clone(),
+            orch.db.local.clone(),
+            record(batch_condition_of("req-d", "task-1"), None),
+        )
+        .await
+        .unwrap();
+        assert!(answer.contains("settled: succeeded"), "{answer}");
+        assert_eq!(notice_delivered(&orch, "req-d").await, Some(false));
+    }
+
+    fn batch_wait(reference: &str) -> WaitFor {
+        WaitFor::Batch {
+            kind: cairn_core::internal::runs::batches::types::BatchWaitKind::Batch,
+            reference: reference.into(),
+        }
+    }
+
+    /// A batch wait arms against a batch it can find, by its node handle, and
+    /// refuses one it cannot before anything is armed.
+    #[tokio::test]
+    async fn a_batch_wait_resolves_its_handle_or_refuses_an_unknown_one() {
+        let orch = test_orchestrator().await;
+        running_batch(&orch, "req-e", "job-1").await;
+        let request = McpCallbackRequest {
+            run_id: Some("run-1".into()),
+            ..Default::default()
+        };
+        let (condition, deadline, adjustment) = normalize(
+            &orch,
+            &request,
+            &orch.db.local,
+            "job-1",
+            &batch_wait("cairn://p/prj/1/1/builder/batches/req-e"),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(deadline.is_none() && adjustment.is_none());
+        let Condition::Batch {
+            request_id, job_id, ..
+        } = condition
+        else {
+            panic!("a batch wait arms a batch condition");
+        };
+        assert_eq!((request_id.as_str(), job_id.as_str()), ("req-e", "job-1"));
+
+        let Err(refusal) = normalize(
+            &orch,
+            &request,
+            &orch.db.local,
+            "job-1",
+            &batch_wait("cairn://p/prj/1/1/builder/batches/99"),
+            0,
+        )
+        .await
+        else {
+            panic!("an unknown batch must be refused");
+        };
+        assert!(
+            refusal.starts_with("No run batch 99 was found"),
+            "{refusal}"
+        );
+        let Err(not_a_batch) = normalize(
+            &orch,
+            &request,
+            &orch.db.local,
+            "job-1",
+            &batch_wait("cairn://p/prj/1/1/builder/checks"),
+            0,
+        )
+        .await
+        else {
+            panic!("a non-batch address must be refused");
+        };
+        assert!(not_a_batch.contains("is not a run batch"), "{not_a_batch}");
+    }
+
+    /// An elapsed timer names the batch an event wait would have woken it for,
+    /// whether that batch is still running or settled while the timer ran, and
+    /// a timer with nothing in flight beside it carries no note. The note comes
+    /// from the trigger, so every path that resolves the timer carries it.
+    #[tokio::test]
+    async fn an_elapsed_timer_names_the_batch_wait_it_could_have_used() {
+        let orch = test_orchestrator().await;
+        let elapse = || async {
+            let now = chrono::Utc::now().timestamp_millis();
+            let answer = trigger(
+                orch.clone(),
+                orch.db.local.clone(),
+                record(Condition::Duration, Some(now)),
+            )
+            .await
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&answer).unwrap()
+        };
+        let quiet = elapse().await;
+        assert_eq!(quiet["outcome"], "elapsed");
+        assert!(quiet.get("note").is_none(), "{quiet}");
+
+        running_batch(&orch, "req-f", "job-1").await;
+        let beside = elapse().await;
+        let note = beside["note"].as_str().expect("a running batch is named");
+        assert!(
+            note.starts_with("`cairn:~/batches/req-f` is still running: `{waitFor:{kind:\"batch\",ref:\"cairn:~/batches/req-f\"}}`"),
+            "{note}"
+        );
+
+        // Settled after the next timer started: it ran beside that timer.
+        let timer = record(
+            Condition::Duration,
+            Some(chrono::Utc::now().timestamp_millis()),
+        );
+        detached::settle_and_deliver(
+            &orch,
+            &orch.db.local,
+            "req-f",
+            detached::SUCCEEDED_VERDICT,
+            "ok",
+        )
+        .await;
+        let answer = trigger(orch.clone(), orch.db.local.clone(), timer)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert!(
+            answer["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("settled while this timer ran")),
+            "{answer}"
+        );
+        // A timer that starts after the batch settled has nothing to name.
+        assert!(elapse().await.get("note").is_none());
+
+        // A check request open when a timer starts and settled before it fires
+        // is named; one filed after the timer started is not.
+        let timer = record(
+            Condition::Duration,
+            Some(chrono::Utc::now().timestamp_millis()),
+        );
+        let started = timer.created;
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,requester_job_id,priority,state,state_since_ms,updated_ms)
+                 VALUES('req-early','p',?1,'smoke','requested','test','job-1','review_check','recorded',?2,?2),
+                       ('req-late','p',?3,'lint','requested','test','job-1','review_check','queued',?3,?3)",
+                (started - 1_000, started + 10, started + 20),
+            )
+            .await
+            .unwrap();
+        let answer = trigger(orch.clone(), orch.db.local.clone(), timer)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        let note = answer["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("(smoke) settled while this timer ran: `{waitFor:{kind:\"checks\""),
+            "{answer}"
+        );
+        assert!(!note.contains("(lint)"), "{answer}");
+    }
+
+    /// A batch wait reads only the caller's own project: a handle under
+    /// another project's prefix is refused, and so is a request address under
+    /// the caller's prefix whose batch belongs to another project.
+    #[tokio::test]
+    async fn a_batch_wait_refuses_a_batch_outside_the_callers_project() {
+        let orch = test_orchestrator().await;
+        for sql in [
+            "INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES ('q','w','Q','oth','/tmp/q',1,1)",
+            "INSERT INTO issues (id,project_id,number,title,status,created_at,updated_at) VALUES ('iq','q',1,'T','active',1,1)",
+            "INSERT INTO jobs (id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES ('job-q','iq','q','Builder','running',1,1,'builder')",
+        ] {
+            orch.db.local.execute(sql, ()).await.unwrap();
+        }
+        running_batch(&orch, "req-q", "job-q").await;
+        running_batch(&orch, "req-own", "job-1").await;
+        let request = McpCallbackRequest {
+            run_id: Some("run-1".into()),
+            ..Default::default()
+        };
+        let arm = |reference: &'static str| {
+            let (orch, request) = (orch.clone(), request.clone());
+            async move {
+                normalize(
+                    &orch,
+                    &request,
+                    &orch.db.local,
+                    "job-1",
+                    &batch_wait(reference),
+                    0,
+                )
+                .await
+                .map(|_| ())
+            }
+        };
+        assert_eq!(arm("cairn://p/prj/requests/req-own").await, Ok(()));
+        for (reference, says) in [
+            (
+                "cairn://p/oth/requests/req-q",
+                "names a batch in project `oth`",
+            ),
+            (
+                "cairn://p/oth/requests/req-own",
+                "names a batch in project `oth`",
+            ),
+            (
+                "cairn://p/prj/requests/req-q",
+                "No run batch req-q was found",
+            ),
+        ] {
+            let refusal = arm(reference).await.unwrap_err();
+            assert!(refusal.contains(says), "{reference}: {refusal}");
+        }
     }
 }

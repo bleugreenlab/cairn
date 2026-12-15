@@ -600,8 +600,11 @@ async fn end(
         params![id, end.as_str(), detail, output_bytes, at_ms],
     )
     .await
-    .map(drop)
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    // A call that carried its batch's result settles the batch for anyone
+    // waiting on it without a detached row ever being written.
+    super::detached::note_settlement();
+    Ok(())
 }
 
 /// Fixtures this module's tests share with other modules' and crates' tests.

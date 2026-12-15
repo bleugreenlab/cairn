@@ -573,6 +573,36 @@ pub async fn open_requests_of_requester(
     Ok(rows)
 }
 
+/// Up to `limit` of the requests `requester_job_id` filed that were open at
+/// `since_ms`, oldest first: accepted by then, and still open or settled since
+/// (`state_since_ms` is when a settled request reached its final state).
+pub async fn requests_of_requester_open_since(
+    orch: &Orchestrator,
+    requester_job_id: &str,
+    since_ms: i64,
+    limit: usize,
+) -> Result<Vec<CheckRequestRow>, String> {
+    let mut rows = Vec::new();
+    for db in orch.db.all_dbs().await {
+        rows.extend(
+            db.query_all(
+                format!(
+                    "SELECT {ROW_COLUMNS} FROM check_requests
+                      WHERE requester_job_id=?1 AND accepted_at_ms<=?2
+                        AND (state IN {OPEN_STATES} OR state_since_ms>=?2)
+                      ORDER BY accepted_at_ms LIMIT ?3"
+                ),
+                (requester_job_id.to_string(), since_ms, limit as i64),
+                CheckRequestRow::from_row,
+            )
+            .await
+            .map_err(|error| error.to_string())?,
+        );
+    }
+    rows.truncate(limit);
+    Ok(rows)
+}
+
 async fn open_requests_of_requester_in(
     db: &LocalDb,
     requester_job_id: &str,
