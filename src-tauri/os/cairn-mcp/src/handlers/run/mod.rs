@@ -4870,6 +4870,9 @@ async fn establish_durable_record(
     if gate.is_some_and(|gate| !gate.begin_writing()) {
         return Err("its call answered before the record was written");
     }
+    let pending = control.hold_before_writing(&orch.fleet);
+    let wait_id = record.id.clone();
+    let written_to = db.clone();
     let admitted = match durable {
         Durable::Hold => durable_suspend::hold(orch, &db, &record)
             .await
@@ -4877,11 +4880,26 @@ async fn establish_durable_record(
         Durable::Park => durable_suspend::suspend(orch, &db, &record)
             .await
             .map(|handoff| (record, db, Some(handoff))),
+    };
+    let admitted = match admitted {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            log::warn!("failed to record run batch for run {}: {error}", ctx.run_id);
+            // Only a read that finds no row proves the write did not land.
+            if let Some(pending) = pending {
+                if let Ok(None) = written_to
+                    .query_opt_text("SELECT id FROM agent_waits WHERE id=?1", (wait_id,))
+                    .await
+                {
+                    pending.withdraw();
+                }
+            }
+            return Err("its durable record could not be written");
+        }
+    };
+    if let Some(pending) = pending {
+        pending.keep();
     }
-    .map_err(|error| {
-        log::warn!("failed to record run batch for run {}: {error}", ctx.run_id);
-        "its durable record could not be written"
-    })?;
     // Notes patch only their own keys and need no admission lock.
     drop(bracket_guard);
     control.flush_admitted_cancel_notes(&admitted.1).await;
@@ -4932,6 +4950,9 @@ fn spawn_parked_resolver(
                     }
                 }
             },
+        };
+        let Some(answer) = control.left_for_next_runner(&orch, answer) else {
+            return;
         };
         // Nothing resumes the run until the predecessor turn is actually parked.
         if !handoff.parked().await {
@@ -4989,6 +5010,11 @@ pub struct DetachedRecord {
 pub const NO_RESUMABLE_CALL: &str =
     "its carrier cannot suspend a nested tool call and resume it in place";
 
+/// Why a call whose runner stopped while its batch ran on another machine
+/// answers with the batch's handle: the next runner settles its row.
+const RUNNER_STOPPED_WHILE_RUNNING: &str =
+    "this runner stopped while the batch ran on another machine, and the next runner settles it";
+
 /// Why a call whose transport closed before it answered is detached.
 pub const TRANSPORT_CLOSED: &str = "its transport closed before it answered";
 
@@ -5012,10 +5038,21 @@ pub async fn record_detached(
     if request.run_id.is_none() {
         return Err("it belongs to no agent run".into());
     }
+    let pending = control.hold_before_writing(&orch.fleet);
     let (ctx, db) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+        match cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
             .await
-            .map_err(|error| format!("its run could not be found ({error})"))?;
+        {
+            Ok(found) => found,
+            Err(error) => {
+                // Nothing was written, and no earlier row of this batch exists:
+                // one would have kept its hold, and `pending` would be `None`.
+                if let Some(pending) = pending {
+                    pending.withdraw();
+                }
+                return Err(format!("its run could not be found ({error})"));
+            }
+        };
     // A cancelled writer can have committed its row just before its future
     // was dropped. Rejoin that exact durable request rather than inserting a
     // duplicate or exposing a base without authority.
@@ -5024,9 +5061,15 @@ pub async fn record_detached(
             existing.state,
             detached::DetachedState::Parked | detached::DetachedState::Running
         ) {
+            if let Some(pending) = pending {
+                pending.withdraw();
+            }
             return Err("this batch's durable authority was already retired".into());
         }
         control.row_written(db.clone());
+        if let Some(pending) = pending {
+            pending.keep();
+        }
         return Ok(DetachedRecord { db });
     }
     // A batch no machine has yet is parked; its admission
@@ -5059,8 +5102,19 @@ pub async fn record_detached(
         number: control.ledger.number(),
         owner_home: control.owner().and_then(|owner| owner.home),
     };
-    detached::insert(&db, &batch).await?;
+    if let Err(error) = detached::insert(&db, &batch).await {
+        // Only a read that finds no row proves the insert did not land.
+        if let Some(pending) = pending {
+            if let Ok(None) = detached::load(&db, &control.request_id).await {
+                pending.withdraw();
+            }
+        }
+        return Err(error);
+    }
     let admitted = control.row_written(db.clone());
+    if let Some(pending) = pending {
+        pending.keep();
+    }
     control.flush_admitted_cancel_notes(&db).await;
     if admitted && waiting_on.is_some() {
         control.mark_row_admitted(&db).await;
@@ -5080,6 +5134,9 @@ fn spawn_detached_resolver(
     cairn_common::task::spawn(async move {
         let _live = live;
         let answer = rx.await.unwrap_or_else(|_| BatchAnswer::task_failed());
+        let Some(answer) = control.left_for_next_runner(&orch, answer) else {
+            return;
+        };
         let (verdict, output) = control.detached_settlement(&answer.resume_text);
         control.persist_snapshot(&record.db).await;
         detached::settle_and_deliver(&orch, &record.db, &control.request_id, &verdict, &output)
@@ -5593,6 +5650,28 @@ impl CallAnswer {
             } else {
                 outcome
             }
+        };
+
+        // The stop left the batch running and its row pending for the next
+        // runner, which answers the turn from it: a held wait resumes the
+        // turn as a park does, and a detached row delivers a notice.
+        let answer = if self.held.is_some() || self.detached.is_some() {
+            let Some(answer) = self.control.left_for_next_runner(&self.orch, answer) else {
+                let (outcome, text) = if self.held.take().is_some() {
+                    (
+                        AnswerOutcome::Parked,
+                        RUN_BATCH_SUSPENDED_MARKER.to_string(),
+                    )
+                } else {
+                    let handle = self.control.handle();
+                    let text = detached::detach_answer_text(&handle, RUNNER_STOPPED_WHILE_RUNNING);
+                    (AnswerOutcome::Detached, text)
+                };
+                return self.finish(outcome, run_envelope(text, Vec::new()));
+            };
+            answer
+        } else {
+            answer
         };
 
         // A held call learns that its turn yielded from its own record
@@ -6479,6 +6558,183 @@ mod tests {
         assert!(home_reattachment_wait(&silent, None, since)
             .waiting
             .contains("bginf-studio has not answered yet"));
+    }
+
+    /// cairn/9392: an orderly stop meets a detached batch running on a remote
+    /// machine. Its row written through [`record_detached`] holds it for the
+    /// next runner, so the stop keeps it running, its resolver writes nothing
+    /// for the stop's `RunnerStopping` answer, and a fresh runner over the
+    /// same database adopts the result the machine resends: acknowledged,
+    /// settled once with the real output, and a resend changes nothing. With
+    /// the same row written behind the batch's back (no hold), the stop
+    /// cancels it and the resolver settles the row with the stop's failure,
+    /// so the resent result finds no claim and delivers nothing.
+    #[tokio::test]
+    async fn an_orderly_stop_leaves_a_detached_remote_batch_for_the_next_runner_to_deliver_once() {
+        use cairn_common::executor_protocol::{
+            CellUnavailableReason, ExecutorMessage, ProcessBatchItemOutcome,
+        };
+        use cairn_core::internal::runs::durable_suspend::testing::start_adopted_batch_polling;
+
+        async fn row(
+            db: &cairn_core::internal::storage::LocalDb,
+            request_id: &str,
+        ) -> detached::DetachedBatch {
+            detached::load(db, request_id).await.unwrap().unwrap()
+        }
+        async fn next_ack(frames: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutorMessage>) {
+            loop {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(10), frames.recv())
+                    .await
+                    .expect("the next runner acknowledges the result")
+                    .expect("the machine's link is open");
+                if matches!(frame, ExecutorMessage::ResultAck { .. }) {
+                    return;
+                }
+            }
+        }
+
+        for held in [true, false] {
+            let first = cairn_core::internal::runs::batches::testing::env().await;
+            let db = first.db.local.clone();
+            let request_id = format!("stopped-batch-{held}");
+            let control = BatchControl::with_request_id(&request_id, false);
+            if held {
+                let request =
+                    host_batch_testing::call_request(host_batch_testing::declared_payload());
+                record_detached(&first, &request, &control, NO_RESUMABLE_CALL)
+                    .await
+                    .unwrap();
+            } else {
+                detached::insert(
+                    &db,
+                    &detached::DetachedBatch {
+                        job_id: "job-1".into(),
+                        run_id: "run-1".into(),
+                        holds_branch: false,
+                        ..detached::testing::running(&request_id)
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                row(&db, &request_id).await.state,
+                detached::DetachedState::Running
+            );
+            let _first_link = first.fleet.attach_reported_machine_for_test("exec-a", &[]);
+            assert_eq!(
+                first.fleet.stop_with_run_batch_granted_for_test(
+                    &request_id,
+                    "attempt-1",
+                    "exec-a"
+                ),
+                held,
+                "the stop keeps the batch exactly when its row holds it"
+            );
+
+            let stopped = CellOutcome::Unavailable {
+                reason: CellUnavailableReason::RunnerStopping {
+                    stopped_at_unix_ms: 1,
+                },
+                diagnostic: "withdrawn: this runner began shutting down".into(),
+            };
+            let failure = failure_without_result("handle", &stopped, None, false, None)
+                .expect("the stop ends the batch without a result");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            spawn_detached_resolver(
+                &first,
+                control.clone(),
+                DetachedRecord { db: db.clone() },
+                rx,
+            );
+            assert!(tx
+                .send(BatchAnswer::from_envelope(failure.envelope()))
+                .is_ok());
+            let mut state = detached::DetachedState::Running;
+            for _ in 0..40 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                state = row(&db, &request_id).await.state;
+                if state != detached::DetachedState::Running {
+                    break;
+                }
+            }
+            if held {
+                assert_eq!(
+                    state,
+                    detached::DetachedState::Running,
+                    "the stop settles nothing"
+                );
+            } else {
+                assert_eq!(state, detached::DetachedState::Settled);
+            }
+
+            // The next runner: a fresh fleet over the same database.
+            let second = detached::testing::orch_with_db(db.clone());
+            let mut frames = second
+                .fleet
+                .attach_reported_machine_for_test("exec-a", &[(request_id.as_str(), "attempt-1")]);
+            start_adopted_batch_polling(&second);
+            let items: Vec<ProcessBatchItemOutcome> = serde_json::from_value(serde_json::json!([{
+                "header": "$ cargo test",
+                "body": "hello from exec-a",
+                "succeeded": true,
+                "suspended": false,
+                "exitCode": 0,
+                "startedAtUnixMs": 1,
+                "finishedAtUnixMs": 2,
+                "durationMs": 1
+            }]))
+            .unwrap();
+            let result = ExecutorMessage::Result {
+                request_id: request_id.clone(),
+                attempt_id: "attempt-1".into(),
+                outcome: CellOutcome::Completed {
+                    request_id: request_id.clone(),
+                    attempt_id: "attempt-1".into(),
+                    exit_code: Some(0),
+                    output: serde_json::to_string(&items).unwrap(),
+                    timed_out: false,
+                    metadata: second.fleet.execution_meta_for_test(),
+                    mutation_delta: None,
+                    sandbox_denials: Vec::new(),
+                    tracked_modifications: None,
+                    node_scratch: None,
+                },
+            };
+            let generation = second.fleet.link_generation("exec-a").unwrap();
+            second
+                .fleet
+                .handle_executor_message("exec-a", generation, result.clone());
+            next_ack(&mut frames).await;
+            let mut settled = row(&db, &request_id).await;
+            for _ in 0..400 {
+                if settled.state != detached::DetachedState::Running {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                settled = row(&db, &request_id).await;
+            }
+            assert_eq!(settled.state, detached::DetachedState::Settled);
+            let output = settled.output.clone().unwrap_or_default();
+            assert_eq!(
+                output.contains("hello from exec-a"),
+                held,
+                "only a kept batch delivers the resent result: {output}"
+            );
+
+            second
+                .fleet
+                .handle_executor_message("exec-a", generation, result);
+            next_ack(&mut frames).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let again = row(&db, &request_id).await;
+            assert_eq!(
+                again.output, settled.output,
+                "the resend delivers nothing new"
+            );
+            assert_eq!(again.notified_ms, settled.notified_ms);
+        }
     }
 
     /// A committing batch behind an occupant that has not got the home yet
@@ -10434,6 +10690,244 @@ pub(crate) mod host_batch_tests {
             "nothing was parked"
         );
     }
+    /// The answer a batch's task hands its call when this runner's stop ends
+    /// the batch's wait on its machine.
+    fn runner_stopped_answer() -> BatchAnswer {
+        let stopped = CellOutcome::Unavailable {
+            reason: cairn_common::executor_protocol::CellUnavailableReason::RunnerStopping {
+                stopped_at_unix_ms: 1,
+            },
+            diagnostic: "withdrawn: this runner began shutting down".into(),
+        };
+        let failure = failure_without_result("handle", &stopped, None, false, None)
+            .expect("the stop ends the batch without a result");
+        BatchAnswer::from_envelope(failure.envelope())
+    }
+
+    /// A wait's state and its resolution text.
+    async fn wait_by_id(
+        db: &cairn_core::internal::storage::LocalDb,
+        wait_id: &str,
+    ) -> (String, String) {
+        let column = |sql: &'static str| async move {
+            db.query_opt_text(sql, (wait_id.to_string(),))
+                .await
+                .unwrap()
+                .unwrap_or_default()
+        };
+        (
+            column("SELECT state FROM agent_waits WHERE id=?1").await,
+            column("SELECT COALESCE(resolution_json,'') FROM agent_waits WHERE id=?1").await,
+        )
+    }
+
+    /// The next runner over `db` boots (reconciliation, then adoption), its
+    /// machine attaches listing `request_id` as still held and resends the
+    /// result twice. The wait `wait_id` resolves once with the real output,
+    /// both resends are acknowledged, and the turn resumes once.
+    async fn next_runner_resumes_once(
+        db: Arc<cairn_core::internal::storage::LocalDb>,
+        request_id: &str,
+        wait_id: &str,
+    ) {
+        use cairn_common::executor_protocol::{ExecutorMessage, ProcessBatchItemOutcome};
+        async fn next_ack(frames: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutorMessage>) {
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(10), frames.recv())
+                    .await
+                    .expect("the next runner acknowledges the result")
+                    .expect("the machine's link is open");
+                if matches!(frame, ExecutorMessage::ResultAck { .. }) {
+                    return;
+                }
+            }
+        }
+
+        let next = detached::testing::orch_with_db(db.clone());
+        durable_suspend::testing::register_warm(&next);
+        durable_suspend::reconcile(&next).await;
+        assert_eq!(
+            wait_by_id(&db, wait_id).await.0,
+            "pending",
+            "boot answers nothing"
+        );
+        let mut frames = next
+            .fleet
+            .attach_reported_machine_for_test("exec-a", &[(request_id, "attempt-1")]);
+        durable_suspend::testing::start_adopted_batch_polling(&next);
+        let items: Vec<ProcessBatchItemOutcome> = serde_json::from_value(json!([{
+            "header": "$ cargo test",
+            "body": "hello from exec-a",
+            "succeeded": true,
+            "suspended": false,
+            "exitCode": 0,
+            "startedAtUnixMs": 1,
+            "finishedAtUnixMs": 2,
+            "durationMs": 1
+        }]))
+        .unwrap();
+        let result = ExecutorMessage::Result {
+            request_id: request_id.into(),
+            attempt_id: "attempt-1".into(),
+            outcome: CellOutcome::Completed {
+                request_id: request_id.into(),
+                attempt_id: "attempt-1".into(),
+                exit_code: Some(0),
+                output: serde_json::to_string(&items).unwrap(),
+                timed_out: false,
+                metadata: next.fleet.execution_meta_for_test(),
+                mutation_delta: None,
+                sandbox_denials: Vec::new(),
+                tracked_modifications: None,
+                node_scratch: None,
+            },
+        };
+        let generation = next.fleet.link_generation("exec-a").unwrap();
+        next.fleet
+            .handle_executor_message("exec-a", generation, result.clone());
+        next_ack(&mut frames).await;
+        let mut wait = wait_by_id(&db, wait_id).await;
+        for _ in 0..400 {
+            if wait.0 == "resolved" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            wait = wait_by_id(&db, wait_id).await;
+        }
+        assert_eq!(wait.0, "resolved");
+        assert!(wait.1.contains("hello from exec-a"), "{}", wait.1);
+        assert!(!wait.1.contains("began shutting down"), "{}", wait.1);
+
+        next.fleet
+            .handle_executor_message("exec-a", generation, result);
+        next_ack(&mut frames).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            wait_by_id(&db, wait_id).await,
+            wait,
+            "the resend delivers nothing new"
+        );
+        assert_eq!(
+            durable_suspend::testing::wait_resolved_turns(&next)
+                .await
+                .len(),
+            1
+        );
+    }
+
+    /// cairn/9392: a call held on its socket under its durable record when
+    /// this runner stops. The stop keeps its remote batch running, the call
+    /// answers with the suspension marker and leaves its row pending, and the
+    /// next runner resumes the turn once with the machine's real result.
+    #[tokio::test]
+    async fn an_orderly_stop_leaves_a_held_remote_batch_for_the_next_runner_to_resume_once() {
+        let orch = env().await;
+        let control = BatchControl::with_request_id("held-stopped", false);
+        let request = call_request(declared_payload());
+        let (record, db, handoff) = establish_durable_record(
+            &orch,
+            &request,
+            &control,
+            Durable::Hold,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(handoff.is_none());
+        let _link = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        assert!(orch.fleet.stop_with_run_batch_granted_for_test(
+            "held-stopped",
+            "attempt-1",
+            "exec-a"
+        ));
+
+        let mut call = CallAnswer {
+            orch: orch.clone(),
+            request,
+            control: control.clone(),
+            deadlines: CallDeadlines::new(
+                tokio::time::Instant::now(),
+                ms(0),
+                ms(0),
+                ms(30_000),
+                None,
+            ),
+            rx: None,
+            held: Some(HeldCall {
+                record: record.clone(),
+                db: db.clone(),
+            }),
+            arming: None,
+            detached: None,
+            never_parks: false,
+            turn_id: None,
+            answered: false,
+        };
+        let reply = call.answer(runner_stopped_answer()).await;
+        assert!(reply.contains(RUN_BATCH_SUSPENDED_MARKER), "{reply}");
+        assert_eq!(wait_by_id(&db, &record.id).await.0, "pending");
+
+        next_runner_resumes_once(db, "held-stopped", &record.id).await;
+    }
+
+    /// cairn/9392: a parked call when this runner stops. Its resolver writes
+    /// nothing for the stop's answer, so the row stays pending and the next
+    /// runner resumes the turn once with the machine's real result.
+    #[tokio::test]
+    async fn an_orderly_stop_leaves_a_parked_remote_batch_for_the_next_runner_to_resume_once() {
+        let orch = env().await;
+        let control = BatchControl::with_request_id("parked-stopped", false);
+        let request = call_request(declared_payload());
+        let (record, db, handoff) = establish_durable_record(
+            &orch,
+            &request,
+            &control,
+            Durable::Park,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
+        let handoff = handoff.expect("a park hands off its turn");
+        let _link = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        assert!(orch.fleet.stop_with_run_batch_granted_for_test(
+            "parked-stopped",
+            "attempt-1",
+            "exec-a"
+        ));
+
+        spawn_parked_resolver(
+            &orch,
+            control,
+            record.clone(),
+            db.clone(),
+            handoff,
+            ParkedAnswer::Ready(Box::new(runner_stopped_answer())),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(wait_by_id(&db, &record.id).await.0, "pending");
+
+        next_runner_resumes_once(db, "parked-stopped", &record.id).await;
+    }
+
+    /// A hold taken for a row whose write never reported back (its future
+    /// was dropped, possibly after the row committed) is kept, so a stop
+    /// still leaves the batch running rather than cancelling work a
+    /// committed row may claim.
+    #[tokio::test]
+    async fn a_hold_whose_write_outcome_is_unknown_keeps_the_batch_through_a_stop() {
+        let orch = env().await;
+        let control = BatchControl::with_request_id("unknown-write", false);
+        drop(control.hold_before_writing(&orch.fleet));
+        let _link = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        assert!(orch.fleet.stop_with_run_batch_granted_for_test(
+            "unknown-write",
+            "attempt-1",
+            "exec-a"
+        ));
+    }
+
     #[tokio::test]
     async fn a_park_failure_during_publication_links_its_request_lifecycle() {
         let orch = env().await;

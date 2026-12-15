@@ -150,8 +150,54 @@ pub struct BatchControl {
     steered_by: std::sync::Mutex<Option<super::open_calls::SetAside>>,
     /// Fired with `steered_by`, so the call's wait answers with the handle.
     pub steered: tokio::sync::Notify,
+    /// Taken once a durable row claims the batch for a later runner process,
+    /// so this runner's orderly stop leaves its remote work running.
+    next_runner_hold: std::sync::Mutex<Option<crate::fleet::RunBatchHold>>,
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) grant_hooks: GrantTestHooks,
+}
+
+/// A batch's hold for the next runner, taken before its durable row is
+/// written ([`BatchControl::hold_before_writing`]).
+pub struct PendingHold<'a> {
+    control: &'a BatchControl,
+    hold: Option<crate::fleet::RunBatchHold>,
+}
+
+impl PendingHold<'_> {
+    /// The row is written: the batch keeps the hold for as long as it lives.
+    pub fn keep(self) {
+        drop(self);
+    }
+
+    /// The write is known not to have landed: no row claims the batch for
+    /// the next runner, so a stop that kept it running cancels it now.
+    pub fn withdraw(mut self) {
+        if let Some(hold) = self.hold.take() {
+            hold.withdraw_unrecorded();
+        }
+    }
+}
+
+/// A pending hold that is neither kept nor withdrawn ends with a write whose
+/// outcome is unknown: its future was dropped mid-write, possibly after the
+/// row committed (a park commits its wait before its handoff). Keeping the
+/// batch's work running without a claim costs a result reported only in the
+/// log; cancelling work a committed row claims costs the batch. So it keeps.
+impl Drop for PendingHold<'_> {
+    fn drop(&mut self) {
+        let Some(hold) = self.hold.take() else {
+            return;
+        };
+        let mut slot = self
+            .control
+            .next_runner_hold
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(hold);
+        }
+    }
 }
 
 /// How long a machine that claimed a batch waits, holding its resources, for
@@ -330,9 +376,56 @@ impl BatchControl {
             backgrounded: tokio::sync::Notify::new(),
             steered_by: std::sync::Mutex::new(None),
             steered: tokio::sync::Notify::new(),
+            next_runner_hold: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
             grant_hooks: GrantTestHooks::default(),
         })
+    }
+
+    /// Hold the batch for a later runner process before writing the durable
+    /// row that claims it for that runner (its held or parked wait, or its
+    /// detached row), so an orderly stop of this runner that lands during the
+    /// write already leaves the batch's remote work running rather than
+    /// cancelling it. The writer keeps the hold once the row is written
+    /// ([`PendingHold::keep`]); a write that fails or is abandoned withdraws
+    /// it. `None` when an earlier row already holds the batch.
+    pub fn hold_before_writing<'a>(
+        &'a self,
+        fleet: &crate::fleet::Fleet,
+    ) -> Option<PendingHold<'a>> {
+        let held = self
+            .next_runner_hold
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
+        (!held).then(|| PendingHold {
+            control: self,
+            hold: Some(fleet.hold_run_batch(&self.request_id)),
+        })
+    }
+
+    /// Whether this runner's orderly stop left the batch running on its
+    /// machine for the next runner ([`crate::fleet::Fleet::left_running_at_stop`]).
+    /// Its durable row is then that runner's to settle with the result the
+    /// machine resends, so the answer in hand, which is the stop's rather than
+    /// the machine's, settles nothing: a row settled with it would leave the
+    /// resent result with no claim to deliver it to. The answer's results stay
+    /// unacknowledged for the same resend.
+    pub fn left_for_next_runner(
+        &self,
+        orch: &Orchestrator,
+        answer: super::settlement::BatchAnswer,
+    ) -> Option<super::settlement::BatchAnswer> {
+        if !orch.fleet.left_running_at_stop(&self.request_id) {
+            return Some(answer);
+        }
+        log::info!(
+            "run batch {} keeps its durable row for the next runner: this runner's stop left it running ({})",
+            self.request_id,
+            answer.summary()
+        );
+        answer.retain_results();
+        None
     }
 
     /// Ask this batch's open call to answer now with the batch's handle, for

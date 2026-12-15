@@ -291,6 +291,25 @@ impl Fleet {
         cell
     }
 
+    /// Begin this runner's orderly stop while run batch `request_id` is
+    /// granted as `attempt_id` to the attached machine `executor_id`, as the
+    /// batch's dispatch guard meets it, and answer whether the stop left the
+    /// batch running for the next runner.
+    pub fn stop_with_run_batch_granted_for_test(
+        &self,
+        request_id: &str,
+        attempt_id: &str,
+        executor_id: &str,
+    ) -> bool {
+        self.runner_stop.begin(unix_time_ms());
+        let generation = self.link_generation(executor_id).unwrap_or(1);
+        self.run_batch_shutdown(
+            &(request_id.to_owned(), attempt_id.to_owned()),
+            executor_id,
+            generation,
+        )
+    }
+
     pub fn attach_reported_machine_for_test(
         &self,
         id: &str,

@@ -11961,6 +11961,14 @@ pub struct LearnedResourceEstimate {
 /// before its pre-Ready check. Every executor already reads a runner Close as
 /// a lost link and redials, obeys a pre-Ready Shutdown, and retries a link
 /// that ends before Ready. No frame or field changes.
+///
+/// cairn/9392 does not move the number. At an orderly stop the runner no
+/// longer sends `Cancel` for a remote run batch a durable row claims; it
+/// leaves the batch running and withholds its `ResultAck`, so the next runner
+/// adopts the result the executor resends. Every executor already runs a
+/// granted attempt until told otherwise and retains its result until
+/// acknowledged, so an older executor sees only a frame it is not sent. No
+/// frame or field changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above

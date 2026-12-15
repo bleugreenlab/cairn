@@ -169,7 +169,7 @@ use dispatch::{
     LeaderPreparation, RunnerStop,
 };
 pub(crate) use dispatch::{
-    BatchPace, CellStanding, GrantBindingError, PlacementStop, RequestReport,
+    BatchPace, CellStanding, GrantBindingError, PlacementStop, RequestReport, RunBatchHold,
 };
 pub use health::{evidence_context, SnapshotReceipt};
 #[cfg(test)]
@@ -1686,6 +1686,10 @@ pub struct Fleet {
     /// claims, named in every `WaitingRequests` so a machine still preparing
     /// one does not retire it for want of a waiter.
     adopting: Arc<Mutex<HashSet<String>>>,
+    /// Run batches a durable row of this runner claims (a held or parked
+    /// wait, or a detached row), and those this runner's stop left running
+    /// on their machine for the next runner ([`Fleet::hold_run_batch`]).
+    run_batch_holds: Arc<Mutex<dispatch::RunBatchHolds>>,
 }
 
 /// Where a machine's answer to `ReauthorizeTransfers` goes.

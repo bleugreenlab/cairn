@@ -514,6 +514,15 @@ impl Drop for EntryDropGuard {
             if self.granted_to.is_some() && self.pool.check_shutdown(&identity, stopped_at) {
                 return;
             }
+            if let Some((executor_id, generation)) = &claimed_by {
+                if self.granted_to.as_deref() == Some(executor_id.as_str())
+                    && self
+                        .pool
+                        .run_batch_shutdown(&identity, executor_id, *generation)
+                {
+                    return;
+                }
+            }
         }
         if let Some((executor_id, generation)) = claimed_by {
             let message = if self.granted_to.as_deref() == Some(executor_id.as_str()) {
@@ -531,7 +540,148 @@ impl Drop for EntryDropGuard {
     }
 }
 
+/// Run batches a durable row of this runner claims, and those an orderly stop
+/// left running because of it. One lock covers both, so a stop deciding to
+/// keep a batch and an owner withdrawing a hold whose row was never written
+/// cannot interleave: whichever comes second sees what the first did.
+#[derive(Default)]
+pub(super) struct RunBatchHolds {
+    /// How many holds name each request.
+    counts: HashMap<String, usize>,
+    /// The attempt each kept batch runs as, and the link it was granted on.
+    left_running: HashMap<String, (String, String, u64)>,
+}
+
+/// A durable row's claim on a run batch, for as long as its owner holds it.
+///
+/// The row (a held or parked wait, or a detached row) is what the next runner
+/// adopts the batch's result through, so while one is held an orderly stop
+/// leaves the batch's remote work running rather than cancelling it. Its owner
+/// takes it before writing the row, so no stop can land between a committed
+/// row and its hold, and withdraws it ([`Self::withdraw_unrecorded`]) when the
+/// write does not land. Dropping it after the stop began changes nothing: the
+/// stop has read the holds, and the order shutdown drops things in cannot
+/// undo that.
+pub(crate) struct RunBatchHold {
+    fleet: Fleet,
+    request_id: String,
+    released: bool,
+}
+
+impl RunBatchHold {
+    /// Give the hold back because its row was never written: with no claim
+    /// for the next runner to adopt the result through, a batch the stop
+    /// already left running is cancelled now, as the stop would have.
+    pub(crate) fn withdraw_unrecorded(mut self) {
+        self.released = true;
+        let kept = {
+            let mut holds = self.fleet.run_batch_holds.lock().unwrap();
+            release_count(&mut holds.counts, &self.request_id);
+            if holds.counts.contains_key(&self.request_id) {
+                None
+            } else {
+                holds.left_running.remove(&self.request_id)
+            }
+        };
+        if let Some((attempt_id, executor_id, generation)) = kept {
+            log::info!(
+                "cancelling request {} on {}: the stop left it running, but its durable row was never written",
+                self.request_id,
+                self.fleet.executor_name_for_text(&executor_id)
+            );
+            let _ = self.fleet.send_to(
+                &executor_id,
+                generation,
+                ExecutorMessage::Cancel {
+                    request_id: self.request_id.clone(),
+                    attempt_id,
+                },
+            );
+        }
+    }
+}
+
+fn release_count(counts: &mut HashMap<String, usize>, request_id: &str) {
+    if let Some(count) = counts.get_mut(request_id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(request_id);
+        }
+    }
+}
+
+impl Drop for RunBatchHold {
+    fn drop(&mut self) {
+        if self.released || self.fleet.runner_stop.at().is_some() {
+            return;
+        }
+        release_count(
+            &mut self.fleet.run_batch_holds.lock().unwrap().counts,
+            &self.request_id,
+        );
+    }
+}
+
 impl Fleet {
+    /// Name `request_id` as a run batch a durable row of this runner claims,
+    /// until the returned hold drops.
+    pub(crate) fn hold_run_batch(&self, request_id: &str) -> RunBatchHold {
+        *self
+            .run_batch_holds
+            .lock()
+            .unwrap()
+            .counts
+            .entry(request_id.to_owned())
+            .or_default() += 1;
+        RunBatchHold {
+            fleet: self.clone(),
+            request_id: request_id.to_owned(),
+            released: false,
+        }
+    }
+
+    /// Whether an orderly stop leaves a granted run batch running on
+    /// `executor_id` instead of cancelling it: a durable row claims it, so the
+    /// next runner adopts the result the machine resends. The colocated
+    /// executor is told to shut down with this runner and its work dies with
+    /// it, so a batch there is cancelled and settled as before.
+    pub(super) fn run_batch_shutdown(
+        &self,
+        identity: &RequestIdentity,
+        executor_id: &str,
+        generation: u64,
+    ) -> bool {
+        if executor_id == COLOCATED_EXECUTOR_ID {
+            return false;
+        }
+        {
+            let mut holds = self.run_batch_holds.lock().unwrap();
+            if !holds.counts.contains_key(&identity.0) {
+                return false;
+            }
+            holds.left_running.insert(
+                identity.0.clone(),
+                (identity.1.clone(), executor_id.to_owned(), generation),
+            );
+        }
+        log::info!(
+            "left request {} running on {} for the next runner: a durable run-batch row claims it",
+            identity.0,
+            self.executor_name_for_text(executor_id)
+        );
+        true
+    }
+
+    /// Whether this runner's stop left run batch `request_id` running on its
+    /// machine, so its durable row belongs to the next runner to settle.
+    pub(crate) fn left_running_at_stop(&self, request_id: &str) -> bool {
+        self.run_batch_holds
+            .lock()
+            .unwrap()
+            .left_running
+            .contains_key(request_id)
+    }
+
     pub fn handle_executor_message(
         &self,
         executor_id: &str,

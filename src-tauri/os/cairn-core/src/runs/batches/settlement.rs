@@ -549,6 +549,14 @@ impl BatchAnswer {
         (!self.item_suspended).then_some((self.resume_text, self.is_error))
     }
 
+    /// Leave this answer's results unacknowledged, so their machine keeps
+    /// them and resends them to the next runner.
+    pub(crate) fn retain_results(mut self) {
+        if let Some(ack) = self._result_ack.take() {
+            ack.retain();
+        }
+    }
+
     /// The answer for a batch task that ended without producing one.
     pub fn task_failed() -> Self {
         Self::from_envelope(

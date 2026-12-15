@@ -25694,3 +25694,175 @@ async fn only_grouped_machine_samples_wake_placement() {
     }
     assert!(fleet.admit_refused_for_test("solo"));
 }
+
+/// An orderly stop meeting a granted run batch: a durable row's hold keeps a
+/// remote batch running for the next runner; nothing else does.
+mod run_batch_stop {
+    use super::*;
+    use cairn_common::wire_vocabulary::CellAdmissionKind;
+
+    const REQUEST: &str = "run-batch-request";
+    const ATTEMPT: &str = "run-batch-attempt";
+
+    struct Granted {
+        guard: EntryDropGuard,
+        machine: mpsc::UnboundedReceiver<ExecutorMessage>,
+        _waiter: tokio::sync::oneshot::Receiver<CellOutcome>,
+    }
+
+    /// The run batch granted to `executor_id`, with the guard its dispatch
+    /// holds while it waits for the machine's answer.
+    fn granted(fleet: &Fleet, executor_id: &str) -> Granted {
+        let machine = fleet.attach_unreported_machine_for_test(executor_id);
+        let generation = fleet.link_generation(executor_id).unwrap();
+        let mut request = fleet.cell_request_for_test(REQUEST);
+        request.attempt_id = ATTEMPT.into();
+        request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+        let (entry_id, waiter) = fleet
+            .queue
+            .enqueue(
+                queue::NewEntry {
+                    request,
+                    admission_kind: CellAdmissionKind::Command,
+                    interactive: false,
+                    execution_residency: None,
+                    seat: crate::fleet::seat::Seat::Ordinary,
+                },
+                unix_time_ms(),
+            )
+            .unwrap();
+        assert!(fleet.queue.offer(
+            &entry_id,
+            executor_id,
+            executor_id,
+            generation,
+            unix_time_ms()
+        ));
+        assert_eq!(
+            fleet
+                .queue
+                .claim(&entry_id, executor_id, generation, unix_time_ms()),
+            queue::ClaimVerdict::Granted
+        );
+        Granted {
+            guard: EntryDropGuard {
+                pool: fleet.clone(),
+                request_id: REQUEST.into(),
+                attempt_id: ATTEMPT.into(),
+                entry_id,
+                granted_to: Some(executor_id.into()),
+                cause: None,
+                armed: true,
+            },
+            machine,
+            _waiter: waiter,
+        }
+    }
+
+    /// Stop the runner as the dispatch's stop arm does, then end the wait.
+    fn stop_and_drop(fleet: &Fleet, mut guard: EntryDropGuard) {
+        fleet.runner_stop.begin(50);
+        guard.cause = Some(WithdrawalCause::RunnerStopped(50));
+        drop(guard);
+    }
+
+    /// Whether the machine was told `Cancel`, and whether `Lost`.
+    fn told(machine: &mut mpsc::UnboundedReceiver<ExecutorMessage>) -> (bool, bool) {
+        let mut told = (false, false);
+        while let Ok(frame) = machine.try_recv() {
+            match frame {
+                ExecutorMessage::Cancel { .. } => told.0 = true,
+                ExecutorMessage::Lost { .. } => told.1 = true,
+                _ => {}
+            }
+        }
+        told
+    }
+
+    #[tokio::test]
+    async fn an_orderly_stop_withholds_cancel_from_a_remote_run_batch_a_durable_row_claims() {
+        let fleet = Fleet::default();
+        let Granted {
+            guard, mut machine, ..
+        } = granted(&fleet, "remote-run");
+        let _hold = fleet.hold_run_batch(REQUEST);
+        stop_and_drop(&fleet, guard);
+        assert_eq!(told(&mut machine), (false, false));
+        let key = (REQUEST.to_owned(), ATTEMPT.to_owned());
+        assert!(
+            fleet.queue.binding_of(&key).is_none(),
+            "the entry is withdrawn"
+        );
+        assert!(fleet.left_running_at_stop(REQUEST));
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_goes_away_still_cancels_a_held_run_batch() {
+        let fleet = Fleet::default();
+        let Granted {
+            guard, mut machine, ..
+        } = granted(&fleet, "remote-run");
+        let _hold = fleet.hold_run_batch(REQUEST);
+        drop(guard);
+        assert_eq!(told(&mut machine), (true, false));
+        assert!(!fleet.left_running_at_stop(REQUEST));
+    }
+
+    #[tokio::test]
+    async fn an_orderly_stop_cancels_a_remote_run_batch_nothing_claims() {
+        let fleet = Fleet::default();
+        let Granted {
+            guard, mut machine, ..
+        } = granted(&fleet, "remote-run");
+        stop_and_drop(&fleet, guard);
+        assert_eq!(told(&mut machine), (true, false));
+        assert!(!fleet.left_running_at_stop(REQUEST));
+    }
+
+    /// The colocated executor is shut down with the runner, so its work
+    /// cannot outlive the stop and is cancelled and settled as before.
+    #[tokio::test]
+    async fn an_orderly_stop_cancels_a_colocated_run_batch_even_when_held() {
+        let fleet = Fleet::default();
+        let Granted {
+            guard, mut machine, ..
+        } = granted(&fleet, COLOCATED_EXECUTOR_ID);
+        let _hold = fleet.hold_run_batch(REQUEST);
+        stop_and_drop(&fleet, guard);
+        assert_eq!(told(&mut machine), (true, false));
+        assert!(!fleet.left_running_at_stop(REQUEST));
+    }
+
+    /// A hold is taken before its row is written, so a stop during the write
+    /// keeps the batch. When that write then fails, nothing claims the result
+    /// for the next runner, and the cancel the stop withheld is sent.
+    #[tokio::test]
+    async fn a_hold_whose_row_was_never_written_cancels_the_batch_the_stop_kept() {
+        let fleet = Fleet::default();
+        let Granted {
+            guard, mut machine, ..
+        } = granted(&fleet, "remote-run");
+        let hold = fleet.hold_run_batch(REQUEST);
+        stop_and_drop(&fleet, guard);
+        assert_eq!(told(&mut machine), (false, false));
+        hold.withdraw_unrecorded();
+        assert_eq!(told(&mut machine), (true, false));
+        assert!(!fleet.left_running_at_stop(REQUEST));
+    }
+
+    /// Shutdown may drop a batch's owner before its dispatch: a hold released
+    /// once the stop began still keeps the batch running.
+    #[tokio::test]
+    async fn a_hold_dropped_after_the_stop_began_still_counts() {
+        let fleet = Fleet::default();
+        let Granted {
+            guard, mut machine, ..
+        } = granted(&fleet, "remote-run");
+        let hold = fleet.hold_run_batch(REQUEST);
+        fleet.runner_stop.begin(50);
+        drop(hold);
+        stop_and_drop(&fleet, guard);
+        assert_eq!(told(&mut machine), (false, false));
+        assert!(fleet.left_running_at_stop(REQUEST));
+    }
+}
