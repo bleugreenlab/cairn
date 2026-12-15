@@ -2,11 +2,15 @@
 use super::transition_to_warm_state;
 use super::warm_completion_tests::test_orchestrator;
 use crate::agent_process::process::RunHandle;
-use crate::execution::handoff_followup::{settle_missing_handoff, MissingHandoff};
+use crate::execution::handoff_followup::{settle_missing_handoff, MissingHandoff, UnwrittenReason};
 use crate::orchestrator::Orchestrator;
 use cairn_db::turso::params;
 use std::sync::{Arc, Mutex};
 pub const STEER_PREFIX: &str = "This turn ended without writing";
+/// The steer for a turn that committed since the last one.
+pub const CONTINUE_PREFIX: &str = "You have committed since the last reminder";
+/// The steer for a turn cut off mid-work.
+pub const CUT_PREFIX: &str = "Your last turn was";
 pub const BUILDER: &str = "j-builder";
 pub fn snapshot_json() -> String {
     serde_json::json!({
@@ -145,7 +149,7 @@ pub async fn settle_directly(orch: &Orchestrator) -> MissingHandoff {
     })
     .await
 }
-/// Every system steer addressed to the builder, by content.
+/// Every handoff steer addressed to the builder, by content, oldest first.
 pub async fn steers(orch: &Orchestrator) -> Vec<String> {
     orch.db
         .local
@@ -154,7 +158,10 @@ pub async fn steers(orch: &Orchestrator) -> Vec<String> {
                 "SELECT m.content FROM messages m
                    JOIN message_recipients rr ON rr.message_id = m.id
                   WHERE rr.recipient_job_id = '{BUILDER}' AND m.channel_type = 'direct'
-                    AND m.sender_name = 'system' AND m.content LIKE '{STEER_PREFIX}%'"
+                    AND m.sender_name = 'system'
+                    AND (m.content LIKE '{STEER_PREFIX}%' OR m.content LIKE '{CONTINUE_PREFIX}%'
+                         OR m.content LIKE '{CUT_PREFIX}%')
+                  ORDER BY m.created_at, m.rowid"
             ),
             (),
             |row| {
@@ -299,7 +306,19 @@ async fn a_node_that_wrote_its_handoff_is_untouched() {
 /// being steered with it in place.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_self_suspended_node_is_untouched() {
-    let cases: [(&str, &str); 6] = [
+    let cases: [(&str, &str); 8] = [
+        (
+            "an inline-captured run batch still running, whose settlement queues its notice",
+            "INSERT INTO run_batch_detached (request_id, job_id, run_id, state, reason, created_ms)
+               VALUES ('batch', 'j-builder', 'run-b', 'running',
+                       'its committing call is still waiting inline', 11000)",
+        ),
+        (
+            "an inline-captured run batch still parked, whose call resumes inline",
+            "INSERT INTO run_batch_detached (request_id, job_id, run_id, state, reason, created_ms)
+               VALUES ('batch', 'j-builder', 'run-b', 'parked',
+                       'its committing call is still waiting inline', 11000)",
+        ),
         (
             "an unanswered question",
             "INSERT INTO prompts(id, run_id, job_id, turn_id, questions, created_at)
@@ -868,4 +887,502 @@ async fn an_undelivered_owed_result_does_not_excuse_a_stranded_head() {
     let stranded = stranded_at(&orch, &[], now.max(CHECKPOINT)).await;
     assert_eq!(stranded.len(), 1);
     assert!(stranded[0].undelivered);
+}
+
+const NODE_URI: &str = "cairn://p/prj/2/1/builder";
+
+/// Settle the builder's turn end as if its branch head read `head`.
+async fn settle_at(orch: &Orchestrator, head: Option<&'static str>) -> MissingHandoff {
+    on_blocking(orch, move |orch| {
+        crate::execution::handoff_followup::settle_missing_handoff_at_head(
+            orch, BUILDER, "run-b", head,
+        )
+        .unwrap()
+    })
+    .await
+}
+
+async fn recompute(orch: &Orchestrator) {
+    on_blocking(orch, |orch| {
+        crate::execution::advancement::recompute_job(orch, BUILDER).unwrap();
+    })
+    .await;
+}
+
+/// The builder's first turn is cut by the watchdog, and its end recomputed.
+async fn first_turn_cut(orch: &Orchestrator) {
+    orch.db
+        .local
+        .execute(
+            "UPDATE turns SET state = 'interrupted', end_reason = 'watchdog_recovery', ended_at = 11
+              WHERE id = 'turn-1'",
+            (),
+        )
+        .await
+        .unwrap();
+    recompute(orch).await;
+}
+
+/// Turn `turn-{n}` carries the pending steer and ends, cut by the watchdog
+/// when `cut`, without the artifact. Returns its id.
+async fn steered_turn_ends(orch: &Orchestrator, n: i64, cut: bool) -> String {
+    let turn = format!("turn-{n}");
+    let at = 10 * n;
+    let (state, reason) = if cut {
+        ("interrupted", "'watchdog_recovery'")
+    } else {
+        ("complete", "NULL")
+    };
+    orch.db
+        .local
+        .execute_script(format!(
+            "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                               end_reason, created_at, started_at, ended_at, updated_at)
+               VALUES ('{turn}', 'session-b', 'run-b', '{BUILDER}', {n}, '{state}', 'resume',
+                       {reason}, {at}, {at}, {end}, {end});
+             INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
+                                turn_id, created_at)
+               VALUES ('carried-{turn}', 'run-b', 'session-b', {seq}, {at}, 'user', '{{}}',
+                       '{turn}', {at});
+             UPDATE attention_pushes SET delivered_event_id = 'carried-{turn}'
+              WHERE recipient = '{BUILDER}' AND delivered_event_id IS NULL;
+             UPDATE jobs SET current_turn_id = '{turn}' WHERE id = '{BUILDER}';",
+            end = at + 5,
+            seq = n * 100,
+        ))
+        .await
+        .unwrap();
+    recompute(orch).await;
+    turn
+}
+
+/// The builder says `words` on `turn`.
+async fn say(orch: &Orchestrator, turn: &str, words: &str) {
+    let data = serde_json::json!({"eventType": "assistant", "content": words}).to_string();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
+                                turn_id, created_at)
+             SELECT 'said-' || ?1, 'run-b', 'session-b',
+                    (SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = 'run-b'),
+                    created_at + 1, 'assistant', ?2, ?1, created_at + 1
+               FROM turns WHERE id = ?1",
+            params![turn.to_string(), data],
+        )
+        .await
+        .unwrap();
+}
+
+async fn todos_in(orch: &Orchestrator, statuses: &[&str]) {
+    for (index, status) in statuses.iter().enumerate() {
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO todos(id, job_id, todo_id, content, status, position, created_at,
+                                   updated_at)
+                 VALUES (?1, ?2, ?1, 'step', ?3, ?4, 1, 1)",
+                params![
+                    format!("todo-{index}"),
+                    BUILDER,
+                    status.to_string(),
+                    index as i64
+                ],
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn unhanded_reason(orch: &Orchestrator, settled: MissingHandoff) -> UnwrittenReason {
+    let MissingHandoff::Unhanded(node) = settled else {
+        panic!("expected the node to be marked, got {settled:?}");
+    };
+    assert_eq!(
+        text(
+            orch,
+            "SELECT handoff_unwritten_reason FROM jobs WHERE id = 'j-builder'"
+        )
+        .await
+        .as_deref(),
+        Some(node.reason.as_str())
+    );
+    node.reason
+}
+
+async fn parent_body(orch: &Orchestrator) -> String {
+    super::render_unhanded_push_body(orch, "parent-job", NODE_URI)
+        .await
+        .unwrap()
+}
+
+/// A quiet first miss gets the reminder that says how to end a turn early
+/// without being reported. A quiet turn after it marks the node `quiet`, and
+/// the parent's notice quotes what the node last said and counts its open
+/// todos. Once the node hands off, the notice says it is no longer idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_turn_after_the_reminder_tells_the_parent_with_its_last_words() {
+    let orch = fixture("handoff-followup-quiet.db").await;
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(settle_at(&orch, Some("h1")).await, MissingHandoff::Asked);
+    let sent = steers(&orch).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    for call in ["`cairn:~/questions`", "`waitFor`", "`cairn:~/wakes`"] {
+        assert!(sent[0].contains(call), "{call}: {}", sent[0]);
+    }
+
+    let turn = steered_turn_ends(&orch, 2, false).await;
+    say(
+        &orch,
+        &turn,
+        "The work is done. Being marked idle here is expected.",
+    )
+    .await;
+    todos_in(&orch, &["pending", "in_progress", "completed"]).await;
+    let settled = settle_at(&orch, Some("h1")).await;
+    assert_eq!(
+        unhanded_reason(&orch, settled).await,
+        UnwrittenReason::Quiet
+    );
+    assert_eq!(steers(&orch).await.len(), 1, "no second steer");
+    let body = parent_body(&orch).await;
+    assert!(
+        body.starts_with(&format!(
+            "Child `{NODE_URI}` is idle without handoff: a turn ended without writing \
+             `create-pr`"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains("Its last words: \"The work is done. Being marked idle here is expected.\"."),
+        "{body}"
+    );
+    assert!(body.contains(" 2 of its todos are open."), "{body}");
+    assert_eq!(settle_at(&orch, Some("h1")).await, MissingHandoff::NotOwed);
+
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO artifacts(id,job_id,artifact_type,output_name,data,version,created_at,updated_at)
+             VALUES('pr','j-builder','create-pr','create-pr','{\"title\":\"t\",\"body\":\"b\"}',1,90,90)",
+            (),
+        )
+        .await
+        .unwrap();
+    recompute(&orch).await;
+    assert_eq!(
+        parent_body(&orch).await,
+        format!(
+            "Child `{NODE_URI}` was reported idle without handoff. It is no longer in that \
+             state: it has written its handoff, started another turn, or its issue has \
+             resolved. Nothing is owed here unless you want to check what it did."
+        )
+    );
+}
+
+/// Each turn that moves the branch head is steered again, numbered, with no
+/// parent told and each replay sending nothing; the turn after the cap tells
+/// the parent it is committing without finishing.
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_re_arm_the_reminder_up_to_the_cap() {
+    let orch = fixture("handoff-followup-progress.db").await;
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(settle_at(&orch, Some("h1")).await, MissingHandoff::Asked);
+    for (n, head) in [(2, "h2"), (3, "h3"), (4, "h4")] {
+        steered_turn_ends(&orch, n, false).await;
+        assert_eq!(
+            settle_at(&orch, Some(head)).await,
+            MissingHandoff::Continued
+        );
+        assert_eq!(
+            settle_at(&orch, Some(head)).await,
+            MissingHandoff::AwaitingReply,
+            "a replay of turn {n}'s end"
+        );
+    }
+    let sent = steers(&orch).await;
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    for (index, steer) in sent[1..].iter().enumerate() {
+        assert!(steer.starts_with(CONTINUE_PREFIX), "{steer}");
+        assert!(
+            steer.contains(&format!("follow-up {} of 3", index + 1)),
+            "{steer}"
+        );
+    }
+    assert!(parent_pushes(&orch).await.is_empty());
+
+    steered_turn_ends(&orch, 5, false).await;
+    let settled = settle_at(&orch, Some("h5")).await;
+    assert_eq!(
+        unhanded_reason(&orch, settled).await,
+        UnwrittenReason::ProgressCap
+    );
+    assert_eq!(steers(&orch).await.len(), 4);
+    let body = parent_body(&orch).await;
+    assert!(
+        body.contains(
+            "Cairn followed up 3 more times, each because a turn made commits or was cut off"
+        ),
+        "{body}"
+    );
+    assert_eq!(settle_at(&orch, Some("h5")).await, MissingHandoff::NotOwed);
+}
+
+/// Cuts and commits share one budget: three cut follow-ups with the head
+/// unmoved, then a turn that moves it, is `progress_cap`, and the notice does
+/// not claim the cut turns made commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn cuts_then_a_commit_share_the_budget_without_calling_cuts_commits() {
+    let orch = fixture("handoff-followup-mixed.db").await;
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(settle_at(&orch, Some("h1")).await, MissingHandoff::Asked);
+    for n in 2..=4 {
+        steered_turn_ends(&orch, n, true).await;
+        assert_eq!(
+            settle_at(&orch, Some("h1")).await,
+            MissingHandoff::Continued
+        );
+    }
+    steered_turn_ends(&orch, 5, false).await;
+    let settled = settle_at(&orch, Some("h2")).await;
+    assert_eq!(
+        unhanded_reason(&orch, settled).await,
+        UnwrittenReason::ProgressCap
+    );
+    let body = parent_body(&orch).await;
+    assert!(!body.contains("each of those turns made commits"), "{body}");
+    assert!(
+        body.contains("the turn it was marked on made commits again"),
+        "{body}"
+    );
+}
+
+/// A notice delivered after the child has ended another turn (with no
+/// commits) quotes and diagnoses the turn the mark is about, in the past,
+/// keeps that turn's recorded cut cause, says the child has turned since, and
+/// never says nothing continued it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delayed_notice_describes_the_marked_turn_not_a_newer_one() {
+    for reason in [
+        UnwrittenReason::Quiet,
+        UnwrittenReason::ProgressCap,
+        UnwrittenReason::Cut,
+    ] {
+        let orch = fixture(&format!("handoff-followup-delayed-{}.db", reason.as_str())).await;
+        let cut = reason == UnwrittenReason::Cut;
+        if cut {
+            first_turn_cut(&orch).await;
+        } else {
+            complete_turn_without_ending(&orch).await;
+        }
+        assert_eq!(settle_at(&orch, Some("h1")).await, MissingHandoff::Asked);
+        let mut n = 2;
+        if reason != UnwrittenReason::Quiet {
+            for head in ["h2", "h3", "h4"] {
+                steered_turn_ends(&orch, n, cut).await;
+                let head = if cut { "h1" } else { head };
+                assert_eq!(
+                    settle_at(&orch, Some(head)).await,
+                    MissingHandoff::Continued
+                );
+                n += 1;
+            }
+        }
+        let marked = steered_turn_ends(&orch, n, cut).await;
+        say(&orch, &marked, "Stopping here as the plan says.").await;
+        let head = if reason == UnwrittenReason::ProgressCap {
+            "h5"
+        } else {
+            "h1"
+        };
+        let MissingHandoff::Unhanded(node) = settle_at(&orch, Some(head)).await else {
+            panic!("{reason:?}: expected the mark");
+        };
+        assert_eq!(node.reason, reason);
+        on_blocking(&orch, move |orch| {
+            super::child_unhanded::tell_parent_unhanded(orch, BUILDER, &node);
+        })
+        .await;
+        assert_eq!(parent_pushes(&orch).await.len(), 1, "{reason:?}");
+
+        // Messaged, the child ends another turn, uncut and with no commits.
+        let newer = steered_turn_ends(&orch, n + 1, false).await;
+        say(
+            &orch,
+            &newer,
+            "Something the parent has not been told about.",
+        )
+        .await;
+        assert_eq!(settle_at(&orch, Some(head)).await, MissingHandoff::NotOwed);
+        let body = parent_body(&orch).await;
+        assert!(
+            !body.contains("has not been told about"),
+            "{reason:?}: {body}"
+        );
+        assert!(!body.contains("nothing continued it"), "{reason:?}: {body}");
+        assert!(!body.contains("its latest turn"), "{reason:?}: {body}");
+        assert!(
+            body.contains("it has ended another turn since")
+                || body.contains("It has ended another turn since"),
+            "{reason:?}: {body}"
+        );
+        match reason {
+            UnwrittenReason::Quiet => assert!(
+                body.contains("That turn's last words: \"Stopping here as the plan says.\"."),
+                "{body}"
+            ),
+            UnwrittenReason::ProgressCap => assert!(
+                body.contains("the turn it was marked on made commits again"),
+                "{body}"
+            ),
+            UnwrittenReason::Cut => assert!(
+                body.contains("the turn it was marked on ended when the watchdog cut it"),
+                "{body}"
+            ),
+        }
+    }
+}
+
+/// A cut first turn gets the cut's words, not the reminder; a cut turn after
+/// it is steered again rather than reported; cuts past the cap tell the
+/// parent in the words every cut surface uses.
+#[tokio::test(flavor = "multi_thread")]
+async fn cut_turns_are_re_steered_then_reported_as_cuts() {
+    let orch = fixture("handoff-followup-cut.db").await;
+    first_turn_cut(&orch).await;
+    assert_eq!(job_status(&orch).await, "blocked");
+    assert_eq!(settle_at(&orch, None).await, MissingHandoff::Asked);
+    let sent = steers(&orch).await;
+    assert!(
+        sent[0].starts_with("Your last turn was cut off by the watchdog"),
+        "{sent:?}"
+    );
+    assert!(sent[0].contains("`cairn:~/create-pr`"), "{}", sent[0]);
+    for n in 2..=4 {
+        steered_turn_ends(&orch, n, true).await;
+        assert_eq!(settle_at(&orch, None).await, MissingHandoff::Continued);
+        assert_eq!(settle_at(&orch, None).await, MissingHandoff::AwaitingReply);
+    }
+    assert_eq!(steers(&orch).await.len(), 4);
+    steered_turn_ends(&orch, 5, true).await;
+    let settled = settle_at(&orch, None).await;
+    assert_eq!(unhanded_reason(&orch, settled).await, UnwrittenReason::Cut);
+    let body = parent_body(&orch).await;
+    assert!(
+        body.starts_with(&format!(
+            "Child `{NODE_URI}` has not handed off `create-pr`: the watchdog cut its last"
+        )),
+        "{body}"
+    );
+    assert!(body.contains("and nothing continued it."), "{body}");
+    assert!(
+        body.contains("Cairn will not continue it on its own"),
+        "{body}"
+    );
+}
+
+/// A node steered before steers were counted (no count, no head, the steer
+/// under its unnumbered key) still reads its steer as seen: a quiet turn marks
+/// it, and a cut turn is steered again as the second steer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_steered_before_steers_were_counted_is_still_judged() {
+    const UNCOUNTED: &str = "UPDATE jobs SET handoff_followup_nudges = 0,
+                                            handoff_followup_head = NULL
+                              WHERE id = 'j-builder'";
+    let orch = fixture("handoff-followup-uncounted-quiet.db").await;
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(settle_at(&orch, None).await, MissingHandoff::Asked);
+    orch.db.local.execute(UNCOUNTED, ()).await.unwrap();
+    steered_turn_ends(&orch, 2, false).await;
+    let settled = settle_at(&orch, Some("h2")).await;
+    assert_eq!(
+        unhanded_reason(&orch, settled).await,
+        UnwrittenReason::Quiet,
+        "no head was recorded, so nothing reads as progress"
+    );
+
+    let orch = fixture("handoff-followup-uncounted-cut.db").await;
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(settle_at(&orch, None).await, MissingHandoff::Asked);
+    orch.db.local.execute(UNCOUNTED, ()).await.unwrap();
+    steered_turn_ends(&orch, 2, true).await;
+    assert_eq!(settle_at(&orch, None).await, MissingHandoff::Continued);
+    assert_eq!(
+        text(
+            &orch,
+            "SELECT CAST(handoff_followup_nudges AS TEXT) FROM jobs WHERE id = 'j-builder'"
+        )
+        .await
+        .as_deref(),
+        Some("2")
+    );
+}
+
+/// A head that cannot be read is no progress, so the node is marked `quiet`
+/// rather than steered again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_head_counts_as_no_progress() {
+    let orch = fixture("handoff-followup-unreadable-head.db").await;
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(settle_at(&orch, Some("h1")).await, MissingHandoff::Asked);
+    steered_turn_ends(&orch, 2, false).await;
+    let settled = settle_at(&orch, None).await;
+    assert_eq!(
+        unhanded_reason(&orch, settled).await,
+        UnwrittenReason::Quiet
+    );
+}
+
+/// A detached batch's settlement queues the owed notice that resumes the node,
+/// so the node stays left alone; once the batch has settled and its notice is
+/// delivered, a quiet turn end is judged as any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_detached_batch_hands_the_node_back_to_the_follow_up() {
+    const BATCH: &str =
+        "INSERT INTO run_batch_detached (request_id, job_id, run_id, state, reason, created_ms)
+                           VALUES ('batch', 'j-builder', 'run-b', 'running', 'detached', 11000)";
+    let orch = fixture("handoff-followup-batch-settles.db").await;
+    orch.db.local.execute(BATCH, ()).await.unwrap();
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(settle_at(&orch, None).await, MissingHandoff::NotOwed);
+    assert!(
+        crate::runs::batches::detached::settle_and_deliver(
+            &orch,
+            &orch.db.local,
+            "batch",
+            "success",
+            "done"
+        )
+        .await
+    );
+    assert!(
+        text(
+            &orch,
+            &format!(
+                "SELECT id FROM suppressed_wakes WHERE job_id = '{BUILDER}' AND source_kind = '{}'",
+                crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH
+            )
+        )
+        .await
+        .is_some(),
+        "settling the batch queued the notice that resumes the node"
+    );
+    assert_eq!(settle_at(&orch, None).await, MissingHandoff::NotOwed);
+
+    let orch = fixture("handoff-followup-batch-settled.db").await;
+    orch.db.local.execute(BATCH, ()).await.unwrap();
+    orch.db
+        .local
+        .execute_script(format!(
+            "UPDATE run_batch_detached SET state = 'settled', settled_ms = 11500;
+             INSERT INTO suppressed_wakes(id, subscription_id, job_id, source_kind, source_ref,
+                                          fact_kind, occurrences, content, created_at, updated_at,
+                                          delivered_at)
+               VALUES ('owed', NULL, '{BUILDER}', '{}', 'batch', 'message', 1, 'done', 11, 11, 11);",
+            crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH
+        ))
+        .await
+        .unwrap();
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(settle_at(&orch, None).await, MissingHandoff::Asked);
 }

@@ -1177,7 +1177,6 @@ async fn newest_assistant_prose(
     scan: i64,
     archive: bool,
 ) -> crate::storage::DbResult<Vec<ProseCandidate>> {
-    use cairn_db::storage::events::columns::{event_from_row, EVENT_COLUMNS};
     // Prose an operator's replacement abandoned is audit history, never news:
     // only turns of runs launched since the newest replacement are quoted.
     let current_run_sql = format!(
@@ -1200,7 +1199,6 @@ async fn newest_assistant_prose(
     }
     drop(rows);
     let candidates_sql = prose_candidates_sql(prose_walk_index(conn).await?);
-    let row_sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
     let mut found = Vec::new();
     let mut rows = conn
         .query(
@@ -1222,55 +1220,134 @@ async fn newest_assistant_prose(
             None if replaced => continue,
             None => {}
         }
-        if archived {
-            found.push(ProseCandidate::Archived {
-                turn_id,
-                run_id,
-                started,
-            });
-            continue;
-        }
-        // A run-less turn holds only a session boundary: one of the window's
-        // turns, but never assistant prose.
-        let Some(run_id) = run_id else {
-            continue;
+        let turn = WindowTurn {
+            turn_id,
+            run_id,
+            started,
+            archived,
         };
-        let mut keys = Vec::new();
-        let mut rows = conn
-            .query(
-                &candidates_sql,
-                params![
-                    run_id.as_str(),
-                    started,
-                    turn_id.as_str(),
-                    CATCHUP_TURN_CANDIDATES
-                ],
-            )
-            .await?;
-        while let Some(row) = rows.next().await? {
-            keys.push((row.i64(1)?, row.i64(2)?, row.text(0)?));
-        }
-        drop(rows);
-        // The index breaks a same-second tie by id, a UUID; the chat breaks it by
-        // insertion order.
-        keys.sort_by_key(|(created_at, rowid, _)| std::cmp::Reverse((*created_at, *rowid)));
-        for (_, _, id) in keys {
-            let mut rows = conn.query(&row_sql, params![id.as_str()]).await?;
-            let Some(row) = rows.next().await? else {
-                continue;
-            };
-            let event = event_from_row(&row)?;
-            if event.parent_tool_use_id.is_some() {
-                continue;
-            }
-            let plain = matches!(event.storage_mode.as_deref(), None | Some("full"));
-            found.push(ProseCandidate::Stored(Box::new(event)));
-            if plain {
-                return Ok(found);
-            }
+        if turn_prose_candidates(conn, turn, &candidates_sql, &mut found).await? {
+            return Ok(found);
         }
     }
     Ok(found)
+}
+
+/// One turn as a prose walk reads it.
+struct WindowTurn {
+    turn_id: String,
+    run_id: Option<String>,
+    /// When the turn started: its first event is no earlier.
+    started: i64,
+    archived: bool,
+}
+
+/// Push `turn`'s top-level assistant prose candidates onto `found`, newest
+/// first, through `candidates_sql` ([`prose_candidates_sql`]). True once a
+/// plain (`full`) row is pushed: the index predicate guarantees it holds text,
+/// so nothing older needs reading.
+async fn turn_prose_candidates(
+    conn: &cairn_db::storage::TrackedConnection,
+    turn: WindowTurn,
+    candidates_sql: &str,
+    found: &mut Vec<ProseCandidate>,
+) -> crate::storage::DbResult<bool> {
+    use cairn_db::storage::events::columns::{event_from_row, EVENT_COLUMNS};
+    let WindowTurn {
+        turn_id,
+        run_id,
+        started,
+        archived,
+    } = turn;
+    if archived {
+        found.push(ProseCandidate::Archived {
+            turn_id,
+            run_id,
+            started,
+        });
+        return Ok(false);
+    }
+    // A run-less turn holds only a session boundary: one of the window's
+    // turns, but never assistant prose.
+    let Some(run_id) = run_id else {
+        return Ok(false);
+    };
+    let mut keys = Vec::new();
+    let mut rows = conn
+        .query(
+            candidates_sql,
+            params![
+                run_id.as_str(),
+                started,
+                turn_id.as_str(),
+                CATCHUP_TURN_CANDIDATES
+            ],
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        keys.push((row.i64(1)?, row.i64(2)?, row.text(0)?));
+    }
+    drop(rows);
+    // The index breaks a same-second tie by id, a UUID; the chat breaks it by
+    // insertion order.
+    keys.sort_by_key(|(created_at, rowid, _)| std::cmp::Reverse((*created_at, *rowid)));
+    let row_sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
+    for (_, _, id) in keys {
+        let mut rows = conn.query(&row_sql, params![id.as_str()]).await?;
+        let Some(row) = rows.next().await? else {
+            continue;
+        };
+        let event = event_from_row(&row)?;
+        if event.parent_tool_use_id.is_some() {
+            continue;
+        }
+        let plain = matches!(event.storage_mode.as_deref(), None | Some("full"));
+        found.push(ProseCandidate::Stored(Box::new(event)));
+        if plain {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What turn `turn_id`'s agent last said: its newest top-level assistant
+/// prose as one line ([`one_line_excerpt`]), decoded through the same path the
+/// catch-up line reads, archived turns included. `None` when the turn said
+/// nothing or could not be read.
+pub async fn turn_closing_line(db: &LocalDb, turn_id: &str) -> Option<String> {
+    let archive = db.has_evicted_history();
+    let owned = turn_id.to_string();
+    let candidates = db
+        .read(|conn| {
+            let turn_id = owned.clone();
+            Box::pin(async move {
+                let sql = format!(
+                    "SELECT run_id, created_at, {} FROM turns WHERE id = ?1",
+                    super::push::archived_turn_sql(archive)
+                );
+                let mut rows = conn.query(&sql, params![turn_id.as_str()]).await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok::<_, crate::storage::DbError>(Vec::new());
+                };
+                let turn = WindowTurn {
+                    turn_id: turn_id.clone(),
+                    run_id: row.opt_text(0)?,
+                    started: row.i64(1)?,
+                    archived: row.i64(2)? != 0,
+                };
+                drop(rows);
+                let candidates_sql = prose_candidates_sql(prose_walk_index(conn).await?);
+                let mut found = Vec::new();
+                turn_prose_candidates(conn, turn, &candidates_sql, &mut found).await?;
+                Ok(found)
+            })
+        })
+        .await
+        .map_err(|error| log::debug!("closing line of turn {turn_id}: {error}"))
+        .ok()?;
+    window_prose(db, candidates)
+        .await
+        .map(|text| one_line_excerpt(&text))
 }
 
 /// The first assistant text among `candidates`, in their newest-first order.

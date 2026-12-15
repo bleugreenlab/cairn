@@ -831,8 +831,15 @@ fn settle_missing_handoff(orch: &Orchestrator, job_id: &str, run_id: &str) -> bo
     use crate::execution::handoff_followup::MissingHandoff;
     let short = &job_id[..job_id.len().min(8)];
     match crate::execution::handoff_followup::settle_missing_handoff(orch, job_id, run_id) {
-        Ok(MissingHandoff::Asked) => {
-            log::info!("Node {short} ended its turn without its handoff artifact; steered it once");
+        Ok(handoff @ (MissingHandoff::Asked | MissingHandoff::Continued)) => {
+            if handoff == MissingHandoff::Asked {
+                log::info!("Node {short} ended its turn without its handoff artifact; steered it");
+            } else {
+                log::info!(
+                    "Node {short} ended another turn without its handoff artifact after committing \
+                     or being cut; steered it again"
+                );
+            }
             let _ = orch.services.emitter.emit(
                 "db-change",
                 serde_json::json!({"table": "messages", "action": "insert"}),
@@ -840,7 +847,11 @@ fn settle_missing_handoff(orch: &Orchestrator, job_id: &str, run_id: &str) -> bo
             orch.notifier.emit_change("attention_pushes");
         }
         Ok(MissingHandoff::Unhanded(node)) => {
-            log::info!("Node {short} ended without its handoff artifact after its steer; idle without handoff");
+            log::info!(
+                "Node {short} ended without its handoff artifact after its steer; idle without \
+                 handoff ({})",
+                node.reason.as_str()
+            );
             let _ = orch.services.emitter.emit(
                 "db-change",
                 serde_json::json!({"table": "jobs", "action": "update"}),

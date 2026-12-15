@@ -1,5 +1,5 @@
-//! The one steer a recipe agent node gets when a work turn ends without its
-//! declared terminal artifact (cairn/8038).
+//! The steers a recipe agent node gets when a work turn ends without its
+//! declared terminal artifact (cairn/8038, cairn/9130).
 //!
 //! A recipe node's contract is its terminal artifact: `create-pr` for a
 //! builder, `plan` for a planner. A completed work turn that leaves it
@@ -10,18 +10,39 @@
 //!
 //! This seam is the node-level twin of the delegated task's missing-`return`
 //! follow-up (`execution::delegation::runtime::return_followup`). The first
-//! such turn end queues one system steer that states the fact and names the
-//! call. A later work turn that saw the steer and still ended without the
-//! artifact marks the node idle without handoff and tells its parent, and
-//! nothing resumes the node automatically after that. The difference from the
-//! task path is the second miss: a task fails so its waiting parent resumes,
-//! but failing a recipe node would cascade through its execution, so the node
-//! stays Blocked and resumable and the fact is surfaced instead.
+//! such turn end queues a system steer that states the fact, names the call,
+//! and says how to end a turn early without being reported: ask through
+//! `cairn:~/questions`, wait through `waitFor` or `cairn:~/wakes`. What a later
+//! work turn that saw the steer and still ended without the artifact means
+//! depends on how it ended:
 //!
-//! Both facts live on the job row (`handoff_followup_turn_id`,
-//! `handoff_unwritten_at`) and the steer is written in the same transaction as
-//! the first, so a restart or a replayed turn end can neither repeat the steer
-//! nor surface a node that was never asked.
+//! - It moved the node's branch head: the node is working in steps, and is
+//!   steered again (the continue steer).
+//! - It was cut off mid-work (the watchdog, a runner outage, a provider
+//!   interrupt): the cut is not the node's choice, and it is steered again in
+//!   the words every cut surface uses (`messages::cut_turn`). A first miss that
+//!   was a cut gets those words instead of the reminder.
+//! - Neither: the node stopped with nothing in flight. It is marked idle
+//!   without handoff (`quiet`) and its parent is told.
+//!
+//! Re-steers are bounded: after [`RESTEER_CAP`] of them the next such turn end
+//! marks the node too, as `progress_cap` or `cut`. Nothing resumes a marked
+//! node automatically. The difference from the task path is the final miss: a
+//! task fails so its waiting parent resumes, but failing a recipe node would
+//! cascade through its execution, so the node stays Blocked and resumable and
+//! the fact is surfaced instead.
+//!
+//! Progress is read as the branch head now against the head recorded with the
+//! latest steer. The head is read before the settlement's write, never inside
+//! it, and only for a node with its own branch; a head that cannot be read
+//! counts as no progress, so a failure falls toward telling the parent.
+//!
+//! Every fact lives on the job row (`handoff_followup_turn_id`,
+//! `handoff_followup_head`, `handoff_followup_nudges`, `handoff_unwritten_at`,
+//! `handoff_unwritten_reason`) and each steer is written in the same
+//! transaction as the row update that claims it, conditional on the turn the
+//! previous steer recorded, so a restart or a replayed turn end can neither
+//! repeat a steer nor surface a node that was never asked.
 //!
 //! ## Who owes one
 //!
@@ -36,10 +57,13 @@
 //! A turn that yielded (a `waitFor`, a held batch, a provider hold), failed, or
 //! was stopped by the operator did not end its work and owes nothing. Neither
 //! does a node that something durable will wake: an unanswered question or
-//! permission request, a pending wait, an undelivered queued message, a result
-//! Cairn owes it that no turn has carried yet (a detached batch's, or a
-//! suspended call's whose turn had ended), or a sub-task that has started and
-//! is still open. A sub-task that never started does not count: the standard
+//! permission request, a pending wait, an undelivered queued message, a
+//! detached run batch still parked or running (its settlement queues the owed
+//! notice that resumes the node, or answers its parked call inline; the status
+//! derivation already keeps the job running for every such batch except one
+//! whose call captured it inline, so that is the shape this arm meets), a result Cairn owes it that no turn has
+//! carried yet (a detached batch's, or a suspended call's whose turn had
+//! ended), or a sub-task that has started and is still open. A sub-task that never started does not count: the standard
 //! recipe mints the builder's review task `pending` at launch, and it waits on
 //! the builder, not the other way round. The node summary and census read the
 //! same predicate ([`will_wake_by_itself`]), so they never say "nothing resumes
@@ -77,8 +101,8 @@
 //! ## Two halves of "wakes by itself"
 //!
 //! The predicate is the union of two different facts. What the job *awaits*
-//! (a wait, a question, a permission, a started sub-task, a check request of
-//! its own, an armed wake) is work outside its turn whose own settlement wakes
+//! (a wait, a question, a permission, a started sub-task, a detached batch, a
+//! check request of its own, an armed wake) is work outside its turn whose own settlement wakes
 //! it, however long that takes. What Cairn *owes* it and has not carried yet (a
 //! queued message, an owed result) is a delivery that should resume it now.
 //! For a turn end both mean the same thing, so [`will_wake_by_itself`] reads
@@ -119,14 +143,56 @@ pub enum MissingHandoff {
     /// output after a turn that ended its work, it is waiting on something of
     /// its own, or it was already surfaced.
     NotOwed,
-    /// The steer was queued against the turn that just ended.
+    /// The first steer was queued against the turn that just ended.
     Asked,
+    /// A work turn that saw a steer ended without the artifact, but it moved
+    /// the branch or was cut off, and the cap is not reached: it was steered
+    /// again.
+    Continued,
     /// The steer is out, and no work turn that saw it has ended yet. A replay
     /// of the turn end that sent it lands here too.
     AwaitingReply,
-    /// A work turn that saw the steer also ended without the artifact. The node
-    /// is now marked idle without handoff and its parent is owed the fact.
+    /// A work turn that saw a steer also ended without the artifact, and it is
+    /// not steered again. The node is now marked idle without handoff and its
+    /// parent is owed the fact.
     Unhanded(UnhandedNode),
+}
+
+/// How many times a node is steered again after its first steer (the first
+/// steer is not counted), continue and cut steers sharing one budget, before
+/// the next miss tells its parent.
+pub(crate) const RESTEER_CAP: i64 = 3;
+
+/// Why a node was marked idle without handoff (`jobs.handoff_unwritten_reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnwrittenReason {
+    /// A turn that saw a steer ended with no new commits and nothing it waits
+    /// on.
+    Quiet,
+    /// Its turns kept being cut off mid-work past the cap.
+    Cut,
+    /// It kept committing past the cap without handing off.
+    ProgressCap,
+}
+
+impl UnwrittenReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quiet => "quiet",
+            Self::Cut => "cut",
+            Self::ProgressCap => "progress_cap",
+        }
+    }
+
+    /// The stored value; a row marked before reasons were stored reads as
+    /// `quiet`, the only way a node was marked then.
+    pub fn from_stored(value: Option<&str>) -> Self {
+        match value {
+            Some("cut") => Self::Cut,
+            Some("progress_cap") => Self::ProgressCap,
+            _ => Self::Quiet,
+        }
+    }
 }
 
 /// A node just marked idle without handoff, as its parent hears of it.
@@ -135,9 +201,10 @@ pub struct UnhandedNode {
     pub(crate) issue_id: String,
     pub(crate) issue_uri: String,
     pub(crate) node_uri: String,
-    /// The work turn that ended without the artifact after the steer. One
+    /// The work turn that ended without the artifact after the last steer. One
     /// episode is one turn, so this is the push's fingerprint.
     pub(crate) turn_id: String,
+    pub(crate) reason: UnwrittenReason,
 }
 
 /// Settle a recipe node's turn end that may have left its terminal artifact
@@ -149,24 +216,97 @@ pub fn settle_missing_handoff(
     job_id: &str,
     run_id: &str,
 ) -> Result<MissingHandoff, String> {
-    let dbs = orch.db.clone();
+    settle_with(orch, job_id, run_id, HeadSource::Branch)
+}
+
+/// [`settle_missing_handoff`] with the branch head given rather than read, so
+/// a test can say whether the turn moved it.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn settle_missing_handoff_at_head(
+    orch: &Orchestrator,
+    job_id: &str,
+    run_id: &str,
+    head: Option<&str>,
+) -> Result<MissingHandoff, String> {
+    settle_with(
+        orch,
+        job_id,
+        run_id,
+        HeadSource::Given(head.map(str::to_string)),
+    )
+}
+
+enum HeadSource {
+    /// Read the node's own branch through the version-control store.
+    Branch,
+    Given(Option<String>),
+}
+
+fn settle_with(
+    orch: &Orchestrator,
+    job_id: &str,
+    run_id: &str,
+    head: HeadSource,
+) -> Result<MissingHandoff, String> {
+    let orch = orch.clone();
     let job_id = job_id.to_string();
     let run_id = run_id.to_string();
     crate::storage::run_db_blocking(move || async move {
+        let dbs = orch.db.clone();
         if trial_running(&dbs.local, &job_id).await? {
             return Ok(MissingHandoff::NotOwed);
         }
         let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
+        // The head is read before the write and never inside it, and only for
+        // a node that may owe its handoff: every other turn end skips the
+        // version-control read.
+        let head = match head {
+            HeadSource::Given(head) => head,
+            HeadSource::Branch if may_owe_handoff(&db, &job_id).await? => {
+                branch_head(&orch, &run_id).await
+            }
+            HeadSource::Branch => None,
+        };
         db.write(|conn| {
             let job_id = job_id.clone();
             let run_id = run_id.clone();
-            Box::pin(async move { settle_conn(conn, &job_id, &run_id).await })
+            let head = head.clone();
+            Box::pin(async move { settle_conn(conn, &job_id, &run_id, head.as_deref()).await })
         })
         .await
         .map_err(|e| e.to_string())
     })
+}
+
+/// Whether job `job_id` is a node the settlement may steer and that has a
+/// branch of its own to read progress from. A branchless job resolves to the
+/// project's default branch, which moves with every merge, so it never reads
+/// as having made progress.
+async fn may_owe_handoff(db: &crate::storage::LocalDb, job_id: &str) -> Result<bool, String> {
+    db.query_opt(
+        "SELECT 1 FROM jobs
+          WHERE id = ?1 AND status = 'blocked' AND handoff_unwritten_at IS NULL
+            AND parent_job_id IS NULL AND recipe_node_id IS NOT NULL AND branch IS NOT NULL",
+        params![job_id.to_string()],
+        |row| row.i64(0),
+    )
+    .await
+    .map(|found| found.is_some())
+    .map_err(|error| error.to_string())
+}
+
+/// The commit run `run_id`'s job branch points at now, or `None` when it
+/// cannot be read.
+async fn branch_head(orch: &Orchestrator, run_id: &str) -> Option<String> {
+    match crate::runs::branch::resolve_current_for_run(orch, run_id).await {
+        Ok(resolution) => Some(resolution.commit_id),
+        Err(error) => {
+            log::debug!("handoff follow-up: branch head of run {run_id} unreadable: {error}");
+            None
+        }
+    }
 }
 
 /// Whether job `job_id`'s agent runs an open profile generation whose draft's
@@ -189,15 +329,20 @@ pub(crate) async fn trial_running(
         .map_err(|error| error.to_string())
 }
 
-fn steer_idempotency_key(job_id: &str) -> String {
-    format!("handoff-followup:{job_id}")
+/// The key of the episode's `nudge`th steer (1-based). The first keeps the
+/// unnumbered key steers had before they were numbered, so a node steered
+/// then still reads its steer as seen.
+fn steer_idempotency_key(job_id: &str, nudge: i64) -> String {
+    if nudge <= 1 {
+        format!("handoff-followup:{job_id}")
+    } else {
+        format!("handoff-followup:{job_id}:{nudge}")
+    }
 }
 
-/// The steer. It states the fact first, because the node's own last message
-/// may have claimed the opposite, then the exact call, then what happens if it
-/// is ignored.
-pub(crate) fn steer_text(artifact_name: Option<&str>) -> String {
-    let (named, call) = match artifact_name {
+/// How a steer names the missing artifact, and the call that writes it.
+fn named_and_call(artifact_name: Option<&str>) -> (String, String) {
+    match artifact_name {
         Some(name) => (
             format!("your node's handoff artifact `{name}`"),
             format!(
@@ -211,13 +356,47 @@ pub(crate) fn steer_text(artifact_name: Option<&str>) -> String {
              with mode `create`"
                 .to_string(),
         ),
-    };
+    }
+}
+
+/// The first steer. It states the fact first, because the node's own last
+/// message may have claimed the opposite, then the exact call, then how to end
+/// a turn early without being reported, then what happens if it is ignored.
+pub(crate) fn reminder_text(artifact_name: Option<&str>) -> String {
+    let (named, call) = named_and_call(artifact_name);
     format!(
-        "This turn ended without writing {named}, so nothing has been handed off and no one \
-         has your work to review. If the work is done, write it now: {call}. If the work is not \
-         done, continue it and write the artifact when it is. This is the only reminder: if \
-         another turn ends without it, this node is marked idle without handoff and its parent \
-         is told."
+        "This turn ended without writing {named}, so nothing has been handed off. If the work \
+         is done, write it now: {call}. If it is not, keep going until it is, and end a turn \
+         early only to ask for something or to wait on something. Ask through \
+         `cairn:~/questions`, and wait through `waitFor` or `cairn:~/wakes`, so Cairn knows you \
+         are waiting and wakes you. A turn-end check wave wakes you only if it fails. If your \
+         instructions say to stop here without a handoff, end the turn: your parent will be \
+         told. If a later turn ends without it, with no new commits and nothing you are waiting \
+         on, your parent is told this node is idle without handoff."
+    )
+}
+
+/// The steer for a turn that committed since the last steer but still did not
+/// hand off: re-steer `n` of [`RESTEER_CAP`].
+pub(crate) fn continue_text(artifact_name: Option<&str>, n: i64) -> String {
+    let (named, _) = named_and_call(artifact_name);
+    format!(
+        "You have committed since the last reminder but have not written {named}. Keep going \
+         until the handoff, and end a turn early only to ask (`cairn:~/questions`) or to wait \
+         (`waitFor`, `cairn:~/wakes`). This is follow-up {n} of {RESTEER_CAP} after the first \
+         reminder; a turn that commits or is cut off uses one, and once they are used up the \
+         next turn that ends without it tells your parent."
+    )
+}
+
+/// The steer for a turn cut off mid-work before the handoff: the cut is named
+/// in the words every cut surface uses.
+pub(crate) fn cut_text(artifact_name: Option<&str>, cuts: &cairn_db::job_head::CutTurns) -> String {
+    let (named, call) = named_and_call(artifact_name);
+    format!(
+        "{}, before you wrote {named}, so nothing has been handed off. Continue where you left \
+         off, and write it when the work is done: {call}.",
+        crate::messages::cut_turn::your_last_turn_was_cut(cuts)
     )
 }
 
@@ -235,6 +414,8 @@ static AWAITED_ARMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
                    WHERE task.parent_job_id = ?1
                      AND task.status NOT IN ('failed', 'cancelled', 'complete')
                      AND EXISTS (SELECT 1 FROM turns t WHERE t.job_id = task.id))
+       OR EXISTS (SELECT 1 FROM run_batch_detached
+                   WHERE job_id = ?1 AND state IN ('parked', 'running'))
        OR EXISTS (SELECT 1 FROM check_requests
                    WHERE requester_job_id = ?1 AND cadence = '{requested}'
                      AND state IN {open}))",
@@ -704,6 +885,11 @@ struct NodeRow {
     execution_id: String,
     node_id: String,
     followup_turn_id: Option<String>,
+    /// The branch head recorded with the latest steer.
+    followup_head: Option<String>,
+    /// Steers sent in this episode, as stored: 0 on a row steered before they
+    /// were counted.
+    nudges: i64,
     unwritten: bool,
     issue_id: String,
     project_key: String,
@@ -721,7 +907,7 @@ async fn node_row(
             concat!(
                 "SELECT j.status, j.execution_id, j.recipe_node_id, j.handoff_followup_turn_id,
                     j.handoff_unwritten_at IS NOT NULL, j.issue_id, p.key, i.number, e.seq,
-                    j.uri_segment
+                    j.uri_segment, j.handoff_followup_head, j.handoff_followup_nudges
                FROM jobs j
                JOIN executions e ON e.id = j.execution_id
                JOIN issues i ON i.id = j.issue_id
@@ -750,13 +936,42 @@ async fn node_row(
         issue_number: row.i64(7)?,
         exec_seq: row.opt_i64(8)?.unwrap_or(1),
         segment: row.opt_text(9)?,
+        followup_head: row.opt_text(10)?,
+        nudges: row.i64(11)?,
     }))
+}
+
+/// What a turn that saw a steer and still ended without the artifact gets.
+enum Next {
+    Steer(String),
+    Mark(UnwrittenReason),
+}
+
+/// Queue the episode's `nudge`th steer for the node's next turn.
+async fn queue_steer(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    run_id: &str,
+    text: &str,
+    nudge: i64,
+) -> DbResult<()> {
+    crate::messages::delivery::insert_system_direct_push_once_conn(
+        conn,
+        job_id,
+        Some(run_id),
+        text,
+        DeliveryUrgency::Queue,
+        &steer_idempotency_key(job_id, nudge),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn settle_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
     run_id: &str,
+    head: Option<&str>,
 ) -> DbResult<MissingHandoff> {
     let Some(node) = node_row(conn, job_id).await? else {
         return Ok(MissingHandoff::NotOwed);
@@ -786,43 +1001,99 @@ async fn settle_conn(
         return Ok(MissingHandoff::NotOwed);
     }
 
-    let key = steer_idempotency_key(job_id);
+    // A turn cut off mid-work did not choose to stop: the same filter the
+    // task's `return` follow-up uses, so only a cut of this very turn counts.
+    let cut = if latest.truncated {
+        cairn_db::job_head::cut_turns_at_head_conn(conn, job_id)
+            .await?
+            .filter(|cuts| cuts.head().turn_id == latest.id)
+    } else {
+        None
+    };
+    let output_name = missing.output_name.as_deref();
     let now = chrono::Utc::now().timestamp();
-    match node.followup_turn_id {
+    let asked_at = match node.followup_turn_id.as_deref() {
         None => {
             let claimed = conn
                 .execute(
-                    "UPDATE jobs SET handoff_followup_turn_id = ?1, updated_at = ?2
-                     WHERE id = ?3 AND handoff_followup_turn_id IS NULL",
-                    params![latest.id.as_str(), now, job_id],
+                    "UPDATE jobs SET handoff_followup_turn_id = ?1, handoff_followup_head = ?2,
+                                     handoff_followup_nudges = 1, updated_at = ?3
+                     WHERE id = ?4 AND handoff_followup_turn_id IS NULL",
+                    params![latest.id.as_str(), head, now, job_id],
                 )
                 .await?;
             if claimed == 0 {
                 return Ok(MissingHandoff::AwaitingReply);
             }
-            crate::messages::delivery::insert_system_direct_push_once_conn(
-                conn,
-                job_id,
-                Some(run_id),
-                &steer_text(missing.output_name.as_deref()),
-                DeliveryUrgency::Queue,
-                &key,
-            )
-            .await?;
-            Ok(MissingHandoff::Asked)
+            let text = match &cut {
+                Some(cuts) => cut_text(output_name, cuts),
+                None => reminder_text(output_name),
+            };
+            queue_steer(conn, job_id, run_id, &text, 1).await?;
+            return Ok(MissingHandoff::Asked);
         }
-        Some(asked_at) if asked_at == latest.id => Ok(MissingHandoff::AwaitingReply),
-        Some(_) => {
-            if !crate::execution::delegation::system_direct_seen_by(conn, job_id, &key, &latest)
-                .await?
-            {
+        Some(asked_at) if asked_at == latest.id => return Ok(MissingHandoff::AwaitingReply),
+        Some(asked_at) => asked_at,
+    };
+    let nudges = node.nudges.max(1);
+    if !crate::execution::delegation::system_direct_seen_by(
+        conn,
+        job_id,
+        &steer_idempotency_key(job_id, nudges),
+        &latest,
+    )
+    .await?
+    {
+        return Ok(MissingHandoff::AwaitingReply);
+    }
+    // Progress needs both heads: an unreadable one, now or at the steer,
+    // counts as none, so the failure falls toward telling the parent.
+    let progressed = matches!(
+        (head, node.followup_head.as_deref()),
+        (Some(now), Some(then)) if now != then
+    );
+    let resteers = nudges - 1;
+    let next = match (&cut, progressed) {
+        (Some(cuts), _) if resteers < RESTEER_CAP => Next::Steer(cut_text(output_name, cuts)),
+        (None, true) if resteers < RESTEER_CAP => {
+            Next::Steer(continue_text(output_name, resteers + 1))
+        }
+        (Some(_), _) => Next::Mark(UnwrittenReason::Cut),
+        (None, true) => Next::Mark(UnwrittenReason::ProgressCap),
+        (None, false) => Next::Mark(UnwrittenReason::Quiet),
+    };
+    match next {
+        Next::Steer(text) => {
+            let claimed = conn
+                .execute(
+                    "UPDATE jobs SET handoff_followup_turn_id = ?1, handoff_followup_head = ?2,
+                                     handoff_followup_nudges = ?3, updated_at = ?4
+                     WHERE id = ?5 AND handoff_followup_turn_id = ?6
+                       AND handoff_followup_nudges = ?7",
+                    params![
+                        latest.id.as_str(),
+                        head,
+                        nudges + 1,
+                        now,
+                        job_id,
+                        asked_at,
+                        node.nudges
+                    ],
+                )
+                .await?;
+            if claimed == 0 {
                 return Ok(MissingHandoff::AwaitingReply);
             }
+            queue_steer(conn, job_id, run_id, &text, nudges + 1).await?;
+            Ok(MissingHandoff::Continued)
+        }
+        Next::Mark(reason) => {
             let marked = conn
                 .execute(
-                    "UPDATE jobs SET handoff_unwritten_at = ?1, updated_at = ?1
-                     WHERE id = ?2 AND handoff_unwritten_at IS NULL",
-                    params![now, job_id],
+                    "UPDATE jobs SET handoff_unwritten_at = ?1, handoff_unwritten_reason = ?2,
+                                     updated_at = ?1
+                     WHERE id = ?3 AND handoff_unwritten_at IS NULL",
+                    params![now, reason.as_str(), job_id],
                 )
                 .await?;
             if marked == 0 {
@@ -844,6 +1115,7 @@ async fn settle_conn(
                 issue_uri: cairn_uri::build_issue_uri(&node.project_key, number),
                 node_uri,
                 turn_id: latest.id,
+                reason,
             }))
         }
     }

@@ -163,9 +163,10 @@ mod child_stall_tests;
 /// is one wake however many ticks and boots observe it.
 #[cfg(test)]
 mod child_unresumed_tests;
-/// cairn/8038: a recipe node whose turn ends without its terminal artifact is
-/// steered once, then marked idle without handoff with its parent told, and
-/// self-suspended or finished nodes are left alone.
+/// cairn/8038, cairn/9130: a recipe node whose turn ends without its terminal
+/// artifact is steered, steered again while it commits or is cut off up to a
+/// cap, then marked idle without handoff with its parent told; self-suspended
+/// or finished nodes are left alone.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod handoff_followup_tests;
 #[cfg(test)]

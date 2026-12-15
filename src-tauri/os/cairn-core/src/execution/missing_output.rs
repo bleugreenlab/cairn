@@ -12,8 +12,8 @@
 //! Reading it is never a send. The census and the node summary read it, and the
 //! notification center does not list it: the job waits on its own agent, not
 //! the operator (tenet 1314). The one send on this fact happens at the node's
-//! own turn end, in [`crate::execution::handoff_followup`]: one steer to the
-//! node, then, if the steered turn also ends without the output, the
+//! own turn end, in [`crate::execution::handoff_followup`]: a steer to the
+//! node, again (bounded) while its turns commit or are cut off, then the
 //! idle-without-handoff mark this read reports and a push to the node's parent.
 //!
 //! ## Exclusive with approvals

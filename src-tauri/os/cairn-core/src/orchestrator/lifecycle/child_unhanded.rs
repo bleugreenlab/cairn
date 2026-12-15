@@ -1,6 +1,13 @@
 //! Parent attention for a child recipe node that is idle without handoff: a
-//! work turn ended without its terminal artifact, Cairn steered it once, and
-//! the next turn ended without it too (cairn/8038).
+//! work turn ended without its terminal artifact, Cairn steered it, and a turn
+//! that saw the steer ended without it too and was not steered again
+//! (cairn/8038, cairn/9130).
+//!
+//! The notice says why, from the reason the mark recorded: the node stopped
+//! with no new commits and nothing it waits on (`quiet`), it kept committing
+//! past the re-steer cap (`progress_cap`), or its turns kept being cut off
+//! (`cut`). The first two quote what the node last said and count its open
+//! todos, so the parent can judge without opening the chat.
 //!
 //! The steer and the mark live in [`crate::execution::handoff_followup`], which
 //! decides at the node's own turn end. This module is only how that decision
@@ -13,7 +20,7 @@
 use cairn_attention::push::CHILD_UNHANDED_PUSH_PREFIX;
 use cairn_uri::{parse_uri, CairnResource};
 
-use crate::execution::handoff_followup::UnhandedNode;
+use crate::execution::handoff_followup::{UnhandedNode, UnwrittenReason};
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 
@@ -91,6 +98,196 @@ async fn job_for_node_uri(db: &LocalDb, node_uri: &str) -> Option<String> {
     .flatten()
 }
 
+/// What the notice reports about a marked child, read at delivery.
+struct UnhandedFacts {
+    reason: UnwrittenReason,
+    /// Steers after the first one.
+    resteers: i64,
+    /// What the turn that caused the mark said, as one line.
+    closing: Option<String>,
+    open_todos: i64,
+    /// The cut chain that turn heads, while it is still the job's head.
+    cuts: Option<cairn_db::job_head::CutTurns>,
+    /// That turn's own recorded cut, kept once later turns have followed it.
+    marked_cut: Option<cairn_db::job_head::CutTurns>,
+    /// The child has ended a work turn since the one that caused the mark.
+    turned_since: bool,
+}
+
+/// The facts of child `job_id`'s mark, anchored on the turn that caused it:
+/// the fingerprint of the push `recipient` is being shown for that child
+/// (`key`). A delivery delayed past a later turn still quotes and diagnoses
+/// the turn the mark is about, and says that the child has turned since.
+async fn unhanded_facts(
+    db: &LocalDb,
+    job_id: &str,
+    recipient: &str,
+    key: &str,
+) -> Option<UnhandedFacts> {
+    use crate::storage::RowExt;
+    use cairn_db::storage::QueryConn as _;
+    use cairn_db::turso::params;
+    let owned = (job_id.to_string(), recipient.to_string(), key.to_string());
+    let (reason, nudges, open_todos, marked_turn, latest_turn, cuts, marked_cut) = db
+        .read(|conn| {
+            let (job_id, recipient, key) = owned.clone();
+            Box::pin(async move {
+                let row = conn
+                    .query_first_row(
+                        "SELECT handoff_unwritten_reason, handoff_followup_nudges,
+                                (SELECT count(*) FROM todos
+                                  WHERE job_id = ?1 AND status != 'completed')
+                           FROM jobs WHERE id = ?1",
+                        params![job_id.as_str()],
+                    )
+                    .await?;
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                let facts = (row.opt_text(0)?, row.i64(1)?, row.i64(2)?);
+                // The pending row is the one being shown; a delivered one is
+                // the latest shown.
+                let fingerprint = conn
+                    .query_first_row(
+                        "SELECT fingerprint FROM attention_pushes
+                          WHERE recipient = ?1 AND key = ?2
+                          ORDER BY delivered_event_id IS NULL DESC, created_at DESC LIMIT 1",
+                        params![recipient.as_str(), key.as_str()],
+                    )
+                    .await?
+                    .map(|row| row.opt_text(0))
+                    .transpose()?
+                    .flatten();
+                let latest = crate::execution::delegation::latest_work_turn(conn, &job_id)
+                    .await?
+                    .map(|turn| turn.id);
+                let marked = fingerprint.or_else(|| latest.clone());
+                let cuts = cairn_db::job_head::cut_turns_at_head_conn(conn, &job_id)
+                    .await?
+                    .filter(|cuts| Some(&cuts.head().turn_id) == marked.as_ref());
+                let marked_cut = match &marked {
+                    Some(turn_id) => conn
+                        .query_first_row(
+                            "SELECT state, end_reason, COALESCE(ended_at, updated_at)
+                               FROM turns WHERE id = ?1",
+                            params![turn_id.as_str()],
+                        )
+                        .await?
+                        .map(|row| -> crate::storage::DbResult<_> {
+                            let reason = row
+                                .opt_text(1)?
+                                .and_then(|reason| {
+                                    reason.parse::<crate::models::TurnEndReason>().ok()
+                                })
+                                .filter(|reason| reason.truncates_work());
+                            Ok((row.text(0)? == "interrupted")
+                                .then_some(reason)
+                                .flatten()
+                                .map(|end_reason| cairn_db::job_head::CutTurns {
+                                    turns: vec![cairn_db::job_head::CutTurn {
+                                        turn_id: turn_id.clone(),
+                                        ended_at: row.opt_i64(2).ok().flatten().unwrap_or(0),
+                                        end_reason,
+                                        silent_secs: None,
+                                    }],
+                                    retry_terminal: None,
+                                }))
+                        })
+                        .transpose()?
+                        .flatten(),
+                    None => None,
+                };
+                Ok::<_, crate::storage::DbError>(Some((
+                    facts.0, facts.1, facts.2, marked, latest, cuts, marked_cut,
+                )))
+            })
+        })
+        .await
+        .ok()??;
+    let closing = match &marked_turn {
+        Some(turn_id) => cairn_attention::delivery::turn_closing_line(db, turn_id).await,
+        None => None,
+    };
+    Some(UnhandedFacts {
+        reason: UnwrittenReason::from_stored(reason.as_deref()),
+        resteers: (nudges - 1).max(0),
+        closing,
+        open_todos,
+        cuts,
+        marked_cut,
+        turned_since: marked_turn.is_some() && latest_turn != marked_turn,
+    })
+}
+
+/// " Its last words: \"…\". 2 of its todos are open.", each part left out when
+/// there is nothing to say; the quote is the marked turn's, named as such once
+/// the child has turned since.
+fn closing_and_todos(facts: &UnhandedFacts) -> String {
+    let mut said = String::new();
+    match (&facts.closing, facts.turned_since) {
+        (Some(closing), false) => said.push_str(&format!(" Its last words: \"{closing}\".")),
+        (Some(closing), true) => said.push_str(&format!(
+            " That turn's last words: \"{closing}\". It has ended another turn since, still \
+             without it."
+        )),
+        (None, true) => said.push_str(" It has ended another turn since, still without it."),
+        (None, false) => {}
+    }
+    match facts.open_todos {
+        0 => {}
+        1 => said.push_str(" 1 of its todos is open."),
+        n => said.push_str(&format!(" {n} of its todos are open.")),
+    }
+    said
+}
+
+/// The notice for a child still marked, by why it was marked.
+fn standing_body(node_uri: &str, what: &str, facts: &UnhandedFacts) -> String {
+    use crate::messages::cut_turn::{cut_by, what_happened, what_next, NOTHING_CONTINUED};
+    match facts.reason {
+        UnwrittenReason::Quiet => format!(
+            "Child `{node_uri}` is idle without handoff: a turn ended without writing `{what}`, \
+             Cairn reminded it, and a later turn ended without it, with no new commits and \
+             nothing it is waiting on.{said} Nothing will resume it automatically. Message it to \
+             continue or finish, or replace or close it.",
+            said = closing_and_todos(facts)
+        ),
+        UnwrittenReason::ProgressCap => format!(
+            "Child `{node_uri}` has not handed off `{what}`. After its first reminder Cairn \
+             followed up {n} more times, each because a turn made commits or was cut off, and \
+             with none left, the turn it was marked on made commits again without handing \
+             off.{said} It \
+             is not stuck on nothing, but it is not finishing: message it if it should hand off \
+             what it has.",
+            n = facts.resteers,
+            said = closing_and_todos(facts)
+        ),
+        UnwrittenReason::Cut => {
+            // Nothing continued the cut only while no turn has followed it.
+            let happened = if facts.turned_since {
+                let cause = facts.marked_cut.as_ref().map_or_else(
+                    || "was cut off mid-work".to_string(),
+                    |cut| format!("ended when {}", cut_by(cut)),
+                );
+                format!(
+                    "the turn it was marked on {cause}, and it has ended another turn since, \
+                     still without it"
+                )
+            } else {
+                let cut = facts.cuts.as_ref().map_or_else(
+                    || "its last turn was cut off mid-work".to_string(),
+                    what_happened,
+                );
+                format!("{cut}, {NOTHING_CONTINUED}")
+            };
+            format!(
+                "Child `{node_uri}` has not handed off `{what}`: {happened}. {}",
+                what_next(Some(node_uri))
+            )
+        }
+    }
+}
+
 /// The body a `child-unhanded:` push renders at delivery, re-derived from the
 /// live rows, so a child that has handed off since says so.
 pub async fn render_unhanded_push_body(
@@ -103,25 +300,28 @@ pub async fn render_unhanded_push_body(
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let standing = match job_for_node_uri(&db, node_uri).await {
-        Some(job_id) => crate::execution::missing_output::blocked_on_output(
-            &db,
-            ApprovalScope::Jobs(vec![job_id]),
-        )
-        .await
-        .ok()
-        .and_then(|blocked| blocked.into_iter().next())
-        .filter(|missing| missing.unhanded_since.is_some()),
+        Some(job_id) => {
+            let missing = crate::execution::missing_output::blocked_on_output(
+                &db,
+                ApprovalScope::Jobs(vec![job_id.clone()]),
+            )
+            .await
+            .ok()
+            .and_then(|blocked| blocked.into_iter().next())
+            .filter(|missing| missing.unhanded_since.is_some());
+            match missing {
+                Some(missing) => {
+                    unhanded_facts(&db, &job_id, recipient_job_id, &unhanded_push_key(node_uri))
+                        .await
+                        .map(|facts| (missing, facts))
+                }
+                None => None,
+            }
+        }
         None => None,
     };
     Some(match standing {
-        Some(missing) => format!(
-            "Child `{node_uri}` is idle without handoff. A work turn ended without writing `{what}`, \
-             Cairn asked it once to write it, and its next turn ended without it too. Nothing has \
-             been handed off, whatever its last message says, and nothing will resume it \
-             automatically. Send the node a message to finish and write `{what}`, or replace or \
-             close the child.",
-            what = missing.what()
-        ),
+        Some((missing, facts)) => standing_body(node_uri, missing.what(), &facts),
         None => format!(
             "Child `{node_uri}` was reported idle without handoff. It is no longer in that state: \
              it has written its handoff, started another turn, or its issue has resolved. Nothing \
