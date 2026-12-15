@@ -37,6 +37,26 @@ pub enum Background {
     Now,
 }
 
+/// How a `run` nested in another verb's call answers: today a `write`'s run
+/// request that the filer's own `run` already runs
+/// (`operator_requests::fenced_command::direct_run`). Either way its call never
+/// parks: the carrying call's tool use is not the run's, so a parked result
+/// would have nowhere to land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NestedAnswer {
+    /// Inline through the call's window, then with the batch's handle.
+    InlineThenHandle,
+    /// With the batch's handle as soon as the batch is prepared.
+    HandleAtOnce,
+}
+
+/// Why a nested run that outlived its window answered with its handle.
+pub const NESTED_IN_WRITE: &str =
+    "it runs inside a write's run request, which cannot suspend for it";
+
+/// Why a nested run filed with `wait: false` answered with its handle at once.
+pub const FILED_WITHOUT_WAIT: &str = "its run request was filed with wait:false";
+
 /// How often a cancel note is written onto an admitted record before the
 /// note is left to the next flush, and the backoff unit between tries.
 const CANCEL_NOTE_ATTEMPTS: u32 = 3;
@@ -150,6 +170,12 @@ pub struct BatchControl {
     steered_by: std::sync::Mutex<Option<super::open_calls::SetAside>>,
     /// Fired with `steered_by`, so the call's wait answers with the handle.
     pub steered: tokio::sync::Notify,
+    /// Set when the batch runs inside another verb's call rather than a `run`
+    /// call of its own: its call never parks, and one that answers with its
+    /// handle at once goes to the background ([`NestedAnswer`]).
+    pub nested: std::sync::OnceLock<NestedAnswer>,
+    /// The call answered with the batch's handle, and the batch runs on.
+    pub answered_detached: std::sync::atomic::AtomicBool,
     /// Taken once a durable row claims the batch for a later runner process,
     /// so this runner's orderly stop leaves its remote work running.
     next_runner_hold: std::sync::Mutex<Option<crate::fleet::RunBatchHold>>,
@@ -376,6 +402,8 @@ impl BatchControl {
             backgrounded: tokio::sync::Notify::new(),
             steered_by: std::sync::Mutex::new(None),
             steered: tokio::sync::Notify::new(),
+            nested: std::sync::OnceLock::new(),
+            answered_detached: std::sync::atomic::AtomicBool::new(false),
             next_runner_hold: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
             grant_hooks: GrantTestHooks::default(),
@@ -1334,7 +1362,12 @@ impl BatchControl {
         self.facts.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    pub fn set_facts(&self, facts: BatchFacts) {
+    /// A nested batch that answers with its handle at once goes to the
+    /// background whatever its items say.
+    pub fn set_facts(&self, mut facts: BatchFacts) {
+        if self.nested.get() == Some(&NestedAnswer::HandleAtOnce) {
+            facts.background = Background::Now;
+        }
         *self.facts.lock().unwrap_or_else(|p| p.into_inner()) = facts;
     }
 

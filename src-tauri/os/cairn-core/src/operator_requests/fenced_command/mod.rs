@@ -10,6 +10,12 @@
 //! current, and the acceptance binds that exact measurement and connection,
 //! because the executor re-probes an edge whose inputs moved, and a floor
 //! measured after acceptance is not the one the operator accepted.
+//!
+//! A raw filing the filer's own `run` could already run (its fence is
+//! `allow`, or the command is a declared check or an accepted dev command) is
+//! never filed: [`direct_run::plan`] judges it, and the resource layer carries
+//! it out through that `run` before anything reaches this module's filing
+//! path.
 
 use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
@@ -40,6 +46,7 @@ pub(crate) mod consumer;
 pub mod declared;
 #[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod declared;
+pub mod direct_run;
 pub mod offer;
 pub mod read_alternative;
 pub(crate) use offer::offer_for;
@@ -475,7 +482,7 @@ pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String
 
 /// `directory` as one shell word that still expands a leading `~` or
 /// `~user`, so `~/my dir` reaches the operator's home.
-fn quote_directory(directory: &str) -> String {
+pub(super) fn quote_directory(directory: &str) -> String {
     let (home, rest) = match directory.strip_prefix('~') {
         Some(after) => {
             let user_end = after.find('/').unwrap_or(after.len());
@@ -570,34 +577,25 @@ pub(crate) fn parse_target(raw: Option<&Value>) -> Result<FilingTarget, String> 
 /// Whether the filer's own `run` could already run this command, which makes
 /// the operator's press needless. Only what is exact before running counts:
 /// path-level denials are seen only after a run, so every other command is
-/// `Fenced` and the instructions say to try `run` first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Fenced` and is filed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunPosture {
     Fenced,
-    /// The run's fence is `allow`. Carries the desktop executor's public name,
-    /// which is where this request would have run.
-    FenceAllows {
-        desktop: String,
-    },
+    /// The run's fence is `allow`.
+    FenceAllows,
     DeclaredCheck,
     AcceptedDevCommand,
 }
 
 impl RunPosture {
-    fn refusal(&self) -> Option<String> {
+    /// The posture as the log line and runner event name it; `None` for one
+    /// that is filed.
+    pub(crate) fn label(self) -> Option<&'static str> {
         match self {
             Self::Fenced => None,
-            Self::FenceAllows { desktop } => Some(format!(
-                "Your fence is `allow` for this run, so nothing stops `run` from running this command: run it with `run`; no operator request is needed. `run` confines it the same way this request would (only Cairn's credentials are out of reach). Two differences: this request runs on the operator's desktop machine, so give the batch `executor:{{name:\"{desktop}\"}}` to run there too; and `run` sets the operator's login-shell PATH but no other login-shell variable, so export any other variable the command needs inside the command itself. If `run` failed with a sandbox refusal such as `Cannot run while sandboxed`, file this again with `sandbox:\"none\"`."
-            )),
-            Self::DeclaredCheck => Some(format!(
-                "{} Nothing was filed.",
-                offer::DECLARED_CHECK_RUNS_AS_CHECK
-            )),
-            Self::AcceptedDevCommand => Some(
-                "This command is a dev command the operator already accepted for this project, which `run` launches outside the fence: run it with `run`; no operator request is needed. Nothing was filed."
-                    .into(),
-            ),
+            Self::FenceAllows => Some("fence_allow"),
+            Self::DeclaredCheck => Some("declared_check"),
+            Self::AcceptedDevCommand => Some("accepted_dev_command"),
         }
     }
 }
@@ -615,25 +613,14 @@ pub(crate) struct FilingContext {
     pub commit: String,
     /// The requesting agent's home URI.
     pub node: String,
-    pub posture: RunPosture,
 }
 
-/// The act a raw filing freezes. A command `run` could already run is refused
-/// first, then a cwd outside the checkout, then an executor that cannot take
-/// the act. A filing with no sandbox is never one `run` could run: `run`,
-/// checks and accepted dev commands all run under the credential floor's
-/// profile, which is what refused it.
+/// The act a raw filing freezes. A cwd outside the checkout is refused first,
+/// then an executor that cannot take the act.
 pub(crate) fn derive_act(
     target: FencedCommandTarget,
     context: FilingContext,
 ) -> Result<FencedCommandAct, String> {
-    if let Some(refusal) = context
-        .posture
-        .refusal()
-        .filter(|_| target.sandbox.is_none())
-    {
-        return Err(refusal);
-    }
     let cwd = normalize_cwd(target.cwd.as_deref())?;
     let floor = context.floor?;
     Ok(FencedCommandAct {
@@ -653,8 +640,10 @@ pub(crate) fn derive_act(
 
 /// The run posture of `command` for the filing run: its fence mode, then the
 /// project's declared checks and accepted dev commands, both read from the
-/// project's canonical checkout as `run` reads them.
-async fn run_posture(
+/// project's canonical checkout as `run` reads them. `command` is the exact
+/// text `run` would execute, so this and `run`'s own confinement decision
+/// read the same command.
+pub(super) async fn run_posture(
     orch: &Orchestrator,
     run_id: &str,
     project_id: &str,
@@ -665,9 +654,7 @@ async fn run_posture(
         resolve_fence_policy(orch, Some(run_id)).await,
         Some(crate::models::Fence::Allow)
     ) {
-        return RunPosture::FenceAllows {
-            desktop: crate::fleet::management::public_name(orch, crate::fleet::desktop_executor()),
-        };
+        return RunPosture::FenceAllows;
     }
     let repository = crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
         .await
@@ -712,8 +699,7 @@ async fn run_posture(
 /// head, the executor's registry identity (the operator's desktop machine when
 /// the filing names none), and a cwd inside the checkout; for a declared one,
 /// what [`declared::freeze`] reads at the default branch's tip. Refuses before
-/// anything is persisted when `run` could run the command itself or the
-/// executor's floor is not measured refused.
+/// anything is persisted when the executor's floor is not measured refused.
 pub(crate) async fn freeze(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -730,22 +716,6 @@ pub(crate) async fn freeze(
     .and_then(|executor_id| executor_floor(orch, &executor_id));
     let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let resolution = crate::runs::branch::resolve_current_for_read(orch, request).await?;
-    let posture = run_posture(orch, &agent.run_id, &resolution.project_id, &target.command).await;
-    // Counted from the log: how often agents file what `run` could already run.
-    let refused = match posture {
-        _ if target.sandbox.is_some() => None,
-        RunPosture::Fenced => None,
-        RunPosture::FenceAllows { .. } => Some("fence_allow"),
-        RunPosture::DeclaredCheck => Some("declared_check"),
-        RunPosture::AcceptedDevCommand => Some("accepted_dev_command"),
-    };
-    if let Some(reason) = refused {
-        log::info!(
-            "fenced_command: refused filing ({reason}) from {} in project {}",
-            agent.home,
-            resolution.project_id
-        );
-    }
     derive_act(
         target,
         FilingContext {
@@ -754,7 +724,6 @@ pub(crate) async fn freeze(
             branch: resolution.rev,
             commit: resolution.commit_id,
             node: agent.home,
-            posture,
         },
     )
 }
@@ -1571,7 +1540,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(declared, DECLARED_TAKES_NO_SANDBOX);
 
-        let unsandboxed = derive_act(none, context(RunPosture::Fenced)).unwrap();
+        let unsandboxed = derive_act(none, context()).unwrap();
         assert_eq!(unsandboxed.sandbox, Some(FencedCommandSandbox::Unsandboxed));
         assert_eq!(
             filed_sandbox(&unsandboxed),
@@ -1579,7 +1548,7 @@ mod tests {
         );
         let floored = derive_act(
             raw(filing(json!({"command":"log show --last 5m"}))),
-            context(RunPosture::Fenced),
+            context(),
         )
         .unwrap();
         assert_eq!(filed_sandbox(&floored), ProcessSandboxMode::CredentialFloor);
@@ -1594,38 +1563,6 @@ mod tests {
         assert_ne!(
             coalescing_key(&floored_encoding),
             coalescing_key(&unsandboxed_encoding)
-        );
-    }
-
-    /// What `run` could already run is refused for a floored filing, but a
-    /// filing with no sandbox is never one: `run`, checks and accepted dev
-    /// commands all run under the floor's profile, which is what refused it.
-    #[test]
-    fn a_filing_with_no_sandbox_is_never_refused_as_runnable() {
-        for posture in [
-            RunPosture::Fenced,
-            RunPosture::FenceAllows {
-                desktop: "studio".into(),
-            },
-            RunPosture::DeclaredCheck,
-            RunPosture::AcceptedDevCommand,
-        ] {
-            let target = raw(filing(json!({"command":"log show","sandbox":"none"})));
-            assert!(
-                derive_act(target, context(posture.clone())).is_ok(),
-                "{posture:?}"
-            );
-        }
-        let allow = derive_act(
-            raw(filing(json!({"command":"log show"}))),
-            context(RunPosture::FenceAllows {
-                desktop: "studio".into(),
-            }),
-        )
-        .unwrap_err();
-        assert!(
-            allow.contains("file this again with `sandbox:\"none\"`"),
-            "{allow}"
         );
     }
 
@@ -1725,7 +1662,7 @@ mod tests {
         assert!(error.contains("takes no cwd"), "{error}");
     }
 
-    fn context(posture: RunPosture) -> FilingContext {
+    fn context() -> FilingContext {
         let accepted = accepted_act();
         let mut floor = live(&accepted);
         floor.executor_id = crate::fleet::desktop_executor().into();
@@ -1735,7 +1672,6 @@ mod tests {
             branch: "agent/x".into(),
             commit: "b".repeat(40),
             node: "cairn://p/p/1/1/builder".into(),
-            posture,
         }
     }
 
@@ -1760,7 +1696,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(target.executor, None, "no executor means the desktop");
-        let act = derive_act(target, context(RunPosture::Fenced)).unwrap();
+        let act = derive_act(target, context()).unwrap();
         assert_eq!(act.executor_id, "colocated");
         assert_eq!(act.device_id, "device-1");
         assert_eq!(act.branch, "agent/x");
@@ -1772,30 +1708,14 @@ mod tests {
         assert_eq!(act.declaration, None);
     }
 
+    /// A filing's act is derived without regard to how `run` would treat the
+    /// command (that is decided before filing); an executor that cannot take
+    /// the act is why it cannot be frozen.
     #[test]
-    fn a_command_run_could_already_run_is_refused_with_how() {
+    fn an_executor_that_cannot_take_the_act_is_named() {
         let target = || raw(filing(json!({"command":"gh auth status"})));
-        let allow = derive_act(
-            target(),
-            context(RunPosture::FenceAllows {
-                desktop: "studio".into(),
-            }),
-        )
-        .unwrap_err();
-        for said in [
-            "Your fence is `allow`",
-            "run it with `run`",
-            "executor:{name:\"studio\"}",
-            "login-shell PATH but no other login-shell variable",
-        ] {
-            assert!(allow.contains(said), "{said}: {allow}");
-        }
-        let check = derive_act(target(), context(RunPosture::DeclaredCheck)).unwrap_err();
-        assert!(check.contains("cairn:~/checks"), "{check}");
-        let dev = derive_act(target(), context(RunPosture::AcceptedDevCommand)).unwrap_err();
-        assert!(dev.contains("run it with `run`"), "{dev}");
-        // A fenced run whose executor cannot take the act hears why.
-        let mut unavailable = context(RunPosture::Fenced);
+        assert!(derive_act(target(), context()).is_ok());
+        let mut unavailable = context();
         unavailable.floor = Err("fenced_command is unavailable on linux-box".into());
         assert!(derive_act(target(), unavailable)
             .unwrap_err()

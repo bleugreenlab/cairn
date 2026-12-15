@@ -145,6 +145,11 @@ pub enum RunnerEventKind {
     /// A run request was answered with a `cairn://` read and nothing was
     /// filed; the detail names the requester and the read.
     FencedCommandServedByRead,
+    /// A run request the filer's own `run` would already run was carried out
+    /// through it and nothing was filed; the detail names the requester, the
+    /// posture, the executor, whether the call waited, and whether the run
+    /// detached.
+    FencedCommandRanDirectly,
     /// A turn-end tail took at least `SLOW_TAIL_MS` from its turn's settle to
     /// its end: its total, queue wait, each step's duration and its outcome.
     TurnEndTailSlow,
@@ -155,7 +160,7 @@ pub enum RunnerEventKind {
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -191,6 +196,7 @@ impl RunnerEventKind {
         Self::ResidentFloorEpisode,
         Self::AppVersionChanged,
         Self::FencedCommandServedByRead,
+        Self::FencedCommandRanDirectly,
         Self::TurnEndTailSlow,
         Self::ClaudeTranscriptRetention,
     ];
@@ -232,6 +238,7 @@ impl RunnerEventKind {
             Self::AppVersionChanged => "app_version_changed",
             Self::ResidentFloorEpisode => "resident_floor_episode",
             Self::FencedCommandServedByRead => "fenced_command_served_by_read",
+            Self::FencedCommandRanDirectly => "fenced_command_ran_directly",
             Self::TurnEndTailSlow => "turn_end_tail_slow",
             Self::ClaudeTranscriptRetention => "claude_transcript_retention",
         }

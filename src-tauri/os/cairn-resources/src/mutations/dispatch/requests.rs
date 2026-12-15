@@ -54,14 +54,24 @@ pub(super) async fn dispatch(
     }
     let summary = match resource {
         CairnResource::Requests => {
+            use super::super::not_filed::{serve_without_filing, NotFiled};
             use cairn_core::operator_requests::fenced_command::read_alternative;
             let parsed = file_input(payload).map_err(|error| build_failure(index, item, error))?;
-            if let Some(served) = read_alternative::serve_filing(orch, request, payload).await {
-                *applied_data = Some(serde_json::json!({ "servedBy": served.uri }));
-                return Ok(Some(read_alternative::served_reply(
-                    &served.uri,
-                    &served.content,
-                )));
+            match serve_without_filing(orch, request, payload).await {
+                Some(NotFiled::Read(served)) => {
+                    *applied_data = Some(serde_json::json!({ "servedBy": served.uri }));
+                    return Ok(Some(read_alternative::served_reply(
+                        &served.uri,
+                        &served.content,
+                    )));
+                }
+                Some(NotFiled::Ran(Ok(ran))) => {
+                    let reply = ran.reply();
+                    *applied_data = Some(ran.data);
+                    return Ok(Some(reply));
+                }
+                Some(NotFiled::Ran(Err(error))) => return Err(build_failure(index, item, error)),
+                None => {}
             }
             let filed = cairn_core::operator_requests::file(orch, request, parsed.input)
                 .await

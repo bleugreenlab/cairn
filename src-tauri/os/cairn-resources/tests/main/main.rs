@@ -49,6 +49,7 @@ mod ctx_self_lifecycle;
 mod execution_supersession;
 #[path = "../../../cairn-core/tests/main/execution_supersession_fixtures.rs"]
 mod execution_supersession_fixtures;
+mod fenced_command_direct_run;
 mod from_core;
 mod grant_revocation;
 #[cfg(unix)]

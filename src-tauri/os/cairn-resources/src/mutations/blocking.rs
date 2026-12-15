@@ -79,21 +79,43 @@ pub(crate) async fn run_blocking_group(
                     "Request filing requires payload",
                 );
             };
+            use super::not_filed::{serve_without_filing, NotFiled};
             use cairn_core::operator_requests::fenced_command::read_alternative;
-            if let Some(served) = read_alternative::serve_filing(orch, request, payload).await {
-                return BlockingGroupOutcome {
-                    blocking: Some(BlockingResult {
-                        text: read_alternative::served_reply(&served.uri, &served.content),
-                        artifact_uri: None,
-                        answers: None,
-                    }),
-                    applied: vec![BlockingApplied {
-                        index,
-                        summary: format!("Answered by {}; nothing was filed", served.uri),
-                        data: serde_json::json!({ "servedBy": served.uri }),
-                    }],
-                    failures: Vec::new(),
-                };
+            match serve_without_filing(orch, request, payload).await {
+                Some(NotFiled::Read(served)) => {
+                    return BlockingGroupOutcome {
+                        blocking: Some(BlockingResult {
+                            text: read_alternative::served_reply(&served.uri, &served.content),
+                            artifact_uri: None,
+                            answers: None,
+                        }),
+                        applied: vec![BlockingApplied {
+                            index,
+                            summary: format!("Answered by {}; nothing was filed", served.uri),
+                            data: serde_json::json!({ "servedBy": served.uri }),
+                        }],
+                        failures: Vec::new(),
+                    };
+                }
+                Some(NotFiled::Ran(Ok(ran))) => {
+                    return BlockingGroupOutcome {
+                        blocking: Some(BlockingResult {
+                            text: ran.text,
+                            artifact_uri: ran.batch,
+                            answers: None,
+                        }),
+                        applied: vec![BlockingApplied {
+                            index,
+                            summary: ran.summary,
+                            data: ran.data,
+                        }],
+                        failures: Vec::new(),
+                    };
+                }
+                Some(NotFiled::Ran(Err(error))) => {
+                    return BlockingGroupOutcome::refuse_all(indices, error);
+                }
+                None => {}
             }
             match cairn_core::operator_requests::wait::file_and_wait(orch, request, payload).await {
                 Ok((filed, summary, outcome)) => BlockingGroupOutcome {

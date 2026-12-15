@@ -20,6 +20,9 @@ pub(crate) use cairn_core::internal::runs::batches::control::BindCommit;
 #[cfg(test)]
 use cairn_core::internal::runs::batches::control::UNSTEERED_CAPPED_HOST_BATCH;
 use cairn_core::internal::runs::batches::control::{Background, BatchFacts, CALL_ABANDONED_REASON};
+use cairn_core::internal::runs::batches::control::{
+    NestedAnswer, FILED_WITHOUT_WAIT, NESTED_IN_WRITE,
+};
 use cairn_core::internal::runs::batches::open_calls::pending_steer_at_open;
 #[cfg(test)]
 use cairn_core::internal::runs::batches::open_calls::set_aside_open_calls_for_test as set_aside_open_calls;
@@ -40,6 +43,7 @@ use cairn_core::internal::runs::batches::types::build_slot_command_parts;
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_core::internal::runs::batches::PersistedSettlement;
 use cairn_core::internal::runs::batches::{detached, BatchControl, PlacedOn};
+use cairn_core::operator_requests::fenced_command::direct_run::NestedRun;
 mod embed;
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) mod grant_timeout_tests;
@@ -1606,8 +1610,72 @@ pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> St
     drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
     let mut normalized = request.clone();
     normalized.payload = payload;
-    let reply = handle_normalized_run(orch, &normalized, adjustments.clone()).await;
+    let reply = handle_normalized_run(orch, &normalized, adjustments.clone(), None).await;
     run_reply_with_adjustments(reply, &adjustments)
+}
+
+/// The nested call's side of [`handle_normalized_run`]: how it answers, and
+/// the batch's handle once the call has answered with it.
+struct NestedCall {
+    answer: NestedAnswer,
+    detached: std::sync::OnceLock<String>,
+}
+
+/// Run `request` (a `run` payload carried by another verb's call) through the
+/// same normalisation, admission, fence and containment as [`handle_run`],
+/// answering as `answer` says. The request carries no tool use id, so the
+/// batch is never correlated with, steered through, or parked on the
+/// carrying call.
+pub async fn handle_nested_run(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    answer: NestedAnswer,
+) -> NestedRun {
+    let call = NestedCall {
+        answer,
+        detached: std::sync::OnceLock::new(),
+    };
+    let reply = match cairn_common::run_grammar::normalize_run_input(&request.payload) {
+        Ok((mut payload, mut adjustments)) => {
+            drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
+            let mut normalized = request.clone();
+            normalized.payload = payload;
+            let reply =
+                handle_normalized_run(orch, &normalized, adjustments.clone(), Some(&call)).await;
+            run_reply_with_adjustments(reply, &adjustments)
+        }
+        Err(error) => run_input_refusal(error),
+    };
+    let envelope =
+        serde_json::from_str(&reply).unwrap_or_else(|_| cairn_common::read::RunBatchEnvelope {
+            text: reply,
+            images: Vec::new(),
+            invalid_input: false,
+            data: None,
+            over_ceiling: None,
+            items: Vec::new(),
+            batch: None,
+        });
+    NestedRun {
+        envelope,
+        detached: call.detached.into_inner(),
+    }
+}
+
+/// Why this batch's call cannot be suspended and resumed in place.
+fn unresumable_reason(control: &BatchControl) -> &'static str {
+    match control.nested.get() {
+        Some(_) => NESTED_IN_WRITE,
+        None => NO_RESUMABLE_CALL,
+    }
+}
+
+/// Why this batch went to the background at once.
+fn background_reason(control: &BatchControl) -> &'static str {
+    match control.nested.get() {
+        Some(NestedAnswer::HandleAtOnce) => FILED_WITHOUT_WAIT,
+        _ => BACKGROUND_REQUESTED,
+    }
 }
 
 /// A stated `admission.class` only ever raises what an item's command
@@ -1704,6 +1772,7 @@ async fn handle_normalized_run(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     adjustments: Vec<cairn_common::adjustment::Adjustment>,
+    nested: Option<&NestedCall>,
 ) -> String {
     let arrival = tokio::time::Instant::now();
     let payload: RunPayload = match super::parse_payload(request) {
@@ -1825,7 +1894,12 @@ async fn handle_normalized_run(
         return run_envelope(result, Vec::new());
     }
 
-    let correlated = correlate_batch_call(orch, request).await;
+    // A nested batch is not the carrying call's own `run` call, so it never
+    // claims a tool use of the turn.
+    let correlated = match nested {
+        Some(_) => None,
+        None => correlate_batch_call(orch, request).await,
+    };
     let request = correlated.as_ref().unwrap_or(request);
     let deadlines = CallDeadlines::for_request(arrival, request);
     if let Some(refusal) = reissue_refusal(orch, request).await {
@@ -1836,6 +1910,9 @@ async fn handle_normalized_run(
     // network, so it runs on the batch's own task, through publication. The
     // call's future only waits for it, and always answers by its deadline.
     let control = BatchControl::new(commit_present);
+    if let Some(nested) = nested {
+        let _ = control.nested.set(nested.answer);
+    }
     control
         .ledger
         .open(
@@ -1911,7 +1988,16 @@ async fn handle_normalized_run(
             );
         }
     });
-    answer_call(orch, request, deadlines, control, answer_rx).await
+    let reply = answer_call(orch, request, deadlines, control.clone(), answer_rx).await;
+    if let Some(nested) = nested {
+        if control
+            .answered_detached
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = nested.detached.set(control.handle());
+        }
+    }
+    reply
 }
 
 /// A page-call item's spec: a shell command, or code run by `bun` or by
@@ -3141,7 +3227,7 @@ async fn run_host_batch(
         verdict_only: settlement.verdict_only,
         background,
     });
-    if background == Background::Now {
+    if control.facts().background == Background::Now {
         control.backgrounded.notify_one();
     }
     control.phase_done("prepare");
@@ -3771,6 +3857,11 @@ async fn run_routed_batch(
     }
     control.begin_placement("waiting to be placed".to_string());
     control.prepared_for_steering.notify_one();
+    // Only a nested run filed without waiting goes to the background here: a
+    // routed batch has no item that can ask to.
+    if control.facts().background == Background::Now {
+        control.backgrounded.notify_one();
+    }
     control.phase_done("prepare");
     let task_orch = orch.clone();
     let task_control = control.clone();
@@ -5541,6 +5632,11 @@ impl CallAnswer {
             }
         }
         self.answered = true;
+        if matches!(outcome, AnswerOutcome::Detached) {
+            self.control
+                .answered_detached
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.orch.steerable_calls().close(&self.control.request_id);
         self.control.record_phases();
         self.control.record_end(outcome, envelope.len());
@@ -5828,7 +5924,10 @@ impl CallAnswer {
         match self.control.facts().background {
             Background::Never => {}
             Background::PastWindow => return self.detach(UNDECLARED_PAST_WINDOW).await,
-            Background::Now => return self.detach(BACKGROUND_REQUESTED).await,
+            Background::Now => {
+                let reason = background_reason(&self.control);
+                return self.detach(reason).await;
+            }
         }
         if !self.control.facts().may_park {
             return self
@@ -5836,7 +5935,8 @@ impl CallAnswer {
                 .await;
         }
         if self.never_parks {
-            return self.cannot_park(NO_RESUMABLE_CALL).await;
+            let reason = unresumable_reason(&self.control);
+            return self.cannot_park(reason).await;
         }
         // Admission gives up early enough that a call that cannot park still
         // has time to detach its batch before it must answer.
@@ -6249,6 +6349,11 @@ pub async fn answer_call(
         let Some(run_id) = request.run_id.as_deref() else {
             return;
         };
+        // A nested batch's carrying call is not a `run` call its turn can
+        // steer.
+        if control.nested.get().is_some() {
+            return;
+        }
         if !known_own_call(orch, request) && !transcript_records_call(orch, request, turn_id).await
         {
             return;
@@ -6298,17 +6403,34 @@ async fn serve_batch_call(
         Steered,
     }
     let control = call.control.clone();
+    // A nested run filed without waiting always answers with its handle once
+    // prepared, so its prepared signal outranks a result that is also ready:
+    // its filer is promised a handle and a notice. A refusal before
+    // preparation still answers inline, since nothing signals then.
+    let handle_first = control.nested.get() == Some(&NestedAnswer::HandleAtOnce);
     loop {
-        let waited = tokio::select! {
-            biased;
-            answer = call.wait_until(first) => FirstWait::Waited(answer.map(Box::new)),
-            () = control.backgrounded.notified() => FirstWait::Background,
-            () = control.steered.notified() => FirstWait::Steered,
+        let waited = if handle_first {
+            tokio::select! {
+                biased;
+                () = control.backgrounded.notified() => FirstWait::Background,
+                answer = call.wait_until(first) => FirstWait::Waited(answer.map(Box::new)),
+                () = control.steered.notified() => FirstWait::Steered,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                answer = call.wait_until(first) => FirstWait::Waited(answer.map(Box::new)),
+                () = control.backgrounded.notified() => FirstWait::Background,
+                () = control.steered.notified() => FirstWait::Steered,
+            }
         };
         match waited {
             FirstWait::Waited(Some(answer)) => return call.answer(*answer).await,
             FirstWait::Waited(None) => break,
-            FirstWait::Background => return call.detach(BACKGROUND_REQUESTED).await,
+            FirstWait::Background => {
+                let reason = background_reason(&control);
+                return call.detach(reason).await;
+            }
             FirstWait::Steered => {
                 if let Some(reply) = call.detach_for_message().await {
                     return reply;
@@ -6316,7 +6438,9 @@ async fn serve_batch_call(
             }
         }
     }
-    call.never_parks = cannot_resume_in_place(orch, request).await;
+    call.never_parks =
+        control.nested.get().is_some() || cannot_resume_in_place(orch, request).await;
+    let unresumable = unresumable_reason(&control);
     if deadlines.holds_past_grace() && call.control.facts().may_park && call.never_parks {
         // A call that can never park keeps waiting on its socket, but its
         // batch gets its durable record now rather than at the work deadline,
@@ -6324,7 +6448,7 @@ async fn serve_batch_call(
         // row settles quietly if the batch answers on the socket after all.
         match tokio::time::timeout_at(
             deadlines.work,
-            record_detached(orch, request, &call.control, NO_RESUMABLE_CALL),
+            record_detached(orch, request, &call.control, unresumable),
         )
         .await
         {
@@ -9293,6 +9417,69 @@ pub(crate) mod host_batch_tests {
             "the turn never yielded"
         );
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "tests passed").await;
+    }
+    /// A nested run filed without waiting answers with its handle once its
+    /// batch is prepared, even when the batch's result is ready at the same
+    /// moment; one refused before preparation answers inline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_nested_run_filed_without_waiting_prefers_its_handle_to_a_ready_result() {
+        use cairn_core::internal::runs::batches::control::{NestedAnswer, FILED_WITHOUT_WAIT};
+        let orch = env().await;
+        let mut request = call_request(declared_payload());
+        request.tool_use_id = None;
+        let deadlines = || {
+            CallDeadlines::new(
+                tokio::time::Instant::now(),
+                ms(5_000),
+                ms(200),
+                ms(10_000),
+                None,
+            )
+        };
+        let nested = || {
+            let control = BatchControl::new(false);
+            let _ = control.nested.set(NestedAnswer::HandleAtOnce);
+            control
+        };
+
+        let control = nested();
+        control.set_facts(BatchFacts {
+            store_lock: None,
+            host: false,
+            may_park: true,
+            verdict_only: false,
+            background: Background::Never,
+        });
+        assert_eq!(control.facts().background, Background::Now);
+        control.backgrounded.notify_one();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(batch_answer("tests passed"));
+        let text =
+            envelope_text(&answer_call(&orch, &request, deadlines(), control.clone(), rx).await);
+        assert_eq!(
+            text,
+            detached::background_answer_text(&control.handle(), FILED_WITHOUT_WAIT)
+        );
+        assert!(control
+            .answered_detached
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(count(&orch, "SELECT COUNT(*) FROM agent_waits").await, 0);
+        eventually(Duration::from_secs(10), || async {
+            (detached_state(&orch, &control.request_id).await.as_deref() == Some("settled"))
+                .then_some(())
+        })
+        .await
+        .expect("the ready result settles the detached batch");
+
+        let control = nested();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(batch_answer("refused before preparation"));
+        let text =
+            envelope_text(&answer_call(&orch, &request, deadlines(), control.clone(), rx).await);
+        assert_eq!(text, "refused before preparation");
+        assert!(!control
+            .answered_detached
+            .load(std::sync::atomic::Ordering::SeqCst));
     }
     /// Whether a call can park rests on its backend, never on a carried id:
     /// the native loop's call with its own id resumes in place, and a Codex

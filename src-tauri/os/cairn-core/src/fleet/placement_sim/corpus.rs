@@ -375,6 +375,7 @@ pub(in crate::fleet) const fn runner_event_class(kind: RunnerEventKind) -> Runne
         K::OperatorRequestAcceptChanged
         | K::OperatorRequestAcceptRefused
         | K::FencedCommandServedByRead
+        | K::FencedCommandRanDirectly
         | K::ExecutorLeaseChanged => Ignored(I::OperatorAction),
         K::PreviewSeedRefreshed | K::PreviewSeedFailed => Ignored(I::PreviewSeed),
         K::IssueResolutionSettled => Ignored(I::IssueResolution),
