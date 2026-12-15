@@ -117,6 +117,7 @@ pub(crate) fn room_wait_clause(status: &crate::fleet::CheckCandidateStatus) -> O
             needs,
             room_seq,
             since_unix_ms,
+            ..
         } => format!(
             "no announced room fits: needs {needs} (room #{room_seq}, since {})",
             clock_utc(*since_unix_ms)

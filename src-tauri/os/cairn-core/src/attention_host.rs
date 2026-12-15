@@ -196,6 +196,15 @@ impl AttentionHost for CoreAttentionHost {
                     )
                     .await
                 }
+                ContentRequest::ChildUnplaced {
+                    recipient,
+                    reference,
+                } => {
+                    crate::runs::batches::unplaced::render_unplaced_push_body(
+                        &self.0, recipient, reference,
+                    )
+                    .await
+                }
             }
         })
     }

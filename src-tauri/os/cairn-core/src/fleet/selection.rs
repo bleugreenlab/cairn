@@ -1713,6 +1713,39 @@ impl Fleet {
         self.unplaced_account(request_id).map(|(_, phrase)| phrase)
     }
 
+    /// Every queued request no machine is moving toward placement
+    /// ([`CheckPlacementAccount::stall`]), each with its account. Read from
+    /// this runner's dispatcher as it is now, so a request an earlier runner
+    /// process queued is never among them.
+    pub(crate) fn unplaced_stalls(&self) -> Vec<PlacementStall> {
+        self.queue
+            .waiting_rows()
+            .into_iter()
+            .filter_map(|row| self.unplaced_stall(&row.request_id))
+            .collect()
+    }
+
+    /// [`Self::unplaced_stalls`] for one request: `None` once a machine has
+    /// it, while one is moving it toward placement, or when the queue does not
+    /// hold it.
+    pub(crate) fn unplaced_stall(&self, request_id: &str) -> Option<PlacementStall> {
+        let CheckDispatchPhase::Placing {
+            placement: Some(placement),
+            ..
+        } = self.queued_request_account(request_id)?
+        else {
+            return None;
+        };
+        let structural = placement.stall()?;
+        let (since_unix_ms, account) = self.unplaced_account(request_id)?;
+        Some(PlacementStall {
+            request_id: request_id.to_string(),
+            since_unix_ms,
+            structural,
+            account,
+        })
+    }
+
     /// [`Self::unplaced_wait`] with when the wait began, for a surface that
     /// also states the start on its own.
     pub(crate) fn unplaced_account(&self, request_id: &str) -> Option<(u64, String)> {
@@ -1740,6 +1773,20 @@ impl Fleet {
         }
         Some((since_unix_ms, phrase))
     }
+}
+
+/// A queued request no machine is moving toward placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlacementStall {
+    pub(crate) request_id: String,
+    /// When the request began waiting to be placed.
+    pub(crate) since_unix_ms: u64,
+    /// Nothing it may use can ever fit it while their standing residents
+    /// remain; otherwise the shortfall is sustained but could clear.
+    pub(crate) structural: bool,
+    /// The request's placement account in the words every surface quotes
+    /// ([`Fleet::unplaced_wait`]).
+    pub(crate) account: String,
 }
 
 /// Every machine's row of a refusal owed at a request's horizon: the survey's

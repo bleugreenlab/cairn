@@ -26,6 +26,7 @@ use crate::execution::platform_gaps::{notice_lines, LaneVerdict, PlatformGap};
 const PLATFORM_GAP_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 use crate::messages::delivery::HeadTurn;
 use crate::orchestrator::Orchestrator;
+use crate::storage::RowExt;
 
 /// How long a verdictless reading must hold before it is believed.
 ///
@@ -94,6 +95,11 @@ impl Settlement {
 /// it is a verdict about a tree that is about to be replaced -- merging on that
 /// would race the agent's next commit. Only when neither holds does the absence
 /// of a wave mean the lanes have stopped.
+///
+/// `turn` is the node's turn as the reader sees it, not necessarily as stored.
+/// A turn parked on the reader's own task chain ([`parked_on_waiter`]), or the
+/// reader's own turn, cannot commit until the reader returns, so for that
+/// reader it is idle: read as stored, the two would wait on each other forever.
 pub(crate) fn classify(
     statuses: &[NodeCheckStatus],
     turn: HeadTurn,
@@ -693,6 +699,92 @@ pub enum TurnReading {
     OwnWaiter,
 }
 
+/// How many task generations [`parked_on_waiter`] walks before giving up.
+/// Delegation chains are a few deep; this only stops a corrupt cycle.
+const DELEGATION_DEPTH_BOUND: usize = 32;
+
+/// Whether node `target` is parked on `waiter`: every hop of `waiter`'s
+/// `jobs.parent_job_id` chain up to `target` is a live blocking dependency
+/// ([`blocked_on`]), so `target` cannot commit until `waiter` returns. A
+/// chain with any hop that is not one (a background task, a parent steered
+/// off its wait, a parent parked on an approval, a question, a provider limit
+/// or another wait) is not this, because the jobs above that hop resume
+/// without `waiter`. An unreadable link reads as no.
+pub(crate) async fn parked_on_waiter(orch: &Orchestrator, target: &str, waiter: &str) -> bool {
+    if waiter == target {
+        return false;
+    }
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, target).await else {
+        return false;
+    };
+    let mut child = waiter.to_string();
+    for _ in 0..DELEGATION_DEPTH_BOUND {
+        let parent = db
+            .query_opt(
+                "SELECT parent_job_id FROM jobs WHERE id=?1",
+                (child.clone(),),
+                |row| row.opt_text(0),
+            )
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        let Some(parent) = parent else {
+            return false;
+        };
+        if !blocked_on(&db, &parent, &child).await {
+            return false;
+        }
+        if parent == target {
+            return true;
+        }
+        child = parent;
+    }
+    false
+}
+
+/// Whether `parent`'s head turn is yielded on its sub-agent tasks
+/// (`dependency_wait`) and one of the blocking (non-background) packets that
+/// turn spawned is `child`.
+async fn blocked_on(db: &crate::storage::LocalDb, parent: &str, child: &str) -> bool {
+    let parked = db
+        .query_opt(
+            "SELECT j.execution_id, t.id FROM jobs j JOIN turns t ON t.id = j.current_turn_id
+              WHERE j.id = ?1 AND t.state = 'yielded' AND t.yield_reason = 'dependency_wait'",
+            (parent.to_string(),),
+            |row| Ok((row.opt_text(0)?, row.text(1)?)),
+        )
+        .await
+        .ok()
+        .flatten();
+    let Some((Some(execution_id), anchor)) = parked else {
+        return false;
+    };
+    cairn_workflow::delegated_packets::list_db(db, &execution_id)
+        .await
+        .is_ok_and(|packets| {
+            packets.iter().any(|packet| {
+                packet.parent_job_id == parent
+                    && packet.parent_turn_id.as_deref() == Some(anchor.as_str())
+                    && !packet.background
+                    && packet.result_artifact_job_id.as_deref() == Some(child)
+            })
+        })
+}
+
+/// [`node_checks_settlement`] read by another job, `waiter`, with whether the
+/// node's turn was read as idle because it is parked on `waiter`'s task chain
+/// ([`parked_on_waiter`]). Read live it would leave each waiting on the other
+/// (journal 1498); any other unfinished turn holds the lanes open as usual.
+pub async fn node_checks_settlement_for_waiter(
+    orch: &Orchestrator,
+    job_id: &str,
+    suite: Option<&str>,
+    waiter: &str,
+) -> Result<(ChecksSnapshot, bool), String> {
+    settlement_snapshot(orch, job_id, suite, TurnReading::Live, Some(waiter)).await
+}
+
 /// [`node_checks_settlement`] with the node's own turn read as `reading` says.
 pub async fn node_checks_settlement_reading(
     orch: &Orchestrator,
@@ -700,6 +792,18 @@ pub async fn node_checks_settlement_reading(
     suite: Option<&str>,
     reading: TurnReading,
 ) -> Result<ChecksSnapshot, String> {
+    settlement_snapshot(orch, job_id, suite, reading, None)
+        .await
+        .map(|(snapshot, _)| snapshot)
+}
+
+async fn settlement_snapshot(
+    orch: &Orchestrator,
+    job_id: &str,
+    suite: Option<&str>,
+    reading: TurnReading,
+    waiter: Option<&str>,
+) -> Result<(ChecksSnapshot, bool), String> {
     let retired = node_retirement(orch, job_id).await;
     let lanes_on_record = retired
         .as_ref()
@@ -759,10 +863,22 @@ pub async fn node_checks_settlement_reading(
     // A retired node's turn can no longer change the tree its lanes describe:
     // that tree's branch is gone. Holding the wait open for the turn would wait
     // on something with no bearing on the answer.
+    let mut parked_on = false;
     let turn = if retired.is_some() || reading == TurnReading::OwnWaiter {
         HeadTurn::Idle
     } else {
-        crate::messages::delivery::head_turn_for_job_async(orch, job_id).await
+        let stored = crate::messages::delivery::head_turn_for_job_async(orch, job_id).await;
+        match waiter {
+            Some(waiter) if stored.is_self_suspended() => {
+                parked_on = parked_on_waiter(orch, job_id, waiter).await;
+                if parked_on {
+                    HeadTurn::Idle
+                } else {
+                    stored
+                }
+            }
+            _ => stored,
+        }
     };
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -800,14 +916,17 @@ pub async fn node_checks_settlement_reading(
     } else {
         Vec::new()
     };
-    Ok(ChecksSnapshot {
-        statuses,
-        settlement,
-        terminal_reason,
-        wave_state,
-        retired: retired.as_ref().map(Retirement::from),
-        platform_gaps,
-    })
+    Ok((
+        ChecksSnapshot {
+            statuses,
+            settlement,
+            terminal_reason,
+            wave_state,
+            retired: retired.as_ref().map(Retirement::from),
+            platform_gaps,
+        },
+        parked_on,
+    ))
 }
 
 /// A turn-end or write wave of the node running in this process.

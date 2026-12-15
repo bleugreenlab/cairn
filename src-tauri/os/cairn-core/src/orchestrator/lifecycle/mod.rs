@@ -21,7 +21,7 @@
 
 mod backend_turn;
 pub(crate) use backend_turn::is_codex_retry_terminal_reason;
-mod child_attention;
+pub(crate) mod child_attention;
 mod child_stall;
 mod child_unhanded;
 mod child_unresumed;

@@ -11381,10 +11381,28 @@ mod terminal_finalize_tests {
             )
             .await
             .unwrap();
+        let waiting = terminal_wait(
+            &orch,
+            "dev",
+            cairn_core::internal::runs::batches::types::TerminalWaitEvent::Exit,
+            None,
+        );
 
         delete_terminal_by_resource(&orch, &node_terminal_resource("dev"))
             .await
             .unwrap();
+        // A wait on the closed terminal answers rather than polling a row that
+        // is gone: nothing can make it exit now.
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("a wait on a closed terminal answers")
+            .unwrap();
+        assert!(
+            answered
+                .as_ref()
+                .is_err_and(|error| error.contains("no longer exists")),
+            "{answered:?}"
+        );
     }
 
     /// With its executor away, a recovering terminal's delete fences it as

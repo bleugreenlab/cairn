@@ -5315,6 +5315,81 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
     assert!(local.starts_with("no announced room fits"), "{local}");
 }
 
+/// A queued request is stalled only when no machine is moving it toward
+/// placement, and structurally so only when nothing it may use can ever fit
+/// it: its pinned machine, or every machine it may run on.
+#[test]
+fn a_stall_is_read_from_typed_candidate_status() {
+    use cairn_common::executor_protocol::PlacementRejectionReason;
+    let short = |never_fits| CheckCandidateStatus::NoRoomFits {
+        needs: "memory".into(),
+        never_fits,
+        room_seq: 1,
+        since_unix_ms: 1,
+    };
+    let account =
+        |statuses: Vec<(&str, CheckCandidateStatus)>, pinned: Option<&str>| CheckPlacementAccount {
+            request_id: "request".into(),
+            attempt_id: "attempt".into(),
+            machines: statuses
+                .into_iter()
+                .map(|(name, status)| CheckPlacementCandidate {
+                    unreadable_memory: Vec::new(),
+                    executor_name: name.into(),
+                    status,
+                    superseded: None,
+                })
+                .collect(),
+            pinned: pinned.map(|name| PinnedPlacement {
+                executor_name: name.into(),
+                passed_over: Vec::new(),
+            }),
+        };
+    for moving in [
+        CheckCandidateStatus::Offered,
+        CheckCandidateStatus::HoldingRoom {
+            room_seq: 2,
+            hold: None,
+        },
+        CheckCandidateStatus::Fits { room_seq: 2 },
+    ] {
+        assert_eq!(
+            account(vec![("a", short(true)), ("b", moving.clone())], None).stall(),
+            None,
+            "{moving:?} is progress"
+        );
+    }
+    assert_eq!(
+        account(vec![("local", short(true))], Some("local")).stall(),
+        Some(true),
+        "a pinned machine whose whole capacity cannot fit it"
+    );
+    assert_eq!(
+        account(vec![("local", short(false))], Some("local")).stall(),
+        Some(false),
+        "a sustained shortfall running work could still clear"
+    );
+    assert_eq!(
+        account(
+            vec![
+                ("a", short(true)),
+                (
+                    "b",
+                    CheckCandidateStatus::NotOffered(PlacementRejectionReason::ConnectionClosed)
+                ),
+            ],
+            None
+        )
+        .stall(),
+        Some(true),
+        "a machine it may not use does not soften the verdict"
+    );
+    assert_eq!(
+        account(vec![("a", short(true)), ("b", short(false))], None).stall(),
+        Some(false)
+    );
+}
+
 /// No status an account can hold renders as silence: each machine is named
 /// in the account's sentence and has a standing of its own for its page,
 /// including a cadence turn read back from an older decision.
@@ -5333,6 +5408,7 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
         CheckCandidateStatus::OfferUndelivered { room_seq: 3 },
         CheckCandidateStatus::NoRoomFits {
             needs: "10 unit(s), 9 of 14 free".into(),
+            never_fits: false,
             room_seq: 4,
             since_unix_ms: 5,
         },

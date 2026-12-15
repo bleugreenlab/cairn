@@ -540,17 +540,19 @@ fn account_rows(
                                     let need = &candidates[executor_id].need;
                                     room_short = room_short_reason(&short, need);
                                     let capacity = announced.capacity();
-                                    let (needs, memory) = match cairn_common::executor_protocol::fits(&capacity, need) {
+                                    let (needs, memory, never_fits) = match cairn_common::executor_protocol::fits(&capacity, need) {
                                         Err(capacity_short) => (
                                             format!(
                                                 "{}; this work can never fit here while standing residents remain",
                                                 describe_room_short(&capacity_short, need, &capacity)
                                             ),
                                             short_of_memory(&capacity_short, need, &capacity),
+                                            true,
                                         ),
                                         Ok(()) => (
                                             describe_room_short(&short, need, left),
                                             short_of_memory(&short, need, left),
+                                            false,
                                         ),
                                     };
                                     // A memory shortfall says what its figure
@@ -568,6 +570,7 @@ fn account_rows(
                                     };
                                     CheckCandidateStatus::NoRoomFits {
                                         needs,
+                                        never_fits,
                                         room_seq: seq,
                                         since_unix_ms: core.room_since(executor_id).unwrap_or(0),
                                     }

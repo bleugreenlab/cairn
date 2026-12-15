@@ -70,6 +70,9 @@ pub const FACT_KIND_CHILD_UNOWNED: &str = "child_unowned";
 /// its terminal artifact, was steered once, and ended the next one without it
 /// too. Nothing resumes it automatically after that, so its parent decides.
 pub const FACT_KIND_CHILD_UNHANDED: &str = "child_unhanded";
+/// A child node's run batch has gone unplaced past the parent's bound, with
+/// the child told at the earlier one and the batch still taken by no machine.
+pub const FACT_KIND_CHILD_UNPLACED: &str = "child_unplaced";
 
 /// Whether a job status is one the projection will never move again on its own.
 ///
@@ -97,6 +100,7 @@ pub const DEFAULT_CHILD_FACT_KINDS: &[&str] = &[
     FACT_KIND_CHILD_UNRESUMED,
     FACT_KIND_CHILD_UNOWNED,
     FACT_KIND_CHILD_UNHANDED,
+    FACT_KIND_CHILD_UNPLACED,
 ];
 pub const REVIEW_LEGACY_FACT_KINDS: &[&str] = &["agent_idle_with_work", "pr_state_change"];
 

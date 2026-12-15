@@ -5,7 +5,7 @@
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::checks_settlement::{
-    node_checks_settlement, resolve_checks_target,
+    node_checks_settlement_for_waiter, resolve_checks_target,
 };
 use cairn_core::internal::execution::terminal_refs::lookup_terminal_for_wake;
 #[cfg(test)]
@@ -371,11 +371,13 @@ async fn serve_owned_wait(
                 Err(error) => return error,
             };
             let note = terminal_wait_recovery_note(&db, &record.job_id, &record.condition).await;
+            let watching = durable_suspend::claim_trigger(orch, &record.id);
             let (owned_orch, owned_db, owned_record) = (orch.clone(), db.clone(), record.clone());
             cairn_common::task::spawn(async move {
+                let _watching = watching;
                 if !handoff.parked().await {
                     log::warn!(
-                        "owned wait {} was never parked; leaving it for startup reconciliation",
+                        "owned wait {} was never parked; leaving it for the orphaned-wait sweep",
                         owned_record.id
                     );
                     return;
@@ -458,8 +460,10 @@ async fn keep_past_turn_end(
         record.run_id,
         record.job_id
     );
+    let watching = durable_suspend::claim_trigger(orch, &record.id);
     let (owned_orch, owned_db, owned_record) = (orch.clone(), db.clone(), record.clone());
     cairn_common::task::spawn(async move {
+        let _watching = watching;
         let result = match known {
             Some(result) => result,
             None => match trigger(owned_orch.clone(), owned_db.clone(), owned_record.clone()).await
@@ -644,7 +648,13 @@ async fn normalize(
             // now rather than parking a turn on it. Past this point the poller
             // treats the same errors as transients, because a momentarily
             // unreadable repository says nothing about the lanes.
-            let snapshot = node_checks_settlement(orch, &target.job_id, suite.as_deref()).await?;
+            let (snapshot, _) = node_checks_settlement_for_waiter(
+                orch,
+                &target.job_id,
+                suite.as_deref(),
+                caller_job_id,
+            )
+            .await?;
             // A dormant node's head can carry review lanes no wave is going to
             // produce (a base advance rebased it and armed nothing). Waiting on
             // it is the moment its verdict matters, so the wait arms the wave.
@@ -724,6 +734,7 @@ fn parse_duration(v: &WaitDuration) -> Result<u64, String> {
 mod tests {
     use super::*;
     use cairn_core::internal::db::DbState;
+    use cairn_core::internal::execution::checks_settlement::node_checks_settlement;
     use cairn_core::internal::runs::owned_wait::unrequested_checks;
     use cairn_core::internal::services::testing::TestServicesBuilder;
     use cairn_core::internal::storage::SearchIndex;

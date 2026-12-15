@@ -7564,7 +7564,8 @@ mod moved_wave_projection_tests {
         let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(answer["verdict"], "passed", "{answer}");
 
-        let Ok((condition, ..)) = own_checks_condition(&f.orch, target, None, None).await else {
+        let Ok((condition, ..)) = own_checks_condition(&f.orch, target.clone(), None, None).await
+        else {
             panic!("every verdict in hand arms the own wait");
         };
         let answer = tokio::time::timeout(
@@ -7576,6 +7577,152 @@ mod moved_wave_projection_tests {
         .unwrap();
         let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(answer["verdict"], "passed", "{answer}");
+
+        // A task of a task the node spawned, waiting on the node's lanes
+        // (journal 1498). While the node runs, or is self-suspended on
+        // anything but that task, its turn holds them open as for anyone; once
+        // it is parked on the task, the lanes on record are the answer.
+        use crate::execution::checks_settlement::node_checks_settlement_for_waiter;
+        f.db.execute_script(
+            "INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,parent_job_id,created_at,updated_at)
+               VALUES('job-task','project-a','issue-a','exec-a','running','task','task','job-a',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,parent_job_id,created_at,updated_at)
+               VALUES('job-grand','project-a','issue-a','exec-a','running','grand','grand','job-task',1,1);",
+        )
+        .await
+        .unwrap();
+        let spawn = |id: &str, parent: &str, turn: &str, child: &str, background: bool| {
+            let packet: crate::models::DelegatedWorkPacket =
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "parentJobId": parent,
+                    "parentTurnId": turn,
+                    "origin": "task_tool",
+                    "title": "Explore",
+                    "problemStatement": "x",
+                    "agentConfigId": "Explore",
+                    "ownership": { "cwd": "/tmp" },
+                    "outputContract": { "schemaType": "return" },
+                    "status": "running",
+                    "resultArtifactJobId": child,
+                    "background": background,
+                    "createdAt": 0
+                }))
+                .unwrap();
+            let db = f.db.clone();
+            async move {
+                cairn_workflow::delegated_packets::insert_db(&db, "exec-a", &packet)
+                    .await
+                    .unwrap();
+            }
+        };
+        spawn("pkt-task", "job-a", "turn-a", "job-task", false).await;
+        f.db.execute_script(
+            "INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at)
+               VALUES ('session-task','job-task','open','handle-task',1,1);
+             INSERT INTO turns (id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES ('turn-task','session-task','job-task',1,'running','initial',1,1);
+             UPDATE jobs SET current_session_id='session-task', current_turn_id='turn-task' WHERE id='job-task';",
+        )
+        .await
+        .unwrap();
+        let read = |waiter: &'static str| {
+            let orch = f.orch.clone();
+            async move {
+                orch.invalidate_node_check_status("job-a", "test-descendant-wait");
+                let (snapshot, parked) =
+                    node_checks_settlement_for_waiter(&orch, "job-a", None, waiter)
+                        .await
+                        .unwrap();
+                (snapshot.settlement.is_settled(), parked)
+            }
+        };
+        assert_eq!(
+            read("job-grand").await,
+            (false, false),
+            "the node is running"
+        );
+
+        f.db.execute(
+            "UPDATE turns SET state='yielded', yield_reason='permission' WHERE id='turn-a'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read("job-grand").await,
+            (false, false),
+            "parked on an approval, the node resumes without its task"
+        );
+
+        f.db.execute(
+            "UPDATE turns SET yield_reason='dependency_wait' WHERE id='turn-a'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read("job-task").await, (true, true), "parked on the task");
+        assert_eq!(
+            read("job-grand").await,
+            (false, false),
+            "the task is running, so it can return without its own task"
+        );
+        f.db.execute(
+            "UPDATE turns SET state='yielded', yield_reason='dependency_wait' WHERE id='turn-task'",
+            (),
+        )
+        .await
+        .unwrap();
+        spawn("pkt-grand-bg", "job-task", "turn-task", "job-grand", true).await;
+        assert_eq!(
+            read("job-grand").await,
+            (false, false),
+            "a background hop: the task returns without its grandchild"
+        );
+        spawn("pkt-grand", "job-task", "turn-task", "job-grand", false).await;
+        assert_eq!(
+            read("job-grand").await,
+            (true, true),
+            "every hop is a live blocking dependency"
+        );
+        assert_eq!(
+            read("job-a").await,
+            (false, false),
+            "the node is not parked on itself"
+        );
+        let stranger =
+            crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
+                .await
+                .unwrap();
+        assert!(
+            matches!(stranger.settlement, Settlement::Moving(_)),
+            "a waiter the node does not wait on still waits for its turn"
+        );
+        let descendant = Record {
+            id: "wait-descendant".into(),
+            job_id: "job-grand".into(),
+            ..record(Condition::Checks {
+                uri: target.uri.clone(),
+                job_id: "job-a".into(),
+                suite: Some("validate".into()),
+                own: false,
+            })
+        };
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            trigger(f.orch.clone(), f.db.clone(), descendant),
+        )
+        .await
+        .expect("the descendant's first poll answers")
+        .unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["verdict"], "passed", "{answer}");
+        assert!(
+            answer["targetTurn"]
+                .as_str()
+                .is_some_and(|why| why.contains("parked on the sub-agent task")),
+            "{answer}"
+        );
     }
 
     #[tokio::test]

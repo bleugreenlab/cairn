@@ -4039,6 +4039,44 @@ pub fn live_resolvers(orch: &Orchestrator) -> HashSet<String> {
         .clone()
 }
 
+/// This host's claim that a task is watching a level-triggered wait's
+/// condition ([`owned_wait::trigger`]) and will drive the wait once it holds.
+///
+/// Distinct from [`ResolverGuard`] on purpose. A trigger can watch for hours,
+/// and a steered message or a cancel must still be able to drive the same row
+/// the moment it claims it; a resolver guard held by the trigger would make
+/// that drive defer to a task that only stands down. This claim is read by
+/// one thing, [`sweep_orphaned_waits`], so a wait nothing watches is re-armed
+/// and a watched one is left alone.
+pub struct TriggerGuard {
+    triggers: Arc<std::sync::Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for TriggerGuard {
+    fn drop(&mut self) {
+        self.triggers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+/// Become the task watching wait `id`'s condition, or `None` if another task
+/// in this host already is. Claim it before spawning the task, so no sweep
+/// sees the wait unwatched in between.
+pub fn claim_trigger(orch: &Orchestrator, id: &str) -> Option<TriggerGuard> {
+    let claimed = orch
+        .wait_triggers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id.to_string());
+    claimed.then(|| TriggerGuard {
+        triggers: orch.wait_triggers.clone(),
+        id: id.to_string(),
+    })
+}
+
 /// The one entry point that drives a suspension's resolution. Every resolver --
 /// a settled `run` batch, an owned wait's trigger, an MCP continuation, startup
 /// reconciliation, and the periodic sweep -- goes through here rather than
@@ -4441,8 +4479,21 @@ pub async fn reconcile(orch: &Orchestrator) {
                 reclaim_interrupted_delivery(&db, &SuspendedCall::of(&record), None).await;
                 continue;
             }
+            // Claimed here, before the task exists, so the orphan sweep never
+            // finds this wait unwatched and arms a second trigger beside it.
+            let trigger = if row_state == "pending"
+                && LEVEL_TRIGGERED_KINDS.contains(&record.condition.kind())
+            {
+                match claim_trigger(orch, &record.id) {
+                    Some(trigger) => Some(trigger),
+                    None => continue,
+                }
+            } else {
+                None
+            };
             let (owned_orch, owned_db) = (orch.clone(), db.clone());
             cairn_common::task::spawn(async move {
+                let _trigger = trigger;
                 if row_state == "resolving" {
                     redrive_resolving(&owned_orch, &owned_db, &record, stored_result, None).await;
                     return;
@@ -4783,10 +4834,67 @@ async fn stale_resolving(
     .map_err(|error| error.to_string())
 }
 
+/// The waits whose condition [`owned_wait::trigger`] watches: the ones a
+/// restart re-arms by asking again.
+pub(crate) const LEVEL_TRIGGERED_KINDS: [&str; 5] =
+    ["duration", "terminal", "checks", "check_requests", "batch"];
+
+/// The orphan sweep's candidates, read through `idx_agent_waits_pending_owned`,
+/// whose predicate this spells exactly.
+const ORPHANED_PENDING_SQL: &str = "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at FROM agent_waits WHERE state = 'pending' AND kind IN ('duration', 'terminal', 'checks', 'check_requests', 'batch') AND created_at<=?1";
+
+/// The backstop for a level-triggered wait whose trigger task is gone while
+/// the host stays up: a task that panicked, a park whose hand-off never
+/// completed, an arm path that ended without driving its row. Startup
+/// reconciliation re-arms every pending wait once, at boot; this re-arms, every
+/// [`SWEEP_INTERVAL`], each pending one older than [`STUCK_AFTER`] that neither
+/// a trigger ([`claim_trigger`]) nor a resolver ([`claim_resolver`]) in this
+/// host holds, through the same path a restart takes. Returns how many it
+/// re-armed.
+pub(crate) async fn sweep_orphaned_waits(orch: &Orchestrator) -> usize {
+    let cutoff_ms = chrono::Utc::now().timestamp_millis() - STUCK_AFTER.as_millis() as i64;
+    let resolving = live_resolvers(orch);
+    let mut rearmed = 0;
+    for db in orch.db.all_dbs().await {
+        let rows = match db
+            .query_all(ORPHANED_PENDING_SQL, params![cutoff_ms], record_from_row)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("orphaned-wait sweep could not read suspensions: {error}");
+                continue;
+            }
+        };
+        for record in rows {
+            if resolving.contains(&record.id) {
+                continue;
+            }
+            let Some(trigger) = claim_trigger(orch, &record.id) else {
+                continue;
+            };
+            log::info!(
+                "re-arming {} ({}) of job {}: pending with nothing watching it",
+                record.id,
+                record.condition.label(),
+                record.job_id
+            );
+            let (owned_orch, owned_db) = (orch.clone(), db.clone());
+            cairn_common::task::spawn(async move {
+                let _trigger = trigger;
+                let result = resolution_after_restart(&owned_orch, &owned_db, &record).await;
+                drive_resolution(&owned_orch, &owned_db, &record, &result, false).await;
+            });
+            rearmed += 1;
+        }
+    }
+    rearmed
+}
+
 /// Spawn the single host-global scheduler for durable waits. It arms due MCP
-/// continuations every tick and runs [`sweep_stuck_resolutions`] every
-/// [`SWEEP_INTERVAL`]. Resolution belongs to the execution host, so only that
-/// host spawns this.
+/// continuations every tick and runs [`sweep_stuck_resolutions`] and
+/// [`sweep_orphaned_waits`] every [`SWEEP_INTERVAL`]. Resolution belongs to
+/// the execution host, so only that host spawns this.
 pub(crate) fn spawn_scheduler(orch: Orchestrator) {
     adopted::start(&orch);
     cairn_common::task::spawn(async move {
@@ -4805,6 +4913,11 @@ pub(crate) fn spawn_scheduler(orch: Orchestrator) {
                             outcome.settled
                         );
                     }
+                    let rearmed = sweep_orphaned_waits(&orch).await;
+                    if rearmed > 0 {
+                        log::warn!("orphaned-wait sweep re-armed {rearmed} pending wait(s) nothing was watching");
+                    }
+                    crate::runs::batches::unplaced::tick(&orch).await;
                     adopted::judge_unheard(&orch).await;
                     let lost = detached::sweep_unreported(&orch).await;
                     if lost > 0 {
@@ -7222,6 +7335,14 @@ mod tests {
             "{sweep:#?}"
         );
 
+        let orphaned = query_plan(db, ORPHANED_PENDING_SQL.replace("?1", "1000")).await;
+        assert!(
+            orphaned
+                .iter()
+                .any(|step| step.contains("idx_agent_waits_pending_owned")),
+            "{orphaned:#?}"
+        );
+
         let load = query_plan(db, LOAD_RECORD_SQL.replace("?1", "'wait-1'")).await;
         assert!(
             load.iter()
@@ -8970,6 +9091,47 @@ mod tests {
         assert!(wait_resolved_turns(&orch).await.is_empty());
         assert_eq!(wait_row(&orch, &record.id).await.0, "resolved");
         assert!(live_resolvers(&orch).is_empty());
+    }
+    /// A pending level-triggered wait whose trigger task is gone is re-armed by
+    /// the scheduler without a restart, once it is old enough, and answered
+    /// exactly once. A wait a trigger or resolver still holds is left alone.
+    #[tokio::test]
+    async fn the_orphan_sweep_rearms_a_pending_wait_nothing_watches() {
+        let (orch, base, _) = durable_env().await;
+        let record = Record {
+            id: "wait-orphaned".into(),
+            ..base
+        };
+        insert(&orch.db.local, &record).await.unwrap();
+        register_warm(&orch);
+        assert_eq!(
+            sweep_orphaned_waits(&orch).await,
+            0,
+            "a wait armed just now is still its arm path's"
+        );
+
+        let aged = chrono::Utc::now().timestamp_millis() - STALE.as_millis() as i64;
+        orch.db
+            .local
+            .execute(
+                "UPDATE agent_waits SET created_at=?2 WHERE id=?1",
+                (record.id.clone(), aged),
+            )
+            .await
+            .unwrap();
+        let watching = claim_trigger(&orch, &record.id).unwrap();
+        assert_eq!(sweep_orphaned_waits(&orch).await, 0, "a trigger watches it");
+        drop(watching);
+        let resolving = claim_resolver(&orch, &record.id).unwrap();
+        assert_eq!(sweep_orphaned_waits(&orch).await, 0, "a resolver holds it");
+        drop(resolving);
+
+        assert_eq!(sweep_orphaned_waits(&orch).await, 1);
+        await_wait_state(&orch, &record.id, "resolved").await;
+        assert_eq!(sweep_orphaned_waits(&orch).await, 0);
+        assert_eq!(tool_results(&orch).await.len(), 1);
+        let successors = wait_resolved_turns(&orch).await;
+        assert_eq!(successors.len(), 1, "exactly one WaitResolved successor");
     }
     /// A failed release after a failed append orphans a delivery claim while the
     /// host is up. The sweep's bounded reclaim gives back an old claim with no

@@ -12038,6 +12038,12 @@ pub struct LearnedResourceEstimate {
 /// own admission and the room it announces, and the runner reads that room.
 /// An older executor keeps charging each terminal a unit until it updates,
 /// which only makes it more conservative; no runner reads it wrongly.
+///
+/// cairn/9580 does not move the number. The runner's own account of a queued
+/// request (`CheckCandidateStatus::NoRoomFits`) records whether the work could
+/// fit a machine's whole announced capacity, and the runner reads that account
+/// to escalate a run batch no machine will take. Both are runner state derived
+/// from room every executor already announces; no frame or field changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above

@@ -2062,6 +2062,25 @@ pub async fn render_push_resolved_item(
         }
     }
 
+    // A `child-unplaced:` push says a child's run batch has gone unplaced
+    // past the parent's bound. Re-derived at delivery, so a batch placed or
+    // ended since says so.
+    if push
+        .key
+        .starts_with(&format!("{}:", crate::push::CHILD_UNPLACED_PUSH_PREFIX))
+    {
+        if let Some(body) = runtime
+            .host
+            .render_content(ContentRequest::ChildUnplaced {
+                recipient: &push.recipient,
+                reference: &push.content_ref,
+            })
+            .await
+        {
+            return format!("{header}\n\n{body}").into();
+        }
+    }
+
     // A `direct:` push carries frozen message content, not an idempotent
     // resolvable referent. Resolve it from the durable `messages` row rather
     // than from `content_ref` (which is the conversation surface the wake card

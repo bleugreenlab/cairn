@@ -7,8 +7,8 @@ use super::batches::types::TerminalWaitEvent;
 use super::durable_suspend::{self, Condition, Record};
 use crate::execution::checks::requests::CheckRequestRow;
 use crate::execution::checks_settlement::{
-    node_checks_settlement_reading, ChecksSnapshot, ChecksTarget, Settlement, TurnReading,
-    VERDICTLESS_DWELL_MS,
+    node_checks_settlement_for_waiter, node_checks_settlement_reading, ChecksSnapshot,
+    ChecksTarget, Settlement, TurnReading, VERDICTLESS_DWELL_MS,
 };
 use crate::execution::terminal_recovery_clock;
 use crate::execution::terminal_refs::{lookup_terminal_for_wake, TerminalOwner};
@@ -582,25 +582,46 @@ async fn batch_outcome(
     let Some((end, received_ms)) = ledger else {
         return Ok(None);
     };
-    match end.as_deref() {
-        // Its detached row is being written; the next pass reads it.
-        Some("detached") => Ok(None),
-        Some(end) => Ok(Some(format!(
-            "Batch {uri} settled: its call ended ({end}) and carried the result to the turn that made it, so there is no detached output to return. `{uri}` holds its whole lifecycle."
-        ))),
-        None => {
-            let held = detached::batch_is_live(orch, request_id)
-                || durable_suspend::pending_run_batch_wait(db, request_id)
-                    .await?
-                    .is_some();
-            let age = chrono::Utc::now().timestamp_millis() - received_ms.unwrap_or(i64::MAX);
-            Ok((!held && age >= BATCH_UNHELD_GRACE_MS).then(|| {
-                format!(
-                    "Batch {uri} lost: nothing in this Cairn holds it and its call recorded no ending, so it can no longer report and its outcome is unknown. `{uri}` holds what was recorded."
-                )
-            }))
+    // `detached` with no detached row is the moment its row is being written,
+    // and the next pass reads it; past the grace with nothing holding it, the
+    // row never landed and nothing will report it.
+    let unrecorded = match end.as_deref() {
+        Some("detached") => "its call detached it but no detached record exists",
+        Some(end) => {
+            return Ok(Some(format!(
+                "Batch {uri} settled: its call ended ({end}) and carried the result to the turn that made it, so there is no detached output to return. `{uri}` holds its whole lifecycle."
+            )))
         }
-    }
+        None => "its call recorded no ending",
+    };
+    let held = detached::batch_is_live(orch, request_id)
+        || durable_suspend::pending_run_batch_wait(db, request_id)
+            .await?
+            .is_some();
+    Ok(unheld_batch_lost(
+        uri,
+        unrecorded,
+        held,
+        received_ms,
+        chrono::Utc::now().timestamp_millis(),
+    ))
+}
+
+/// A batch nothing holds and nothing recorded an outcome for, once
+/// [`BATCH_UNHELD_GRACE_MS`] has passed since its request: lost.
+fn unheld_batch_lost(
+    uri: &str,
+    unrecorded: &str,
+    held: bool,
+    received_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<String> {
+    let age = now_ms - received_ms.unwrap_or(i64::MAX);
+    (!held && age >= BATCH_UNHELD_GRACE_MS).then(|| {
+        format!(
+            "Batch {uri} lost: nothing in this Cairn holds it and {unrecorded}, so it can no longer report and its outcome is unknown. `{uri}` holds what was recorded."
+        )
+    })
 }
 
 /// A settled or lost batch's answer: one line naming how it ended, then the
@@ -660,11 +681,6 @@ async fn checks(
     own: bool,
 ) -> Result<String, String> {
     let (wait_id, created) = (wait.id.as_str(), wait.created);
-    let reading = if own {
-        TurnReading::OwnWaiter
-    } else {
-        TurnReading::Live
-    };
     const IN_FLIGHT_POLL: Duration = Duration::from_secs(2);
     const QUIET_POLL: Duration = Duration::from_secs(10);
     /// How long the target may stay unreadable before the wait gives up on it.
@@ -687,10 +703,19 @@ async fn checks(
     crate::orchestrator::wakes::take_settle_wake_back(orch, &wait.job_id, uri).await;
     loop {
         stand_down_if_settled(db, wait_id).await?;
-        let snapshot = match node_checks_settlement_reading(orch, job_id, suite, reading).await {
-            Ok(snapshot) => {
+        // A node's own wait reads its own turn as idle; anyone else's reads
+        // it live unless it is parked on the waiter's own task chain.
+        let read = if own {
+            node_checks_settlement_reading(orch, job_id, suite, TurnReading::OwnWaiter)
+                .await
+                .map(|snapshot| (snapshot, false))
+        } else {
+            node_checks_settlement_for_waiter(orch, job_id, suite, &wait.job_id).await
+        };
+        let (snapshot, parked_on_waiter) = match read {
+            Ok(read) => {
                 unavailable_since = None;
-                snapshot
+                read
             }
             // Armed against a target that resolved, so a read that fails now is
             // a transient (a busy repository, a replica reopening) -- until it
@@ -716,12 +741,14 @@ async fn checks(
             // is gone, so no wave can arm for them, and the restart-protection
             // dwell guards a window that can no longer open.
             Settlement::Settled { .. } if snapshot.retired.is_some() => {
-                return settled_node_result(orch, job_id, uri, suite, &snapshot, now - created)
-                    .await
+                let answer =
+                    settled_node_result(orch, job_id, uri, suite, &snapshot, now - created).await;
+                return noting_parked_on_waiter(parked_on_waiter, answer);
             }
             Settlement::Settled { verdictless } if verdictless.is_empty() => {
-                return settled_node_result(orch, job_id, uri, suite, &snapshot, now - created)
-                    .await
+                let answer =
+                    settled_node_result(orch, job_id, uri, suite, &snapshot, now - created).await;
+                return noting_parked_on_waiter(parked_on_waiter, answer);
             }
             // An own wait was armed on a wave in flight, and nothing but this
             // turn's end arms the next one, so there is no restart window to
@@ -738,8 +765,10 @@ async fn checks(
             Settlement::Settled { .. } => {
                 let since = *verdictless_since.get_or_insert(now);
                 if now - since >= VERDICTLESS_DWELL_MS {
-                    return settled_node_result(orch, job_id, uri, suite, &snapshot, now - created)
-                        .await;
+                    let answer =
+                        settled_node_result(orch, job_id, uri, suite, &snapshot, now - created)
+                            .await;
+                    return noting_parked_on_waiter(parked_on_waiter, answer);
                 }
             }
             Settlement::Moving(moving) => {
@@ -815,6 +844,11 @@ async fn check_requests(
             if let Some(row) = requests::load_request(&request_db, project_id, id).await? {
                 rows.push(row);
             }
+        }
+        // Every row gone (a deleted project, a pruned request): nothing can
+        // answer the wait, and an empty set must not read as all passed.
+        if rows.is_empty() {
+            return Err(missing_requests_error(uri, ids));
         }
         if rows.iter().all(|row| !row.is_open()) {
             let mut answers = Vec::new();
@@ -909,6 +943,14 @@ async fn check_requests(
         }
         let _ = tokio::time::timeout(patience, settled.changed()).await;
     }
+}
+
+/// The answer of a check-requests wait none of whose requests exist any more.
+fn missing_requests_error(uri: &str, ids: &[String]) -> String {
+    format!(
+        "None of the check requests this wait on {uri} was armed on exist any more ({}), so no verdict can arrive and nothing passed. Read {uri} for what is open now.",
+        ids.join(", ")
+    )
 }
 
 // How long a checks wait stays parked on work no machine has taken before it
@@ -1134,6 +1176,29 @@ pub async fn unrequested_checks(
         .collect())
 }
 
+/// Why an answer about a node parked on the waiter's task chain came while
+/// that node's turn is unfinished.
+const PARKED_ON_WAITER: &str = "This node is parked on the sub-agent task you belong to, so it cannot commit until that task returns; these are its lanes as they stand.";
+
+/// `answer` with [`PARKED_ON_WAITER`] as its `targetTurn` when the snapshot
+/// it came from read the node's turn as parked on the waiter.
+fn noting_parked_on_waiter(
+    parked_on_waiter: bool,
+    answer: Result<String, String>,
+) -> Result<String, String> {
+    let answer = answer?;
+    if !parked_on_waiter {
+        return Ok(answer);
+    }
+    Ok(match serde_json::from_str::<serde_json::Value>(&answer) {
+        Ok(serde_json::Value::Object(mut fields)) => {
+            fields.insert("targetTurn".into(), PARKED_ON_WAITER.into());
+            serde_json::Value::Object(fields).to_string()
+        }
+        _ => format!("{answer}\n\n{PARKED_ON_WAITER}"),
+    })
+}
+
 async fn settled_node_result(
     orch: &Orchestrator,
     job_id: &str,
@@ -1320,6 +1385,52 @@ async fn terminal(
 #[cfg(test)]
 mod tests {
     use super::settled_result;
+
+    /// A batch whose ledger says it detached but whose detached row never
+    /// landed is lost once nothing holds it past the grace, like one whose
+    /// call recorded no ending; until then the row may still be on its way.
+    #[test]
+    fn an_unheld_batch_with_no_record_is_lost_only_past_the_grace() {
+        use super::{unheld_batch_lost, BATCH_UNHELD_GRACE_MS};
+        let uri = "cairn://p/cairn/1/1/builder/batches/3";
+        let why = "its call detached it but no detached record exists";
+        let now = 10 * BATCH_UNHELD_GRACE_MS;
+        let old = Some(now - BATCH_UNHELD_GRACE_MS);
+        assert_eq!(unheld_batch_lost(uri, why, true, old, now), None);
+        assert_eq!(unheld_batch_lost(uri, why, false, Some(now - 1), now), None);
+        assert_eq!(unheld_batch_lost(uri, why, false, None, now), None);
+        let lost = unheld_batch_lost(uri, why, false, old, now).unwrap();
+        assert!(lost.starts_with(&format!("Batch {uri} lost")), "{lost}");
+        assert!(lost.contains(why), "{lost}");
+    }
+
+    /// A wait on check requests that no longer exist names them and errors;
+    /// an empty set must never read as every request passed.
+    #[tokio::test]
+    async fn a_wait_on_vanished_check_requests_errors_rather_than_passing() {
+        use crate::runs::durable_suspend::{testing::durable_env, Condition, Record};
+        let (orch, base, _) = durable_env().await;
+        let record = Record {
+            condition: Condition::CheckRequests {
+                uri: "cairn://p/prj/1/1/builder/checks/requests".into(),
+                project_id: "p".into(),
+                ids: vec!["gone-1".into(), "gone-2".into()],
+            },
+            deadline: None,
+            ..base
+        };
+        crate::runs::durable_suspend::park_for_test(&orch.db.local, &record)
+            .await
+            .unwrap();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::trigger(orch.clone(), orch.db.local.clone(), record),
+        )
+        .await
+        .expect("the first pass answers");
+        let error = answer.expect_err("no request is not a pass");
+        assert!(error.contains("gone-1, gone-2"), "{error}");
+    }
 
     /// An own-lanes wait with nothing in flight names the wake to end the turn
     /// on and how a session that runs straight into its next turn waits there.

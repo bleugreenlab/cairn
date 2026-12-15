@@ -145,6 +145,7 @@ mod requirements;
 mod residency_routes;
 mod selection;
 
+pub(crate) use selection::PlacementStall;
 pub(crate) use selection::UnplaceableReason;
 
 use colocated::require_colocated_population;
@@ -558,8 +559,12 @@ pub(crate) enum CheckCandidateStatus {
     OfferUndelivered { room_seq: u64 },
     /// What is left of the room it announced does not fit the request:
     /// `needs` says what the room is short of, from the shared `fits`.
+    /// `never_fits` when even the machine's whole capacity does not, so the
+    /// work waits on its standing residents leaving rather than on running
+    /// work ending.
     NoRoomFits {
         needs: String,
+        never_fits: bool,
         room_seq: u64,
         since_unix_ms: u64,
     },
@@ -604,7 +609,67 @@ pub(crate) enum CheckCandidateStatus {
     NotOffered(PlacementRejectionReason),
 }
 
+impl CheckPlacementAccount {
+    /// Whether the request is stalled: `None` while any machine is moving it
+    /// toward placement (offered it, holds or was asked to hold room for it,
+    /// owes it a re-offer, or has fitting room), since that wait is transient.
+    /// Otherwise `Some(structural)`: `true` when nothing it may use can ever
+    /// fit it while their standing residents remain (its pinned machine, or
+    /// every machine it may run on), `false` for a sustained shortfall that
+    /// running work ending could still clear.
+    pub(crate) fn stall(&self) -> Option<bool> {
+        if self
+            .machines
+            .iter()
+            .any(|machine| machine.status.moves_placement())
+        {
+            return None;
+        }
+        let never = |machine: &CheckPlacementCandidate| {
+            matches!(
+                machine.status,
+                CheckCandidateStatus::NoRoomFits {
+                    never_fits: true,
+                    ..
+                }
+            )
+        };
+        let structural = match &self.pinned {
+            Some(pinned) => self
+                .machines
+                .iter()
+                .find(|machine| machine.executor_name == pinned.executor_name)
+                .is_some_and(never),
+            None => {
+                let mut usable = self
+                    .machines
+                    .iter()
+                    .filter(|machine| {
+                        !matches!(machine.status, CheckCandidateStatus::NotOffered(_))
+                    })
+                    .peekable();
+                usable.peek().is_some() && usable.all(never)
+            }
+        };
+        Some(structural)
+    }
+}
+
 impl CheckCandidateStatus {
+    /// Whether this machine is moving the request toward placement now, so a
+    /// wait on it is transient rather than stalled.
+    pub(crate) fn moves_placement(&self) -> bool {
+        matches!(
+            self,
+            Self::Offered
+                | Self::HoldingRoom { .. }
+                | Self::HoldLost { .. }
+                | Self::OfferUndelivered { .. }
+                | Self::Fits { .. }
+                | Self::WaitsFor { .. }
+        )
+    }
+
     /// The status as a placement decision's rejection row. Every status has
     /// one: a machine the request waits on for room is recorded with the
     /// account's own clause ([`PlacementRejectionReason::WaitingForRoom`]),

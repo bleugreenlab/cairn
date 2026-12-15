@@ -186,4 +186,8 @@ pub enum ContentRequest<'a> {
         recipient: &'a str,
         reference: &'a str,
     },
+    ChildUnplaced {
+        recipient: &'a str,
+        reference: &'a str,
+    },
 }

@@ -931,6 +931,7 @@ impl OrchestratorBuilder {
             codemap_refresh_in_flight: Arc::new(Mutex::new(HashSet::new())),
             session_reseed_fallback_attempted: Arc::new(Mutex::new(HashSet::new())),
             suspension_resolvers: Arc::new(Mutex::new(HashSet::new())),
+            wait_triggers: Arc::new(Mutex::new(HashSet::new())),
             adoption: Arc::default(),
             turn_end_checks_in_flight: Arc::new(Mutex::new(HashMap::new())),
             review_deferrals: Arc::default(),
@@ -2113,6 +2114,10 @@ pub struct Orchestrator {
     /// Held through `durable_suspend::claim_resolver`'s guard, so the periodic
     /// sweep never re-drives a row its own resolver is still working.
     pub(crate) suspension_resolvers: Arc<Mutex<HashSet<String>>>,
+    /// Level-triggered waits whose trigger task is alive in this host, by wait
+    /// id. Held through `durable_suspend::claim_trigger`'s guard, so the orphan
+    /// sweep re-arms only a pending wait nothing is watching.
+    pub(crate) wait_triggers: Arc<Mutex<HashSet<String>>>,
     /// What this runner process adopts of results its predecessors' batches
     /// left on their machines (`runs::batches::adopted`).
     pub(crate) adoption: Arc<crate::runs::batches::adopted::AdoptionState>,

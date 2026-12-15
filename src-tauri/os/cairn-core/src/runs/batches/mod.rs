@@ -21,6 +21,7 @@ pub mod settlement;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 pub mod types;
+pub mod unplaced;
 
 pub use control::BatchControl;
 pub(crate) use records::PersistedResolution;

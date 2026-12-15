@@ -39,6 +39,12 @@ pub const CHILD_UNOWNED_PUSH_PREFIX: &str = "child-unowned";
 /// next turn ended without it too (cairn/8038). Keyed by the child NODE uri,
 /// for the same reason as [`CHILD_UNRESUMED_PUSH_PREFIX`].
 pub const CHILD_UNHANDED_PUSH_PREFIX: &str = "child-unhanded";
+/// Push source for a child node's run batch that no machine has taken long
+/// after the child itself was told (tenet 1548 rung 3). Keyed by the batch's
+/// address under the child node (`child-unplaced:{node}/batches/{n}`), which
+/// reduces to the child's issue for mutes like every other child fact, and
+/// fingerprinted on the batch's request id.
+pub const CHILD_UNPLACED_PUSH_PREFIX: &str = "child-unplaced";
 
 use std::collections::{HashMap, HashSet};
 
@@ -442,6 +448,7 @@ pub fn push_kind_headline(prefix: &str) -> Option<(&'static str, &'static str)> 
         CHILD_UNRESUMED_PUSH_PREFIX => ("child", "A child's restart resume did not take"),
         CHILD_UNOWNED_PUSH_PREFIX => ("child", "A child is stuck with nothing running it"),
         CHILD_UNHANDED_PUSH_PREFIX => ("child", "A child stopped without handing off"),
+        CHILD_UNPLACED_PUSH_PREFIX => ("child", "A child's run batch is not being placed"),
         "child-safety" => ("child", "A child node paused for safety"),
         "queue" => ("queue", "Held work started or moved by someone else"),
         "measure" => ("measure", "Measurement settled"),
@@ -625,6 +632,9 @@ pub(crate) async fn source_mute_downgrade(
         }
         crate::push::CHILD_UNHANDED_PUSH_PREFIX => {
             (SOURCE_KIND_ISSUE, crate::wakes::FACT_KIND_CHILD_UNHANDED)
+        }
+        crate::push::CHILD_UNPLACED_PUSH_PREFIX => {
+            (SOURCE_KIND_ISSUE, crate::wakes::FACT_KIND_CHILD_UNPLACED)
         }
         _ => return Ok(requested),
     };
@@ -2903,6 +2913,7 @@ mod tests {
             CHILD_UNRESUMED_PUSH_PREFIX,
             CHILD_UNOWNED_PUSH_PREFIX,
             CHILD_UNHANDED_PUSH_PREFIX,
+            CHILD_UNPLACED_PUSH_PREFIX,
             "child-safety",
             "queue",
             "queue-placement",
