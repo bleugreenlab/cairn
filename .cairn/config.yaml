@@ -1354,6 +1354,13 @@ checks:
   # The whole suite runs on Linux only (cairn/7557): the macOS row averaged
   # 2,918 s, and the platform-gated code it covered is held by macos-compile,
   # macos-tests, executor-windows-check and windows-tests.
+  #
+  # jj is deliberately not a required toolchain: it is not one executors
+  # advertise (TOOLCHAINS in cairn-common's toolchain_requirements.rs), and the
+  # runner supplies its own, the pinned binary ensure-sidecar.ts fetches or
+  # else the executor-managed one, so a host's jj never enters the verdict. A
+  # lane without jj fails: lane_capabilities goes red and every jj-gated test
+  # is an undeclared jj-unavailable skip.
   rust-tests:
     command: bun run test:rust {changedFiles}
     fullCommand: bun run test:rust:full

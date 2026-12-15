@@ -2400,25 +2400,17 @@ fn seal_amend_squashes_in_unmanaged_unbookmarked_checkout() {
 #[test]
 #[serial_test::serial(jj)]
 fn jj_shim_intercepts_update_stale_and_passes_through() {
-    let Some(bin) = jj_bin() else {
-        eprintln!("skipping jj_shim_intercepts_update_stale_and_passes_through: jj not resolvable");
-        return;
-    };
+    let Some(bin) = jj_bin() else { return };
     // The universal jj shim forwards to an ABSOLUTE bundled path (never a bare
     // `jj`, which would infinitely re-exec through the on-PATH shim), so resolve
-    // an absolute jj to bake in; skip if only a bare `jj` is available.
+    // an absolute jj to bake in. A bare `jj` resolved, so PATH holds one: a
+    // lookup that disagrees is a defect, never a skip.
     let abs_jj = if std::path::Path::new(&bin).is_absolute() {
         bin.clone()
     } else {
-        match cairn_platform::env::find_binary("jj") {
-            Ok(p) => p,
-            Err(_) => {
-                eprintln!(
-                    "skipping jj_shim_intercepts_update_stale_and_passes_through: no absolute jj"
-                );
-                return;
-            }
-        }
+        cairn_platform::env::find_binary("jj").unwrap_or_else(|error| {
+            panic!("jj_bin resolved {bin} but find_binary(\"jj\") failed: {error}")
+        })
     };
     let home = TempDir::new().unwrap();
     let bin_dir = home.path().join("bin");

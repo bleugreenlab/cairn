@@ -241,21 +241,42 @@ pub fn skip_unless_jj<T>(resolved: Option<T>, record: impl FnOnce(&str, &str)) -
 /// diagnosing a stale store against that no-op. A resolved shim is unwrapped to
 /// the binary it forwards to, read out of the `exec` line Cairn generated.
 pub fn resolve_jj() -> Option<String> {
-    let bin = provisioned_jj()
-        .map(|path| path.to_string_lossy().into_owned())
-        .or_else(|| {
-            std::env::var("CAIRN_JJ_BIN")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| "jj".to_string());
-    let bin = cairn_platform::env::real_jj_behind_shim(&bin).unwrap_or(bin);
-    cairn_platform::env::command(&bin)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-        .then_some(bin)
+    resolve_jj_among(default_jj_candidates())
+}
+
+/// The first of `candidates` that, unwrapped from Cairn's shim, answers
+/// `--version`; `None` when none does.
+///
+/// [`resolve_jj`] is this over [`default_jj_candidates`]. A test that must see
+/// jj unresolvable names its own candidates, since the provisioned artifact is
+/// found from the test binary's location and no environment change hides it.
+pub fn resolve_jj_among(candidates: impl IntoIterator<Item = String>) -> Option<String> {
+    candidates.into_iter().find_map(|bin| {
+        let bin = cairn_platform::env::real_jj_behind_shim(&bin).unwrap_or(bin);
+        cairn_platform::env::command(&bin)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            .then_some(bin)
+    })
+}
+
+/// The first jj [`resolve_jj`] would try, in order: the [`provisioned_jj`]
+/// artifact when present, else a non-empty `CAIRN_JJ_BIN`, else a bare `jj`
+/// looked up on PATH. Only the first is probed, so an artifact that is present
+/// but broken never falls through to whatever PATH holds.
+fn default_jj_candidates() -> Option<String> {
+    Some(
+        provisioned_jj()
+            .map(|path| path.to_string_lossy().into_owned())
+            .or_else(|| {
+                std::env::var("CAIRN_JJ_BIN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "jj".to_string()),
+    )
 }
 
 /// The `jj --version` line of `bin`, probed once per binary per process.
@@ -818,6 +839,34 @@ mod tests {
                 "an_unresolvable_jj_records_the_calling_test_as_a_jj_skip".to_string(),
                 JJ_UNAVAILABLE_SKIP_REASON.to_string()
             )]
+        );
+    }
+
+    /// The whole guard with nothing resolvable: resolution yields `None`, and
+    /// the guard writes the calling test's `jj-unavailable` line through the
+    /// skip ledger's own writer, which the runner counts as an undeclared skip
+    /// that fails the run rather than as a pass.
+    #[test]
+    fn an_unresolvable_jj_is_recorded_as_a_skip_never_a_silent_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path_dir = dir.path().join("empty-path");
+        std::fs::create_dir(&empty_path_dir).unwrap();
+        let candidates = [
+            dir.path().join("no-such-dir").join("jj"),
+            empty_path_dir.join("jj"),
+        ]
+        .map(|path| path.to_string_lossy().into_owned());
+        let resolved = resolve_jj_among(candidates);
+        assert_eq!(resolved, None);
+
+        let log = dir.path().join("skips.log");
+        let guarded = skip_unless_jj(resolved, |test, reason| {
+            cairn_common::skip_ledger::record_skip_to(&log, test, reason)
+        });
+        assert_eq!(guarded, None);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "an_unresolvable_jj_is_recorded_as_a_skip_never_a_silent_pass\tjj-unavailable\n"
         );
     }
 

@@ -32,8 +32,13 @@ pub const OBSERVATION_MARKER: &str = "#observation";
 /// Record that `test` skipped for `reason`, best-effort, when a skip log exists.
 pub fn record_skip(test: &str, reason: &str) {
     if let Some(log) = std::env::var_os(SKIP_LOG_ENV) {
-        append_line(Path::new(&log), &format!("{test}\t{reason}\n"));
+        record_skip_to(Path::new(&log), test, reason);
     }
+}
+
+/// Append the skip line for `test` and `reason` to the skip log at `log`.
+pub fn record_skip_to(log: &Path, test: &str, reason: &str) {
+    append_line(log, &format!("{test}\t{reason}\n"));
 }
 
 /// Record an observation of kind `kind` beside the run's skips, best-effort,
