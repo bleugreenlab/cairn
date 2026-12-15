@@ -117,6 +117,12 @@ pub(crate) fn claude_launch_credential(
             let config_dir = subscriptions
                 .claude_home(orch, account_id)
                 .ok_or_else(|| format!("Claude profile {account_id} has no home"))?;
+            // A profile provisioned before the setting existed gains it here,
+            // before its CLI can sweep the shared transcript store on the
+            // CLI's own 30-day default. Never a reason to refuse the launch.
+            if let Err(error) = cairn_models::claude::settings::ensure_cleanup_period(&config_dir) {
+                log::warn!("Claude profile {account_id}: {error}");
+            }
             Ok(ClaudeLaunchCredential {
                 secrets: credential.env,
                 generation: Some(credential.generation),

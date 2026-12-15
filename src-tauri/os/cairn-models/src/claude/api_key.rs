@@ -8,21 +8,23 @@
 //!
 //! The directory is not an account home: nothing signs in to it, it holds no
 //! credential (the key travels on an inherited descriptor and the CLI writes it
-//! nowhere) and no `settings.json`, and it is shared by every API-key account,
-//! so a conversation resumes on whichever key routing picks. What it does hold
-//! is what the CLI writes for Cairn's sessions: its `.claude.json`, and the
-//! `projects/` transcripts a resume replays. It lives in the public tree
-//! because API keys work in builds without subscription support.
+//! nowhere), and it is shared by every API-key account, so a conversation
+//! resumes on whichever key routing picks. What it does hold is what the CLI
+//! writes for Cairn's sessions, its `.claude.json` and the `projects/`
+//! transcripts a resume replays, and the one `settings.json` key Cairn writes
+//! ([`crate::claude::settings`]) so the CLI never sweeps those transcripts on
+//! its own schedule. It lives in the public tree because API keys work in
+//! builds without subscription support.
 
 use std::path::{Path, PathBuf};
+
+use cairn_common::claude_stores::CLAUDE_API_KEY_HOME_DIR as API_KEY_HOME_DIR;
 
 use crate::interface::session::SecretEnv;
 
 /// The name a Claude CLI knows an Anthropic API key by. A launch carries the
 /// key under this name and `ClaudeCli` decides how it travels.
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
-
-const API_KEY_HOME_DIR: &str = "claude-api-key";
 
 /// Where API-key launches run, under the configuration root `config_dir`.
 pub fn api_key_home(config_dir: &Path) -> PathBuf {
@@ -47,6 +49,7 @@ pub fn prepare_api_key_home(config_dir: &Path) -> Result<PathBuf, String> {
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("could not restrict {}: {e}", home.display()))?;
     }
+    crate::claude::settings::ensure_cleanup_period(&home)?;
     Ok(home)
 }
 
@@ -70,6 +73,7 @@ mod tests {
         assert_eq!(home, api_key_home(root.path()));
         assert!(home.starts_with(root.path()));
         assert!(home.is_dir());
+        assert!(!crate::claude::settings::ensure_cleanup_period(&home).unwrap());
         if let Some(user_home) = std::env::var_os("HOME").map(PathBuf::from) {
             assert_ne!(home, user_home);
             assert_ne!(home, user_home.join(".claude"));

@@ -38616,12 +38616,12 @@ mod tests {
         assert_eq!(telemetry.restored_holdings, None);
 
         let holding = UnreclaimableHolding {
-            path: "claude-profiles/_transcripts".into(),
+            path: "inference/sources".into(),
             bytes: 14,
             newest_modified_unix_ms: Some(9),
             reason: UnreclaimableReason::Undecided,
-            owner: Some("harness".into()),
-            issue: Some("cairn://p/cairn/6759".into()),
+            owner: Some("models".into()),
+            issue: Some("cairn://p/cairn/8359".into()),
         };
         let wire = serde_json::to_value(&holding).unwrap();
         assert_eq!(wire["reason"], "undecided");

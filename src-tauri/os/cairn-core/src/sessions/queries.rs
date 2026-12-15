@@ -90,13 +90,21 @@ impl RotationReason {
 /// the closed session's native conversation, so the reopened node picks its
 /// work back up with its context intact.
 pub(crate) fn continues_closed_work(parent: &Session) -> bool {
-    use cairn_workflow::advancement::SessionCloseReason;
     parent.status == crate::models::SessionStatus::Closed
         && parent
             .terminal_reason
             .as_deref()
-            .and_then(SessionCloseReason::parse)
-            .is_some_and(|reason| reason != SessionCloseReason::Superseded)
+            .is_some_and(reopenable_close_reason)
+}
+
+/// Whether a session closed with `terminal_reason` can be reopened by forking
+/// its native conversation: a reason a cancel or a resolution records, other
+/// than a superseded attempt. Claude transcript retention keeps such a
+/// session's record through its reopen grace and no other.
+pub(crate) fn reopenable_close_reason(terminal_reason: &str) -> bool {
+    use cairn_workflow::advancement::SessionCloseReason;
+    SessionCloseReason::parse(terminal_reason)
+        .is_some_and(|reason| reason != SessionCloseReason::Superseded)
 }
 
 /// The durable mark of a session whose provider launch went out under its id

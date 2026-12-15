@@ -145,10 +145,14 @@ pub enum RunnerEventKind {
     /// A turn-end tail took at least `SLOW_TAIL_MS` from its turn's settle to
     /// its end: its total, queue wait, each step's duration and its outcome.
     TurnEndTailSlow,
+    /// One Claude transcript retention pass: its line as the cause, and the
+    /// bytes the stores hold after it (`held_bytes`), what it kept by why and
+    /// what it removed by close reason as the detail.
+    ClaudeTranscriptRetention,
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -184,6 +188,7 @@ impl RunnerEventKind {
         Self::AppVersionChanged,
         Self::FencedCommandServedByRead,
         Self::TurnEndTailSlow,
+        Self::ClaudeTranscriptRetention,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -223,6 +228,7 @@ impl RunnerEventKind {
             Self::ResidentFloorEpisode => "resident_floor_episode",
             Self::FencedCommandServedByRead => "fenced_command_served_by_read",
             Self::TurnEndTailSlow => "turn_end_tail_slow",
+            Self::ClaudeTranscriptRetention => "claude_transcript_retention",
         }
     }
 }

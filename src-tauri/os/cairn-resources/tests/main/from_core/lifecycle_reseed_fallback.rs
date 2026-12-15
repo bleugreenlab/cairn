@@ -37,6 +37,31 @@ async fn unresolvable_resume_plans_a_reseed_and_records_the_notice() {
     );
 }
 
+/// A fork whose source the CLI could not resolve crashed before its own
+/// conversation was confirmed. The backstop rebuilds it from the job's
+/// history, so the seed carries the parent session's conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unresolvable_fork_is_reseeded_from_its_parents_conversation() {
+    const MARKER: &str = "MARKER-9394-forked-parent";
+    let db = test_db().await;
+    seed_crashed_fork(&db, MARKER).await;
+    let orch = test_orchestrator(db);
+
+    let plan = handle_session_crash(&orch, "run-fork")
+        .expect("a crashed unresolvable fork must plan a digest reseed");
+    assert_eq!(plan.session_id, "sess-fork");
+    run_digest_reseed_fallback(&orch, &plan);
+
+    let notices = reseed_notices(&orch).await;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["kind"], "digest_reseed");
+    let seeds = seed_contents(&orch).await;
+    assert!(
+        seeds.iter().any(|seed| seed.contains(MARKER)),
+        "the seed carries the parent's conversation: {seeds:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_duplicate_finalize_does_not_plan_a_second_reseed() {
     let db = test_db().await;

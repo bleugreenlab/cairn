@@ -1991,8 +1991,9 @@ fn superseded_run_reason(orch: &Orchestrator, run_id: &str) -> Option<String> {
     }
 }
 
-/// A crashed run whose native resume handle the backend could not resolve, and
-/// the job that should be reseeded from its transcript digest to recover.
+/// A crashed run whose native resume or fork source the backend could not
+/// resolve, and the job that should be reseeded from its transcript digest to
+/// recover.
 pub struct DigestReseedFallback {
     pub job_id: String,
     pub session_id: String,
@@ -2000,16 +2001,18 @@ pub struct DigestReseedFallback {
 
 /// Which crashed run earns the digest-reseed fallback.
 ///
-/// A run that already started fresh cannot have failed to resolve a resume
-/// handle, so the start-mode check is belt-and-braces on top of the typed
-/// reason. Pure so the matrix is unit-testable without a database.
+/// A resume and a fork both hand the backend a native conversation to replay,
+/// so both can find it gone (a fork's source transcript can vanish between the
+/// launch's check and the spawn). A run that started fresh replays nothing, so
+/// the start-mode check is belt-and-braces on top of the typed reason. Pure so
+/// the matrix is unit-testable without a database.
 fn should_fall_back_to_digest_reseed(
     status: &RunStatus,
     start_mode: Option<&str>,
     exit_reason: Option<&str>,
 ) -> bool {
     *status == RunStatus::Crashed
-        && start_mode == Some("resume")
+        && matches!(start_mode, Some("resume" | "fork"))
         && exit_reason.and_then(crate::backends::BackendFailure::from_exit_reason)
             == Some(crate::backends::BackendFailure::SessionUnresolvable)
 }
@@ -2127,9 +2130,10 @@ pub fn handle_session_crash(orch: &Orchestrator, run_id: &str) -> Option<DigestR
     }
 
     log::warn!(
-        "Resume run {} crashed because session {} was unresolvable by the backend — \
-         reseeding the job from its transcript digest.",
+        "Run {} ({}) crashed because the conversation session {} replays was unresolvable \
+         by the backend — reseeding the job from its transcript digest.",
         &log_run_id[..log_run_id.len().min(8)],
+        start_mode.as_deref().unwrap_or("unknown start"),
         &session_id[..session_id.len().min(8)]
     );
 
@@ -2193,7 +2197,7 @@ mod session_reseed_fallback_tests {
         // resolve one. This is what structurally bounds the loop.
         assert!(!should_fall_back_to_digest_reseed(
             &RunStatus::Crashed,
-            Some("fork"),
+            Some("fresh"),
             Some("session_unresolvable")
         ));
         assert!(!should_fall_back_to_digest_reseed(
@@ -2201,6 +2205,20 @@ mod session_reseed_fallback_tests {
             None,
             Some("session_unresolvable")
         ));
+    }
+
+    #[test]
+    fn a_resume_or_fork_whose_conversation_is_gone_falls_back() {
+        for mode in ["resume", "fork"] {
+            assert!(
+                should_fall_back_to_digest_reseed(
+                    &RunStatus::Crashed,
+                    Some(mode),
+                    Some("session_unresolvable")
+                ),
+                "{mode}"
+            );
+        }
     }
 
     #[test]

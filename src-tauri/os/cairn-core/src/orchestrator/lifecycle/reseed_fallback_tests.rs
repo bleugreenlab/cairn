@@ -67,6 +67,65 @@ pub async fn seed_crashed_run(
     .await
     .unwrap();
 }
+/// The shape a crashed fork leaves: the job's merged Claude session, whose
+/// conversation carries `marker`, replaced by an open successor whose fork
+/// launch crashed before the CLI confirmed a conversation (`backend_id` still
+/// NULL) because the source could not be resolved.
+pub async fn seed_crashed_fork(db: &LocalDb, marker: &str) {
+    db.execute_script(format!(
+        "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-reseed','W',1,1);
+         INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+           VALUES ('p-reseed','w-reseed','Project','prj','/tmp/prj',1,1);
+         INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+           VALUES ('i-reseed','p-reseed',3104,'Reseed','active',1,1);
+         INSERT INTO jobs (id, issue_id, project_id, status, node_name, uri_segment,
+                           current_session_id, model, created_at, updated_at)
+           VALUES ('job-reseed','i-reseed','p-reseed','running','builder','builder',
+                   'sess-fork','opus',1,1);
+         INSERT INTO sessions (id, job_id, backend, backend_id, status, terminal_reason,
+                               sequence, created_at, updated_at, closed_at)
+           VALUES ('sess-parent','job-reseed','claude','native-parent','closed','issue_merged',
+                   1,1,2,2);
+         INSERT INTO sessions (id, job_id, backend, status, parent_session_id, sequence,
+                               created_at, updated_at)
+           VALUES ('sess-fork','job-reseed','claude','open','sess-parent',2,2,2);
+         UPDATE sessions SET replaced_by_id = 'sess-fork' WHERE id = 'sess-parent';
+         INSERT INTO runs (id, job_id, session_id, status, start_mode, created_at, updated_at)
+           VALUES ('run-parent','job-reseed','sess-parent','exited','fresh',1,2);
+         INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason,
+                            created_at, ended_at, updated_at)
+           VALUES ('turn-parent','sess-parent','run-parent','job-reseed',1,'complete','initial',1,2,2);
+         INSERT INTO events (id, run_id, session_id, turn_id, sequence, timestamp, event_type,
+                             data, parent_tool_use_id, created_at)
+           VALUES ('e-parent-1','run-parent','sess-parent','turn-parent',1,1,'user',
+                   '{{\"content\":\"{marker}: start the work\"}}',NULL,1),
+                  ('e-parent-2','run-parent','sess-parent','turn-parent',2,2,'assistant',
+                   '{{\"content\":\"working on {marker}\"}}',NULL,2);
+         INSERT INTO runs (id, job_id, session_id, status, started_at, start_mode, exit_reason,
+                           created_at, updated_at)
+           VALUES ('run-fork','job-reseed','sess-fork','crashed',3,'fork','session_unresolvable',3,4);
+         INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason,
+                            created_at, ended_at, updated_at)
+           VALUES ('turn-fork','sess-fork','run-fork','job-reseed',1,'interrupted','initial',3,4,4);"
+    ))
+    .await
+    .unwrap();
+}
+/// The content of every seed stored on this job.
+pub async fn seed_contents(orch: &Orchestrator) -> Vec<String> {
+    use crate::storage::RowExt;
+    orch.db
+        .local
+        .query_all(
+            "SELECT e.data FROM events e JOIN runs r ON r.id = e.run_id
+             WHERE r.job_id = 'job-reseed' AND e.event_type = 'user:seed'
+             ORDER BY e.created_at, e.sequence",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
 /// Every session boundary on this job that tells the user its conversation was
 /// rebuilt because the native session could not be resumed.
 pub async fn reseed_notices(orch: &Orchestrator) -> Vec<serde_json::Value> {

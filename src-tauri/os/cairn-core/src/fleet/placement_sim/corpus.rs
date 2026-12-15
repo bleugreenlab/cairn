@@ -369,7 +369,9 @@ pub(in crate::fleet) const fn runner_event_class(kind: RunnerEventKind) -> Runne
         }
         K::JournalGap => Ignored(I::JournalIntegrity),
         K::MemoryEvidenceUnreadable => Ignored(I::MemoryEvidence),
-        K::RetentionPass | K::CheckpointPass => Ignored(I::Retention),
+        K::RetentionPass | K::CheckpointPass | K::ClaudeTranscriptRetention => {
+            Ignored(I::Retention)
+        }
         K::OperatorRequestAcceptChanged
         | K::OperatorRequestAcceptRefused
         | K::FencedCommandServedByRead => Ignored(I::OperatorAction),

@@ -494,6 +494,31 @@ fn transcript_path(
     working_dir: &Path,
     backend_id: &str,
 ) -> Option<PathBuf> {
+    find_in_projects(
+        &claude_config_dir.join(cairn_common::claude_stores::CLAUDE_PROJECTS_DIR),
+        Some(working_dir),
+        backend_id,
+    )
+}
+
+/// Whether the CLI's record of `backend_id` is in any of `stores`, each a
+/// directory of project directories
+/// ([`cairn_common::claude_stores::claude_transcript_stores`]). A fork replays
+/// its source's record, so a source found in none of them cannot be forked.
+pub fn transcript_present(stores: &[PathBuf], backend_id: &str) -> bool {
+    stores
+        .iter()
+        .any(|projects| find_in_projects(projects, None, backend_id).is_some())
+}
+
+/// `backend_id`'s record in one directory of project directories: under the
+/// mangled `working_dir` when one is given and it is there, otherwise in
+/// whichever project directory holds it.
+fn find_in_projects(
+    projects: &Path,
+    working_dir: Option<&Path>,
+    backend_id: &str,
+) -> Option<PathBuf> {
     // The id becomes a file name, so refuse anything that is not the uuid shape
     // the CLI issues rather than letting it walk the filesystem.
     if backend_id.is_empty()
@@ -503,18 +528,21 @@ fn transcript_path(
     {
         return None;
     }
-    let projects = claude_config_dir.join("projects");
     let file_name = format!("{backend_id}.jsonl");
 
-    // The CLI records its cwd after the OS resolves it, so on macOS a `/var/…`
-    // scratch dir lands under `-private-var-…`. Canonicalize before mangling.
-    let resolved = std::fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
-    let direct = projects.join(mangle_cwd(&resolved)).join(&file_name);
-    if direct.is_file() {
-        return Some(direct);
+    if let Some(working_dir) = working_dir {
+        // The CLI records its cwd after the OS resolves it, so on macOS a
+        // `/var/…` scratch dir lands under `-private-var-…`. Canonicalize
+        // before mangling.
+        let resolved =
+            std::fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+        let direct = projects.join(mangle_cwd(&resolved)).join(&file_name);
+        if direct.is_file() {
+            return Some(direct);
+        }
     }
 
-    std::fs::read_dir(&projects)
+    std::fs::read_dir(projects)
         .ok()?
         .flatten()
         .map(|entry| entry.path().join(&file_name))
@@ -674,6 +702,24 @@ mod tests {
         );
         assert_eq!(transcript_path(&config, &cwd, "missing"), None);
         assert_eq!(transcript_path(&config, &cwd, "../escape"), None);
+    }
+
+    #[test]
+    fn a_transcript_is_present_in_either_store_and_a_traversing_id_never_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let stores = cairn_common::claude_stores::claude_transcript_stores(temp.path());
+        let managed = stores[0].join("-work-a");
+        let api_key = stores[1].join("-work-b");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&api_key).unwrap();
+        std::fs::write(managed.join("in-managed.jsonl"), "{}\n").unwrap();
+        std::fs::write(api_key.join("in-api-key.jsonl"), "{}\n").unwrap();
+
+        assert!(transcript_present(&stores, "in-managed"));
+        assert!(transcript_present(&stores, "in-api-key"));
+        assert!(!transcript_present(&stores, "missing"));
+        assert!(!transcript_present(&stores, "../-work-a/in-managed"));
+        assert!(!transcript_present(&stores, ""));
     }
 
     #[test]

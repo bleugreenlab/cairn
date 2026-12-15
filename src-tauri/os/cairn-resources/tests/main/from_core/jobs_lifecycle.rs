@@ -1754,3 +1754,236 @@ async fn an_unreadable_transcript_refuses_a_cold_rebuild_and_keeps_the_session()
         "no successor session may exist"
     );
 }
+
+const PARENT_MARKER: &str = "MARKER-9394-parent-conversation";
+const FORK_SOURCE: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+/// Job `j` after a reopen: its merged Claude session `s-parent` (whose
+/// conversation carries [`PARENT_MARKER`]) replaced by an open successor
+/// `s-new` that has not launched, the shape both fork sites see.
+async fn reopened_claude_successor(db: &cairn_core::internal::storage::LocalDb) {
+    db.execute_script(format!(
+        "INSERT INTO sessions(id,job_id,backend,backend_id,status,terminal_reason,sequence,created_at,updated_at,closed_at)
+           VALUES('s-parent','j','claude','{FORK_SOURCE}','closed','issue_merged',1,1,2,2);
+         INSERT INTO sessions(id,job_id,backend,status,parent_session_id,sequence,created_at,updated_at)
+           VALUES('s-new','j','claude','open','s-parent',2,2,2);
+         UPDATE sessions SET replaced_by_id='s-new' WHERE id='s-parent';
+         UPDATE jobs SET current_session_id='s-new' WHERE id='j';
+         INSERT INTO runs(id,job_id,session_id,status,start_mode,created_at,updated_at)
+           VALUES('r-parent','j','s-parent','exited','fresh',1,2);
+         INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,ended_at,updated_at)
+           VALUES('t-parent','s-parent','r-parent','j',1,'complete','initial',1,2,2);
+         INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
+           VALUES('e-parent-1','r-parent','s-parent','t-parent',1,1,'user','{{\"content\":\"{PARENT_MARKER}: start the work\"}}',NULL,1),
+                 ('e-parent-2','r-parent','s-parent','t-parent',2,2,'assistant','{{\"content\":\"working on {PARENT_MARKER}\"}}',NULL,2);"
+    ))
+    .await
+    .unwrap();
+}
+
+/// Put [`FORK_SOURCE`]'s record in the managed transcript store.
+fn place_fork_source(orch: &Orchestrator) {
+    let root = orch.credential_store_handle().config_dir().to_path_buf();
+    let project = cairn_common::claude_stores::claude_transcript_stores(&root)[0].join("-work");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join(format!("{FORK_SOURCE}.jsonl")), "{}\n").unwrap();
+}
+
+/// Stored seeds that carry the parent's conversation.
+async fn seeds_carrying_the_parent(db: &cairn_core::internal::storage::LocalDb) -> i64 {
+    db.query_opt_i64(
+        "SELECT COUNT(*) FROM events WHERE event_type = 'user:seed' AND data LIKE ?1",
+        params![format!("%{PARENT_MARKER}%")],
+    )
+    .await
+    .unwrap()
+    .unwrap_or(0)
+}
+
+async fn transcript_missing_boundaries(
+    db: &cairn_core::internal::storage::LocalDb,
+) -> Vec<serde_json::Value> {
+    session_boundaries(db)
+        .await
+        .into_iter()
+        .filter(|boundary| boundary["reason"] == "transcript_missing")
+        .collect()
+}
+
+/// A job about to make its first launch in a real project store, as core's
+/// own `prepare_job` tests set one up. `None` without a jj binary.
+async fn job_about_to_prepare(name: &str) -> Option<(tempfile::TempDir, Orchestrator)> {
+    use cairn_vcs::jj::testing::{init_project, jj_bin};
+    jj_bin()?;
+    let project = tempfile::TempDir::new().unwrap();
+    init_project(project.path());
+    let repo = project.path().to_string_lossy().replace('\'', "''");
+    let snapshot = serde_json::json!({
+        "recipe": {
+            "id": "review", "name": "Review", "trigger": "manual",
+            "nodes": [{"id":"a","name":"Review","nodeType":"agent","position":{"x":0,"y":0}}],
+            "edges": []
+        },
+        "agents":{}, "skills":{}, "tools":{},
+        "triggerContext":{"projectId":"p","issueId":"i","triggerType":"manual"},
+        "createdAt":0
+    })
+    .to_string()
+    .replace('\'', "''");
+    let db = migrated_test_db(name).await;
+    db.execute_script(format!(
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','default','P','p','{repo}',1,1);
+         INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
+         INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot) VALUES('e','review','i','p','running',1,1,'{snapshot}');
+         INSERT INTO jobs(id,execution_id,recipe_node_id,project_id,issue_id,status,uri_segment,node_name,created_at,updated_at) VALUES('j','e','a','p','i','running','a','Review',1,1);"
+    ))
+    .await
+    .unwrap();
+    let config_dir = tempfile::tempdir().unwrap().keep();
+    let state = Arc::new(cairn_core::internal::db::DbState::new(
+        Arc::new(db),
+        Arc::new(
+            cairn_core::internal::storage::SearchIndex::open_or_create(
+                config_dir.join("search.db"),
+            )
+            .unwrap(),
+        ),
+    ));
+    let mut services = cairn_core::internal::services::testing::TestServicesBuilder::new().build();
+    services.git = Arc::new(cairn_core::internal::services::RealGitClient);
+    Some((
+        project,
+        Orchestrator::builder(
+            state,
+            Arc::new(services),
+            config_dir,
+            Arc::new(cairn_resources::ResourcesHost),
+        )
+        .build(),
+    ))
+}
+
+/// A first launch forks a Claude source whose record is on disk, and starts
+/// a missing one fresh on a seed of the parent's conversation, marked
+/// `transcript_missing`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_first_launch_forks_a_present_claude_transcript_and_reseeds_a_missing_one() {
+    use cairn_core::internal::backends::SessionStart;
+    for present in [true, false] {
+        let name = if present {
+            "first-launch-fork-present"
+        } else {
+            "first-launch-fork-missing"
+        };
+        let Some((_project, orch)) = job_about_to_prepare(name).await else {
+            return;
+        };
+        let db = orch.db.local.clone();
+        reopened_claude_successor(&db).await;
+        if present {
+            place_fork_source(&orch);
+        }
+
+        let launch = prepared(
+            cairn_core::internal::execution::jobs::lifecycle::prepare_job(&orch, "j").unwrap(),
+        );
+        let mode = db
+            .query_opt_text(
+                "SELECT start_mode FROM runs WHERE id = ?1",
+                params![launch.run_id.as_str()],
+            )
+            .await
+            .unwrap();
+        if present {
+            assert!(
+                matches!(
+                    &launch.session_start,
+                    SessionStart::Fork { session_id, source_backend_id }
+                        if session_id == "s-new" && source_backend_id == FORK_SOURCE
+                ),
+                "{:?}",
+                launch.session_start
+            );
+            assert_eq!(mode.as_deref(), Some("fork"));
+            assert!(transcript_missing_boundaries(&db).await.is_empty());
+            assert_eq!(seeds_carrying_the_parent(&db).await, 0);
+        } else {
+            assert!(
+                matches!(
+                    &launch.session_start,
+                    SessionStart::New { session_id } if session_id == "s-new"
+                ),
+                "{:?}",
+                launch.session_start
+            );
+            assert_eq!(mode.as_deref(), Some("fresh"));
+            assert!(
+                launch.prompt.contains(PARENT_MARKER),
+                "the launch delivers the parent's conversation"
+            );
+            assert_eq!(seeds_carrying_the_parent(&db).await, 1);
+            let missing = transcript_missing_boundaries(&db).await;
+            assert_eq!(missing.len(), 1, "{missing:?}");
+            assert_eq!(missing[0]["kind"], "digest_reseed");
+        }
+    }
+}
+
+/// The reopen's own retry of a handle-less successor forks a present Claude
+/// source and reseeds a missing one from the parent's conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopen_forks_a_present_claude_transcript_and_reseeds_a_missing_one() {
+    for present in [true, false] {
+        let name = if present {
+            "reopen-fork-present"
+        } else {
+            "reopen-fork-missing"
+        };
+        let orch = test_orchestrator(migrated_test_db(name).await);
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,model,created_at,updated_at)
+               VALUES('j','p','i','running','builder','builder','opus',1,1);",
+        )
+        .await
+        .unwrap();
+        reopened_claude_successor(&db).await;
+        if present {
+            place_fork_source(&orch);
+        }
+
+        cairn_core::internal::execution::jobs::lifecycle::continue_job_impl(
+            cairn_core::internal::execution::jobs::WakeCause::Addressed,
+            &orch,
+            "j",
+            Some(cairn_core::internal::execution::jobs::ResumeMessage::authored("carry on")),
+            None,
+            None,
+        )
+        .expect("the reopened node launches");
+
+        assert_eq!(current_session(&db).await, "s-new");
+        let mode = db
+            .query_opt_text(
+                "SELECT start_mode FROM runs WHERE session_id = 's-new' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (),
+            )
+            .await
+            .unwrap();
+        if present {
+            assert_eq!(mode.as_deref(), Some("fork"));
+            assert!(transcript_missing_boundaries(&db).await.is_empty());
+            assert_eq!(seeds_carrying_the_parent(&db).await, 0);
+        } else {
+            assert_eq!(mode.as_deref(), Some("fresh"));
+            assert_eq!(seeds_carrying_the_parent(&db).await, 1);
+            let missing = transcript_missing_boundaries(&db).await;
+            assert_eq!(missing.len(), 1, "{missing:?}");
+            assert_eq!(missing[0]["kind"], "digest_reseed");
+        }
+    }
+}

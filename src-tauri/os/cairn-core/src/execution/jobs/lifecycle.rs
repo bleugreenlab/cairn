@@ -176,6 +176,11 @@ const UNCONFIRMED_FIRST_LAUNCH_BOUNDARY_REASON: &str = "unconfirmed_first_launch
 /// digest-seeded turn appear with no account of why.
 const SESSION_UNRESOLVABLE_BOUNDARY_REASON: &str = "session_unresolvable";
 
+/// The boundary reason for a successor that was to fork a closed Claude
+/// session whose native transcript is gone, and was rebuilt from its digest
+/// instead.
+const CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON: &str = "transcript_missing";
+
 impl SessionBoundary {
     fn provider_change(from: String, to: String, model: Option<&str>, seed_bytes: usize) -> Self {
         Self {
@@ -2265,7 +2270,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     // Ensure a Session record exists for this job and derive the first-start mode.
     let had_current_session = job.current_session_id.is_some();
     log::info!("[prepare_job] job {job_id}: preparing session");
-    let (session_id, session_start, run_start_mode) = run_db(prepare_session(
+    let (session_id, session_start, _) = run_db(prepare_session(
         owning_db.clone(),
         job_id.to_string(),
         job.clone(),
@@ -2275,6 +2280,9 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         now,
     ))?;
     log::info!("[prepare_job] job {job_id}: session {session_id} prepared");
+    let (session_start, reseed_boundary, reseed_outcome) =
+        first_launch_fork_fallback(orch, &owning_db, &job, session_start)?;
+    let run_start_mode = run_start_mode(&session_start).to_string();
     if !had_current_session {
         // `prepare_session` backfills jobs.current_session_id for older/sessionless
         // jobs. The returned `start_job` value and earlier worktree invalidations
@@ -2383,10 +2391,23 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     let job_model = job.model.as_ref().map(Model::new);
 
     // ---- Store the launch prompt ----------------------------------------
+    // A fork whose transcript is gone opens on its seed: the boundary and the
+    // seed event come first, and the launch event keeps the composed prompt
+    // alone so the seed is not stored twice.
+    record_reseed_markers(
+        orch,
+        &run_id,
+        &session_id,
+        &turn_id,
+        now,
+        reseed_boundary.as_ref(),
+        reseed_outcome.as_ref(),
+    )?;
     // Under the namespaced `user:launch` type, not `user`: this prompt is
     // composed from the issue's resolved inputs, so a watching parent must never
     // be shown its own issue description as something a person said (CAIRN-3408).
     store_launch_event_with_turn(orch, &run_id, &session_id, &prompt, now, Some(&turn_id))?;
+    let prompt = apply_reseed_seed(prompt, reseed_outcome.as_ref());
     if let Some(commit) = agent_start_commit.as_deref() {
         log::info!("[prepare_job] job {job_id}: agent_start_commit={commit} run_id={run_id}");
     }
@@ -4660,6 +4681,14 @@ fn continue_job_launch_locked_inner(
                                         .clone()
                                         .filter(|_| continues_closed_work)
                                         .filter(|_| parent.backend == session.backend);
+                                    let transcript_missing =
+                                        fork_source.as_deref().is_some_and(|source| {
+                                            !fork_source_present(orch, &parent, source)
+                                        });
+                                    if transcript_missing {
+                                        warn_fork_transcript_missing(&parent, &session.id);
+                                    }
+                                    let fork_source = fork_source.filter(|_| !transcript_missing);
                                     // A provider change seeds its successor here, at its
                                     // first launch. An operator Compact seeds its own
                                     // launch, and lands here only if that launch failed
@@ -4679,30 +4708,26 @@ fn continue_job_launch_locked_inner(
                                         // A parent with no rows (a thread pinned to
                                         // another provider before its first turn)
                                         // carries nothing: the successor starts fresh.
-                                        let composed = match compose_forced_reseed(
-                                            orch, &owning_db, &job, &parent,
-                                        ) {
-                                            Ok(composed) => Some(composed),
-                                            Err(ComposeRefusal::NoTranscript) => None,
-                                            Err(refusal) => return Err(refusal.into()),
-                                        };
-                                        if let Some(composed) = composed {
-                                            let seed_content = composed.framed().to_string();
+                                        let outcome = compose_successor_seed(
+                                            orch,
+                                            &owning_db,
+                                            &job,
+                                            &parent,
+                                            &session.id,
+                                        )?;
+                                        if let Some(outcome) = outcome {
                                             if continues_closed_work {
                                                 // No rotation wrote this seam's marker:
                                                 // the reopen's rotation carries none.
-                                                session_boundary =
-                                                    Some(SessionBoundary::digest_reseed(
-                                                        session.backend.clone(),
-                                                        seed_content.len(),
-                                                    ));
+                                                session_boundary = Some(closed_work_boundary(
+                                                    session.backend.clone(),
+                                                    &outcome,
+                                                    transcript_missing,
+                                                ));
                                             } else {
                                                 resumes_provider_change = true;
                                             }
-                                            reseed_outcome = Some(ReseedOutcome {
-                                                new_session_id: session.id.clone(),
-                                                seed_content,
-                                            });
+                                            reseed_outcome = Some(outcome);
                                         }
                                     }
                                 }
@@ -5359,26 +5384,15 @@ fn continue_job_launch_locked_inner(
     // The boundary takes the same `now` as the run, seed and opening input:
     // chronological readers order by `(created_at, rowid)`, and a fresh clock
     // read here could sort the divider after the events it opens.
-    if let Some(boundary) = &session_boundary {
-        crate::messages::transcript::insert_session_boundary_sync(
-            orch,
-            &run_id,
-            Some(&session_id),
-            Some(&turn_id),
-            now,
-            boundary.raw(),
-        )?;
-    }
-    if let Some(outcome) = &reseed_outcome {
-        store_seed_event_with_turn(
-            orch,
-            &run_id,
-            &session_id,
-            &outcome.seed_content,
-            now,
-            Some(&turn_id),
-        )?;
-    }
+    record_reseed_markers(
+        orch,
+        &run_id,
+        &session_id,
+        &turn_id,
+        now,
+        session_boundary.as_ref(),
+        reseed_outcome.as_ref(),
+    )?;
     // Armed the moment the stamp lands, disarmed once a process holds the prompt
     // it stamped for; see `UndeliveredPushes`.
     let mut stamped_pushes = UndeliveredPushes {
@@ -7076,6 +7090,151 @@ impl From<ComposeRefusal> for String {
     }
 }
 
+/// Whether a fork of `parent` can replay `source_backend_id`. False only for
+/// a Claude parent whose native transcript is in none of Cairn's Claude stores
+/// (transcript retention removed it, or it never reached disk); every other
+/// backend forks as before.
+fn fork_source_present(orch: &Orchestrator, parent: &Session, source_backend_id: &str) -> bool {
+    if parent.backend != crate::backends::CLAUDE_FAMILY_BACKEND {
+        return true;
+    }
+    let stores = cairn_common::claude_stores::claude_transcript_stores(
+        orch.credential_store_handle().config_dir(),
+    );
+    crate::backends::claude_transcript::transcript_present(&stores, source_backend_id)
+}
+
+fn warn_fork_transcript_missing(parent: &Session, successor_id: &str) {
+    log::warn!(
+        "Claude transcript for session {} is missing; reseeding {successor_id} from its digest instead of forking",
+        parent.id
+    );
+}
+
+/// The seed `successor_id` starts from in place of `parent`'s native
+/// conversation, or `None` when the job has no history to carry and the
+/// successor starts fresh.
+fn compose_successor_seed(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    parent: &Session,
+    successor_id: &str,
+) -> Result<Option<ReseedOutcome>, String> {
+    match compose_forced_reseed(orch, owning_db, job, parent) {
+        Ok(composed) => Ok(Some(ReseedOutcome {
+            new_session_id: successor_id.to_string(),
+            seed_content: composed.framed().to_string(),
+        })),
+        Err(ComposeRefusal::NoTranscript) => Ok(None),
+        Err(refusal) => Err(refusal.into()),
+    }
+}
+
+/// The `digest_reseed` boundary of a successor of closed work that starts on a
+/// seed instead of a fork, naming the missing transcript when that is why.
+fn closed_work_boundary(
+    backend: String,
+    outcome: &ReseedOutcome,
+    transcript_missing: bool,
+) -> SessionBoundary {
+    let boundary = SessionBoundary::digest_reseed(backend, outcome.seed_content.len());
+    if transcript_missing {
+        boundary.with_reason(CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON)
+    } else {
+        boundary
+    }
+}
+
+/// Write a launch's session boundary, then its seed as a collapsible
+/// `user:seed` event, both at the launch's `now` and ahead of its opening
+/// input: chronological readers order by `(created_at, rowid)`, so the divider
+/// and the seed sort before the events they open.
+fn record_reseed_markers(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: &str,
+    turn_id: &str,
+    now: i32,
+    boundary: Option<&SessionBoundary>,
+    outcome: Option<&ReseedOutcome>,
+) -> Result<(), String> {
+    if let Some(boundary) = boundary {
+        crate::messages::transcript::insert_session_boundary_sync(
+            orch,
+            run_id,
+            Some(session_id),
+            Some(turn_id),
+            now,
+            boundary.raw(),
+        )?;
+    }
+    if let Some(outcome) = outcome {
+        store_seed_event_with_turn(
+            orch,
+            run_id,
+            session_id,
+            &outcome.seed_content,
+            now,
+            Some(turn_id),
+        )?;
+    }
+    Ok(())
+}
+
+/// A first launch prepared to fork, checked against the disk outside the
+/// preparing transaction: a Claude source whose transcript is gone starts the
+/// session fresh on a digest seed instead, with the boundary that says why.
+/// Every other start is returned as it was.
+fn first_launch_fork_fallback(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    session_start: crate::backends::SessionStart,
+) -> Result<
+    (
+        crate::backends::SessionStart,
+        Option<SessionBoundary>,
+        Option<ReseedOutcome>,
+    ),
+    String,
+> {
+    let crate::backends::SessionStart::Fork {
+        session_id,
+        source_backend_id,
+    } = &session_start
+    else {
+        return Ok((session_start, None, None));
+    };
+    let session = {
+        let db = owning_db.clone();
+        let id = session_id.clone();
+        run_db(async move { crate::sessions::queries::get(db.as_ref(), &id).await })?
+    };
+    let Some(parent_id) = session.parent_session_id.clone() else {
+        return Ok((session_start, None, None));
+    };
+    let parent = {
+        let db = owning_db.clone();
+        run_db(async move { crate::sessions::queries::get(db.as_ref(), &parent_id).await })?
+    };
+    if fork_source_present(orch, &parent, source_backend_id) {
+        return Ok((session_start, None, None));
+    }
+    warn_fork_transcript_missing(&parent, &session.id);
+    let outcome = compose_successor_seed(orch, owning_db, job, &parent, &session.id)?;
+    let boundary = outcome
+        .as_ref()
+        .map(|outcome| closed_work_boundary(session.backend.clone(), outcome, true));
+    Ok((
+        crate::backends::SessionStart::New {
+            session_id: session.id,
+        },
+        boundary,
+        outcome,
+    ))
+}
+
 /// Compose the seed a forced digest resume would deliver, without mutating
 /// anything. Fails rather than returning a partial seed, exactly as the automatic
 /// reseed paths do.
@@ -8683,6 +8842,51 @@ pub mod testing {
 mod tests {
     pub use super::testing::*;
     use super::{authored_resume_text, join_resume_messages, ResumeMessage};
+
+    /// A Claude fork replays its source's record, so it is chosen only while
+    /// that record is in one of Cairn's stores; a Codex parent keeps forking
+    /// whatever the Claude stores hold, and a refused fork's boundary says why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_claude_fork_needs_its_transcript_on_disk() {
+        const SOURCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let orch = test_orchestrator(crate::storage::migrated_test_db("fork-source-present").await);
+        let db = orch.db.local.clone();
+        for (id, backend) in [("claude-parent", "claude"), ("codex-parent", "codex")] {
+            db.execute(
+                "INSERT INTO sessions(id,chat_id,backend,status,terminal_reason,sequence,created_at,updated_at,closed_at,backend_id)
+                 VALUES(?1,'c',?2,'closed','issue_merged',1,1,1,1,?3)",
+                cairn_db::turso::params![id, backend, SOURCE],
+            )
+            .await
+            .unwrap();
+        }
+        let claude = crate::sessions::queries::get(&db, "claude-parent")
+            .await
+            .unwrap();
+        let codex = crate::sessions::queries::get(&db, "codex-parent")
+            .await
+            .unwrap();
+
+        assert!(!super::fork_source_present(&orch, &claude, SOURCE));
+        assert!(super::fork_source_present(&orch, &codex, SOURCE));
+
+        let root = orch.credential_store_handle().config_dir().to_path_buf();
+        assert!(!root.as_os_str().is_empty());
+        let project = cairn_common::claude_stores::claude_transcript_stores(&root)[0].join("-work");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(format!("{SOURCE}.jsonl")), "{}\n").unwrap();
+        assert!(super::fork_source_present(&orch, &claude, SOURCE));
+
+        let outcome = super::ReseedOutcome {
+            new_session_id: "successor".into(),
+            seed_content: "seed".into(),
+        };
+        let missing = super::closed_work_boundary("claude".into(), &outcome, true).raw();
+        assert_eq!(missing["kind"], "digest_reseed");
+        assert_eq!(missing["reason"], "transcript_missing");
+        let plain = super::closed_work_boundary("claude".into(), &outcome, false).raw();
+        assert!(plain.get("reason").is_none());
+    }
     #[test]
     fn held_context_preserves_forced_recovery_and_retry_supersession() {
         let context = super::ResumeContext {

@@ -255,13 +255,28 @@ const INFERENCE_CHILDREN: &[HomeEntry] = &[
     ),
 ];
 
+/// How a Claude transcript store is bounded: the managed accounts' shared one
+/// and the API-key home's are held to the same rule by the same pass.
+const CLAUDE_TRANSCRIPT_RULE: HomeRule = Lifecycle {
+    keyed_on: "the Cairn session whose backend_id names the transcript",
+    enforcer: "cairn-core backends::claude_transcript_retention: rotation closures at once, \
+               resolution closures after REOPEN_GRACE (14 d), orphans after 7 d; never an \
+               open session; the CLI's own cleanupPeriodDays raised to 3650 \
+               (cairn-models claude::settings)",
+};
+
 const CLAUDE_PROFILES_CHILDREN: &[HomeEntry] = &[dir(
-    "_transcripts",
+    crate::claude_stores::CLAUDE_TRANSCRIPTS_DIR,
     "the Claude CLI",
     "harness",
-    Undecided {
-        issue: "cairn://p/cairn/6759",
-    },
+    CLAUDE_TRANSCRIPT_RULE,
+)];
+
+const CLAUDE_API_KEY_CHILDREN: &[HomeEntry] = &[dir(
+    crate::claude_stores::CLAUDE_PROJECTS_DIR,
+    "the Claude CLI",
+    "harness",
+    CLAUDE_TRANSCRIPT_RULE,
 )];
 
 /// Every top-level entry Cairn writes under its home.
@@ -637,10 +652,19 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     HomeEntry {
         children: CLAUDE_PROFILES_CHILDREN,
         ..dir(
-            "claude-profiles",
+            crate::claude_stores::CLAUDE_PROFILES_DIR,
             "claude_home per-account homes",
             "models",
             Singleton("one small home per account"),
+        )
+    },
+    HomeEntry {
+        children: CLAUDE_API_KEY_CHILDREN,
+        ..dir(
+            crate::claude_stores::CLAUDE_API_KEY_HOME_DIR,
+            "cairn-models claude::api_key, the home every API-key Claude launch runs in",
+            "models",
+            Singleton("one small home shared by every API-key account"),
         )
     },
     dir(

@@ -66,16 +66,26 @@ fn entries_match_exact_names_and_children_refine_their_parent() {
     for unrelated in ["cairn.db.backup", "orch.err.log.2"] {
         assert_eq!(classify(unrelated, None), None, "{unrelated}");
     }
-    assert_eq!(
-        classify("claude-profiles", Some("_transcripts"))
-            .unwrap()
-            .rule
-            .issue(),
-        Some("cairn://p/cairn/6759")
-    );
+    for (store, child) in [
+        ("claude-profiles", "_transcripts"),
+        ("claude-api-key", "projects"),
+    ] {
+        let rule = classify(store, Some(child)).unwrap().rule;
+        assert!(
+            matches!(rule, HomeRule::Lifecycle { .. }),
+            "{store}/{child}: {rule:?}"
+        );
+        assert_eq!(rule.issue(), None, "{store}/{child}");
+    }
     assert_eq!(
         classify("claude-profiles", Some("acc_1")).unwrap().name,
         "claude-profiles"
+    );
+    assert_eq!(
+        classify("claude-api-key", Some(".claude.json"))
+            .unwrap()
+            .name,
+        "claude-api-key"
     );
 }
 
