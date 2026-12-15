@@ -4363,15 +4363,18 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
         containment: None,
         node_scratch: None,
     };
-    let charged_suite = |classes: &'static [CompileClosure]| {
-        let (db, request, batch, capabilities) = (
+    let charged_suite = |batch: &ProcessBatch, classes: Vec<CompileClosure>| {
+        let (db, mut request, batch, capabilities) = (
             db.clone(),
             request.clone(),
             batch.clone(),
             capabilities.clone(),
         );
         async move {
-            let plan = ReservationPlan::with_compile_closures(db, &request, Some(&batch), classes);
+            request.command = batch.items[0].classified_command();
+            request.command_class = batch.items[0].command_class();
+            assert_eq!(request.command_class, CellCommandClass::CargoTest);
+            let plan = ReservationPlan::with_compile_closures(db, &request, Some(&batch), &classes);
             let resolved = plan
                 .resolve_for(
                     &request,
@@ -4394,14 +4397,38 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
             (charge.suite, charge.process_bytes, resolved.memory_basis())
         }
     };
-    let (suite, bytes, basis) = charged_suite(&[CompileClosure::Narrow]).await;
+    let (suite, bytes, basis) = charged_suite(&batch, vec![CompileClosure::Narrow]).await;
     assert_eq!(suite.as_deref(), Some("rust-tests:narrow"));
     assert_eq!(bytes, 4 * GIB / 4 * 5);
     assert!(basis.contains("the narrow class prior"), "{basis}");
-    let (suite, bytes, basis) = charged_suite(&[]).await;
+    let (suite, bytes, basis) = charged_suite(&batch, vec![]).await;
     assert_eq!(suite.as_deref(), Some("class:cargoTest"));
     assert_eq!(bytes, 24 * GIB / 4 * 5);
     assert!(basis.contains("the heavy class prior"), "{basis}");
+
+    let fixture = crate::execution::inputs::fixtures::real_workspace();
+    let entries = fixture.entries();
+    let snapshot = crate::execution::inputs::TreeSnapshot::new(Some(&entries), &fixture);
+    let declaration = crate::config::project_settings::NarrowMemoryClass {
+        excludes_crates: vec!["cairn-core".into(), "cairn".into()],
+        excludes_selected: vec!["cairn-sandbox".into(), "cairn-vcs".into()],
+    };
+    let mut batch = batch;
+    for (command, expected_suite, peak) in [
+        ("cargo build -p cairn-common", "rust-tests:narrow", 4 * GIB),
+        ("cargo build -p cairn-core", "class:cargoTest", 24 * GIB),
+        (
+            "cargo build -p cairn-common && bun run build",
+            "class:cargoTest",
+            24 * GIB,
+        ),
+    ] {
+        batch.items[0].args = vec![command.into()];
+        let closures = super::narrow_compile::classify(&batch.items, &declaration, &snapshot);
+        let (suite, bytes, _) = charged_suite(&batch, closures).await;
+        assert_eq!(suite.as_deref(), Some(expected_suite), "{command}");
+        assert_eq!(bytes, peak / 4 * 5, "{command}");
+    }
 }
 
 #[tokio::test]

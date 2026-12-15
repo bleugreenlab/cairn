@@ -101,8 +101,8 @@ enum Selection {
 }
 
 /// The workspace packages a Rust compile selects, when the command
-/// is provably that one compile of exactly them: `cargo test`, `cargo check` or
-/// `cargo clippy`, or `bun run test:rust` (its targeted form, which builds what
+/// is provably that one compile of exactly them: `cargo build`, `cargo test`,
+/// `cargo check`, `cargo clippy`, or `bun run test:rust` (its targeted form, which builds what
 /// it selects and prepares the app's prerequisites only for a build that
 /// reaches the app crate).
 ///
@@ -117,8 +117,9 @@ enum Selection {
 fn selection(command: &str) -> Option<Selection> {
     let argv = cairn_common::shell_words::literal_argv(command.trim())?;
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let build = words.starts_with(&["cargo", "build"]);
     let flags: &[&str] = match words.as_slice() {
-        ["cargo", "test" | "check" | "clippy", rest @ ..] => rest,
+        ["cargo", "build" | "test" | "check" | "clippy", rest @ ..] => rest,
         ["bun", "run", "test:rust", "suite", rest @ ..] => rest,
         ["bun", "run", "test:rust" | "test:rust:full", rest @ ..] => rest,
         _ => return None,
@@ -127,7 +128,13 @@ fn selection(command: &str) -> Option<Selection> {
     let mut workspace = false;
     let mut words = flags.iter().copied();
     while let Some(word) = words.next() {
+        if build && !word.starts_with('-') {
+            return None;
+        }
         if word == "--" {
+            if build {
+                return None;
+            }
             break;
         }
         if !word.starts_with('-') {
@@ -196,7 +203,7 @@ fn selections(items: &[ProcessBatchItem]) -> Vec<Option<Selection>> {
 
 /// Each item's compile closure verdict at the tree of `snapshot`, index-aligned with
 /// `items`.
-fn classify(
+pub(super) fn classify(
     items: &[ProcessBatchItem],
     declaration: &NarrowMemoryClass,
     snapshot: &TreeSnapshot<'_>,
@@ -327,7 +334,11 @@ mod tests {
             "cargo test -p a@1.0.0",
             "cargo test -p",
             "cargo test -p a --manifest-path elsewhere/Cargo.toml",
-            "cargo build -p a",
+            "cargo build -p a --unknown-flag",
+            "cargo +nightly build -p a",
+            "cargo build -p a --manifest-path elsewhere/Cargo.toml",
+            "cargo run -p a",
+            "cargo bench -p a",
             "cargo nextest run -p a",
             "cargo test -p a && cargo test -p cairn-core",
             "cargo test -p a -- x && cargo test -p cairn-core",
@@ -389,6 +400,7 @@ mod tests {
             "bun run test:rust -p cairn-config --lib",
             "cargo test -p cairn-common",
             "cargo check -p cairn-common -p cairn-uri",
+            "cargo build -p cairn-common",
         ] {
             assert_eq!(class_of(narrow), CompileClosure::Narrow, "{narrow}");
         }
@@ -399,6 +411,8 @@ mod tests {
             // A narrow crate beside a heavy one.
             "cargo test -p cairn-common -p cairn-core",
             "cargo test --workspace",
+            "cargo build -p cairn-core",
+            "cargo build -p cairn-common -p cairn-core",
         ] {
             assert_eq!(
                 class_of(heavy),
@@ -412,6 +426,9 @@ mod tests {
             "cargo test -p cairn-workspace-hack",
             "cargo test -p no-such-crate",
             "cargo test -p cairn-common && cargo test -p cairn-core",
+            "cargo build -p cairn-common --release",
+            "cargo build -p cairn-common --profile custom",
+            "cargo build -p cairn-common && bun run build",
         ] {
             assert_eq!(class_of(unknown), CompileClosure::Unprovable, "{unknown}");
         }

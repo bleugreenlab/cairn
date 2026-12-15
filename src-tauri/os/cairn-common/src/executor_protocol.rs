@@ -6120,16 +6120,14 @@ pub enum CellExecutionStage {
 #[serde(rename_all = "camelCase")]
 pub enum CellCommandClass {
     CargoCheck,
+    /// Full Cargo compile admission, including commands that do not run tests.
     CargoTest,
     CargoClippy,
     Vitest,
     Typecheck,
     Build,
-    /// A Cairn-owned release build. Two kinds reach a machine: the rebuild
-    /// actor's `tauri build`, which runs outside every cell and is counted
-    /// because the runner adopted its process tree on the colocated executor
-    /// ([`ProcessTreeAdoption`]), and a publication's placed build leg
-    /// (`scripts/publish-leg.ts build`), which [`Self::classify`] names.
+    /// An explicit Cargo release compile, a placed publication build leg, or
+    /// the rebuild actor's `tauri build` counted through [`ProcessTreeAdoption`].
     ReleaseBuild,
     #[default]
     Other,
@@ -6174,10 +6172,8 @@ impl CellCommandClass {
 
     /// What a class asks of a machine's admission, heaviest highest:
     /// ReleaseBuild > CargoClippy > CargoTest > CargoCheck > Build >
-    /// Typecheck > Vitest > Other. It orders classes for one purpose, the
-    /// raise-only resolution of a classified class against a stated one
-    /// ([`Self::heavier`]); it is not the order [`Self::classify`] tests
-    /// command text in, which is a detection order.
+    /// Typecheck > Vitest > Other. This orders recognized commands within a
+    /// shell line and makes caller-stated admission raise-only.
     pub fn rank(self) -> u8 {
         match self {
             Self::ReleaseBuild => 7,
@@ -6209,23 +6205,77 @@ impl CellCommandClass {
     }
 
     pub fn classify(command: &str) -> Self {
-        let command = command.to_ascii_lowercase();
-        if command.contains("publish-leg.ts build") || command.contains("publish:leg build") {
-            Self::ReleaseBuild
-        } else if command.contains("cargo clippy") || command.contains("check:rust") {
-            Self::CargoClippy
-        } else if command.contains("cargo test") || command.contains("test:rust") {
-            Self::CargoTest
-        } else if command.contains("cargo check") {
-            Self::CargoCheck
-        } else if command.contains("vitest") || command.contains("test:frontend") {
-            Self::Vitest
-        } else if command.contains("tsc ") || command.contains("typecheck") {
-            Self::Typecheck
-        } else if command.contains("vite build") || command.contains("bun run build") {
-            Self::Build
-        } else {
-            Self::Other
+        use crate::shell_words::{command_for_classification, simple_commands, Piece};
+
+        let command = command_for_classification(command);
+        // Retain the legacy wrapper and Cargo recognizers, even when the shell
+        // reader cannot follow the line. New Cargo forms require a command.
+        let lower = command.to_ascii_lowercase();
+        let mut class = Self::Other;
+        for (candidate, patterns) in [
+            (
+                Self::ReleaseBuild,
+                &["publish-leg.ts build", "publish:leg build"][..],
+            ),
+            (Self::CargoClippy, &["cargo clippy", "check:rust"]),
+            (Self::CargoTest, &["cargo test", "test:rust"]),
+            (Self::CargoCheck, &["cargo check"]),
+            (Self::Vitest, &["vitest", "test:frontend"]),
+            (Self::Typecheck, &["tsc ", "typecheck"]),
+            (Self::Build, &["vite build", "bun run build"]),
+        ] {
+            if patterns.iter().any(|&pattern| lower.contains(pattern)) {
+                class = class.heavier(candidate);
+            }
+        }
+        for piece in simple_commands(&command).into_iter().flatten() {
+            if let Piece::Command(words) = piece {
+                class = class.heavier(Self::classify_cargo(&words));
+            }
+        }
+        class
+    }
+
+    fn classify_cargo(words: &[crate::shell_words::Word]) -> Self {
+        let mut words = words
+            .iter()
+            .skip_while(|word| word.assignment || crate::shell_words::is_reserved_prefix(word));
+        if !words
+            .next()
+            .is_some_and(|word| word.literal && build_jobs::is_cargo(&word.text))
+        {
+            return Self::Other;
+        }
+        let mut subcommand = words.next();
+        if subcommand
+            .is_some_and(|word| word.literal && word.text.starts_with('+') && word.text.len() > 1)
+        {
+            subcommand = words.next();
+        }
+        match subcommand
+            .filter(|word| word.literal)
+            .map(|word| word.text.as_str())
+        {
+            Some("nextest") => Self::CargoTest,
+            Some(subcommand @ ("build" | "run" | "bench")) => {
+                let mut args = words
+                    .take_while(|word| !word.literal || word.text != "--")
+                    .peekable();
+                while let Some(arg) = args.next() {
+                    if arg.literal
+                        && (matches!(arg.text.as_str(), "--release" | "--profile=release")
+                            || (arg.text == "-r" && matches!(subcommand, "build" | "run"))
+                            || (arg.text == "--profile"
+                                && args
+                                    .peek()
+                                    .is_some_and(|word| word.literal && word.text == "release")))
+                    {
+                        return Self::ReleaseBuild;
+                    }
+                }
+                Self::CargoTest
+            }
+            _ => Self::Other,
         }
     }
 
@@ -11897,6 +11947,10 @@ pub struct LearnedResourceEstimate {
 /// set between fork and exec on the executor's own host and never crosses the
 /// link, so a runner gets nothing wrong from an older executor, which simply
 /// keeps its children at utility.
+///
+/// cairn/9371 does not move the number. Cargo classification selects existing
+/// admission classes; older executors already understand both `cargoTest` and
+/// `releaseBuild` and enforce their existing reservations. No wire shape changes.
 ///
 /// Version 204 (cairn/9344) adds an opt-in exact scratch head requirement to
 /// [`NodeScratchGrant`] and a typed pre-shell refusal if the requirement cannot
@@ -41758,11 +41812,67 @@ mod stated_admission_tests {
         // and build exactly what a classified build has.
         assert!(!Vitest.is_compile_class() && !Typecheck.is_compile_class());
         assert!(Build.is_compile_class() && !Build.compiles_rust());
-        // `classify` is unchanged: its order is a detection order.
+        // Compounds take the heaviest recognized class.
         assert_eq!(
             CellCommandClass::classify("cargo test && cargo clippy"),
             CargoClippy
         );
+    }
+
+    #[test]
+    fn cargo_compile_admission_uses_each_invocations_own_arguments() {
+        use CellCommandClass::*;
+        for subcommand in ["build", "run", "bench"] {
+            for (flags, expected) in [
+                ("", CargoTest),
+                ("--release", ReleaseBuild),
+                ("--profile release", ReleaseBuild),
+                ("--profile=release", ReleaseBuild),
+                ("--profile=Release", CargoTest),
+                ("--profile release-like", CargoTest),
+                ("-- --release", CargoTest),
+            ] {
+                let command = format!("cargo {subcommand} {flags}");
+                let class = CellCommandClass::classify(&command);
+                assert_eq!(class, expected, "{command}");
+                assert!(
+                    class.is_compile_class() && class.compiles_rust(),
+                    "{command}"
+                );
+            }
+        }
+        for (command, expected) in [
+            ("cargo build -r", ReleaseBuild),
+            ("cargo run -r", ReleaseBuild),
+            ("cargo run -- -r", CargoTest),
+            ("cargo build && bun run ship -r", CargoTest),
+            ("cargo nextest run -p x", CargoTest),
+            ("cargo build && bun run build", CargoTest),
+            ("bun run build && cargo build", CargoTest),
+            ("cargo clippy && cargo build --release", ReleaseBuild),
+            ("cargo build && bun run ship --release", CargoTest),
+            (
+                "RUSTFLAGS=\"$FLAGS\" CARGO_INCREMENTAL=0 cargo +stable build",
+                CargoTest,
+            ),
+            ("bash -lc 'cargo build --profile release'", ReleaseBuild),
+            ("echo 'cargo build --release'", Other),
+            ("printf '%s' cargo build --release", Other),
+            ("'FOO=1' cargo build --release", Other),
+            ("A=(foo) && cargo build --release", Other),
+            ("A=(foo) && cargo test", CargoTest),
+            ("cargo check", CargoCheck),
+            ("cargo test", CargoTest),
+            ("cargo clippy", CargoClippy),
+            ("bun run check:rust", CargoClippy),
+            ("bun run test:rust:full", CargoTest),
+            ("bun run test:frontend", Vitest),
+            ("bun run typecheck", Typecheck),
+            ("bun run publish:leg build", ReleaseBuild),
+            ("bun run build", Build),
+        ] {
+            assert_eq!(CellCommandClass::classify(command), expected, "{command}");
+        }
     }
 
     /// Inline code is classified by its program: a body that mentions cargo

@@ -20,6 +20,8 @@ pub struct Word {
     /// split it first: a parameter, command or arithmetic expansion, a glob,
     /// brace or tilde expansion, or a redirection operator.
     pub literal: bool,
+    /// An unquoted shell variable name and `=` precede the value.
+    pub(crate) assignment: bool,
 }
 
 /// One element of a command, in the order the shell meets it.
@@ -227,6 +229,7 @@ fn word_at(word: &mut Option<Word>) -> &mut Word {
         plain: true,
         substituted: false,
         literal: true,
+        assignment: false,
     })
 }
 
@@ -364,6 +367,13 @@ pub fn command_line(command: &str) -> Option<Vec<Element>> {
             c if c.is_whitespace() => end_word(&mut words, &mut word),
             c => {
                 let word = word_at(&mut word);
+                if c == '=' && word.plain && !word.text.is_empty() {
+                    word.assignment |= word.text.bytes().enumerate().all(|(i, byte)| {
+                        byte == b'_'
+                            || byte.is_ascii_alphabetic()
+                            || (i > 0 && byte.is_ascii_digit())
+                    });
+                }
                 if rewrites_unquoted(c) {
                     word.literal = false;
                 }

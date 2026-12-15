@@ -5263,6 +5263,19 @@ mod process_peak_tests {
             .await,
             (5 * GIB, Some("rust-tests:narrow".into()), prior.clone())
         );
+        // A build and a test share the compile fallback, not their identity.
+        assert_eq!(
+            resolve("cargo build -p cairn-common", narrow_suite.clone()).await,
+            (5 * GIB, Some("rust-tests:narrow".into()), prior.clone())
+        );
+        assert_ne!(
+            ad_hoc_identity("cairn", "cargo build -p cairn-common", class),
+            ad_hoc_identity(
+                "cairn",
+                "cargo build -p cairn-common && bun run build",
+                class
+            )
+        );
         // Not proved narrow: cairn-core's figure.
         assert_eq!(
             resolve("cargo test -p cairn-core", heavy_suite.clone())
