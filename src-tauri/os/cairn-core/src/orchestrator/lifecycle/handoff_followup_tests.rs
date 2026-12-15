@@ -649,19 +649,22 @@ async fn an_armed_wake_that_cannot_fire_does_not_exempt_the_node() {
 }
 
 /// The cairn/9072 rows: the builder's batch yielded on its own permission,
-/// the permission was denied at 1000, and its `permission_response` successor
-/// was minted at 1002 and never started while the run stayed live.
-const DENIED_WITH_PENDING_SUCCESSOR: &str =
-    "UPDATE turns SET state = 'yielded', yield_reason = 'permission', ended_at = 100
+/// the permission was denied two seconds before its `permission_response`
+/// successor was minted, and the successor never started while the run stayed live.
+fn denied_with_pending_successor(owed_at: i64) -> String {
+    let responded_at = owed_at - 2;
+    let yielded_at = owed_at - 902;
+    format!("UPDATE turns SET state = 'yielded', yield_reason = 'permission', ended_at = {yielded_at}
       WHERE id = 'turn-1';
      INSERT INTO permission_requests(id, run_id, job_id, tool_use_id, tool_name, tool_input,
                                      status, created_at, responded_at, turn_id)
-       VALUES ('perm', 'run-b', 'j-builder', 'tu', 'run', '{}', 'denied', 90, 1000, 'turn-1');
+       VALUES ('perm', 'run-b', 'j-builder', 'tu', 'run', '{{}}', 'denied', 90, {responded_at}, 'turn-1');
      INSERT INTO turns(id, session_id, job_id, sequence, predecessor_id, state, start_reason,
                        created_at, updated_at)
        VALUES ('turn-2', 'session-b', 'j-builder', 2, 'turn-1', 'pending', 'permission_response',
-               1002, 1002);
-     UPDATE jobs SET current_turn_id = 'turn-2' WHERE id = 'j-builder';";
+               {owed_at}, {owed_at});
+     UPDATE jobs SET current_turn_id = 'turn-2' WHERE id = 'j-builder';")
+}
 
 const OWED_AT: i64 = 1002;
 const CHECKPOINT: i64 = OWED_AT + crate::execution::handoff_followup::STRANDED_YIELD_SECS;
@@ -686,14 +689,18 @@ async fn a_yielded_head_nothing_continues_reads_stranded_once() {
     use crate::execution::handoff_followup::{
         record_stranded_yields, StrandedYield, STRANDED_YIELD_EVENT,
     };
+    // The fixture starts the journal's age retention. Keep this event inside
+    // its retention window while testing the exact threshold without waiting.
+    let checkpoint = chrono::Utc::now().timestamp();
+    let owed_at = checkpoint - crate::execution::handoff_followup::STRANDED_YIELD_SECS;
     let orch = fixture("stranded-yield-specimen.db").await;
     orch.db
         .local
-        .execute_script(DENIED_WITH_PENDING_SUCCESSOR)
+        .execute_script(denied_with_pending_successor(owed_at))
         .await
         .unwrap();
-    assert!(stranded_at(&orch, &[], CHECKPOINT - 1).await.is_empty());
-    let stranded = stranded_at(&orch, &[], CHECKPOINT).await;
+    assert!(stranded_at(&orch, &[], checkpoint - 1).await.is_empty());
+    let stranded = stranded_at(&orch, &[], checkpoint).await;
     let specimen = StrandedYield {
         job_id: BUILDER.into(),
         predecessor_turn_id: "turn-1".into(),
@@ -702,32 +709,41 @@ async fn a_yielded_head_nothing_continues_reads_stranded_once() {
         run_status: Some("live".into()),
         run_exit_reason: None,
         successor_turn_id: Some("turn-2".into()),
-        owed_since: OWED_AT,
+        owed_since: owed_at,
         undelivered: false,
     };
     assert_eq!(stranded, vec![specimen.clone()]);
     assert_eq!(specimen.exit_class(), "run_live");
 
-    for _ in 0..2 {
-        let recorded = record_stranded_yields(&orch.db.local, "inc", stranded.clone(), CHECKPOINT)
-            .await
-            .unwrap();
-        assert!(recorded.len() <= 1);
-    }
-    assert_eq!(
-        text(
-            &orch,
-            &format!(
-                "SELECT COUNT(*) || ' ' || json_extract(detail_json, '$.successor_turn_id')
-                        || ' ' || json_extract(detail_json, '$.stranded_for_s')
-                   FROM runner_events WHERE kind = '{STRANDED_YIELD_EVENT}'
-                    AND json_extract(detail_json, '$.predecessor_turn_id') = 'turn-1'"
-            )
+    let db = &orch.db.local;
+    let first = record_stranded_yields(db, "inc", stranded.clone(), checkpoint)
+        .await
+        .unwrap();
+    assert_eq!(first, vec![specimen]);
+    let second = record_stranded_yields(db, "inc", stranded, checkpoint)
+        .await
+        .unwrap();
+    assert!(
+        second.is_empty(),
+        "the recorder returned {second:?} on replay"
+    );
+
+    let events = db
+        .query_all(
+            "SELECT json_extract(detail_json, '$.successor_turn_id'),
+                    json_extract(detail_json, '$.stranded_for_s')
+               FROM runner_events
+              WHERE kind = ?1
+                AND json_extract(detail_json, '$.predecessor_turn_id') = ?2",
+            params![STRANDED_YIELD_EVENT, "turn-1"],
+            |row| {
+                use crate::storage::RowExt;
+                Ok((row.opt_text(0)?, row.opt_i64(1)?))
+            },
         )
         .await
-        .as_deref(),
-        Some("1 turn-2 600")
-    );
+        .unwrap();
+    assert_eq!(events, vec![(Some("turn-2".into()), Some(600))]);
 
     let orch = fixture("stranded-yield-no-successor.db").await;
     orch.db
@@ -811,7 +827,7 @@ async fn a_yielded_head_with_an_owner_is_not_stranded() {
         let orch = fixture(&format!("stranded-yield-owned-{index}.db")).await;
         orch.db
             .local
-            .execute_script(DENIED_WITH_PENDING_SUCCESSOR)
+            .execute_script(denied_with_pending_successor(OWED_AT))
             .await
             .unwrap();
         assert_eq!(stranded_at(&orch, &[], CHECKPOINT).await.len(), 1, "{case}");
@@ -830,7 +846,7 @@ async fn an_undelivered_owed_result_does_not_excuse_a_stranded_head() {
     let orch = fixture("stranded-yield-undelivered.db").await;
     orch.db
         .local
-        .execute_script(DENIED_WITH_PENDING_SUCCESSOR)
+        .execute_script(denied_with_pending_successor(OWED_AT))
         .await
         .unwrap();
     let now = chrono::Utc::now().timestamp();
