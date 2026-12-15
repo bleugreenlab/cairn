@@ -934,6 +934,13 @@ fn pool_section(out: &mut String, view: &InferenceView, pool: &PoolView) {
             resident_line(out, resident, now);
         }
     }
+    for hold in &pool.holds {
+        let _ = writeln!(
+            out,
+            "- held by lease {} on `{}` for {}: nothing is placed there until it ends (cairn://executors/{}/lease)",
+            hold.lease, hold.machine, hold.holder, hold.machine
+        );
+    }
     let _ = writeln!(
         out,
         "- warm model: {}",

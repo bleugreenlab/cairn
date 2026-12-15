@@ -3160,6 +3160,24 @@ async fn render_resource_body(
         }
         CairnResource::Executors => off_frame(|| executors_fleet_page(orch, &params)).await?,
         CairnResource::Executor { name } => off_frame(|| executor_page(orch, name, &params)).await?,
+        CairnResource::ExecutorLease { name } => {
+            let json = match find_query_value(&params, "format") {
+                None => false,
+                Some("json") => true,
+                Some(other) => {
+                    return Err(format!("a machine lease reads as format=json or Markdown, not {other}"))
+                }
+            };
+            if params.iter().any(|param| param.key != "format") {
+                return Err("a machine lease takes only format=json".to_string());
+            }
+            if json {
+                crate::executors::render_lease_json(orch, &name)?
+            } else {
+                off_frame(|| async move { crate::executors::render_lease(orch, &name).await })
+                    .await?
+            }
+        }
         CairnResource::Project { project } => off_frame(|| async move {
             if find_query_value(&params, "search").is_some() {
                 Err(format!(
@@ -5156,6 +5174,11 @@ async fn executor_page(
                         &orch.fleet.room_line(&executor.health.identity.executor_id, captured_at),
                         &executor.name,
                         captured_at,
+                    ));
+                    rendered.push_str(&crate::executors::render_lease_line(
+                        orch,
+                        &executor.health.identity.executor_id,
+                        &executor.name,
                     ));
                     if let Some(pinned) =
                         crate::check_requests::pinned_section(orch, &executor.name)

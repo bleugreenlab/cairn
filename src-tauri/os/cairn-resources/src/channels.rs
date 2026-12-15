@@ -943,10 +943,11 @@ fn channels_target(target: &str) -> Result<(CairnResource, Vec<QueryParam>), Str
                     | CairnResource::ProjectEventFeedback { .. }
                     | CairnResource::Operator
                     | CairnResource::OperatorMessage { .. }
+                    | CairnResource::ExecutorLease { .. }
             )
         })
         .ok_or_else(|| {
-            format!("{target} is not a channels resource; the operator's channels door reads and writes cairn://channels, the conversations under it, project event routing labels, and cairn://operator and its messages")
+            format!("{target} is not a channels resource; the operator's channels door reads and writes cairn://channels, the conversations under it, project event routing labels, cairn://operator and its messages, and machine leases (which the operator ends)")
         })?;
     Ok((resource, split.params))
 }
@@ -977,7 +978,8 @@ pub async fn operator_read(orch: &Orchestrator, target: &str) -> Result<String, 
         CairnResource::OperatorMessage { id } => {
             crate::operator::render_message(orch, &request, &id).await
         }
-        _ => unreachable!("channels_target admits only the channels tree and the operator"),
+        CairnResource::ExecutorLease { name } => crate::executors::render_lease(orch, &name).await,
+        _ => unreachable!("channels_target admits only the channels tree, the operator and leases"),
     }
 }
 

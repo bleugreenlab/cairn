@@ -160,6 +160,9 @@ fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> 
                 cairn_common::standing_grant::GrantHolder::Run { run_id, .. } => {
                     format!("held by run {run_id} only")
                 }
+                cairn_common::standing_grant::GrantHolder::Thread { thread_id, .. } => {
+                    format!("held by thread {thread_id} and its tasks")
+                }
             },
             // The digest, never the widening: it names accounts and hosts.
             cairn_common::authorization::AuthorityConstraint::Widening { fingerprint } => {
@@ -183,6 +186,7 @@ fn scope_label(scope: &AuthorityScope) -> String {
         AuthorityAction::Run => "Run",
         AuthorityAction::Enroll => "Enroll",
         AuthorityAction::Revoke => "Revoke",
+        AuthorityAction::Lease => "Lease",
     };
     match (&scope.place, scope.action) {
         (AuthorityPlace::Workspace { .. }, _) => format!("{verb} the workspace"),

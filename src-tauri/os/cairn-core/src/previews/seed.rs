@@ -288,6 +288,7 @@ const OPERATIONAL: &[&str] = &[
     "execution_queue_closed_incarnations",
     "executor_absence_incidents",
     "executor_absence_notices",
+    "executor_leases",
     "executor_preparation_refusals",
     "executor_reach_history",
     "executor_repairs",

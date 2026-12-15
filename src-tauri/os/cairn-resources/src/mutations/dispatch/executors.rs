@@ -666,6 +666,8 @@ pub(super) async fn dispatch(
                     .map_err(|error| build_failure(index, item, error))?;
                 preview_removal_drains(&orch.config_dir, &executor_id)
                     .map_err(|error| build_failure(index, item, error))?;
+                management::refuse_removal_while_leased(orch, &executor_id, name)
+                    .map_err(|error| build_failure(index, item, error))?;
                 let reading = management::occupancy(orch, &executor_id);
                 if reading.is_empty() || acknowledged {
                     format!("Would remove {name} and revoke its enrollment")

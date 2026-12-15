@@ -77,6 +77,7 @@ pub async fn cite(orch: &Orchestrator, run_id: &str, labels: &[String]) -> Resul
     let facts = HolderFacts {
         project_id: project_id.clone(),
         run_id: run_id.to_string(),
+        thread_id: None,
     };
     let all = store::reach_grants_for_project(
         &orch.db.local,
@@ -315,6 +316,7 @@ pub fn summarize(orch: &Orchestrator, rows: &[ReachGrantRow]) -> Vec<HeldLabel> 
             .map(|holder| match holder {
                 cairn_common::standing_grant::GrantHolder::Project { .. } => "project",
                 cairn_common::standing_grant::GrantHolder::Run { .. } => "run",
+                cairn_common::standing_grant::GrantHolder::Thread { .. } => "thread",
             })
             .unwrap_or("project");
         let project_id = row.grant.audience.project_id.clone().unwrap_or_default();
@@ -352,6 +354,7 @@ pub async fn held_by_run(orch: &Orchestrator, run_id: &str) -> Result<Vec<HeldLa
     let facts = HolderFacts {
         project_id: project_id.clone(),
         run_id: run_id.to_string(),
+        thread_id: None,
     };
     let rows: Vec<ReachGrantRow> = store::reach_grants_for_project(
         &orch.db.local,

@@ -131,6 +131,12 @@ pub enum GrantHolder {
     Project { project_id: String },
     /// The one run that asked (a `once` grant).
     Run { project_id: String, run_id: String },
+    /// Every run acting for one thread, its sub-agent tasks included. A run
+    /// that acts for no thread is not inside it.
+    Thread {
+        project_id: String,
+        thread_id: String,
+    },
 }
 
 impl GrantHolder {
@@ -139,12 +145,18 @@ impl GrantHolder {
         match self {
             Self::Project { project_id } => format!("project:{project_id}"),
             Self::Run { project_id, run_id } => format!("project:{project_id}/run:{run_id}"),
+            Self::Thread {
+                project_id,
+                thread_id,
+            } => format!("project:{project_id}/thread:{thread_id}"),
         }
     }
 
     pub fn project_id(&self) -> &str {
         match self {
-            Self::Project { project_id } | Self::Run { project_id, .. } => project_id,
+            Self::Project { project_id }
+            | Self::Run { project_id, .. }
+            | Self::Thread { project_id, .. } => project_id,
         }
     }
 
@@ -155,6 +167,10 @@ impl GrantHolder {
             Self::Run { project_id, run_id } => {
                 facts.project_id == *project_id && facts.run_id == *run_id
             }
+            Self::Thread {
+                project_id,
+                thread_id,
+            } => facts.project_id == *project_id && facts.thread_id.as_ref() == Some(thread_id),
         }
     }
 }
@@ -165,6 +181,9 @@ impl GrantHolder {
 pub struct HolderFacts {
     pub project_id: String,
     pub run_id: String,
+    /// The thread the run acts for, when it acts for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 /// The machine a reach lives on, by the identities the runner's registry
@@ -452,6 +471,7 @@ mod tests {
         let facts = HolderFacts {
             project_id: "sgpd".into(),
             run_id: "run-1".into(),
+            thread_id: None,
         };
         assert!(GrantHolder::Project {
             project_id: "sgpd".into()

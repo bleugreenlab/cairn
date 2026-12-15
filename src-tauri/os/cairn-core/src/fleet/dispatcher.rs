@@ -2599,8 +2599,8 @@ impl Dispatcher {
     }
 
     /// The entries whose offer is out to `executor_id`, on any link: what the
-    /// queue hands back when that link ends.
-    #[cfg(test)]
+    /// queue hands back when that link ends, and what a machine lease waits
+    /// out before it reads quiet.
     pub(crate) fn offered_on(&self, executor_id: &str) -> Vec<EntryId> {
         let mut offered: Vec<EntryId> = self
             .entries

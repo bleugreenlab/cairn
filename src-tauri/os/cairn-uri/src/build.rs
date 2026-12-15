@@ -2074,6 +2074,7 @@ impl CairnResource {
             Self::InferenceRuns => "cairn://inference/runs".to_string(),
             Self::InferenceRun { id } => format!("cairn://inference/runs/{id}"),
             Self::Executor { name } => format!("cairn://executors/{name}"),
+            Self::ExecutorLease { name } => format!("cairn://executors/{name}/lease"),
             Self::Bug => "cairn://bug".to_string(),
             Self::Rebuilds => build_rebuilds_uri(),
             Self::Rebuild { id } => build_rebuild_uri(id),

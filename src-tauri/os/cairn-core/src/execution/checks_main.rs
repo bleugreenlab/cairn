@@ -124,7 +124,7 @@ const SILENCE_BOUND_MS: i64 = 60 * 60 * 1000;
 /// not cover before a heartbeat that cannot run the lane calls it overdue.
 ///
 /// Only a heartbeat asks, and only of a lane it deferred (every machine that
-/// could run it drained by the operator), because that is the one way a lane
+/// could run it drained by the operator or leased), because that is the one way a lane
 /// stays uncovered without its bout hearing of it: a run that yields still
 /// runs, and a death or no-verdict rides its bout as news. A routine lane
 /// covers a landing within its run plus its yield (the slowest, a whole-suite
@@ -3107,7 +3107,7 @@ async fn attempt_lane(
         .no_verdict
         .as_ref()
         .is_some_and(|no_verdict| no_verdict.kind == CheckFailureKind::NotPlaceable.as_str())
-        && orch.fleet.check_candidates_operator_drained(
+        && orch.fleet.check_candidates_intentionally_held(
             placement.selector.as_ref(),
             &placement.verdict_platforms,
         )
@@ -4159,7 +4159,7 @@ fn overdue_line(
         None => "no attempt reported since the runner started".to_string(),
     };
     Some(format!(
-        "{uncovered}; deferred, every machine that could run it drained by the operator; {last}"
+        "{uncovered}; deferred, every machine that could run it drained by the operator or leased; {last}"
     ))
 }
 
@@ -13353,7 +13353,7 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.contains("; deferred, every machine that could run it drained by the operator; last attempt: did not complete (death) at `t00000000000`, "),
+            line.contains("; deferred, every machine that could run it drained by the operator or leased; last attempt: did not complete (death) at `t00000000000`, "),
             "{line}"
         );
         let never = overdue_line(None, &[], None, now).expect("no complete row at all");

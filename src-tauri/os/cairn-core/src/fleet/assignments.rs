@@ -1159,6 +1159,23 @@ impl Fleet {
             .map(|(_, room, _)| room.slots.width)
     }
 
+    /// The requests offered to this machine and not yet claimed or declined:
+    /// sent before the machine's last report could show them.
+    pub(super) fn offered_requests_on(&self, executor_id: &str) -> Vec<Arc<CellRequest>> {
+        let placing = self.lock_placing();
+        placing
+            .core
+            .offered_on(executor_id)
+            .iter()
+            .filter_map(|entry| {
+                placing
+                    .pending
+                    .get(entry)
+                    .map(|pending| pending.request.clone())
+            })
+            .collect()
+    }
+
     /// Run one dispatcher mutator under the placement lock, with `admit`
     /// reading `connections`, and carry out what it decided. The caller holds
     /// the connection lock, which comes first.

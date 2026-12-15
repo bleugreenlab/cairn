@@ -275,6 +275,7 @@ impl CairnResource {
             }
             Self::Executors => "Executors".to_string(),
             Self::Executor { name } => workspace("Executor", Some(name)),
+            Self::ExecutorLease { name } => format!("Executor {name} / lease"),
             Self::Requests => "Requests".to_string(),
             Self::Request { id } => workspace("Request", Some(handle_label(id).as_str())),
             Self::Grants => "Grants".to_string(),

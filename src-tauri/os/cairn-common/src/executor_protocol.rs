@@ -6594,6 +6594,13 @@ pub struct LearnedResourceEstimate {
 /// order to ship the lever that disables a machine nobody can reach, would
 /// withhold the fix exactly where it is needed.
 ///
+/// Whole-machine leases (cairn/9402) did not bump it either.
+/// [`PlacementRejectionReason::Leased`] is runner-local placement evidence: an
+/// executor never decodes or sends a placement rejection, and the lease itself
+/// is enforced by runner placement alone, because the executor cannot tell a
+/// holder's work from anyone else's. Nothing an executor sends or accepts
+/// changed, and `DrainModeRequest` is not used for a lease.
+///
 /// The survivor precondition on a cell tree deliberately did NOT bump this
 /// either. [`CellOccupancy::draining`] and
 /// [`CommandProcessHealth::survivor_blocked_count`] are both `#[serde(default)]`
@@ -27264,6 +27271,22 @@ pub struct EnrolledRemote {
     /// attaches. Absent from an older runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreturned_update: Option<UnreturnedUpdate>,
+    /// The whole-machine lease standing on this machine, so placement keeps
+    /// a non-holder's work waiting on the lease while the machine is away.
+    /// Runner-side only, never serialized.
+    #[serde(skip)]
+    pub lease: Option<DetachedLease>,
+}
+
+/// A whole-machine lease on a machine that is not attached, as placement
+/// reads it (docs/executor.md, "Machine leases").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedLease {
+    pub lease_id: String,
+    pub holder_node_uri: String,
+    pub expires_at_unix_ms: u64,
+    /// The holder job and its descendant task jobs.
+    pub family: Vec<String>,
 }
 
 /// A machine the rolling self-update emptied and directed to install a build,
@@ -30100,6 +30123,17 @@ pub enum PlacementRejectionReason {
     /// and an explicit name too: offered, the work would only fail at spawn.
     /// Only a re-attach that changes the report lifts it.
     FenceUnavailable { reason: String },
+    /// Another holder has this whole machine on a lease (docs/executor.md,
+    /// "Machine leases"). A wait, not a refusal: the lease ends on release,
+    /// revocation, its holder ending or its expiry, and work free to move
+    /// goes to another machine meanwhile. Binds a residency pin too: no
+    /// resident environment is exempt. Runner-only placement evidence, never
+    /// sent to an executor.
+    Leased {
+        lease_id: String,
+        holder_node_uri: String,
+        expires_at_unix_ms: u64,
+    },
 }
 
 /// How long ago an instant was, coarse enough to read at a glance.
@@ -30114,6 +30148,21 @@ fn describe_age(at_unix_ms: u64) -> String {
         60..3_600 => format!("{}m ago", seconds / 60),
         3_600..86_400 => format!("{}h ago", seconds / 3_600),
         _ => format!("{}d ago", seconds / 86_400),
+    }
+}
+
+/// How long remains until an instant, coarse enough to read at a glance.
+pub fn describe_remaining(at_unix_ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(at_unix_ms);
+    let seconds = at_unix_ms.saturating_sub(now) / 1_000;
+    match seconds {
+        0 => "due now".to_string(),
+        1..60 => format!("{seconds}s left"),
+        60..3_600 => format!("{}m left", seconds.div_ceil(60)),
+        _ => format!("{}h {}m left", seconds / 3_600, (seconds % 3_600) / 60),
     }
 }
 
@@ -30276,6 +30325,15 @@ impl PlacementRejectionReason {
                 trusted.join(", ")
             ),
             Self::Drained => "drained, refusing new work".into(),
+            Self::Leased {
+                holder_node_uri,
+                expires_at_unix_ms,
+                ..
+            } => format!(
+                "leased to {holder_node_uri} until {} ({}); waiting for the lease to end",
+                describe_clock(*expires_at_unix_ms),
+                describe_remaining(*expires_at_unix_ms)
+            ),
             Self::UpdatePending { returns_by_unix_ms } => match returns_by_unix_ms {
                 Some(at) => format!(
                     "being emptied for an executor update, refusing new work; expected back by {}",
@@ -37565,7 +37623,7 @@ mod tests {
                     stranded: None,
                     unreturned_update: None,
                     absence_since_unix_ms: None,
-                    update_returns_by_unix_ms: None,
+                    update_returns_by_unix_ms: None, lease: None,
                 },
                 EnrolledRemote {
                     reach_history: None,
@@ -37593,7 +37651,7 @@ mod tests {
                     stranded: None,
                     unreturned_update: None,
                     absence_since_unix_ms: None,
-                    update_returns_by_unix_ms: None,
+                    update_returns_by_unix_ms: None, lease: None,
                 },
                 EnrolledRemote {
                     reach_history: None,
@@ -37614,7 +37672,7 @@ mod tests {
                     stranded: None,
                     unreturned_update: None,
                     absence_since_unix_ms: None,
-                    update_returns_by_unix_ms: None,
+                    update_returns_by_unix_ms: None, lease: None,
                 },
             ],
             compile_cache: Some(CompileCacheHealth {
@@ -38454,6 +38512,7 @@ mod tests {
                 unreturned_update: None,
                 absence_since_unix_ms: None,
                 update_returns_by_unix_ms: None,
+                lease: None,
             }],
             status: SubstrateHealthStatus::Degraded,
             warming_up: false,

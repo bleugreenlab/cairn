@@ -1478,6 +1478,11 @@ pub enum CairnResource {
     Executor {
         name: String,
     },
+    /// The whole-machine lease on one executor: who holds it, its state and
+    /// expiry, and the acquire, renew and release actions.
+    ExecutorLease {
+        name: String,
+    },
     /// Every journaled authority grant in this workspace, plus the recent
     /// authorization decisions that cite them.
     Grants,
@@ -1799,6 +1804,7 @@ impl CairnResource {
             Self::OperatorMessage { .. } => ResourceKind::OperatorMessage,
             Self::Executors => ResourceKind::Executors,
             Self::Executor { .. } => ResourceKind::Executor,
+            Self::ExecutorLease { .. } => ResourceKind::ExecutorLease,
             Self::Requests => ResourceKind::Requests,
             Self::Request { .. } => ResourceKind::Request,
             Self::Grants => ResourceKind::Grants,

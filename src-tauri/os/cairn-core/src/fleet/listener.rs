@@ -457,6 +457,7 @@ impl Fleet {
             drained: true,
             drain_blockers: Vec::new(),
             drain_state: Default::default(),
+            lease: None,
             update_hold,
             // Stamped below, under the table lock.
             machine_role: MachineRole::General,
@@ -487,6 +488,7 @@ impl Fleet {
             connection.drain_state = projection.view(&executor_id);
             connection.drain_blockers = projection.blockers(&executor_id);
             connection.drained = !connection.drain_blockers.is_empty();
+            connection.lease = projection.leases.get(&executor_id).cloned();
             self.runner_events
                 .record(runner_events::RunnerEvent::drain_changed(
                     &executor_id,
@@ -1439,6 +1441,14 @@ impl Fleet {
                 last_seen_unix_ms: record.last_seen_unix_ms,
                 retired: record.retired.clone(),
                 connection_timeline: record.connection_timeline.iter().rev().cloned().collect(),
+                lease: projection.leases.get(executor_id).map(|view| {
+                    cairn_common::executor_protocol::DetachedLease {
+                        lease_id: view.lease.id.clone(),
+                        holder_node_uri: view.lease.holder_node_uri.clone(),
+                        expires_at_unix_ms: view.expires_at_ms(),
+                        family: view.family.iter().cloned().collect(),
+                    }
+                }),
             })
             .collect();
         values.sort_by(|a, b| a.name.cmp(&b.name));

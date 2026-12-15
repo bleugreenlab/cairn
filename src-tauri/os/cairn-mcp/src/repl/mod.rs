@@ -494,7 +494,7 @@ pub async fn spawn_session(
         ));
     let started = orch
         .fleet
-        .operate_residency(
+        .operate_residency_as(
             orch,
             ResidencyOperation::StartProcess {
                 fence: fence.clone(),
@@ -508,6 +508,7 @@ pub async fn spawn_session(
                 reservation: None,
                 process: Box::new(process),
             },
+            Some(job_id.to_string()),
         )
         .await;
     let ResidencyResult::State { cell } = started else {

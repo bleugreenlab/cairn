@@ -259,6 +259,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         ["executors", name] => {
             cairn_executor_name(name).map(|name| CairnResource::Executor { name })
         }
+        ["executors", name, "lease"] => {
+            cairn_executor_name(name).map(|name| CairnResource::ExecutorLease { name })
+        }
         ["bug"] => Some(CairnResource::Bug),
         // A journal identifier is one opaque segment, never a filesystem path.
         ["rebuilds"] => Some(CairnResource::Rebuilds),

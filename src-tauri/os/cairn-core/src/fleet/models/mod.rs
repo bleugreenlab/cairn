@@ -206,7 +206,9 @@ use cairn_inference::{DeploymentId, Inventory};
 use cairn_models::types::catalog::VerbKind;
 use serde::Serialize;
 
-use self::requests::{choose_deployment, describe_waiting, Hold, HoldCause, Request, RequestId};
+use self::requests::{
+    choose_deployment_around, describe_waiting, Hold, HoldCause, Request, RequestId,
+};
 use self::requests::{RequestState, Wait};
 use self::room::{drain, Drain, GangMachine, Room};
 pub use self::rules::{
@@ -254,7 +256,21 @@ pub struct Book {
     /// Pinned deployments whose failure since the pin stands
     /// ([`rules::stalled`]): a request routed to one fails.
     stalled: BTreeSet<DeploymentId>,
+    /// Machines (by public name) a whole-machine lease holds, and the lease.
+    /// Written only by [`hold_machine`] and [`release_machine`], under this
+    /// book's lock, and read by every pass as [`rules::Input::held`].
+    held: BTreeMap<String, MachineHold>,
     passed_at: Ms,
+}
+
+/// A whole-machine lease's hold on one machine, as inference placement keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineHold {
+    pub machine: String,
+    pub lease: String,
+    /// The holder's node URI.
+    pub holder: String,
 }
 
 /// Placement's live account of the model residents, inside [`Fleet`].
@@ -928,6 +944,7 @@ async fn pass_locked(
         .map(|(id, stored)| (id.clone(), stored.pin.clone()))
         .collect();
     let (weighed, capacity) = memory_of(&inventory, catalog.keys(), &history, &readings, &phases);
+    let held: BTreeSet<String> = book.held.keys().cloned().collect();
     let plan = rules::plan(
         &book.state,
         Input {
@@ -945,6 +962,7 @@ async fn pass_locked(
                 needs: &weighed,
                 capacity: &capacity,
             },
+            held: &held,
         },
     );
     store::settle(db, &plan.settled).await?;
@@ -1056,6 +1074,11 @@ pub fn spawn(orch: Orchestrator) {
                 }
             }
             Err(error) => log::warn!("models: could not separate shared ports: {error}"),
+        }
+        // A lease read back after a restart holds its machine before the
+        // first pass, so no model is placed there in between.
+        while orch.fleet.leases_loading() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let mut ticks = tokio::time::interval(PASS_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1187,10 +1210,12 @@ pub async fn request_selection_with(
             profile.is_none_or(|profile| deployment.profile.as_str() == profile)
         })
     });
-    let deployment = choose_deployment(
+    let held: BTreeSet<String> = book.held.keys().cloned().collect();
+    let deployment = choose_deployment_around(
         &catalog,
         &book.state.residents,
         &book.stalled,
+        &held,
         model,
         verb,
         pool,
@@ -1284,6 +1309,176 @@ fn held_by_verification(model: &str, verification: &str) -> String {
     )
 }
 
+/// Why a whole-machine lease may not hold `machine` now: a pin on a
+/// deployment that runs there (a running verification's pin among them), or
+/// a verification running there. Never silently breaks either: the operator
+/// releases the pin or cancels the verification first.
+async fn hold_refusal(
+    db: &LocalDb,
+    catalog: &BTreeMap<DeploymentId, Acquirable>,
+    inventory: &Inventory,
+    machine: &str,
+) -> Result<Option<String>, String> {
+    for (id, stored) in store::load_pins(db).await? {
+        let on_machine = catalog
+            .get(&id)
+            .map(|a| a.machines.contains(machine))
+            .or_else(|| {
+                inventory
+                    .deployments
+                    .get(&id)
+                    .map(|d| d.machines.iter().any(|m| m.as_str() == machine))
+            })
+            .unwrap_or(false);
+        if on_machine {
+            return Ok(Some(pinned_by(&stored.model, &stored.pin.holder)));
+        }
+    }
+    if let Some(verification) =
+        crate::orchestrator::inference_verify::running_on_machine(db, machine).await?
+    {
+        return Ok(Some(held_by_verification(
+            &format!("the pool holding {machine}"),
+            &verification,
+        )));
+    }
+    Ok(None)
+}
+
+/// Hold `machine` for whole-machine lease `lease`: inference placement evicts
+/// every unpinned resident there on its next pass, which this wakes, whatever
+/// the idle and residency windows say, and places nothing there until
+/// [`release_machine`]. Refused, naming the holder, while a pin or a running
+/// verification holds the machine. Holding a machine the same lease already
+/// holds changes nothing. The caller serialises this against verification
+/// claims under [`crate::orchestrator::inference::INVENTORY`].
+pub async fn hold_machine(
+    db: &LocalDb,
+    host: &dyn Host,
+    machine: &str,
+    lease: &str,
+    holder: &str,
+    now: Ms,
+) -> Result<(), String> {
+    let mut book = passed_book(db, host, now).await?;
+    if let Some(held) = book.held.get(machine) {
+        if held.lease == lease {
+            return Ok(());
+        }
+        return Err(format!(
+            "{machine} is already held by lease {} for {}",
+            held.lease, held.holder
+        ));
+    }
+    let inventory = load_inventory(db).await?;
+    let (_, catalog) = catalog_now(db, &inventory, host).await?;
+    if let Some(why) = hold_refusal(db, &catalog, &inventory, machine).await? {
+        return Err(why);
+    }
+    book.held.insert(
+        machine.to_string(),
+        MachineHold {
+            machine: machine.to_string(),
+            lease: lease.to_string(),
+            holder: holder.to_string(),
+        },
+    );
+    drop(book);
+    host.models().wake.notify_one();
+    Ok(())
+}
+
+/// Rehydrate a lease's hold across a restart, before the first pass: no pin
+/// or verification check, since the lease was granted against them already.
+pub async fn rehydrate_hold(host: &dyn Host, machine: &str, lease: &str, holder: &str) {
+    host.models().book.lock().await.held.insert(
+        machine.to_string(),
+        MachineHold {
+            machine: machine.to_string(),
+            lease: lease.to_string(),
+            holder: holder.to_string(),
+        },
+    );
+}
+
+/// End lease `lease`'s hold on `machine` and wake a pass: requests, pins and
+/// warm loads resume through their ordinary steps, and nothing reloads
+/// eagerly. A hold another lease owns is left alone.
+pub async fn release_machine(host: &dyn Host, machine: &str, lease: &str) {
+    let mut book = host.models().book.lock().await;
+    if book
+        .held
+        .get(machine)
+        .is_some_and(|held| held.lease == lease)
+    {
+        book.held.remove(machine);
+    }
+    drop(book);
+    host.models().wake.notify_one();
+}
+
+/// What inference still runs or is stopping on `machine`, in words: empty
+/// once the machine is quiet. A resident, a released deployment whose stop
+/// failed (retried every [`rules::RESTOP_AFTER_MS`]), and a deployment there
+/// still reserving, starting, healthy or stopping all count.
+pub async fn machine_unquiet(
+    db: &LocalDb,
+    host: &dyn Host,
+    machine: &str,
+) -> Result<Vec<String>, String> {
+    let phases = deployment_phases(db).await?;
+    let book = host.models().book.lock().await;
+    let on_machine = |id: &DeploymentId| {
+        book.catalog
+            .get(id)
+            .is_some_and(|a| a.machines.contains(machine))
+    };
+    let mut still: Vec<String> = book
+        .state
+        .residents
+        .values()
+        .filter(|r| r.machines.contains(machine))
+        .map(|r| format!("{} (deployment {}) is resident", r.model, r.deployment))
+        .collect();
+    for (id, phase) in &phases {
+        if !on_machine(id) || book.state.residents.contains_key(id) {
+            continue;
+        }
+        let said = match phase {
+            Phase::Reserving { .. } => "reserving",
+            Phase::Starting { .. } => "starting",
+            Phase::Healthy { .. } => "running",
+            Phase::Stopping { .. } => "stopping",
+            Phase::Failed { .. } if book.state.released.contains(id) => {
+                "failed to stop; the stop is retried"
+            }
+            Phase::Failed { .. } | Phase::Stopped { .. } => continue,
+        };
+        still.push(format!("deployment {id} is {said}"));
+    }
+    Ok(still)
+}
+
+/// Every machine a lease holds now.
+pub async fn machine_holds(host: &dyn Host) -> Vec<MachineHold> {
+    host.models()
+        .book
+        .lock()
+        .await
+        .held
+        .values()
+        .cloned()
+        .collect()
+}
+
+/// The refusal a door gives work on a leased machine.
+fn leased_refusal(what: &str, held: &MachineHold) -> String {
+    format!(
+        "{what}: {} is leased whole to {} (lease {}); the operator ends the lease first (cairn://executors/{}/lease)",
+        held.machine, held.holder, held.lease, held.machine
+    )
+}
+
 /// Pin a model for `holder`: a standing lease that acquires it if it is
 /// absent, displacing unpinned residents it does not fit beside, and keeps it
 /// against eviction until released. A pin that does not fit beside another
@@ -1340,11 +1535,13 @@ pub async fn pin_inner(
     let mut book = passed_book(db, host, now).await?;
     let inventory = load_inventory(db).await?;
     let (_, catalog) = catalog_now(db, &inventory, host).await?;
+    let held: BTreeSet<String> = book.held.keys().cloned().collect();
     let deployment = match &target {
-        PinTarget::Model { name, pool } => choose_deployment(
+        PinTarget::Model { name, pool } => choose_deployment_around(
             &open_to(catalog.clone(), holder),
             &book.state.residents,
             &book.stalled,
+            &held,
             name,
             None,
             pool.as_ref(),
@@ -1370,6 +1567,12 @@ pub async fn pin_inner(
         }
     };
     let chosen = catalog[&deployment].clone();
+    if let Some(hold) = chosen.machines.iter().find_map(|m| book.held.get(m)) {
+        return Err(leased_refusal(
+            &format!("Cairn did not pin {}", chosen.model),
+            hold,
+        ));
+    }
     let pins = store::load_pins(db).await?;
     // Two pins stand together when their models fit side by side; one in
     // the way of the other is refused, or, for the operator, revoked.
@@ -1692,6 +1895,9 @@ pub async fn by_hand(
         })?
         .clone();
     if start {
+        if let Some(hold) = acquirable.machines.iter().find_map(|m| book.held.get(m)) {
+            return Err(leased_refusal(&format!("Cairn cannot start {id}"), hold));
+        }
         if book.state.residents.contains_key(&id) {
             let phases = deployment_phases(db).await?;
             let Some(Phase::Failed { at_ms, reason, .. }) = phases.get(&id) else {
@@ -1903,6 +2109,9 @@ pub struct PoolView {
     pub residents: Vec<ResidentView>,
     /// The models deployable here, by real name.
     pub models: Vec<String>,
+    /// Members a whole-machine lease holds: nothing is placed on them, and
+    /// what was resident there was evicted.
+    pub holds: Vec<MachineHold>,
 }
 
 /// Where a deployment may run on the pools detected now, or why it may not.
@@ -2045,6 +2254,11 @@ async fn view_with_declarations(
                     .map(resident_view)
                     .collect(),
                 models: models.into_iter().collect(),
+                holds: pool
+                    .members
+                    .iter()
+                    .filter_map(|member| book.held.get(&member.machine).cloned())
+                    .collect(),
             }
         })
         .collect();
@@ -2073,12 +2287,14 @@ async fn view_with_declarations(
     // generation is no model's route.
     let mut ordinary = open_to(book.catalog.clone(), "");
     overlay_catalog_verbs(&mut ordinary, &inventory, declarations);
+    let held: BTreeSet<String> = book.held.keys().cloned().collect();
     for candidate in ordinary.values() {
         for verb in &candidate.verbs {
-            if let Ok(deployment) = choose_deployment(
+            if let Ok(deployment) = choose_deployment_around(
                 &ordinary,
                 &book.state.residents,
                 &book.stalled,
+                &held,
                 &candidate.model,
                 Some(*verb),
                 None,

@@ -502,6 +502,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "execution_queue_closed_incarnations",
             "execution_trigger_sources",
             "executions",
+            "executor_leases",
             "feed_cursors",
             "file_changes",
             "headline_read_cursors",

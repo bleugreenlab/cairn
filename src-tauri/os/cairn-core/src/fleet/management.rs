@@ -726,7 +726,7 @@ impl super::Fleet {
             .collect()
     }
 
-    fn has_attached_executor(&self, executor_id: &str) -> bool {
+    pub(crate) fn has_attached_executor(&self, executor_id: &str) -> bool {
         self.lock_connections().contains_key(executor_id)
     }
 
@@ -896,6 +896,22 @@ pub fn resolve_executor_reference(orch: &Orchestrator, reference: &str) -> Resul
 /// `{name}` selector against. A connected machine answers to its live name,
 /// which for an enrolled remote is its enrolled name; one that is away falls
 /// back to its configuration.
+/// Removal revokes the machine's enrollment, so it is refused while a lease
+/// holds the machine: the operator ends the lease first.
+pub fn refuse_removal_while_leased(
+    orch: &Orchestrator,
+    executor_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    match orch.fleet.active_lease(executor_id) {
+        None => Ok(()),
+        Some(view) => Err(format!(
+            "{name} is leased to {} (lease {}); end the lease before removing the machine (cairn://executors/{name}/lease)",
+            view.lease.holder_node_uri, view.lease.id
+        )),
+    }
+}
+
 pub fn public_name(orch: &Orchestrator, executor_id: &str) -> String {
     if let Some(live) = orch.fleet.executor_public_name(executor_id) {
         return live;
@@ -1283,6 +1299,8 @@ pub async fn remove(
     }
     let executor_id = resolve_executor_reference(orch, reference)?;
     let name = public_name(orch, &executor_id);
+    let _no_lease_transitions = super::leases::hold_transitions().await;
+    refuse_removal_while_leased(orch, &executor_id, &name)?;
     refuse_removal_while_occupied(orch, &executor_id, &name, acknowledged)?;
     let configured = mutate_fleet(orch, |config| {
         Ok(config.remote_executors.contains_key(&executor_id))
@@ -2843,7 +2861,7 @@ fn artifact_program(
 
 /// The device an executor's enrollment names, or its live identity's for the
 /// runner's own machine.
-fn executor_device_id(orch: &Orchestrator, executor_id: &str) -> String {
+pub(crate) fn executor_device_id(orch: &Orchestrator, executor_id: &str) -> String {
     if let Some(config) = crate::config::settings::load_fleet(&orch.config_dir)
         .remote_executors
         .get(executor_id)

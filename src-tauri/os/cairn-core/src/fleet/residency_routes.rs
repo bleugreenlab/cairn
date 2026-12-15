@@ -2058,6 +2058,15 @@ impl Fleet {
                     let mut request = residency_runtime_config_request(&residency);
                     request.request_id = format!("{}:start:{process_key}", request.request_id);
                     request.attempt_id = "start-process".into();
+                    // A start is the work of the caller that asked for it, not of
+                    // whoever holds the residency it starts in: a shared project
+                    // residency names its first acquirer. A machine lease judges
+                    // it by this, and a start no caller named is no one's work.
+                    let caller = super::leases::current_caller();
+                    request.requesting_job_id = caller.clone();
+                    if let Some(owner) = request.owner.as_mut() {
+                        owner.job_id = caller;
+                    }
                     admission_request = Some(request);
                 }
                 // Judged before anything is prepared: a refusal costs nothing.

@@ -82,6 +82,7 @@ pub(super) fn fleet_entry_at(
             drained: false,
             drain_blockers: Vec::new(),
             drain_state: Default::default(),
+            lease: None,
             update_hold: false,
             machine_role: MachineRole::General,
             publish_kinds: PublicationKind::PUBLISHER_DEFAULT.to_vec(),

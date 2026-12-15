@@ -187,6 +187,7 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("merge_queue_events", "transition history of this runner's merge queue, which does not travel"),
     ("merge_queue_outbox", "follow-up effects this runner's merge queue owes its own harness and ledgers"),
     ("merge_queue_project_state", "this runner's adaptive batch-size cap, relearned by a destination queue"),
+    ("executor_leases", "holds on this runner's own executors by its own jobs; a destination's machines are not held"),
     ("host_offline_relaunches", "this runner's recovery debt for starts its own network outage cut off; the successor runs and turns travel"),
     ("queue_placement_jobs", "runner-local leases and throttle state; durable results are in placements"),
     ("queue_position_locks", "runner-local membership protection, not portable ordering authority"),

@@ -200,6 +200,10 @@ pub enum AuthorityAction {
     Enroll,
     /// Reserved for the executor adapter. Not produced in v1.
     Revoke,
+    /// Hold a whole machine for one holder: an executor place's lease
+    /// (docs/executor.md, "Machine leases"). Distinct from `Write`, the
+    /// machine-service selection, which stays bound to its exact act.
+    Lease,
 }
 
 impl AuthorityAction {
@@ -210,6 +214,7 @@ impl AuthorityAction {
             AuthorityAction::Run => "run",
             AuthorityAction::Enroll => "enroll",
             AuthorityAction::Revoke => "revoke",
+            AuthorityAction::Lease => "lease",
         }
     }
 }
@@ -1084,7 +1089,26 @@ impl AuthorityRequest {
     /// never vacuous, so a reach grant covers only a request carrying these
     /// facts, and this floor keeps every other grant off a request that does.
     pub fn requires_reach_binding(&self) -> bool {
-        self.facts.holder.is_some() || self.facts.widening.is_some()
+        self.facts.widening.is_some()
+            || (self.facts.holder.is_some() && !self.requires_holder_binding())
+    }
+
+    /// Whether this request leases a whole machine, and therefore may only be
+    /// authorized by its exact act (`Once`) or by a standing grant bound to a
+    /// holder: the project or the thread it was accepted from. A standing
+    /// lease grant that names no holder authorizes nothing.
+    pub fn requires_holder_binding(&self) -> bool {
+        matches!(
+            (&self.scope.place, self.scope.action),
+            (AuthorityPlace::Executor { .. }, AuthorityAction::Lease)
+        )
+    }
+
+    /// Attach who the asking run is, read from its own job: the holder a
+    /// standing lease grant binds and is matched against.
+    pub fn with_holder(mut self, holder: crate::standing_grant::HolderFacts) -> Self {
+        self.facts.holder = Some(holder);
+        self
     }
 
     /// Whether this request uses a secret slot, and therefore may only be
@@ -1389,6 +1413,33 @@ impl AuthorityConstraintSet {
             })?;
             constraints.push(AuthorityConstraint::ExactAct { digest });
         }
+        if request.requires_holder_binding() {
+            match lifetime {
+                AuthorityLifetimeKind::Once => {}
+                AuthorityLifetimeKind::Standing => {
+                    let facts = request.facts.holder.as_ref().ok_or_else(|| {
+                        "this machine lease approval does not name the holder it would authorize"
+                            .to_string()
+                    })?;
+                    let holder = match &facts.thread_id {
+                        Some(thread_id) => crate::standing_grant::GrantHolder::Thread {
+                            project_id: facts.project_id.clone(),
+                            thread_id: thread_id.clone(),
+                        },
+                        None => crate::standing_grant::GrantHolder::Project {
+                            project_id: facts.project_id.clone(),
+                        },
+                    };
+                    constraints.push(AuthorityConstraint::Holder { holder });
+                }
+                AuthorityLifetimeKind::Turn | AuthorityLifetimeKind::Session => {
+                    return Err(
+                        "a machine lease is approved once or always, never for a turn or a session"
+                            .to_string(),
+                    )
+                }
+            }
+        }
         Ok(Self::new(constraints))
     }
 
@@ -1481,6 +1532,15 @@ impl AuthorityConstraintSet {
                 .constraints
                 .iter()
                 .any(AuthorityConstraint::is_slot_binding)
+        {
+            return false;
+        }
+        // And for a machine lease: a grant that names neither the one act nor
+        // a holder says nothing about who may take the machine, so it
+        // authorizes no lease, whoever minted it.
+        if request.requires_holder_binding()
+            && !self.binds_exact_act()
+            && !self.constraints.iter().any(AuthorityConstraint::is_holder)
         {
             return false;
         }
@@ -1964,6 +2024,10 @@ pub enum AuthorityReason {
     /// outlives the run that asked. Only the operator may start one, one exact
     /// act at a time (cairn/6097).
     MachineServiceSelection,
+    /// Leasing a whole machine: every other caller's work is held off it and
+    /// its inference models are evicted until the lease ends. Approved once,
+    /// or always for a project or a thread (cairn/9402).
+    ExecutorLease,
     /// A consumer using a secret slot's value. Only the standing grant the
     /// operator's supply minted, bound to that consumer, audience and
     /// generation, allows it.
@@ -1991,6 +2055,7 @@ impl AuthorityReason {
             AuthorityReason::BranchCatchUpMode => "branch_catch_up_mode",
             AuthorityReason::ProjectLibraryTrust => "project_library_trust",
             AuthorityReason::MachineServiceSelection => "machine_service_selection",
+            AuthorityReason::ExecutorLease => "executor_lease",
             AuthorityReason::SecretSlotUse => "secret_slot_use",
             AuthorityReason::WithinExistingAuthority => "within_existing_authority",
             AuthorityReason::StructurallyInvalid => "structurally_invalid",
@@ -3268,6 +3333,7 @@ mod reach_constraint_tests {
             HolderFacts {
                 project_id: project.into(),
                 run_id: run.into(),
+                thread_id: None,
             },
             widening.into(),
         )
@@ -3383,5 +3449,137 @@ mod reach_constraint_tests {
         assert_eq!(parsed, set);
         assert_eq!(parsed.holder(), Some(&project("sgpd")));
         assert_eq!(parsed.widening_fingerprint(), Some("w1"));
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    use crate::standing_grant::{GrantHolder, HolderFacts};
+
+    fn place() -> AuthorityPlace {
+        AuthorityPlace::Executor {
+            runner_device_id: "runner".into(),
+            executor_id: "exec".into(),
+            device_id: "device".into(),
+        }
+    }
+
+    fn lease(run: &str, thread: Option<&str>, reason: &str) -> AuthorityRequest {
+        AuthorityRequest::new(
+            AuthorityScope::new(place(), AuthorityAction::Lease),
+            AuthorityMutation::Create,
+            "omlx wants studio to itself".into(),
+        )
+        .with_act(ActDigest::of("executor.lease", |encoder| {
+            encoder.field("executor", "exec");
+            encoder.field("reason", reason);
+        }))
+        .with_holder(HolderFacts {
+            project_id: "omlx".into(),
+            run_id: run.into(),
+            thread_id: thread.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn a_lease_is_approved_once_or_always_never_for_a_turn_or_session() {
+        let request = lease("r1", None, "bench");
+        let act = request.bind_act();
+        for lifetime in [AuthorityLifetimeKind::Turn, AuthorityLifetimeKind::Session] {
+            assert!(
+                AuthorityConstraintSet::for_approval(&request, act.as_ref(), lifetime).is_err()
+            );
+        }
+        let once = AuthorityConstraintSet::for_approval(
+            &request,
+            act.as_ref(),
+            AuthorityLifetimeKind::Once,
+        )
+        .unwrap();
+        assert!(once.binds_exact_act() && once.holder().is_none());
+        assert!(once.covers(&request));
+        assert!(
+            !once.covers(&lease("r1", None, "another reason")),
+            "a Once grant covers exactly the act it showed"
+        );
+    }
+
+    #[test]
+    fn an_always_grant_holds_its_project_or_its_thread() {
+        let from_issue = lease("r1", None, "bench");
+        let project = AuthorityConstraintSet::for_approval(
+            &from_issue,
+            None,
+            AuthorityLifetimeKind::Standing,
+        )
+        .unwrap();
+        assert_eq!(
+            project.holder(),
+            Some(&GrantHolder::Project {
+                project_id: "omlx".into()
+            })
+        );
+        assert!(project.covers(&lease("r2", None, "another run, another reason")));
+        assert!(project.covers(&lease("r3", Some("t"), "a thread in the project")));
+
+        let from_thread = lease("r1", Some("t1"), "bench");
+        let thread = AuthorityConstraintSet::for_approval(
+            &from_thread,
+            None,
+            AuthorityLifetimeKind::Standing,
+        )
+        .unwrap();
+        assert_eq!(
+            thread.holder(),
+            Some(&GrantHolder::Thread {
+                project_id: "omlx".into(),
+                thread_id: "t1".into()
+            })
+        );
+        assert!(thread.covers(&lease("r2", Some("t1"), "its task")));
+        assert!(!thread.covers(&lease("r2", Some("t2"), "another thread")));
+        assert!(!thread.covers(&lease("r2", None, "no thread fact")));
+    }
+
+    #[test]
+    fn a_standing_lease_grant_needs_a_holder_and_never_crosses_to_a_machine_service() {
+        let bare = AuthorityRequest::new(
+            AuthorityScope::new(place(), AuthorityAction::Lease),
+            AuthorityMutation::Create,
+            "s".into(),
+        );
+        assert!(
+            AuthorityConstraintSet::for_approval(&bare, None, AuthorityLifetimeKind::Standing)
+                .is_err(),
+            "no holder facts, no standing grant"
+        );
+        let unbound = AuthorityConstraintSet::new(vec![AuthorityConstraint::MutationModes {
+            modes: vec![AuthorityMutation::Create],
+        }]);
+        assert!(
+            !unbound.covers(&lease("r1", None, "bench")),
+            "a grant naming neither the act nor a holder covers no lease"
+        );
+        assert!(!lease("r1", None, "bench").requires_act_binding());
+        assert!(!lease("r1", None, "bench").requires_reach_binding());
+        // A machine-service selection stays bound to its exact act at every
+        // lifetime; a lease's standing grant names no act and covers none.
+        let selection = AuthorityRequest::new(
+            AuthorityScope::new(place(), AuthorityAction::Write),
+            AuthorityMutation::Update,
+            "select".into(),
+        )
+        .with_act(ActDigest::of("executor.machine_services", |encoder| {
+            encoder.field("changes", "1");
+        }));
+        assert!(selection.requires_act_binding() && !selection.requires_holder_binding());
+        let standing = AuthorityConstraintSet::for_approval(
+            &lease("r1", None, "bench"),
+            None,
+            AuthorityLifetimeKind::Standing,
+        )
+        .unwrap();
+        assert!(!standing.covers(&selection));
     }
 }

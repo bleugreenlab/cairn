@@ -275,6 +275,7 @@ pub fn lookup(kind: K) -> Lookup {
         | K::NodePageLog
         | K::ProjectPublicationLegLog
         | K::Executor
+        | K::ExecutorLease
         | K::Dev
         | K::DevDb
         | K::DevPid

@@ -21,6 +21,8 @@ mod channels;
 mod checks;
 mod events;
 mod executions;
+mod executor_lease;
+pub(crate) use executor_lease::executor_lease_authority;
 mod executors;
 pub(crate) use executors::machine_services_authority;
 mod feed;
@@ -863,6 +865,11 @@ pub async fn dispatch_resource_change_under_store(
         summary
     } else if let Some(summary) =
         off_frame(|| executors::dispatch(orch, request, index, item, dry_run, &resource)).await?
+    {
+        summary
+    } else if let Some(summary) =
+        off_frame(|| executor_lease::dispatch(orch, request, index, item, dry_run, &resource))
+            .await?
     {
         summary
     } else if let Some(summary) =

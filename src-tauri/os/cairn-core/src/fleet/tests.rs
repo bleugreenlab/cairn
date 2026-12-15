@@ -13500,6 +13500,7 @@ fn forecast_scope<'a>(
         publication: None,
         required_peer_features: &[],
         fenced_spawn: false,
+        caller_jobs: [None, None],
     }
 }
 
@@ -16708,6 +16709,7 @@ fn a_windows_targeted_refusal_names_the_absent_windows_machine_and_its_cause() {
         unreturned_update: None,
         absence_since_unix_ms: None,
         update_returns_by_unix_ms: None,
+        lease: None,
     };
     let diagnostic = no_matching_executor_diagnostic(&HashMap::new(), &[absent], &request, &[]);
     assert!(diagnostic.contains("bglab-win (windows/x86_64)"));
@@ -16744,6 +16746,7 @@ fn a_pinned_refusal_names_only_the_machine_the_work_is_pinned_to() {
         unreturned_update: None,
         absence_since_unix_ms: None,
         update_returns_by_unix_ms: None,
+        lease: None,
     };
     let bystander = EnrolledRemote {
         executor_id: "elsewhere".into(),
@@ -20948,7 +20951,7 @@ fn main_check_capacity_defers_only_when_every_candidate_is_operator_drained() {
     let fleet = windows_check_fleet();
     let selector = rust_selector();
     let platforms = vec!["windows".to_string()];
-    let deferred = || fleet.check_candidates_operator_drained(Some(&selector), &platforms);
+    let deferred = || fleet.check_candidates_intentionally_held(Some(&selector), &platforms);
     assert!(!deferred(), "no candidates is not an operator drain");
     let (id, windows) = fleet_entry("bgsrv-win", "windows", 0, &[]);
     fleet.lock_connections().insert(id, windows);
@@ -20981,6 +20984,389 @@ fn main_check_capacity_defers_only_when_every_candidate_is_operator_drained() {
     assert!(deferred(), "detached drained candidates are deferred too");
     fleet.publish_drain_projection(&FleetConfig::default());
     assert!(!deferred(), "undrain makes the next wave eligible");
+}
+
+fn test_lease(
+    id: &str,
+    executor_id: &str,
+    holder_job_id: &str,
+) -> cairn_db::storage::executor_leases::ExecutorLease {
+    use cairn_db::storage::executor_leases::{ExecutorLease, LeaseState};
+    ExecutorLease {
+        id: id.into(),
+        executor_id: executor_id.into(),
+        executor_name: executor_id.into(),
+        holder_job_id: holder_job_id.into(),
+        holder_node_uri: "cairn://p/omlx/3/1/builder".into(),
+        holder_project_id: "omlx".into(),
+        holder_issue_number: Some(3),
+        holder_thread_id: None,
+        reason: "benchmark".into(),
+        state: LeaseState::Quiescing,
+        authorized_by_grant_id: Some("grant".into()),
+        acquired_by_principal: "cairn://p/omlx/3/1/builder".into(),
+        acquired_at_ms: 1,
+        quiesced_at_ms: None,
+        renewed_at_ms: 1,
+        expires_at_ms: i64::MAX / 2,
+        released_at_ms: None,
+        release_cause: None,
+        released_by_principal: None,
+    }
+}
+
+/// A leased machine admits only its holder's own work: the holder job and
+/// its tasks, never their check lanes, and no other caller's work, resident
+/// or not. Released, it admits everyone again.
+#[test]
+fn a_leased_machine_admits_only_its_holders_non_check_work() {
+    let fleet = Fleet::default();
+    let (id, entry) = fleet_entry("leased", "linux", 0, &[]);
+    fleet.lock_connections().insert(id.clone(), entry);
+    let decide = |request: &CellRequest| {
+        let connections = fleet.lock_connections();
+        super::selection::candidate_rejection(
+            connections.get("leased").unwrap(),
+            PlacementScope::of(request),
+            NOW,
+        )
+    };
+    let mut holder = spillable_request();
+    holder.requesting_job_id = Some("holder-job".into());
+    let mut task = spillable_request();
+    task.owner = Some(cairn_common::executor_protocol::CellOwnerRef {
+        project_id: task.project_id.clone(),
+        job_id: Some("holder-task".into()),
+        ..Default::default()
+    });
+    let mut other = spillable_request();
+    other.requesting_job_id = Some("someone-else".into());
+    let mut resident = other.clone();
+    resident.pinned_executor_id = Some("leased".into());
+    let mut holder_check = holder.clone();
+    holder_check.placement_work_class = PlacementWorkClass::ReviewChecks;
+    for request in [&holder, &task, &other, &resident, &holder_check] {
+        assert_eq!(
+            decide(request),
+            None,
+            "unleased, the machine takes {request:?}"
+        );
+    }
+
+    fleet.publish_lease_for_test(
+        test_lease("l1", "leased", "holder-job"),
+        &["holder-job", "holder-task"],
+    );
+    assert_eq!(decide(&holder), None, "the holder's own batch admits");
+    assert_eq!(decide(&task), None, "a descendant task's batch admits");
+    for (request, what) in [
+        (&other, "another caller's work"),
+        (&resident, "another caller's resident-pinned work"),
+        (&holder_check, "the holder's own check lane"),
+    ] {
+        let reason = decide(request);
+        assert!(
+            matches!(&reason, Some(PlacementRejectionReason::Leased { lease_id, .. }) if lease_id == "l1"),
+            "{what} waits on the lease: {reason:?}"
+        );
+        assert!(super::selection::waits_on_machine(reason.as_ref().unwrap()));
+    }
+    assert!(fleet.withdraw_lease("leased", "l1"));
+    assert_eq!(
+        decide(&other),
+        None,
+        "released, the machine takes anyone's work"
+    );
+}
+
+/// Quiet needs positive, current evidence: a machine that is not attached, or
+/// that has not reported twice since the hold took effect (an admission sent
+/// just before it may not be in its last report), is not quiet.
+#[test]
+fn a_lease_is_quiet_only_on_reports_made_after_its_hold() {
+    let fleet = Fleet::default();
+    let view = |baseline| super::leases::LeaseView {
+        lease: test_lease("l1", "quiet-box", "holder-job"),
+        family: ["holder-job".to_string()].into_iter().collect(),
+        warned: false,
+        baseline,
+    };
+    let detached = fleet.foreign_work(&view(None), NOW);
+    assert!(
+        detached.iter().any(|line| line.contains("not attached")),
+        "{detached:?}"
+    );
+    let (id, entry) = fleet_entry("quiet-box", "linux", 0, &[]);
+    fleet.lock_connections().insert(id, entry);
+    let baseline = fleet.snapshot_receipt("quiet-box");
+    let unreported = fleet.foreign_work(&view(baseline), NOW);
+    assert!(
+        unreported
+            .iter()
+            .any(|line| line.contains("waiting for the machine to report")),
+        "{unreported:?}"
+    );
+    fleet
+        .lock_connections()
+        .get_mut("quiet-box")
+        .unwrap()
+        .snapshots_received += 1;
+    assert!(
+        !fleet.foreign_work(&view(baseline), NOW).is_empty(),
+        "one report may predate an admission"
+    );
+    fleet
+        .lock_connections()
+        .get_mut("quiet-box")
+        .unwrap()
+        .snapshots_received += 1;
+    assert_eq!(
+        fleet.foreign_work(&view(baseline), NOW),
+        Vec::<String>::new()
+    );
+}
+
+/// A check lane is never the holder's work, so one the holder's job started
+/// before it acquired keeps the lease from quiet while it runs; the holder's
+/// own batch does not.
+#[test]
+fn a_holders_running_check_keeps_its_lease_from_quiet() {
+    use cairn_common::wire_vocabulary::CellPriority;
+    let fleet = Fleet::default();
+    let view = super::leases::LeaseView {
+        lease: test_lease("l1", "busy-box", "holder-job"),
+        family: ["holder-job".to_string()].into_iter().collect(),
+        warned: false,
+        baseline: None,
+    };
+    let owner = cairn_common::executor_protocol::CellOwnerRef {
+        project_id: "p".into(),
+        job_id: Some("holder-job".into()),
+        ..Default::default()
+    };
+    let mut batch = executing("holder-batch", 1_000);
+    batch.owner = Some(owner.clone());
+    let mut check = executing("holder-check", 1_000);
+    check.owner = Some(owner);
+    check.priority = Some(CellPriority::WriteCheck);
+    let (id, mut entry) = fleet_entry("busy-box", "linux", 0, &[]);
+    entry.snapshots_received = 1;
+    Arc::make_mut(&mut entry.snapshot).executing_requests = vec![batch.clone()];
+    fleet.lock_connections().insert(id, entry);
+    assert_eq!(
+        fleet.foreign_work(&view, NOW),
+        Vec::<String>::new(),
+        "the holder's own batch is its work"
+    );
+    Arc::make_mut(
+        &mut fleet
+            .lock_connections()
+            .get_mut("busy-box")
+            .unwrap()
+            .snapshot,
+    )
+    .executing_requests = vec![batch, check];
+    let still = fleet.foreign_work(&view, NOW);
+    assert!(
+        still.iter().any(|line| line.contains("holder-check")),
+        "{still:?}"
+    );
+    assert_eq!(still.len(), 1, "only the check is foreign: {still:?}");
+    assert!(
+        fleet.holder_active_before_deadline(&view),
+        "the holder's batch, not its check, is what renews the lease"
+    );
+}
+
+/// Holder work that reached the machine before the deadline renews a lease
+/// even when the first tick to see it comes after the deadline; work admitted
+/// after the deadline does not.
+#[test]
+fn holder_work_admitted_before_the_deadline_renews_a_lease_ticked_after_it() {
+    use super::leases::{expiry_step, ExpiryStep};
+    let fleet = Fleet::default();
+    let mut lease = test_lease("l1", "edge-box", "holder-job");
+    lease.renewed_at_ms = 1_000;
+    lease.expires_at_ms = 10_000;
+    let view = super::leases::LeaseView {
+        lease: lease.clone(),
+        family: ["holder-job".to_string()].into_iter().collect(),
+        warned: false,
+        baseline: None,
+    };
+    let admitted_at = |at: u64| {
+        fleet
+            .drain_projection
+            .lock()
+            .unwrap()
+            .lease_admissions
+            .insert("l1".into(), at);
+    };
+    assert!(!fleet.holder_active_before_deadline(&view));
+    assert_eq!(
+        expiry_step(false, 10_500, &lease),
+        ExpiryStep::Expire,
+        "idle past its deadline, the lease expires"
+    );
+    admitted_at(9_999);
+    assert!(fleet.holder_active_before_deadline(&view));
+    assert_eq!(
+        expiry_step(true, 10_500, &lease),
+        ExpiryStep::Renew,
+        "an admission just before the deadline renews at the late tick"
+    );
+    // Two sends straddling the deadline before one tick: the late one does
+    // not erase the one that renews.
+    let send = |at: u64| {
+        fleet.drain_projection.lock().unwrap().note_lease_admission(
+            "l1".into(),
+            view.expires_at_ms(),
+            at,
+        );
+    };
+    fleet
+        .drain_projection
+        .lock()
+        .unwrap()
+        .lease_admissions
+        .clear();
+    send(9_999);
+    send(10_001);
+    assert!(
+        fleet.holder_active_before_deadline(&view),
+        "a send after the deadline keeps the one before it"
+    );
+    fleet
+        .drain_projection
+        .lock()
+        .unwrap()
+        .lease_admissions
+        .clear();
+    send(10_000);
+    assert!(
+        !fleet.holder_active_before_deadline(&view),
+        "an admission at the deadline is too late"
+    );
+    assert_eq!(
+        expiry_step(true, 1_001, &lease),
+        ExpiryStep::Keep,
+        "before the deadline, activity renews at most once per renewal interval"
+    );
+}
+
+/// A detached leased machine still holds non-holder work on the lease, not on
+/// its return, and still takes its holder's.
+#[test]
+fn a_detached_leased_machine_keeps_non_holder_work_waiting_on_the_lease() {
+    let mut request = spillable_request();
+    request.requesting_job_id = Some("someone-else".into());
+    request.pinned_executor_id = Some("away".into());
+    let mut machine = fleet_entry_enrolled("away");
+    let away = super::selection::detached_candidate_rejection(&machine, &request, NOW);
+    assert!(
+        !matches!(away, PlacementRejectionReason::Leased { .. }),
+        "{away:?}"
+    );
+    machine.lease = Some(cairn_common::executor_protocol::DetachedLease {
+        lease_id: "l1".into(),
+        holder_node_uri: "cairn://p/omlx/3/1/builder".into(),
+        expires_at_unix_ms: NOW + 60_000,
+        family: vec!["holder-job".into()],
+    });
+    let leased = super::selection::detached_candidate_rejection(&machine, &request, NOW);
+    assert!(
+        matches!(&leased, PlacementRejectionReason::Leased { lease_id, .. } if lease_id == "l1"),
+        "{leased:?}"
+    );
+    request.requesting_job_id = Some("holder-job".into());
+    let holder = super::selection::detached_candidate_rejection(&machine, &request, NOW);
+    assert!(
+        !matches!(holder, PlacementRejectionReason::Leased { .. }),
+        "{holder:?}"
+    );
+}
+
+fn fleet_entry_enrolled(id: &str) -> EnrolledRemote {
+    EnrolledRemote {
+        reach_history: None,
+        executor_id: id.into(),
+        name: id.into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        link: RemoteLinkState::Absent {
+            last_beat_unix_ms: None,
+            last_reason: "offline".into(),
+        },
+        last_attempt: None,
+        drained: false,
+        drain_state: Default::default(),
+        role: Default::default(),
+        last_seen_unix_ms: Some(NOW),
+        retired: Vec::new(),
+        connection_timeline: Vec::new(),
+        stranded: None,
+        unreturned_update: None,
+        absence_since_unix_ms: Some(NOW),
+        update_returns_by_unix_ms: None,
+        lease: None,
+    }
+}
+
+/// A resident process start is judged as the work of the caller that asked,
+/// never of the job a shared residency names as its holder.
+#[tokio::test]
+async fn a_resident_start_is_attributed_to_its_caller_not_its_residency() {
+    assert_eq!(
+        super::leases::current_caller(),
+        None,
+        "no caller outside a start"
+    );
+    let seen = super::leases::CALLER_JOB
+        .scope(Some("holder-task".to_string()), async {
+            super::leases::current_caller()
+        })
+        .await;
+    assert_eq!(seen.as_deref(), Some("holder-task"));
+}
+
+/// A lease is an intentional hold for main cadence, like an operator drain:
+/// a lane every capable machine of which is leased or drained is deferred.
+#[test]
+fn main_check_capacity_defers_when_every_candidate_is_leased_or_operator_drained() {
+    let fleet = windows_check_fleet();
+    let selector = rust_selector();
+    let platforms = vec!["windows".to_string()];
+    let deferred = || fleet.check_candidates_intentionally_held(Some(&selector), &platforms);
+    for id in ["win-a", "win-b"] {
+        let (id, windows) = fleet_entry(id, "windows", 0, &[]);
+        fleet.lock_connections().insert(id, windows);
+    }
+    assert!(!deferred());
+    fleet.publish_lease_for_test(test_lease("l-a", "win-a", "job"), &["job"]);
+    assert!(!deferred(), "one free capable machine still runs the lane");
+    let mut config = FleetConfig::default();
+    let principal = cairn_common::identity::PrincipalRef::Human {
+        issuer: "test".into(),
+        subject: "operator".into(),
+        organization: None,
+    };
+    config
+        .drains
+        .impose_operator("win-b", &principal, "maintenance", &[], 1)
+        .unwrap();
+    fleet.publish_drain_projection(&config);
+    assert!(
+        deferred(),
+        "one leased and one operator-drained defers the lane"
+    );
+    fleet.publish_drain_projection(&FleetConfig::default());
+    fleet.publish_lease_for_test(test_lease("l-b", "win-b", "job"), &["job"]);
+    assert!(deferred(), "every candidate leased defers the lane");
+    fleet.withdraw_lease("win-a", "l-a");
+    assert!(
+        !deferred(),
+        "a released lease makes the machine a candidate again"
+    );
 }
 
 fn rust_selector() -> ExecutorSelector {

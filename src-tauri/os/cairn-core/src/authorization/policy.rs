@@ -175,6 +175,12 @@ pub fn classify(scope: &AuthorityScope, owned_by_actor: bool) -> AuthorityPolicy
         (AuthorityPlace::Executor { .. }, AuthorityAction::Write) => {
             AuthorityPolicy::RequiresApproval(AuthorityReason::MachineServiceSelection)
         }
+        // Leasing a whole machine holds every other caller's work off it and
+        // evicts its inference models. The operator approves it once, or
+        // always for a project or a thread (cairn/9402).
+        (AuthorityPlace::Executor { .. }, AuthorityAction::Lease) => {
+            AuthorityPolicy::RequiresApproval(AuthorityReason::ExecutorLease)
+        }
 
         // ── Stored content ───────────────────────────────────────────
         // Removing a stored object deletes its bytes for every reader, which
@@ -230,6 +236,38 @@ fn names_stored_object(canonical_uri: &str) -> bool {
 mod tests {
     use super::*;
     use cairn_common::authorization::ToolKind;
+
+    #[test]
+    fn a_machine_lease_requires_approval_and_a_machine_service_stays_its_own_reason() {
+        let place = AuthorityPlace::Executor {
+            runner_device_id: "runner".into(),
+            executor_id: "exec".into(),
+            device_id: "device".into(),
+        };
+        for owned in [false, true] {
+            assert_eq!(
+                classify(
+                    &AuthorityScope::new(place.clone(), AuthorityAction::Lease),
+                    owned
+                ),
+                AuthorityPolicy::RequiresApproval(AuthorityReason::ExecutorLease)
+            );
+            assert_eq!(
+                classify(
+                    &AuthorityScope::new(place.clone(), AuthorityAction::Write),
+                    owned
+                ),
+                AuthorityPolicy::RequiresApproval(AuthorityReason::MachineServiceSelection)
+            );
+            assert_eq!(
+                classify(
+                    &AuthorityScope::new(place.clone(), AuthorityAction::Run),
+                    owned
+                ),
+                AuthorityPolicy::Direct
+            );
+        }
+    }
 
     #[test]
     fn a_secret_slot_is_forbidden_to_every_generic_path() {

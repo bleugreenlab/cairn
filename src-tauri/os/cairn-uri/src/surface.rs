@@ -203,7 +203,7 @@ impl CairnResource {
                 rebuild: Some(id.clone()),
             },
             Self::Executors => Surface::Fleet { machine: None },
-            Self::Executor { name } => Surface::Fleet {
+            Self::Executor { name } | Self::ExecutorLease { name } => Surface::Fleet {
                 machine: Some(name.clone()),
             },
             Self::Inference => Surface::Inference,

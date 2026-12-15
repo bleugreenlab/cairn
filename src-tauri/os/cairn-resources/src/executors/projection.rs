@@ -703,6 +703,7 @@ mod tests {
             unreturned_update: None,
             absence_since_unix_ms: None,
             update_returns_by_unix_ms: None,
+            lease: None,
         }
     }
 

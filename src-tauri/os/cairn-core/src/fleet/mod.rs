@@ -20,6 +20,7 @@ pub use drain_projection::AdmissionFenceToken;
 pub(crate) mod inference;
 pub mod initialization;
 pub mod learned_requirements;
+pub mod leases;
 pub(crate) mod lift_drain;
 pub mod link_clock;
 pub mod load;
@@ -2079,6 +2080,9 @@ struct ExecutorConnectionState {
     drained: bool,
     drain_blockers: Vec<cairn_common::executor_protocol::DrainBlocker>,
     drain_state: cairn_common::executor_protocol::ExecutorDrainState,
+    /// The whole-machine lease standing on this machine, stamped with the
+    /// drain state and under the same lock, for the reason `drained` is.
+    lease: Option<Arc<leases::LeaseView>>,
     /// Whether the self-update rollout is emptying this machine so it can be
     /// replaced. Stamped by every rollout pass and on attach, for the reason
     /// `drained` is, and cleared by the pass that ends its turn.

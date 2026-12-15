@@ -372,6 +372,11 @@ pub enum Left {
     },
     /// Its deployment left the inventory.
     Removed,
+    /// A whole-machine lease took `machines` (docs/executor.md, "Machine
+    /// leases"). Evicted at once, whatever its idle and residency windows say.
+    MachineLeased {
+        machines: Vec<String>,
+    },
 }
 
 /// A resident leaving, and why.
@@ -411,6 +416,11 @@ impl Departure {
             ),
             Left::Stopped { by } => format!("{model} was stopped by {by} {when}"),
             Left::Removed => format!("{model}'s deployment left the inventory {when}"),
+            Left::MachineLeased { machines } => format!(
+                "{model} was evicted {when}: {} {} leased whole to one holder",
+                machines.join(" and "),
+                if machines.len() == 1 { "was" } else { "were" }
+            ),
         }
     }
 }
@@ -628,6 +638,9 @@ pub struct Input<'a> {
     pub activity: &'a Activity,
     /// What residents sharing a machine are weighed by.
     pub memory: Memory<'a>,
+    /// Machines a whole-machine lease holds: no model stays or is placed
+    /// there, pinned residents aside (a lease is refused while one stands).
+    pub held: &'a BTreeSet<String>,
 }
 
 impl Input<'_> {
@@ -901,6 +914,32 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         false
     });
 
+    // A leased machine is emptied at once: every unpinned resident there
+    // leaves, whatever its idle and residency windows say. Ahead of the
+    // restart step, so an engine that died on a held machine is not started
+    // again there. The pin door and the lease door refuse each other, so a
+    // pinned resident on a held machine is only one rehydrated across a
+    // restart, and it stays.
+    if !input.held.is_empty() {
+        let leased: Vec<(DeploymentId, Vec<String>)> = residents
+            .values()
+            .filter(|r| !input.pins.contains_key(&r.deployment))
+            .filter_map(|r| {
+                let machines: Vec<String> = r.machines.intersection(input.held).cloned().collect();
+                (!machines.is_empty()).then(|| (r.deployment.clone(), machines))
+            })
+            .collect();
+        for (id, machines) in leased {
+            if let Some(resident) = residents.remove(&id) {
+                departures.push(Departure::of(
+                    &resident,
+                    Left::MachineLeased { machines },
+                    now,
+                ));
+            }
+        }
+    }
+
     // What the act side reported about each resident since it was chosen. A
     // pin or a waiting request holds a resident whose engine died after it
     // came healthy, so it is started again; one nothing holds lets its
@@ -1037,6 +1076,9 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         else {
             continue;
         };
+        if !acquirable.machines.is_disjoint(input.held) {
+            continue;
+        }
         let Some(in_the_way) = displaced(&pass, &residents, acquirable, |other| {
             !input.pins.contains_key(&other.deployment)
         }) else {
@@ -1084,6 +1126,11 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             continue;
         };
         let needs = &acquirable.machines;
+        // A request for a model on a leased machine waits for the lease to
+        // end; it reserves nothing meanwhile.
+        if !needs.is_disjoint(input.held) {
+            continue;
+        }
         if needs.iter().any(|m| reserved.contains_key(m)) {
             for machine in needs {
                 reserved.entry(machine.clone()).or_insert(request.id);
@@ -1166,6 +1213,9 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             else {
                 continue;
             };
+            if pool.machines().any(|machine| input.held.contains(machine)) {
+                continue;
+            }
             let settings = input.settings_of(&pool.key);
             let clock = clocks[&pool.key];
             let wanted_here = waiting.iter().any(|r| {
@@ -1294,6 +1344,10 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
                         }
                     }
                 }
+            }
+        } else if !needs.is_disjoint(input.held) {
+            Wait::MachineLeased {
+                machines: needs.intersection(input.held).cloned().collect(),
             }
         } else {
             let by = pass.holds(

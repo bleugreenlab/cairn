@@ -3235,6 +3235,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::NodeCalls => "cairn://p/cairn/1/1/builder/calls",
         K::Executors => "cairn://executors",
         K::Executor => "cairn://executors/bglab-ub",
+        K::ExecutorLease => "cairn://executors/bglab-ub/lease",
         K::Routes => "cairn://routes",
         K::Route => "cairn://routes/notify-on-attention",
         K::ProjectRoutes => "cairn://p/cairn/routes",

@@ -113,6 +113,7 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     operator::OPERATOR_MESSAGE_CONTRACT,
     globals::EXECUTORS_CONTRACT,
     globals::EXECUTOR_CONTRACT,
+    globals::EXECUTOR_LEASE_CONTRACT,
     requests::REQUESTS_CONTRACT,
     requests::REQUEST_CONTRACT,
     globals::GRANTS_CONTRACT,

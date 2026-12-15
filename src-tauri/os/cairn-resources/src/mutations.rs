@@ -22,8 +22,9 @@ mod skills;
 pub(crate) use blocking::run_blocking_group;
 pub(crate) use dispatch::{
     acceptance_debt_section, asking_thread_id, attachment_removal_authority,
-    dispatch_resource_change, dispatch_resource_change_under_store, inference_records_authority,
-    machine_services_authority, normalize_resource_payloads, queue_authority, rebase_authority,
+    dispatch_resource_change, dispatch_resource_change_under_store, executor_lease_authority,
+    inference_records_authority, machine_services_authority, normalize_resource_payloads,
+    queue_authority, rebase_authority,
 };
 pub(crate) use hash::hash_resource_target;
 pub(crate) use mcp::workspace_mcp_authority;

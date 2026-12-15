@@ -354,6 +354,7 @@ async fn refuse_held(orch: &Orchestrator, act: &GrantAct, run_id: &str) -> Resul
             holder.covers(&model::HolderFacts {
                 project_id: act.project_id.clone(),
                 run_id: run_id.to_string(),
+                thread_id: None,
             })
         })
     };

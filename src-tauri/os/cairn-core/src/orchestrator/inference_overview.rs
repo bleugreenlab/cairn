@@ -2031,6 +2031,7 @@ deployments:
             idle_since: None,
             residents: Vec::new(),
             models: Vec::new(),
+            holds: Vec::new(),
         }
     }
 

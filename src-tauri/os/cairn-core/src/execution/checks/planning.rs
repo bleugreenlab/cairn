@@ -745,6 +745,7 @@ pub(crate) async fn plan_infra_scopes(
                 publication: None,
                 required_peer_features: &[],
                 fenced_spawn: false,
+                caller_jobs: [None, None],
             };
             let environments: Vec<(String, String)> = orch
                 .fleet
@@ -828,6 +829,7 @@ pub(crate) fn review_placement_occupancy(
         publication: None,
         required_peer_features: &[],
         fenced_spawn: false,
+        caller_jobs: [None, None],
     })
 }
 
@@ -1082,6 +1084,7 @@ impl CheckPatience {
             publication: None,
             required_peer_features: &[],
             fenced_spawn: false,
+            caller_jobs: [None, None],
         }))
     }
 }
@@ -4438,7 +4441,7 @@ impl CheckContractSnapshot {
 
     /// Deliberately unavailable capacity is not a failed main detector.
     pub(crate) fn cadence_deferred(&self, fleet: &crate::fleet::Fleet) -> bool {
-        fleet.check_candidates_operator_drained(
+        fleet.check_candidates_intentionally_held(
             self.placement.selector.as_ref(),
             &self.placement.verdict_platforms,
         )

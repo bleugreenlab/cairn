@@ -351,6 +351,7 @@ impl CairnResource {
             | Self::OperatorMessage { .. }
             | Self::Executors
             | Self::Executor { .. }
+            | Self::ExecutorLease { .. }
             | Self::Requests
             | Self::Request { .. }
             | Self::Grants
@@ -599,6 +600,7 @@ impl CairnResource {
             | Self::OperatorMessage { .. }
             | Self::Executors
             | Self::Executor { .. }
+            | Self::ExecutorLease { .. }
             | Self::Requests
             | Self::Request { .. }
             | Self::Grants

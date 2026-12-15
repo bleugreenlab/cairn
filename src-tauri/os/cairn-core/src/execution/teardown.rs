@@ -629,6 +629,11 @@ async fn release_job_environments(
     use crate::issues::status::{SettlementOutcome, SettlementResource};
     use cairn_common::executor_protocol::ResidencyHolder;
     use futures_util::StreamExt;
+    // A settling job holds no machine: its leases end with it, before its
+    // environments, so the work they kept off the machine can land.
+    for job_id in job_ids {
+        crate::fleet::leases::release_for_holder(orch, job_id).await;
+    }
     let pending = match environments_pending(orch, db, job_ids).await {
         Ok(pending) => pending,
         Err(error) => job_ids

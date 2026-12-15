@@ -192,6 +192,14 @@ impl ResourcePort for ResourcesHost {
             {
                 prepared.push(outcome);
             }
+            // Leasing a whole machine holds every other caller's work off it,
+            // so an agent's acquire asks the operator once, unless a standing
+            // grant covers its project or thread.
+            if let Some(outcome) =
+                crate::mutations::executor_lease_authority(orch, request, item).await
+            {
+                prepared.push(outcome);
+            }
             // Exempting one branch from replay is the operator's to approve; an
             // agent's `catch-up-mode` write on a node's rebase page asks with a card.
             if let Some(outcome) = crate::mutations::rebase_authority(orch, request, item).await {
@@ -216,12 +224,12 @@ impl ResourcePort for ResourcesHost {
                         crate::mutations::target_resource_for_request(orch, request, item).await
                     {
                         assert!(
-                        cairn_common::contract::is_operator_gated(resource.kind(), item.mode),
-                        "{:?} {} can raise an operator card, so its action must say it waits: \
-                         list it in OPERATOR_GATED_MUTATIONS and build its label with operator_gated!",
-                        resource.kind(),
-                        item.mode.as_str()
-                    );
+                            cairn_common::contract::is_operator_gated(resource.kind(), item.mode),
+                            "{:?} {} can raise an operator card, so its action must say it waits: \
+                         give its contract MutationSpec `Authority::OperatorApproval`",
+                            resource.kind(),
+                            item.mode.as_str()
+                        );
                     }
                 }
             }

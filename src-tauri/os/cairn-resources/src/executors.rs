@@ -35,6 +35,146 @@ use cairn_common::executor_protocol::{
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_core::internal::resource_support::executors::{duration_ms, hold_remaining};
 
+/// The `Lease:` line on one machine's page.
+pub(crate) fn render_lease_line(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    executor_id: &str,
+    name: &str,
+) -> String {
+    match orch.fleet.active_lease(executor_id) {
+        None => format!("\nLease: none (cairn://executors/{name}/lease)\n"),
+        Some(view) => format!(
+            "\nLease: {} to {} until {} ({}); other callers' work waits (cairn://executors/{name}/lease)\n",
+            view.lease.state.as_str(),
+            view.lease.holder_node_uri,
+            cairn_common::executor_protocol::describe_clock(view.expires_at_ms()),
+            cairn_common::executor_protocol::describe_remaining(view.expires_at_ms()),
+        ),
+    }
+}
+
+/// `cairn://executors/<name>/lease?format=json`: the facts a surface shows,
+/// typed, with the lease id an end must name.
+pub(crate) fn render_lease_json(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    name: &str,
+) -> Result<String, String> {
+    let (executor_id, _) = cairn_core::internal::fleet::leases::machine_of(orch, name)?;
+    let value = match orch.fleet.active_lease(&executor_id) {
+        None => serde_json::json!({ "leased": false }),
+        Some(view) => serde_json::json!({
+            "leased": true,
+            "id": view.lease.id,
+            "state": view.lease.state.as_str(),
+            "holder": view.lease.holder_node_uri,
+            "expiresAtMs": view.expires_at_ms(),
+            "waiting": orch.fleet.waiting_on_lease(&executor_id),
+        }),
+    };
+    serde_json::to_string_pretty(&value).map_err(|error| error.to_string())
+}
+
+/// `cairn://executors/<name>/lease`: the machine's lease, or that it has none.
+pub(crate) async fn render_lease(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    name: &str,
+) -> Result<String, String> {
+    use cairn_core::internal::fleet::leases;
+    use std::fmt::Write as _;
+    let (executor_id, machine) = leases::machine_of(orch, name)?;
+    let mut out = format!("# Machine lease on {machine}\n\n");
+    let Some(view) = orch.fleet.active_lease(&executor_id) else {
+        let _ = writeln!(
+            out,
+            "{machine} is unleased: placement admits every caller's work there as usual. Acquire it with the create action below; the operator approves it once, or always for your project or thread."
+        );
+        return Ok(out);
+    };
+    let lease = &view.lease;
+    let clock =
+        |ms: i64| cairn_common::executor_protocol::describe_clock(u64::try_from(ms).unwrap_or(0));
+    let state = match lease.state {
+        cairn_db::storage::executor_leases::LeaseState::Active => format!(
+            "active (quiet since {})",
+            lease.quiesced_at_ms.map(clock).unwrap_or_default()
+        ),
+        cairn_db::storage::executor_leases::LeaseState::Quiescing => {
+            "quiescing: other work or model teardown is still finishing; start a benchmark only once it is active".to_string()
+        }
+        cairn_db::storage::executor_leases::LeaseState::Released => "released".to_string(),
+    };
+    let _ = writeln!(out, "- state: {state}");
+    let place = match (&lease.holder_issue_number, &lease.holder_thread_id) {
+        (Some(number), _) => format!("issue {number}"),
+        (None, Some(thread)) => format!("thread {thread}"),
+        (None, None) => "no issue or thread".to_string(),
+    };
+    let _ = writeln!(
+        out,
+        "- holder: {} (project {}, {place}) and its sub-agent tasks",
+        lease.holder_node_uri, lease.holder_project_id
+    );
+    let _ = writeln!(out, "- reason: {}", lease.reason);
+    let _ = writeln!(
+        out,
+        "- authorized by: {} (acquired by {})",
+        lease
+            .authorized_by_grant_id
+            .as_deref()
+            .map(|grant| format!("grant {grant} (cairn://grants/{grant})"))
+            .unwrap_or_else(|| "no recorded grant".to_string()),
+        lease.acquired_by_principal
+    );
+    let _ = writeln!(
+        out,
+        "- acquired {}; renewed {}; expires {} ({})",
+        clock(lease.acquired_at_ms),
+        clock(lease.renewed_at_ms),
+        clock(lease.expires_at_ms),
+        cairn_common::executor_protocol::describe_remaining(view.expires_at_ms())
+    );
+    let still = leases::unquiet(orch, &view).await?;
+    if still.is_empty() {
+        out.push_str("- other work in flight: none\n");
+    } else {
+        out.push_str("- still finishing (waited out, never cancelled by the lease):\n");
+        for line in still.batches.iter().chain(&still.inference) {
+            let _ = writeln!(out, "  - {line}");
+        }
+    }
+    if let Ok(models) = cairn_core::internal::fleet::models::view(orch).await {
+        let evicted: Vec<String> = models
+            .departures
+            .iter()
+            .filter(|departure| {
+                departure.at >= lease.acquired_at_ms
+                    && matches!(
+                        &departure.why,
+                        cairn_core::internal::fleet::models::Left::MachineLeased { machines }
+                            if machines.iter().any(|m| m == &machine)
+                    )
+            })
+            .map(|departure| format!("{} (deployment {})", departure.model, departure.deployment))
+            .collect();
+        let _ = writeln!(
+            out,
+            "- inference evicted for it: {}",
+            if evicted.is_empty() {
+                "none".to_string()
+            } else {
+                evicted.join(", ")
+            }
+        );
+    }
+    let _ = writeln!(
+        out,
+        "- other callers' work waiting on it: {}",
+        orch.fleet.waiting_on_lease(&executor_id)
+    );
+    out.push_str("\nThe holder's running work on the machine renews the lease; renew it explicitly otherwise. It is released when its holder ends.\n");
+    Ok(out)
+}
+
 mod attribution;
 pub(crate) mod projection;
 pub(crate) use attribution::running_attributions;
@@ -11483,6 +11623,7 @@ pub(crate) mod tests {
             unreturned_update: None,
             absence_since_unix_ms: None,
             update_returns_by_unix_ms: None,
+            lease: None,
         }
     }
 

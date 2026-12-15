@@ -647,6 +647,48 @@ enum Claimed {
     Unbound,
 }
 
+/// The running verification whose machines include `machine`, if one is.
+/// A whole-machine lease is refused while one runs there
+/// ([`crate::fleet::models::hold_machine`]).
+pub(crate) async fn running_on_machine(
+    db: &LocalDb,
+    machine: &str,
+) -> Result<Option<String>, String> {
+    let rows = db
+        .query_all(
+            "SELECT id, machines_json FROM inference_verifications WHERE outcome = 'running'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .map_err(|error| format!("read running verifications: {error}"))?;
+    Ok(rows.into_iter().find_map(|(id, machines)| {
+        serde_json::from_str::<Vec<String>>(&machines)
+            .ok()?
+            .iter()
+            .any(|m| m == machine)
+            .then_some(id)
+    }))
+}
+
+/// Why `pool` may not be verified now because a whole-machine lease holds a
+/// member. Read under [`INVENTORY`], which a lease acquire also holds across
+/// its verification check and its row's insert, so the two exclude each other.
+async fn leased_member(db: &LocalDb, pool: &Pool) -> Result<Option<String>, String> {
+    let leases = cairn_db::storage::executor_leases::active_all(db)
+        .await
+        .map_err(|error| format!("read machine leases: {error}"))?;
+    Ok(leases
+        .into_iter()
+        .find(|lease| pool.has(lease.executor_name.as_str()))
+        .map(|lease| {
+            format!(
+                "pool {} has {} leased whole to {} (lease {}); verification needs the pool to itself, so it waits for the lease to end",
+                pool.key, lease.executor_name, lease.holder_node_uri, lease.id
+            )
+        }))
+}
+
 /// Insert `claim`'s running row and its deployment unless a verification is
 /// already running on its pool, and trim the profile's history on the pool to
 /// [`KEPT`] rows. A generation draft's claim also binds the generation's one
@@ -867,6 +909,9 @@ pub async fn begin(
         Admission::Reverify(id) => (None, Some(id)),
         Admission::Replay(claim) => return replayed(&inventory, &claim, network),
     };
+    if let Some(why) = leased_member(db, pool).await? {
+        return Err(why);
+    }
     let id = uuid::Uuid::new_v4().to_string();
     for (pinned, stored) in load_pins(db).await? {
         let on_pool = inventory

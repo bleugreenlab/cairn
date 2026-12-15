@@ -58,6 +58,8 @@ struct Harness {
     /// figure is unknown and each model has its machines to itself.
     needs: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
     capacity: BTreeMap<String, u64>,
+    /// Machines a whole-machine lease holds.
+    held: BTreeSet<String>,
     last: Option<Plan>,
 }
 impl Harness {
@@ -75,6 +77,7 @@ impl Harness {
             activity: Activity::default(),
             needs: BTreeMap::new(),
             capacity: BTreeMap::new(),
+            held: BTreeSet::new(),
             last: None,
         }
     }
@@ -112,6 +115,7 @@ impl Harness {
                     needs: &self.needs,
                     capacity: &self.capacity,
                 },
+                held: &self.held,
             },
         );
         self.state = plan.state.clone();
@@ -151,6 +155,135 @@ impl Harness {
             .collect()
     }
 }
+/// A leased machine is emptied at once, whatever the idle and residency
+/// windows say, and placement puts nothing there until the hold ends.
+#[test]
+fn a_held_machine_evicts_unpinned_residents_at_once_and_places_nothing_until_released() {
+    let mut h = Harness::with_loaded("qwen36-fast");
+    h.tick(1_000);
+    assert_eq!(
+        h.residents(),
+        ["qwen36-fast"],
+        "inside its residency window"
+    );
+    h.held = machines(&["sp1"]);
+    let plan = h.tick(2_000);
+    assert!(h.residents().is_empty());
+    assert_eq!(
+        h.left(),
+        [(
+            "qwen36-fast",
+            &Left::MachineLeased {
+                machines: vec!["sp1".to_string()]
+            }
+        )]
+    );
+    assert_eq!(
+        plan.stops,
+        [d("qwen36-fast")],
+        "the eviction is stopped on this pass"
+    );
+
+    // A request for a model on the held machine waits, and is not failed.
+    h.requests.push(request(1, "qwen36-fast", 3_000));
+    let plan = h.tick(4_000);
+    assert!(plan.starts.is_empty());
+    assert_eq!(
+        h.wait(1),
+        &Wait::MachineLeased {
+            machines: vec!["sp1".to_string()]
+        }
+    );
+    assert_eq!(h.state_of(1), &RequestState::Waiting);
+    // A model on the other machine is placed as usual.
+    h.requests.push(request(2, "other", 4_500));
+    h.tick(5_000);
+    assert_eq!(h.residents(), ["other"]);
+
+    h.held.clear();
+    h.tick(6_000);
+    assert!(
+        h.residents().contains(&"qwen36-fast"),
+        "released, the request is placed"
+    );
+}
+
+#[test]
+fn a_pin_on_a_held_machine_is_not_acquired_and_a_held_pool_warms_nothing() {
+    let mut h = Harness::new();
+    h.held = machines(&["sp2"]);
+    h.pins.insert(
+        d("other"),
+        Pin {
+            holder: "op".into(),
+            at: 0,
+        },
+    );
+    h.preferences.insert(
+        SPARKS.into(),
+        Preference {
+            warm_model: Some("qwen".into()),
+            idle_override_secs: None,
+        },
+    );
+    h.tick(0);
+    h.tick(11 * MIN);
+    assert!(
+        h.residents().is_empty(),
+        "nothing is placed on a pool with a held member"
+    );
+}
+
+#[test]
+fn a_pinned_resident_rehydrated_onto_a_held_machine_stays() {
+    let mut h = Harness::with_loaded("qwen36-fast");
+    h.pins.insert(
+        d("qwen36-fast"),
+        Pin {
+            holder: "op".into(),
+            at: 0,
+        },
+    );
+    h.held = machines(&["sp1"]);
+    h.tick(1_000);
+    assert_eq!(
+        h.residents(),
+        ["qwen36-fast"],
+        "a pin is never broken silently"
+    );
+}
+
+#[test]
+fn a_request_routes_around_a_held_machine() {
+    use super::requests::choose_deployment_around;
+    let catalog: BTreeMap<DeploymentId, Acquirable> = [
+        acquirable("a-on-sp1", "m", &["sp1"], SPARKS),
+        acquirable("b-on-sp2", "m", &["sp2"], SPARKS),
+    ]
+    .into_iter()
+    .map(|a| (a.deployment.clone(), a))
+    .collect();
+    let none = BTreeMap::new();
+    let choose = |held: &[&str]| {
+        choose_deployment_around(
+            &catalog,
+            &none,
+            &BTreeSet::new(),
+            &machines(held),
+            "m",
+            None,
+            None,
+        )
+    };
+    assert_eq!(choose(&[]), Ok(d("a-on-sp1")));
+    assert_eq!(choose(&["sp1"]), Ok(d("b-on-sp2")));
+    assert_eq!(
+        choose(&["sp1", "sp2"]),
+        Ok(d("a-on-sp1")),
+        "all held: it waits on one"
+    );
+}
+
 #[test]
 fn a_request_for_an_unloaded_model_acquires_it_and_asks_for_the_start() {
     let mut h = Harness::new();

@@ -237,6 +237,7 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::Operator
         | ResourceKind::Executors
         | ResourceKind::Executor
+        | ResourceKind::ExecutorLease
         | ResourceKind::Models
         | ResourceKind::ModelsCatalog
         | ResourceKind::ModelsUsage

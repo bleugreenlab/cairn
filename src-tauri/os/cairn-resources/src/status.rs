@@ -217,6 +217,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::NodePageLog
         | K::ProjectPublicationLegLog
         | K::Executor
+        | K::ExecutorLease
         | K::Dev
         | K::DevDb
         | K::DevPid

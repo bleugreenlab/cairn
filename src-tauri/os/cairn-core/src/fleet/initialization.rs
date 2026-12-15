@@ -68,6 +68,9 @@ pub fn load_authoritative(orch: &Orchestrator) -> Result<FleetConfig, String> {
 /// plane or remote lifecycle manager. Failed loads do not block the UI and
 /// remain closed while one controlled retry loop owns recovery.
 pub fn start(orch: &Orchestrator) {
+    // Leases are read back from the database alongside the settings; until
+    // they are, admission stays closed (`DrainProjection::leases_loading`).
+    super::leases::spawn(orch);
     if load_authoritative(orch).is_ok() {
         return;
     }

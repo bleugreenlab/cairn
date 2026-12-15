@@ -19,6 +19,14 @@ pub(super) struct DrainProjection {
     owned_records: HashMap<String, Vec<cairn_config::drain::DrainRecord>>,
     committed_drains: cairn_config::drain::DrainState,
     fences: HashMap<String, (AdmissionFenceToken, DrainBlocker)>,
+    /// Active whole-machine leases by executor id ([`super::leases`]).
+    pub(super) leases: HashMap<String, Arc<super::leases::LeaseView>>,
+    /// Set while the runner reads leases back after a restart; admission
+    /// stays closed meanwhile, as before the settings load.
+    pub(super) leases_loading: bool,
+    /// When each lease last admitted its holder's work, by lease id, so the
+    /// lease tick renews a lease whose holder ran something between ticks.
+    pub(super) lease_admissions: HashMap<String, u64>,
 }
 
 #[cfg(test)]
@@ -32,11 +40,25 @@ impl Default for DrainProjection {
             owned_records: HashMap::new(),
             committed_drains: Default::default(),
             fences: HashMap::new(),
+            leases: HashMap::new(),
+            leases_loading: false,
+            lease_admissions: HashMap::new(),
         }
     }
 }
 
 impl DrainProjection {
+    /// Record that lease `lease_id`, due to expire at `expires_ms`, admitted its
+    /// holder's work at `at`. Only an admission before the deadline is kept: a
+    /// lease stays projected past its deadline until the next tick, and a
+    /// later send must not overwrite the admission that still renews it.
+    pub(super) fn note_lease_admission(&mut self, lease_id: String, expires_ms: u64, at: u64) {
+        if at < expires_ms {
+            let latest = self.lease_admissions.entry(lease_id).or_insert(at);
+            *latest = (*latest).max(at);
+        }
+    }
+
     pub(super) fn view(
         &self,
         executor_id: &str,
@@ -83,6 +105,16 @@ impl DrainProjection {
                     .initialization_error
                     .clone()
                     .unwrap_or_else(|| "authoritative fleet settings have not been loaded".into()),
+                generation: 0,
+                incarnation: None,
+                estimate: None,
+                admission_effect: ExecutorDrainAdmissionEffect::RefuseAllNewAdmission,
+            });
+        } else if self.leases_loading {
+            blockers.push(DrainBlocker {
+                refs: Vec::new(),
+                owner: "initialization".into(),
+                reason: "machine leases are being read back after a restart".into(),
                 generation: 0,
                 incarnation: None,
                 estimate: None,
@@ -452,7 +484,7 @@ impl Fleet {
                 blockers: Vec::new(),
             }));
         }
-        let projection = self.drain_projection.lock().unwrap();
+        let mut projection = self.drain_projection.lock().unwrap();
         let blockers = projection.blockers(&selected.executor_id);
         let refusing = refusing(&blockers, resident);
         if !refusing.is_empty() {
@@ -476,33 +508,35 @@ impl Fleet {
                     .join("; ")
             );
             drop(projection);
-            let decision = placement_decision(
-                request,
-                unix_time_ms(),
-                None,
-                None,
-                PlacementOutcome::Refused {
-                    diagnostic: diagnostic.clone(),
-                },
-                vec![PlacementRejection {
-                    unreadable_memory: Vec::new(),
-                    executor_name: self
-                        .executor_public_name(&selected.executor_id)
-                        .unwrap_or_else(|| selected.executor_id.clone()),
-                    executor_id: selected.executor_id.clone(),
-                    reason: reason.clone(),
-                    prediction: None,
-                    drain_blockers: blockers.clone(),
-                }],
-            );
-            self.queue.record_unqueued_refusal(request, &decision);
-            self.record_placement_decision(decision);
-            return Err(Box::new(AdmissionSendError {
-                invalid_launch: false,
-                diagnostic,
-                blockers,
-                reason,
-            }));
+            return Err(self.refuse_admission(selected, request, reason, diagnostic, blockers));
+        }
+        // A lease is enforced here too, under the same lock its publication
+        // takes, so an offer figured before the lease cannot slip past it.
+        let mut holder_admission = None;
+        if let Some(view) = projection.leases.get(&selected.executor_id).cloned() {
+            if super::leases::admits(
+                &view,
+                request.placement_work_class,
+                super::leases::request_jobs(request),
+            ) {
+                holder_admission = Some((view.lease.id.clone(), view.expires_at_ms()));
+            } else {
+                let view = &view;
+                let reason = super::leases::rejection(view);
+                let diagnostic = format!(
+                    "{} refuses new admission: {}",
+                    selected.executor_id,
+                    reason.describe()
+                );
+                drop(projection);
+                return Err(self.refuse_admission(
+                    selected,
+                    request,
+                    reason,
+                    diagnostic,
+                    Vec::new(),
+                ));
+            }
         }
         let connections = self.lock_connections();
         if !connections
@@ -524,6 +558,52 @@ impl Fleet {
                 blockers: Vec::new(),
                 reason: PlacementRejectionReason::Drained,
             })
+        })?;
+        // Only an admission that reached the machine renews its holder's lease
+        // on the next tick.
+        if let Some((lease_id, expires_ms)) = holder_admission {
+            projection.note_lease_admission(lease_id, expires_ms, unix_time_ms());
+        }
+        Ok(())
+    }
+
+    /// Journal an admission the send gate refused, and say why.
+    fn refuse_admission(
+        &self,
+        selected: &SelectedExecutor,
+        request: &CellRequest,
+        reason: PlacementRejectionReason,
+        diagnostic: String,
+        blockers: Vec<DrainBlocker>,
+    ) -> Box<AdmissionSendError> {
+        {
+            let decision = placement_decision(
+                request,
+                unix_time_ms(),
+                None,
+                None,
+                PlacementOutcome::Refused {
+                    diagnostic: diagnostic.clone(),
+                },
+                vec![PlacementRejection {
+                    unreadable_memory: Vec::new(),
+                    executor_name: self
+                        .executor_public_name(&selected.executor_id)
+                        .unwrap_or_else(|| selected.executor_id.clone()),
+                    executor_id: selected.executor_id.clone(),
+                    reason: reason.clone(),
+                    prediction: None,
+                    drain_blockers: blockers.clone(),
+                }],
+            );
+            self.queue.record_unqueued_refusal(request, &decision);
+            self.record_placement_decision(decision);
+        }
+        Box::new(AdmissionSendError {
+            invalid_launch: false,
+            diagnostic,
+            blockers,
+            reason,
         })
     }
 
@@ -550,7 +630,7 @@ impl Fleet {
     /// machine hears a frame only when the one boolean it enforces changes.
     /// The entry's blockers are what it was last told: attach enqueues the
     /// initial frame under these same locks, from the blockers it stamps.
-    fn stamp_drain_projection(&self, projection: &DrainProjection) {
+    pub(super) fn stamp_drain_projection(&self, projection: &DrainProjection) {
         let mut connections = self.lock_connections();
         for (executor_id, entry) in connections.iter_mut() {
             let told = protocol_refusal(&entry.drain_blockers);
@@ -558,6 +638,7 @@ impl Fleet {
             entry.drain_state = projection.view(executor_id);
             entry.drain_blockers = projection.blockers(executor_id);
             entry.drained = !entry.drain_blockers.is_empty();
+            entry.lease = projection.leases.get(executor_id).cloned();
             if entry.drain_state != previous {
                 self.runner_events
                     .record(runner_events::RunnerEvent::drain_changed(

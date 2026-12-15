@@ -552,10 +552,11 @@ impl Fleet {
         machines
     }
 
-    /// Whether every known candidate for a check lane is deliberately held by
-    /// its operator. Detached candidates retain the same conservative platform
-    /// matching as `unplaceable_reason`; an undrained dark machine is not a drain.
-    pub(crate) fn check_candidates_operator_drained(
+    /// Whether every known candidate for a check lane is deliberately held:
+    /// drained by its operator or leased whole to one holder. Detached
+    /// candidates retain the same conservative platform matching as
+    /// `unplaceable_reason`; an undrained dark machine is not a hold.
+    pub(crate) fn check_candidates_intentionally_held(
         &self,
         selector: Option<&ExecutorSelector>,
         verdict_platforms: &[String],
@@ -597,9 +598,10 @@ impl Fleet {
         }
         !candidates.is_empty()
             && candidates.iter().all(|id| {
-                self.owned_drain_records(id)
-                    .iter()
-                    .any(|record| matches!(record.owner, cairn_config::drain::DrainOwner::Operator))
+                self.active_lease(id).is_some()
+                    || self.owned_drain_records(id).iter().any(|record| {
+                        matches!(record.owner, cairn_config::drain::DrainOwner::Operator)
+                    })
             })
     }
 
@@ -1942,6 +1944,9 @@ pub(crate) struct PlacementScope<'a> {
     /// ([`CellRequest::fenced_spawn`]); a machine that reported it cannot
     /// fence is never offered it.
     pub(crate) fenced_spawn: bool,
+    /// The jobs the work is attributed to ([`super::leases::request_jobs`]):
+    /// a leased machine admits it only when one is in the holder's family.
+    pub(crate) caller_jobs: [Option<&'a str>; 2],
 }
 
 /// Why this machine cannot take fenced work, or `None`: the work spawns
@@ -2069,6 +2074,7 @@ impl<'a> PlacementScope<'a> {
             publication: request.publication,
             required_peer_features: &request.required_peer_features,
             fenced_spawn: request.fenced_spawn,
+            caller_jobs: super::leases::request_jobs(request),
         }
     }
 
@@ -2348,6 +2354,13 @@ pub(super) fn candidate_rejection(
         // as cairn/6382 promised. Running commands, control and cleanup never
         // pass through placement.
         Some(drain_projection::rejection(entry))
+    } else if let Some(reason) =
+        super::leases::entry_rejection(entry, scope.work_class, scope.caller_jobs)
+    {
+        // A machine leased whole admits only its holder's work, and no
+        // resident environment is exempt. A wait: the work goes to another
+        // machine if it may, and otherwise waits for the lease to end.
+        Some(reason)
     } else if let Some(volume) = entry
         .health
         .build_volume
@@ -2653,7 +2666,9 @@ fn declined_for_good(reason: &PlacementRejectionReason) -> bool {
 /// holds, which placement evicts for the work once the resident is idle.
 ///
 /// An operator's drain is not one. Only an operator ends it, so work it refuses
-/// is told so at once rather than parked on a decision nobody is making.
+/// is told so at once rather than parked on a decision nobody is making. A
+/// whole-machine lease is: it ends on release, revocation, its holder ending
+/// or its expiry.
 pub(super) fn waits_on_machine(reason: &PlacementRejectionReason) -> bool {
     if let PlacementRejectionReason::TelemetryStale {
         age_ms,
@@ -2676,6 +2691,7 @@ pub(super) fn waits_on_machine(reason: &PlacementRejectionReason) -> bool {
             | PlacementRejectionReason::CadenceTurn { .. }
             | PlacementRejectionReason::WaitingForRoom { .. }
             | PlacementRejectionReason::PeerProtocol { .. }
+            | PlacementRejectionReason::Leased { .. }
     )
 }
 
@@ -2957,6 +2973,7 @@ pub(super) fn placement_rejection_signature(reason: &PlacementRejectionReason) -
         }
         PlacementRejectionReason::UntrustedVerdictPlatform { .. } => "untrustedVerdictPlatform",
         PlacementRejectionReason::Drained => "drained",
+        PlacementRejectionReason::Leased { lease_id, .. } => return format!("leased:{lease_id}"),
         // The bound's minute is part of the verdict: a bound that moves is
         // news to a parked request, so its wait is recorded afresh.
         PlacementRejectionReason::UpdatePending { returns_by_unix_ms } => {
@@ -4631,6 +4648,23 @@ pub(super) fn detached_candidate_rejection(
     {
         return PlacementRejectionReason::Drained;
     }
+    // A lease holds a machine whether or not it is attached: a non-holder's
+    // work waits on the lease, not on the machine's return.
+    if let Some(lease) = machine.lease.as_ref() {
+        let holder = !scope.work_class.is_check_lane()
+            && scope
+                .caller_jobs
+                .iter()
+                .flatten()
+                .any(|job| lease.family.iter().any(|member| member == job));
+        if !holder {
+            return PlacementRejectionReason::Leased {
+                lease_id: lease.lease_id.clone(),
+                holder_node_uri: lease.holder_node_uri.clone(),
+                expires_at_unix_ms: lease.expires_at_unix_ms,
+            };
+        }
+    }
     let since = machine
         .absence_since_unix_ms
         .or(machine.last_seen_unix_ms)
@@ -4891,6 +4925,17 @@ fn no_matching_executor_diagnostic_inner(
         return format!(
             "{} is drained, so the runner is refusing new work there. Read cairn://executors for live state.{account}",
             rejection.executor_name
+        );
+    }
+    let leased_target = rejected.iter().find(|rejection| {
+        matches!(rejection.reason, PlacementRejectionReason::Leased { .. })
+            && would_serve(rejection)
+    });
+    if let Some(rejection) = leased_target {
+        return format!(
+            "{name} is {}. cairn://executors/{name}/lease shows the lease.{account}",
+            rejection.reason.describe(),
+            name = rejection.executor_name,
         );
     }
     let updating_target = rejected.iter().find(|rejection| {

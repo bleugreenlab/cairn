@@ -4454,7 +4454,7 @@ async fn spawn_terminal_session(
     };
     let result = orch
         .fleet
-        .operate_residency(
+        .operate_residency_as(
             orch,
             ResidencyOperation::StartProcess {
                 fence: fence.clone(),
@@ -4484,6 +4484,9 @@ async fn spawn_terminal_session(
                     relay,
                 }),
             },
+            // The job that asked, from its authenticated run, never the
+            // residency's holder: a lease admits the start by this.
+            target.job_id.clone(),
         )
         .await;
     let ResidencyResult::State { cell } = result else {

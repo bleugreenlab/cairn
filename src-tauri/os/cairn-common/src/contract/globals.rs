@@ -339,6 +339,70 @@ pub(crate) const EXECUTOR_CONTRACT: ResourceContract =
         ],
     };
 
+const LEASE_REASON: KeySpec = KeySpec::new(
+    "reason",
+    KeyType::Str,
+    "what the machine is needed for, shown on the operator's card and the lease",
+);
+const LEASE_TTL: KeySpec = KeySpec::new(
+    "ttlMinutes",
+    KeyType::Int,
+    "minutes the lease stands without renewal; default 30, at most 240",
+);
+const LEASE_ACTION: KeySpec = KeySpec::new("action", KeyType::Str, "renew | release");
+const LEASE_REVOKE_REASON: KeySpec = KeySpec::new(
+    "reason",
+    KeyType::Str,
+    "why the operator ended it, told to the holder",
+);
+const LEASE_ID: KeySpec = KeySpec::new(
+    "leaseId",
+    KeyType::Str,
+    "the lease you read; a different lease standing now is refused rather than ended",
+);
+
+pub(crate) const EXECUTOR_LEASE_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::ExecutorLease,
+    uri_template: "cairn://executors/{name}/lease",
+    name: "Machine lease",
+    description: "The whole-machine lease on one executor (docs/executor.md, \"Machine leases\"). A lease holds the machine for one holder: the acquiring node, its sub-agent tasks, the fenced_command acts they request, and their terminals and REPLs. Every other caller's new work, check lanes included and the holder's own check lanes too, waits or goes to another machine, and inference placement evicts the machine's unpinned models at once. The read shows the holder, reason, who authorized it, its state (quiescing until no other caller's work or model teardown remains, then active), its expiry, what still blocks quiesce, the models it evicted and the work waiting on it. Start a benchmark only once the state is active. create acquires it behind the operator's approval (once, or always for the project or thread asking) and holds up to about two minutes for it to turn active; patch renews or releases it; delete releases it, or ends any lease as the operator. Running work of the holder's on the machine renews it; it is released when its holder ends, and expires otherwise.",
+    read_projections: &[ProjectionSpec {
+        key: "format",
+        values: "json ({leased:false}, or the lease's id, state, holder, expiresAtMs and the count of work waiting on it)",
+    }],
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: &[
+        MutationSpec {
+            mode: ChangeMode::Create,
+            required: &[LEASE_REASON],
+            optional: &[LEASE_TTL],
+            label: "lease this whole machine",
+            authority: Authority::OperatorApproval {
+                when: ", which",
+                after: " unless a standing grant covers your project or thread",
+            },
+            example: r#"write({changes:[{target:"cairn://executors/bginf-studio/lease",mode:"create",payload:{reason:"benchmark oMLX on an idle GPU",ttlMinutes:60}}]})"#,
+        },
+        MutationSpec {
+            mode: ChangeMode::Patch,
+            required: &[LEASE_ACTION],
+            optional: &[LEASE_TTL],
+            authority: Authority::Anyone,
+            label: "renew or release the lease you hold",
+            example: r#"write({changes:[{target:"cairn://executors/bginf-studio/lease",mode:"patch",payload:{action:"renew",ttlMinutes:60}}]})"#,
+        },
+        MutationSpec {
+            mode: ChangeMode::Delete,
+            required: &[],
+            optional: &[LEASE_REVOKE_REASON, LEASE_ID],
+            authority: Authority::Anyone,
+            label: "release the lease you hold (the operator ends any lease)",
+            example: r#"write({changes:[{target:"cairn://executors/bginf-studio/lease",mode:"delete"}]})"#,
+        },
+    ],
+};
+
 pub(crate) const MCP_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::Mcp,

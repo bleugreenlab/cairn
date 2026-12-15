@@ -566,6 +566,7 @@ resource_samples! {
     OperatorMessage { id: "12".to_string() } => Parser,
     Executors {} => Parser,
     Executor { name: "mac-mini".to_string() } => Parser,
+    ExecutorLease { name: "mac-mini".to_string() } => Parser,
     Requests {} => Parser,
     Request { id: "12".to_string() } => Parser,
     Grants {} => Parser,

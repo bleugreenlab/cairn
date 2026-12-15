@@ -88,6 +88,9 @@ pub enum RunnerEventKind {
     DatabaseWriteSelfRestartDeclined,
     ExecutorAttached,
     ExecutorDrainChanged,
+    /// A whole-machine lease was acquired, turned active, was rehydrated or
+    /// ended; the detail names the lease, holder, acting principal and grant.
+    ExecutorLeaseChanged,
     ExecutorReachProbed,
     ExecutorAttachRefused,
     ExecutorProtocolIncompatible,
@@ -152,7 +155,7 @@ pub enum RunnerEventKind {
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -163,6 +166,7 @@ impl RunnerEventKind {
         Self::DatabaseWriteSelfRestartDeclined,
         Self::ExecutorAttached,
         Self::ExecutorDrainChanged,
+        Self::ExecutorLeaseChanged,
         Self::ExecutorReachProbed,
         Self::ExecutorAttachRefused,
         Self::ExecutorProtocolIncompatible,
@@ -203,6 +207,7 @@ impl RunnerEventKind {
             Self::DatabaseWriteSelfRestartDeclined => "database_write_self_restart_declined",
             Self::ExecutorAttached => "executor_attached",
             Self::ExecutorDrainChanged => "executor_drain_changed",
+            Self::ExecutorLeaseChanged => "executor_lease_changed",
             Self::ExecutorReachProbed => "executor_reach_probed",
             Self::ExecutorAttachRefused => "executor_attach_refused",
             Self::ExecutorProtocolIncompatible => "executor_protocol_incompatible",

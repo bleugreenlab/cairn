@@ -507,6 +507,7 @@ fn availability_view(
             idle_since: None,
             residents,
             models: vec![DSV4.to_string()],
+            holds: Vec::new(),
         }],
         deployments: vec![DeploymentPlacement {
             deployment: "dsv4f-tp2".into(),

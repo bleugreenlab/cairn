@@ -182,6 +182,18 @@ impl Fleet {
             ),
         );
         let (mut request, batch) = operator_act_submission(act, runner_context_id.clone());
+        // The act counts as its requester's own work, so a lease that
+        // requester holds admits it (docs/executor.md, "Machine leases").
+        // The node is the filing's recorded requester, never the act's text.
+        if let Some(job_id) = super::leases::job_for_node_uri(&orch.db.local, &act.act().node).await
+        {
+            request.owner = Some(cairn_common::executor_protocol::CellOwnerRef {
+                project_id: request.project_id.clone(),
+                job_id: Some(job_id.clone()),
+                ..Default::default()
+            });
+            request.requesting_job_id = Some(job_id);
+        }
         let key = (request.request_id.clone(), request.attempt_id.clone());
         self.note_operator_grant_record(&key, act.grant_record().clone());
         let outcome = match self.prepare_execution(orch, &mut request).await {

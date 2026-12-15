@@ -247,6 +247,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("merge_queue_events", "project_id = ?1"),
     spec("merge_queue_outbox", "project_id = ?1"),
     spec("merge_queue_project_state", "project_id = ?1"),
+    spec("executor_leases", "holder_project_id = ?1"),
     spec("image_refs", "project_id = ?1"),
     spec("attachments", "project_id = ?1 OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
     spec(

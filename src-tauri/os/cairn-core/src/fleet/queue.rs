@@ -2320,6 +2320,19 @@ impl ExecutionQueue {
         })
     }
 
+    /// The placement class the live attempt of a request id was queued under.
+    pub(crate) fn work_class_of(
+        &self,
+        request_id: &str,
+    ) -> Option<cairn_common::executor_protocol::PlacementWorkClass> {
+        let state = self.entries.lock().unwrap();
+        state
+            .entries
+            .values()
+            .find(|entry| entry.request.request_id == request_id)
+            .map(|entry| entry.request.placement_work_class)
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.lock().unwrap().entries.len()

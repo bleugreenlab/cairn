@@ -145,6 +145,9 @@ pub enum Wait {
         behind: RequestId,
         deployment: DeploymentId,
     },
+    /// Machines it needs are leased whole to one holder; it stays queued
+    /// until the lease ends.
+    MachineLeased { machines: Vec<String> },
 }
 
 fn ids_label(ids: &[DeploymentId]) -> String {
@@ -201,6 +204,12 @@ impl Wait {
             Self::Queued { behind, deployment } => format!(
                 "queued behind request #{behind} for {deployment}, which asked first for the same machines"
             ),
+            Self::MachineLeased { machines } => format!(
+                "{} {} leased whole to one holder; it waits for the lease to end (cairn://executors/{}/lease)",
+                machines.join(" and "),
+                if machines.len() == 1 { "is" } else { "are" },
+                machines.first().map(String::as_str).unwrap_or_default()
+            ),
         }
     }
 }
@@ -250,6 +259,30 @@ pub fn choose_deployment(
     catalog: &BTreeMap<DeploymentId, Acquirable>,
     residents: &BTreeMap<DeploymentId, Resident>,
     stalled: &BTreeSet<DeploymentId>,
+    model: &str,
+    verb: Option<VerbKind>,
+    pool: Option<&PoolKey>,
+) -> Result<DeploymentId, String> {
+    choose_deployment_around(
+        catalog,
+        residents,
+        stalled,
+        &BTreeSet::new(),
+        model,
+        verb,
+        pool,
+    )
+}
+
+/// [`choose_deployment`] with `held` machines, leased whole to one holder,
+/// ranked last: a deployment on none of them is chosen ahead of every one
+/// that touches one, a standby included, so a request routes around a lease
+/// and waits on one only when nothing else serves it.
+pub fn choose_deployment_around(
+    catalog: &BTreeMap<DeploymentId, Acquirable>,
+    residents: &BTreeMap<DeploymentId, Resident>,
+    stalled: &BTreeSet<DeploymentId>,
+    held: &BTreeSet<String>,
     model: &str,
     verb: Option<VerbKind>,
     pool: Option<&PoolKey>,
@@ -345,7 +378,9 @@ pub fn choose_deployment(
             let answers = answers_now(candidate, residents, stalled);
             let resident = residents.contains_key(&candidate.deployment);
             let pool_free = pool_of(candidate).is_some_and(|pool| !occupied.contains(&pool));
+            let leased = !candidate.machines.is_disjoint(held);
             (
+                leased,
                 !answers,
                 candidate.standby,
                 !resident,
