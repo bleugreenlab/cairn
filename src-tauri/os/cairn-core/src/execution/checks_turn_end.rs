@@ -4786,6 +4786,10 @@ pub(crate) fn checks_uri_for_job(coords: &JobCoords) -> String {
 }
 
 /// Resolve the durable project, branch, base anchors, and URI identity for a job.
+///
+/// `None` is a job that does not exist or has no branch: a branchless job (an
+/// action node, for one) has no checks, so it has no coordinates to resolve.
+/// `Err` is only a read that failed.
 pub(crate) async fn resolve_job_coords(
     db: &LocalDb,
     job_id: &str,
@@ -4808,25 +4812,26 @@ pub(crate) async fn resolve_job_coords(
                     (job_id.as_str(),),
                 )
                 .await?;
-            match rows.next().await? {
-                Some(row) => Ok(Some(JobCoords {
-                    project_id: row.text(0)?,
-                    repository_path: row.text(1)?,
-                    branch: row.opt_text(2)?.filter(|s| !s.is_empty()).ok_or_else(|| {
-                        crate::storage::DbError::Row(format!("job {job_id} has no branch"))
-                    })?,
-                    base_branch: row.opt_text(3)?.filter(|s| !s.is_empty()),
-                    project_key: row.text(4)?,
-                    number: row.i64(5)? as i32,
-                    exec_seq: row.i64(6)? as i32,
-                    node_segment: row.opt_text(7)?.unwrap_or_default(),
-                    parent_segment: row.opt_text(8)?,
-                    is_workflow: crate::execution::jobs::is_workflow_agent_config(
-                        row.opt_text(9)?.as_deref(),
-                    ),
-                })),
-                None => Ok(None),
-            }
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            let Some(branch) = row.opt_text(2)?.filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            Ok(Some(JobCoords {
+                project_id: row.text(0)?,
+                repository_path: row.text(1)?,
+                branch,
+                base_branch: row.opt_text(3)?.filter(|s| !s.is_empty()),
+                project_key: row.text(4)?,
+                number: row.i64(5)? as i32,
+                exec_seq: row.i64(6)? as i32,
+                node_segment: row.opt_text(7)?.unwrap_or_default(),
+                parent_segment: row.opt_text(8)?,
+                is_workflow: crate::execution::jobs::is_workflow_agent_config(
+                    row.opt_text(9)?.as_deref(),
+                ),
+            }))
         })
     })
     .await

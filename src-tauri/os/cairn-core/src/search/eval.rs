@@ -268,7 +268,7 @@ fn outside_documents(names: &Names) -> Vec<(SearchDocumentMeta, String)> {
     };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let root = root.canonicalize().expect("repository root");
-    let ignored = std::fs::read(root.join(super::sources::files::SEARCHIGNORE))
+    let ignored = std::fs::read(root.join(cairn_config::project_source::SEARCHIGNORE_REL_PATH))
         .ok()
         .and_then(|bytes| super::sources::files::searchignore(&bytes));
     for entry in ignore::WalkBuilder::new(&root)

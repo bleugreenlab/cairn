@@ -10,6 +10,9 @@ use crate::library::{self, ProjectLayer};
 
 pub const PROJECT_DIR: &str = ".cairn";
 pub const CONFIG_REL_PATH: &str = ".cairn/config.yaml";
+/// A project's own list of paths search leaves out, in gitignore syntax. It is
+/// read from the indexed commit, so it is reviewed like any other change.
+pub const SEARCHIGNORE_REL_PATH: &str = ".cairn/searchignore";
 
 /// Reads one repository-relative file at an immutable commit.
 pub trait TreeReader {

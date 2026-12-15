@@ -183,6 +183,7 @@ const CREDENTIAL: &[&str] = &[
     "executor_enrollments",
     "github_app",
     "github_installations",
+    "grant_uses",
     "human_base_merge_policy_events",
     "ingress_endpoints",
     "ingress_events",

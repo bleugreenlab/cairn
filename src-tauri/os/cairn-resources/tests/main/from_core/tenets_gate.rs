@@ -663,11 +663,15 @@ async fn a_rewording_awaiting_the_operator_leaves_the_gate_released() {
     let before = comments().await;
     answer_at(&env, tenet, 2, Verdict::Yes, None).await;
     assert_eq!(comments().await, before, "a rewording releases nothing");
+    // Both verdicts can share a `created_at` tick, so their order is not the
+    // answers' order: the rewording's verdict is asserted by content.
     let messages = thread_messages(&env).await;
-    assert!(
+    assert_eq!(
         messages
-            .last()
-            .is_some_and(|message| message.contains("approved your rewording of tenet #1")),
+            .iter()
+            .filter(|message| message.contains("approved your rewording of tenet #1"))
+            .count(),
+        1,
         "{messages:?}"
     );
 }

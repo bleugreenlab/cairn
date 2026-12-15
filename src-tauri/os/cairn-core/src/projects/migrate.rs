@@ -470,6 +470,7 @@ const SWEEP_EXCLUDED: &[(&str, &str)] = &[
     ("request_report_receipts", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("authorization_events", "the append-only authorization journal: install-local evidence, and request_attempts holds a key into it with no delete action"),
     ("object_grant_events", "install-local object grant evidence, keyed by request rather than project and evicted after 14 days"),
+    ("grant_uses", "install-local evidence of each run citing a standing grant, kept as security evidence that must not be deleted with a project"),
     ("outbound_calls", "install-local egress evidence retained independently of the originating run and expired by retention"),
     ("session_skyline_watermarks", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),
     ("skyline_vibe_mutations", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),

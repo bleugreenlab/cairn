@@ -4,7 +4,7 @@
 //! at a commit (no checkout): the entries `read` shows (no symlinks, nothing
 //! git ignores), less any path a read predicate refuses, less binaries, less
 //! data and generated files ([`default_exclusion`]) and the project's own
-//! [`SEARCHIGNORE`] list. A
+//! [`SEARCHIGNORE_REL_PATH`] list. A
 //! file's document is at most its first [`MAX_INDEXED_BYTES`]; its title is
 //! its path, so `in=title` finds a file by name. Hits address
 //! `file:PATH?branch=main`.
@@ -22,6 +22,7 @@ use std::sync::Arc;
 use cairn_codec::objects::{
     NameStatusKind, ObjectReadError, ObjectReadLimits, ObjectStore, TreeEntryKind,
 };
+use cairn_config::project_source::SEARCHIGNORE_REL_PATH;
 use cairn_db::storage::{
     queue_external_at, ExternalDoc, ExternalEntry, ExternalOp, ExternalSource,
 };
@@ -37,10 +38,6 @@ pub const SOURCE: &str = "project_files";
 /// The most of one file the index holds (storage's cap). A longer file is
 /// indexed by its head, and its title says so.
 pub const MAX_INDEXED_BYTES: usize = 512 * 1024;
-
-/// A project's own list of paths search leaves out, in gitignore syntax,
-/// read from the indexed commit so it is reviewed like any other change.
-pub const SEARCHIGNORE: &str = ".cairn/searchignore";
 
 /// A file larger than this is generated or data, not prose or code a reader
 /// searches for.
@@ -96,7 +93,7 @@ pub(crate) fn default_exclusion(path: &str, size: usize) -> Option<&'static str>
     }
 }
 
-/// The matcher of a project's [`SEARCHIGNORE`], from its bytes.
+/// The matcher of a project's [`SEARCHIGNORE_REL_PATH`], from its bytes.
 pub(crate) fn searchignore(bytes: &[u8]) -> Option<ignore::gitignore::Gitignore> {
     let mut builder = ignore::gitignore::GitignoreBuilder::new("");
     for line in String::from_utf8_lossy(bytes).lines() {
@@ -190,7 +187,7 @@ fn read_documents(
     let deny = crate::orchestrator::settings::sandbox_deny_read_paths(config_dir);
     let ignored = visible
         .iter()
-        .find(|entry| entry.path == SEARCHIGNORE)
+        .find(|entry| entry.path == SEARCHIGNORE_REL_PATH)
         .and_then(|entry| store.blob(&entry.oid, &limits).ok())
         .and_then(|bytes| searchignore(&bytes));
     let mut documents = Vec::new();
@@ -315,7 +312,7 @@ fn changed_entries(
     let changes = store.name_status(old, new, &tree_limits()).ok()?;
     // Either list moves other files in or out, so only a resync will do.
     if changes.iter().any(|change| {
-        change.path == SEARCHIGNORE
+        change.path == SEARCHIGNORE_REL_PATH
             || Path::new(&change.path)
                 .file_name()
                 .is_some_and(|name| name == ".gitignore")

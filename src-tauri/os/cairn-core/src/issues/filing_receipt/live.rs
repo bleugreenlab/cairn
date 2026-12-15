@@ -502,9 +502,11 @@ mod tests {
             .acquire_many_owned(WORKERS as u32)
             .await
             .unwrap();
-        let started = std::time::Instant::now();
+        // Every permit is held until the lookup has returned, so a lookup that
+        // waited for one would hang or time out: `Saturated` is the proof that
+        // it answered without waiting, at any load. A wall-clock bound would
+        // only time the receipt's database write.
         let receipt = look_up(&orch, "prj", "a", &[]).await;
-        assert!(started.elapsed() < Duration::from_millis(100));
         drop(held);
         assert_eq!(receipt, Receipt::Unavailable(Unavailable::Saturated));
         assert_eq!(

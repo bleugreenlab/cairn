@@ -365,6 +365,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "executor_enrollments",
             "github_app",
             "github_installations",
+            "grant_uses",
             "ingress_endpoints",
             "mac_key_forced_removals",
             "object_grant_events",

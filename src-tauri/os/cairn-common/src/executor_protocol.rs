@@ -11924,6 +11924,11 @@ pub struct LearnedResourceEstimate {
 /// evicted like any other, and runs a grouped lane alone, serializing the
 /// batch. Merge-queue lanes are placed only on a peer at this version.
 /// Older executors: gated by [`PeerFeature::MergeQueueLanes`].
+///
+/// cairn/9444 does not move the number. Only the executor's test-only batch
+/// helper changed: it now hands a batch's `grant_widening` to each item as the
+/// executor's own dispatch already does. No frame, field or production path
+/// changes, so a runner gets nothing wrong from an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above
