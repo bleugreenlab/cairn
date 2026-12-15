@@ -2900,6 +2900,20 @@ async fn prepare_and_run_batch(
                 node_default: node_default.is_some(),
                 home_selector: selectors.declared.clone(),
                 hermetic_pin: None,
+                hosted_work: cairn_core::internal::fleet::HostedWork::of_batch(
+                    template.command_class,
+                    cairn_common::executor_protocol::StatedAdmission::of_batch(
+                        resolved.iter().filter_map(|(_, spec)| match spec {
+                            Ok(
+                                RunSpec::Shell { admission, .. }
+                                | RunSpec::Script { admission, .. },
+                            ) => *admission,
+                            _ => None,
+                        }),
+                        sequential,
+                    )
+                    .as_ref(),
+                ),
                 template,
             };
             let item_count = resolved.len();
@@ -3499,6 +3513,9 @@ pub struct BatchPlacement {
     /// The machine a commitless batch sent off a busy home is pinned to when
     /// it named none: the home's own, on a cell of its own there.
     hermetic_pin: Option<String>,
+    /// What a fresh home acquired for this batch must have room to run: its
+    /// class and its caller's stated admission.
+    hosted_work: cairn_core::internal::fleet::HostedWork,
 }
 
 impl BatchPlacement {
@@ -4216,6 +4233,7 @@ async fn place_and_run_attempts(
                         placement.template.scratch_sync.clone(),
                         &placement.template.required_peer_features,
                         placement.template.fenced_spawn,
+                        placement.hosted_work.clone(),
                     ),
                 ))
                 .await
@@ -6610,6 +6628,7 @@ pub mod testing {
             node_default: false,
             home_selector: None,
             hermetic_pin: None,
+            hosted_work: cairn_core::internal::fleet::HostedWork::floor(),
         }
     }
 

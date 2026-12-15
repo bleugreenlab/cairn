@@ -500,6 +500,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             publication: false,
             work_class: entry.work_class,
             machine_role: source.machine.role,
+            hosted: None,
         });
         #[cfg(test)]
         let candidate = Candidate {

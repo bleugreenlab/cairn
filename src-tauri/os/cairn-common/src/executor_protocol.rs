@@ -12039,6 +12039,14 @@ pub struct LearnedResourceEstimate {
 /// An older executor keeps charging each terminal a unit until it updates,
 /// which only makes it more conservative; no runner reads it wrongly.
 ///
+/// cairn/9564 does not move the number. The runner's dispatcher no longer
+/// chooses or holds a machine for a fresh spill-eligible residency when the
+/// capacity that machine already announces (its room with its standing
+/// residents charged) cannot fit the work the home will host. That need is
+/// worked out and judged on the runner alone: the acquisition's reservation
+/// stays at no unit, and no frame or field changes, so an older executor is
+/// offered fewer homes and judges each exactly as before.
+///
 /// cairn/9580 does not move the number. The runner's own account of a queued
 /// request (`CheckCandidateStatus::NoRoomFits`) records whether the work could
 /// fit a machine's whole announced capacity, and the runner reads that account

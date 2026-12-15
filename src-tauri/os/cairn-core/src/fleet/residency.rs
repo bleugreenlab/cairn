@@ -8,7 +8,7 @@ use cairn_common::executor_protocol::{
 use cairn_common::wire_vocabulary::CellPriority;
 
 use crate::fleet::placement::{classify_residency_failure, PlacementRefusal};
-use crate::fleet::HomePrices;
+use crate::fleet::{HomePrices, HostedWork};
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 
@@ -235,7 +235,8 @@ pub async fn live_checkout_residency_request(
 /// A thread-owned job's home is priced toward the runner's platform and the
 /// machine that last held it, and never pinned there. An issue-owned job gets no
 /// such price: its branch work should keep spreading (tenet 1257). `scratch_sync`
-/// prices warmth for any job's fresh home.
+/// prices warmth for any job's fresh home, and `hosted_work` decides which
+/// machines can take one at all ([`HostedWork`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn acquire_job_residency(
     orch: &Orchestrator,
@@ -248,6 +249,7 @@ pub async fn acquire_job_residency(
     scratch_sync: Option<ScratchSyncEstimate>,
     required_peer_features: &[PeerFeature],
     fenced_spawn: bool,
+    hosted_work: HostedWork,
 ) -> Result<ResidencyFence, PlacementRefusal> {
     let mut request = job_residency_request(
         db,
@@ -262,6 +264,7 @@ pub async fn acquire_job_residency(
     let mut prices = job_home_prices(orch, db, &request.holder, job_id, scratch_sync).await;
     prices.required_peer_features = required_peer_features.to_vec();
     prices.fenced_spawn = fenced_spawn;
+    prices.hosted_work = Some(hosted_work);
     let fence = acquire_with_logging(orch, request, true, prices).await?;
     let _ = renew(orch, &fence).await;
     Ok(fence)
@@ -284,6 +287,7 @@ async fn job_home_prices(
         scratch_sync,
         required_peer_features: Vec::new(),
         fenced_spawn: false,
+        hosted_work: None,
     }
 }
 

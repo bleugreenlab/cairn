@@ -221,6 +221,73 @@ pub(crate) struct HomePrices {
     /// is, because its cell is scratch only and a service that cannot start
     /// there has nothing to keep.
     pub(crate) fenced_spawn: bool,
+    /// The work the home is acquired to host: what decides which machines
+    /// may take a fresh spill-eligible home, never what the home is charged
+    /// ([`HostedWork`]). `None` hosts the floor of one unit.
+    pub(crate) hosted_work: Option<HostedWork>,
+}
+
+/// What a fresh home will run, priced only to choose its machine: a machine
+/// whose capacity after its standing residents cannot fit this is never
+/// chosen or held for the home, while the home's own reservation stays at no
+/// unit so a resting cell is never charged one. Runner-side and never on the
+/// wire.
+///
+/// Built from what is known before the home exists: a batch's command class
+/// and its caller's stated admission. A learned per-machine estimate is not
+/// used, because resolving one needs a placement plan the acquisition lacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedWork {
+    pub reservation: cairn_common::executor_protocol::ResourceReservation,
+    pub command_class: cairn_common::executor_protocol::CellCommandClass,
+}
+
+impl HostedWork {
+    /// One unit of unclassified work: what any home hosts at the least.
+    pub fn floor() -> Self {
+        Self {
+            reservation: cairn_common::executor_protocol::ResourceReservation {
+                memory_bytes: 0,
+                disk_growth_bytes: 0,
+                concurrency_units: 1,
+                ..Default::default()
+            },
+            command_class: cairn_common::executor_protocol::CellCommandClass::Other,
+        }
+    }
+
+    /// A batch's hosted work: its class (already raised by any stated
+    /// class), and its caller's stated memory floor and exclusive hold.
+    pub fn of_batch(
+        command_class: cairn_common::executor_protocol::CellCommandClass,
+        stated: Option<&cairn_common::executor_protocol::StatedAdmission>,
+    ) -> Self {
+        let mut hosted = Self {
+            command_class,
+            ..Self::floor()
+        };
+        if let Some(stated) = stated.filter(|stated| !stated.is_empty()) {
+            hosted.reservation.memory_bytes = stated.memory_bytes.unwrap_or(0);
+            hosted.reservation.stated = Some(cairn_common::executor_protocol::StatedReservation {
+                floor_bytes: stated.memory_bytes,
+                exclusive: stated.exclusive,
+                companion_group: stated.companion_group,
+            });
+        }
+        hosted
+    }
+
+    /// What a spill-eligible acquisition priced by `prices` hosts: at least
+    /// one unit, whatever the caller said. `None` for an acquisition that is
+    /// not spill-eligible, which goes where its pin or colocation says.
+    pub(super) fn of_acquisition(prices: &HomePrices, placement: &CellRequest) -> Option<Self> {
+        if placement.placement_mobility != PlacementMobility::SpillEligible {
+            return None;
+        }
+        let mut hosted = prices.hosted_work.clone().unwrap_or_else(Self::floor);
+        hosted.reservation.concurrency_units = hosted.reservation.concurrency_units.max(1);
+        Some(hosted)
+    }
 }
 
 impl HomePrices {
@@ -1279,6 +1346,7 @@ impl Fleet {
                     // An acquisition is what provisions the environment, so
                     // it never names one to run inside.
                     execution_residency: None,
+                    hosted_work: HostedWork::of_acquisition(prices, &placement),
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),

@@ -52,6 +52,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use super::seat::Seat;
+use super::HostedWork;
 use super::RequestIdentity;
 
 /// How long a refusal keeps the entry's place in a line for the machine that
@@ -195,6 +196,10 @@ pub(crate) struct QueueEntry {
     /// machine checks against its own cells to decide whether the work
     /// provisions. `None` for an acquisition, which is what provisions one.
     pub(crate) execution_residency: Option<ResidencyFence>,
+    /// What a fresh spill-eligible home acquired by this entry will host,
+    /// which the machines it may take must fit after their standing
+    /// residents. `None` for anything else.
+    pub(crate) hosted_work: Option<HostedWork>,
     pub(crate) requesting_job_id: Option<String>,
     /// The requester's own instant past which this result is not wanted. Taken
     /// from the request and never refreshed, so a re-presentation cannot extend
@@ -754,6 +759,8 @@ pub(crate) struct NewEntry {
     pub(crate) admission_kind: CellAdmissionKind,
     pub(crate) interactive: bool,
     pub(crate) execution_residency: Option<ResidencyFence>,
+    /// See [`QueueEntry::hosted_work`].
+    pub(crate) hosted_work: Option<HostedWork>,
     /// Where the work sits among kinds of waiting work; see
     /// [`QueueEntry::seat`].
     pub(crate) seat: Seat,
@@ -1005,6 +1012,7 @@ impl ExecutionQueue {
             admission_kind: new.admission_kind,
             interactive: new.interactive,
             execution_residency: new.execution_residency,
+            hosted_work: new.hosted_work,
             state: EntryState::Queued,
             declined: HashMap::new(),
             chain: Vec::new(),
@@ -2675,6 +2683,7 @@ impl super::Fleet {
                     admission_kind: super::CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 now,
@@ -2751,6 +2760,7 @@ impl super::Fleet {
                     admission_kind: super::CellAdmissionKind::Command,
                     interactive: true,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 now,
@@ -3049,6 +3059,7 @@ pub(super) mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: Seat::cadence(0),
                 },
                 100,
@@ -3274,6 +3285,7 @@ pub(super) mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 100,
@@ -3364,6 +3376,7 @@ pub(super) mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 1,
@@ -3385,6 +3398,7 @@ pub(super) mod tests {
             admission_kind: CellAdmissionKind::Command,
             interactive: false,
             execution_residency: None,
+            hosted_work: None,
             seat: crate::fleet::seat::Seat::Ordinary,
         };
         let _re_presented = queue.enqueue(stated("re-presented", 40), 100).unwrap();
@@ -3545,6 +3559,7 @@ pub(super) mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 1,
@@ -3566,6 +3581,7 @@ pub(super) mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 3,

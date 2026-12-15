@@ -4158,6 +4158,7 @@ impl Fleet {
                 execution_residency: batch
                     .as_ref()
                     .and_then(|batch| batch.execution_residency.clone()),
+                hosted_work: None,
                 seat,
             },
             unix_time_ms(),

@@ -3053,6 +3053,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
                         preference: Default::default(),
                         key: Default::default(),
                         away: false,
+                        hosted: None,
                     },
                 )
             })
@@ -3184,6 +3185,7 @@ fn acquisition_identity_is_held_by_the_queue_and_released_on_drop() {
         admission_kind: CellAdmissionKind::Residency,
         interactive: true,
         execution_residency: None,
+        hosted_work: None,
         seat: crate::fleet::seat::Seat::Ordinary,
     };
     let (entry_id, _rx) = pool.queue.enqueue(new_entry(), unix_time_ms()).unwrap();
@@ -3222,6 +3224,7 @@ async fn acquiring_one_environment_never_gates_another() {
                 admission_kind: CellAdmissionKind::Residency,
                 interactive: true,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
@@ -4573,6 +4576,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: true,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 now,
@@ -4932,6 +4936,7 @@ fn enqueue_entry(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
@@ -4985,6 +4990,7 @@ fn enqueue_owned_entry(pool: &Fleet, key: &RequestIdentity) -> String {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
@@ -5270,6 +5276,7 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             now,
@@ -5608,6 +5615,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 now,
@@ -5784,6 +5792,7 @@ async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_re
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             now,
@@ -5839,6 +5848,7 @@ async fn place_interactive(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: true,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
@@ -6068,6 +6078,7 @@ async fn detached_targeted_requests_wait_only_within_the_return_bound() {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             now,
@@ -8509,6 +8520,7 @@ fn inspection_preserves_placement_and_reach_history_per_executor() {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: seat::Seat::Ordinary,
             },
             NOW,
@@ -9129,6 +9141,7 @@ async fn immobile_work_waits_out_its_homes_pipe_floor_and_places_on_recovery() {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             now,
@@ -10029,6 +10042,7 @@ async fn joined(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
@@ -10486,6 +10500,7 @@ async fn place_through_dispatcher(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
@@ -17364,6 +17379,7 @@ async fn queued_check_withdrawal_race(case: QueuedWithdrawalCase) {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: seat::Seat::Ordinary,
             },
             unix_time_ms(),
@@ -17596,6 +17612,7 @@ fn a_compaction_cancels_the_jobs_claimed_batch_and_not_its_review_check() {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
@@ -20639,6 +20656,7 @@ async fn work_refused_a_model_s_room_waits_reports_the_refusal_and_places_when_i
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
@@ -20722,6 +20740,7 @@ async fn unmeasured_work_waits_out_a_loading_model_and_places_once_it_is_healthy
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
@@ -20785,6 +20804,7 @@ async fn an_unanswered_offer_horizon_names_the_machine_in_outcome_and_rejection(
                     admission_kind,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 now,
@@ -20884,6 +20904,7 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
@@ -21738,6 +21759,319 @@ fn on_platform(os: &str) -> ExecutorSelector {
     }
 }
 
+/// Announce `id`'s room again with standing residents holding every unit of
+/// its budget, as a machine full of idle terminals and services does: a
+/// home's own zero charge still fits, but nothing is left to host its work
+/// while they remain.
+fn announce_standing_full_room(pool: &Fleet, id: &str, generation: u64) {
+    let (seq, mut room) = {
+        let connections = pool.lock_connections();
+        let held = connections[id].room.as_ref().expect("room announced");
+        (held.seq, held.room.clone())
+    };
+    let budget = u32::try_from(room.cores.limit).unwrap();
+    room.standing.cores = budget;
+    room.cores.committed = u64::from(budget);
+    room.slots = cairn_common::executor_protocol::CompileSlots::net(budget, budget);
+    pool.record_room(id, generation, seq + 1, room);
+}
+
+/// A home is charged nothing, and still hosts at least a unit of work it
+/// must have room for; a pinned or colocated home is judged by its pin.
+#[test]
+fn a_fresh_home_hosts_at_least_a_unit_and_is_charged_none() {
+    let request = residency_queue_untargeted("thread");
+    let placement = residency_placement_request_for_test(&request);
+    assert_eq!(placement.resource_reservation.concurrency_units, 0);
+    let hosted = HostedWork::of_acquisition(&HomePrices::default(), &placement)
+        .expect("a job's home may spill");
+    assert_eq!(hosted, HostedWork::floor());
+    let mut pinned = placement.clone();
+    pinned.placement_mobility = PlacementMobility::PinnedOrColocated;
+    assert_eq!(
+        HostedWork::of_acquisition(&HomePrices::default(), &pinned),
+        None
+    );
+
+    let stated = cairn_common::executor_protocol::StatedAdmission {
+        class: None,
+        memory_bytes: Some(18 * GIB),
+        exclusive: true,
+        companion_group: None,
+    };
+    let batch = HostedWork::of_batch(CellCommandClass::CargoTest, Some(&stated));
+    assert_eq!(batch.command_class, CellCommandClass::CargoTest);
+    assert_eq!(batch.reservation.memory_bytes, 18 * GIB);
+    assert_eq!(batch.reservation.concurrency_units, 1);
+    assert!(batch.reservation.stated_exclusive());
+    let prices = HomePrices {
+        hosted_work: Some(batch.clone()),
+        ..HomePrices::default()
+    };
+    assert_eq!(HostedWork::of_acquisition(&prices, &placement), Some(batch));
+    assert_eq!(
+        prices
+            .placement(&request)
+            .resource_reservation
+            .concurrency_units,
+        0,
+        "the home itself is never charged what it hosts"
+    );
+    // A dev instance serves the operator's localhost: it goes where it is
+    // pinned, full or not, whatever its caller priced.
+    let dev = residency_placement_request_for_test(&dev_instance_request("dev"));
+    assert_eq!(
+        dev.pinned_executor_id.as_deref(),
+        Some(COLOCATED_EXECUTOR_ID)
+    );
+    assert_eq!(HostedWork::of_acquisition(&prices, &dev), None);
+}
+
+/// A dev instance serves the operator's localhost, so it is offered its
+/// colocated machine though standing residents fill it, and never the
+/// healthy remote beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dev_instance_is_offered_only_its_colocated_machine_though_residents_fill_it() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (local_generation, mut local) =
+            residency_queue_attach(&orch.fleet, COLOCATED_EXECUTOR_ID);
+        announce_standing_full_room(&orch.fleet, COLOCATED_EXECUTOR_ID, local_generation);
+        let (_, mut remote) = residency_queue_attach(&orch.fleet, "z-remote");
+        let mut request = dev_instance_request("dev");
+        // The holder, not the repository, pins a dev instance to its machine;
+        // a scratch repository keeps acquisition clear of the project lookup
+        // a colocated path needs, which this orchestrator has no project for.
+        request.repository = RepositoryLocator::ScratchOnly {
+            owner_id: "p".into(),
+        };
+        request.waiting_since_unix_ms = unix_time_ms();
+        request.wait_horizon_unix_ms = unix_time_ms() + 10_000;
+        let acquisition = orch.fleet.operate_residency(
+            &orch,
+            ResidencyOperation::Acquire {
+                request: Box::new(request.clone()),
+            },
+        );
+        tokio::select! {
+            result = acquisition => {
+                panic!("the dev instance is offered its machine before any answer: {result:?}")
+            }
+            _ = residency_queue_offer(&mut local) => {}
+        }
+        assert_never_offered(&mut remote, "a machine a dev instance never runs on");
+    })
+    .await;
+}
+
+/// An untargeted home no announced machine can ever host is refused when it
+/// joins, not left to wait out its horizon.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_no_announced_machine_can_host_is_refused_at_once() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (full_generation, mut full) = residency_queue_attach(&orch.fleet, "a-full");
+        announce_standing_full_room(&orch.fleet, "a-full", full_generation);
+        let mut request = residency_queue_untargeted("thread");
+        request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+        let started = std::time::Instant::now();
+        let refused = orch
+            .fleet
+            .operate_residency(
+                &orch,
+                ResidencyOperation::Acquire {
+                    request: Box::new(request.clone()),
+                },
+            )
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "refused at join, not at its horizon"
+        );
+        assert!(
+            matches!(refused, ResidencyResult::Failed { .. }),
+            "{refused:?}"
+        );
+        assert!(
+            format!("{refused:?}")
+                .contains("can never fit any announced machine while standing residents remain"),
+            "{refused:?}"
+        );
+        assert_never_offered(&mut full, "a machine that can never host it");
+    })
+    .await;
+}
+
+/// A job's home drained off its machine is acquired again where its work
+/// fits, past a machine its standing residents fill.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drained_home_is_acquired_again_past_a_machine_its_residents_fill() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (home_generation, mut home) = residency_queue_attach(&orch.fleet, "m-home");
+        let request = residency_queue_untargeted("thread");
+        let acquire = || {
+            orch.fleet.operate_residency(
+                &orch,
+                ResidencyOperation::Acquire {
+                    request: Box::new(request.clone()),
+                },
+            )
+        };
+        let (placed, ()) = tokio::join!(
+            acquire(),
+            residency_queue_accepts(&orch.fleet, "m-home", home_generation, &mut home)
+        );
+        assert!(
+            matches!(placed, ResidencyResult::State { .. }),
+            "{placed:?}"
+        );
+        orch.fleet
+            .lock_connections()
+            .get_mut("m-home")
+            .unwrap()
+            .drained = true;
+        let (full_generation, mut full) = residency_queue_attach(&orch.fleet, "a-full");
+        announce_standing_full_room(&orch.fleet, "a-full", full_generation);
+        let (remote_generation, mut remote) = residency_queue_attach(&orch.fleet, "z-remote");
+        orch.fleet.announce_room_with_memory_for_test(
+            "z-remote",
+            remote_generation,
+            Some((64 * GIB, 64 * GIB)),
+        );
+        let (placed, ()) = tokio::join!(
+            acquire(),
+            residency_queue_accepts(&orch.fleet, "z-remote", remote_generation, &mut remote)
+        );
+        assert!(
+            matches!(placed, ResidencyResult::State { .. }),
+            "{placed:?}"
+        );
+        assert_never_offered(&mut full, "the machine its standing residents fill");
+        assert_eq!(
+            orch.fleet.residency_route_executor(&request.holder),
+            Some("z-remote".to_string())
+        );
+    })
+    .await;
+}
+
+/// cairn/9564: a machine whose standing residents fill it is never offered a
+/// fresh home, though room left alone would rank it first, and the record of
+/// the placement says why it was passed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_home_is_never_acquired_where_standing_residents_fill_the_machine() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (full_generation, mut full) = residency_queue_attach(&orch.fleet, "a-full");
+        announce_standing_full_room(&orch.fleet, "a-full", full_generation);
+        let (remote_generation, mut remote) = residency_queue_attach(&orch.fleet, "z-remote");
+        orch.fleet.announce_room_with_memory_for_test(
+            "z-remote",
+            remote_generation,
+            Some((64 * GIB, 64 * GIB)),
+        );
+        let request = residency_queue_untargeted("thread");
+        let (placed, ()) = tokio::join!(
+            orch.fleet.operate_residency(
+                &orch,
+                ResidencyOperation::Acquire {
+                    request: Box::new(request.clone())
+                }
+            ),
+            residency_queue_accepts(&orch.fleet, "z-remote", remote_generation, &mut remote)
+        );
+        assert!(
+            matches!(placed, ResidencyResult::State { .. }),
+            "the remote takes the home: {placed:?}"
+        );
+        assert_never_offered(&mut full, "the machine its standing residents fill");
+        assert_eq!(
+            orch.fleet.residency_route_executor(&request.holder),
+            Some("z-remote".to_string())
+        );
+        let decision = orch
+            .fleet
+            .placements_naming("a-full")
+            .into_iter()
+            .find(|decision| decision.request_id == residency_queue_entry_id(&request.holder))
+            .expect("the acquisition's decision names the machine it passed over");
+        let row = decision
+            .rejected
+            .iter()
+            .find(|row| row.executor_id == "a-full")
+            .expect("a row for the full machine");
+        assert!(
+            matches!(
+                &row.reason,
+                PlacementRejectionReason::WaitingForRoom { account }
+                    if account.contains("can never fit here while standing residents remain")
+            ),
+            "{:?}",
+            row.reason
+        );
+    })
+    .await;
+}
+
+/// A home its caller named to a full machine waits for that machine alone,
+/// and is refused at its horizon saying the residents are why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_named_to_a_full_machine_waits_there_and_is_refused_saying_why() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (full_generation, mut full) = residency_queue_attach(&orch.fleet, "a-full");
+        announce_standing_full_room(&orch.fleet, "a-full", full_generation);
+        let (_, mut remote) = residency_queue_attach(&orch.fleet, "z-remote");
+        let mut request = residency_queue_request("thread");
+        request.executor = Some(ExecutorSelector {
+            name: Some("a-full".into()),
+            ..Default::default()
+        });
+        request.wait_horizon_unix_ms = unix_time_ms() + 1_500;
+        let (refused, parked) = tokio::join!(
+            orch.fleet.operate_residency(
+                &orch,
+                ResidencyOperation::Acquire {
+                    request: Box::new(request.clone()),
+                },
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                orch.fleet.parked_against("a-full")
+            }
+        );
+        // The machine's own parked list tells it as the account does.
+        let waits_for = parked
+            .iter()
+            .find_map(|parked| parked.waits_for.clone())
+            .expect("the home is parked against the full machine");
+        assert!(
+            waits_for.starts_with("1 unit(s), 0 of ")
+                && waits_for.ends_with("can never fit here while standing residents remain"),
+            "{waits_for}"
+        );
+        let ResidencyResult::Failed { cell_outcome, .. } = &refused else {
+            panic!("the full machine never takes the home: {refused:?}");
+        };
+        let Some(CellOutcome::Unavailable { diagnostic, .. }) = cell_outcome.as_deref() else {
+            panic!("the refusal carries the placement account: {refused:?}");
+        };
+        assert!(
+            diagnostic.contains("can never fit here while standing residents remain"),
+            "{diagnostic}"
+        );
+        assert_never_offered(&mut full, "the full machine");
+        assert_never_offered(&mut remote, "a machine the selector refuses");
+    })
+    .await;
+}
+
 /// cairn/5875's first specimen: the idle Windows and Linux machines both
 /// sort ahead of the Mac, and neither is ever offered the home.
 #[tokio::test(flavor = "multi_thread")]
@@ -22196,6 +22530,7 @@ async fn scratch_holder_acquisition_prefers_room_without_overriding_a_declared_s
                 }),
                 required_peer_features: Vec::new(),
                 fenced_spawn: false,
+                hosted_work: None,
             };
             let expected = if full || declared {
                 "a-other"
@@ -22264,6 +22599,7 @@ async fn a_scratch_affinity_guess_never_pins_a_home() {
             }),
             required_peer_features: Vec::new(),
             fenced_spawn: false,
+            hosted_work: None,
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -24444,6 +24780,7 @@ async fn a_thread_home_lands_off_platform_when_nothing_else_can_take_it() {
             scratch_sync: None,
             required_peer_features: Vec::new(),
             fenced_spawn: false,
+            hosted_work: None,
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -24511,6 +24848,7 @@ async fn a_thread_home_prefers_the_runners_platform_over_a_fresh_machine() {
             scratch_sync: None,
             required_peer_features: Vec::new(),
             fenced_spawn: false,
+            hosted_work: None,
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -24569,6 +24907,7 @@ async fn a_fenced_service_passes_over_a_services_only_machine_that_cannot_fence(
 
         let placement = HomePrices {
             fenced_spawn: true,
+            hosted_work: None,
             ..HomePrices::default()
         }
         .placement(&request);
@@ -25916,6 +26255,7 @@ mod run_batch_stop {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
+                    hosted_work: None,
                     seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),

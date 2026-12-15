@@ -112,7 +112,9 @@ impl Fleet {
                     other => format!("{other:?}"),
                 })?;
             let plan = Self::prepared_plan(&mut request, Some(&batch), &prepared)?;
-            let figured = self.figure(&request, Some(&plan), false, None, None).await;
+            let figured = self
+                .figure(&request, Some(&plan), false, None, None, None)
+                .await;
             priced.push(
                 // A machine away for now (drained, or installing an update)
                 // stays a candidate so its work is worth waiting for, but

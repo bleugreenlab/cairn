@@ -213,6 +213,7 @@ pub(crate) use residency_routes::residency_placement_request_for_test;
 #[cfg(any(test, feature = "test-utils"))]
 pub use residency_routes::residency_queue_entry_id;
 pub use residency_routes::HomeReattachment;
+pub use residency_routes::HostedWork;
 use residency_routes::{
     acquired_residency_holder, judge_link, pipe_floor_work, GrantedCell, PreviousHome,
     ResidencyRoute,

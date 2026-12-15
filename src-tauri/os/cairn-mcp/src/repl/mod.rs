@@ -395,6 +395,7 @@ pub async fn spawn_session(
                 None,
                 &[],
                 false,
+                cairn_core::internal::fleet::HostedWork::floor(),
             )
             .await
             .map_err(|refusal| {

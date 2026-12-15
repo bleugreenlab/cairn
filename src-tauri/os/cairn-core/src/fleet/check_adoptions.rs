@@ -2340,6 +2340,7 @@ mod tests {
                         admission_kind: CellAdmissionKind::Command,
                         interactive: false,
                         execution_residency: None,
+                        hosted_work: None,
                         seat: crate::fleet::seat::Seat::Ordinary,
                     },
                     unix_time_ms(),

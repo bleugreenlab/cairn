@@ -90,6 +90,23 @@ pub(crate) struct Candidate {
     /// it; it can still keep a deferred or clamped entry off a machine its
     /// key ranks ahead of, until the entry's reserve-from instant.
     pub(crate) away: bool,
+    /// The need of the work a fresh home placed here would host, when the
+    /// entry is one. While the machine's announced capacity (its room with
+    /// nothing running and its standing residents still charged) does not
+    /// fit this need, the machine is never chosen or held for the entry; it
+    /// is judged again against every capacity the machine announces. `need`
+    /// stays what the entry itself charges.
+    pub(crate) hosted: Option<Need>,
+}
+
+/// Whether `candidate`'s hosted work fits `capacity`, the shortfall when it
+/// does not. Work hosting nothing always does.
+#[allow(clippy::result_large_err)]
+fn hosts(capacity: &AnnouncedRoom, candidate: &Candidate) -> Result<(), RoomShort> {
+    candidate
+        .hosted
+        .as_ref()
+        .map_or(Ok(()), |hosted| fits(capacity, hosted))
 }
 
 /// Affinities among machines whose room fits. Smaller is better. These do
@@ -791,6 +808,7 @@ impl Dispatcher {
                                         );
                                 }
                                 fits(&announced.capacity, &better.need).is_ok()
+                                    && hosts(&announced.capacity, better).is_ok()
                                     && if silent {
                                         disfavoured && early
                                     } else {
@@ -1241,7 +1259,12 @@ impl Dispatcher {
                 continue;
             };
             candidate.need = candidate.need.with_slots(room.slots);
-            if reserved_here && fits(&room.capacity(), &candidate.need).is_err() {
+            candidate.hosted = candidate.hosted.take().map(|h| h.with_slots(room.slots));
+            if !reserved_here {
+                continue;
+            }
+            let capacity = room.capacity();
+            if fits(&capacity, &candidate.need).is_err() || hosts(&capacity, candidate).is_err() {
                 entry.reserved_on = None;
                 effects
                     .released
@@ -1400,6 +1423,10 @@ impl Dispatcher {
                 .and_then(|machine| machine.room.as_ref())
             {
                 candidate.need = candidate.need.with_slots(announced.room.slots);
+                candidate.hosted = candidate
+                    .hosted
+                    .take()
+                    .map(|hosted| hosted.with_slots(announced.room.slots));
             }
         }
     }
@@ -2197,7 +2224,19 @@ impl Dispatcher {
             .is_ok()
     }
 
+    /// Why `executor_id` may never take `entry` while its standing residents
+    /// remain: its announced capacity cannot fit the work the entry's home
+    /// would host there. `None` when it can, when the entry hosts nothing, or
+    /// when the machine has announced no room.
+    fn never_hosts(&self, entry: &Entry, executor_id: &str) -> Option<RoomShort> {
+        let candidate = entry.waiting.candidates.get(executor_id)?;
+        candidate.hosted.as_ref()?;
+        let announced = self.machines.get(executor_id)?.room.as_ref()?;
+        hosts(&announced.capacity, candidate).err()
+    }
+
     // The shortfall carries the condition it is told from, as `fits` does.
+    // A machine that never hosts the entry is short of its capacity first.
     #[allow(clippy::result_large_err)]
     fn fit_left(
         &self,
@@ -2207,6 +2246,9 @@ impl Dispatcher {
         need: &Need,
         now_unix_ms: u64,
     ) -> Result<(), RoomShort> {
+        if let Some(short) = self.never_hosts(entry, executor_id) {
+            return Err(short);
+        }
         let precedence = match self.passed_hold(entry, executor_id, left, need, now_unix_ms) {
             Some((_, hold_need)) => Precedence::Passes(hold_need),
             None => Precedence::Behind,
@@ -2394,6 +2436,7 @@ impl Dispatcher {
                     !candidate.away
                         && machine.room.as_ref().is_none_or(|announced| {
                             fits(&announced.capacity, &candidate.need).is_ok()
+                                && hosts(&announced.capacity, candidate).is_ok()
                         })
                 });
             if still_fits
@@ -2452,7 +2495,9 @@ impl Dispatcher {
                 continue;
             }
             self.work.fit_evaluations += 1;
-            if fits(&announced.room.drained(), &candidate.need).is_err() {
+            if fits(&announced.room.drained(), &candidate.need).is_err()
+                || hosts(&announced.capacity, candidate).is_err()
+            {
                 continue;
             }
             let ours = holding.get(executor_id.as_str()).copied().unwrap_or(0);
@@ -2740,7 +2785,8 @@ impl Dispatcher {
                     && !held
                     && !entry.hold_lost_under(executor_id, announced.figures_seq)
                     && !self.hold_yields_on(entry, executor_id, now_unix_ms)
-                    && fits(&announced.room.drained(), &candidate.need).is_ok();
+                    && fits(&announced.room.drained(), &candidate.need).is_ok()
+                    && hosts(&announced.capacity, candidate).is_ok();
                 let fits = self.fits_left(entry, executor_id, left, &candidate.need, now_unix_ms);
                 // The named exception: the machine refused twice under these
                 // figures with no claim between and keeps the second share,
@@ -2962,6 +3008,7 @@ mod tests {
                             preference: Preference::default(),
                             key: HardKey::default(),
                             away: false,
+                            hosted: None,
                         },
                     )
                 })
@@ -3286,6 +3333,227 @@ mod tests {
         assert_eq!(dispatcher.reserved_on("e0"), None);
         let other = dispatcher.enqueue(waiting(1, &["mac"], &need(1, 1)), 0, &mut yes());
         assert_eq!(offered(&other), vec!["e1"]);
+    }
+
+    /// A machine whose standing residents hold `standing` of its `cores`
+    /// units, every one of them committed.
+    fn standing_room(cores: u64, standing: u32) -> AnnouncedRoom {
+        let mut held = room(cores, 64);
+        held.standing.cores = standing;
+        held.cores.committed = u64::from(standing);
+        held.slots = CompileSlots::net(u32::try_from(cores).unwrap(), standing);
+        held
+    }
+
+    /// A fresh home: charged nothing, hosting `hosted` on each machine.
+    fn home(id: usize, machines: &[&str], hosted: &Need) -> Waiting {
+        let mut entry = waiting(id, machines, &need(0, 0));
+        for candidate in entry.candidates.values_mut() {
+            candidate.hosted = Some(hosted.clone());
+        }
+        entry
+    }
+
+    #[test]
+    fn a_fresh_home_is_never_placed_where_standing_residents_fill_the_machine() {
+        let mut d = Dispatcher::default();
+        d.attach("local", 1);
+        d.attach("remote", 1);
+        // Residents hold every unit: the home's own zero charge fits what
+        // is left, the unit it hosts never can.
+        d.set_room("local", 1, 1, standing_room(14, 14), 0, &mut yes());
+        d.set_room("remote", 1, 1, room(8, 64), 0, &mut yes());
+        let warm_local = |mut entry: Waiting| {
+            entry.candidates.get_mut("local").unwrap().warm = true;
+            entry
+        };
+        let placed = d.enqueue(
+            warm_local(home(0, &["local", "remote"], &need(1, 0))),
+            0,
+            &mut yes(),
+        );
+        assert_eq!(assigned_to(&placed), [("e0", "remote")]);
+        // The same zero-unit entry hosting nothing takes the warm machine.
+        let control = d.enqueue(
+            warm_local(waiting(1, &["local", "remote"], &need(0, 0))),
+            0,
+            &mut yes(),
+        );
+        assert_eq!(assigned_to(&control), [("e1", "local")]);
+        assert!(d.stranded(0).is_empty());
+    }
+
+    #[test]
+    fn a_home_bound_to_a_full_machine_waits_holding_nothing_until_its_residents_leave() {
+        let mut d = Dispatcher::default();
+        d.attach("local", 1);
+        d.set_room("local", 1, 1, standing_room(14, 14), 0, &mut yes());
+        let mut entry = home(0, &["local"], &need(1, 0));
+        entry.may_spill = false;
+        entry.seat = STOOD;
+        entry.reserve_from_unix_ms = 0;
+        let effects = d.enqueue(entry, 0, &mut yes());
+        assert!(effects.assigned.is_empty(), "{effects:?}");
+        assert_eq!(
+            d.reserved_on("e0"),
+            None,
+            "no room is held it can never use"
+        );
+        assert!(matches!(d.shortfall("e0", "local", 0), Some(Err(_))));
+        assert!(d.stranded(0).is_empty());
+
+        let effects = d.set_room("local", 1, 2, room(14, 64), 0, &mut yes());
+        assert_eq!(offered(&effects), vec!["e0"]);
+        assert!(!effects.assigned[0].reserve);
+    }
+
+    #[test]
+    fn a_home_no_machine_can_ever_host_is_offered_and_held_nowhere() {
+        let mut d = Dispatcher::default();
+        for machine in ["a", "b"] {
+            d.attach(machine, 1);
+            d.set_room(machine, 1, 1, standing_room(8, 8), 0, &mut yes());
+        }
+        let mut entry = home(0, &["a", "b"], &need(1, 0));
+        entry.seat = STOOD;
+        entry.reserve_from_unix_ms = 0;
+        let effects = d.enqueue(entry, 0, &mut yes());
+        assert!(effects.assigned.is_empty(), "{effects:?}");
+        assert_eq!(d.reserved_on("e0"), None);
+        assert!(d.stranded(0).is_empty());
+    }
+
+    #[test]
+    fn a_home_waits_out_a_machine_busy_only_with_running_work() {
+        let mut d = Dispatcher::default();
+        d.attach("local", 1);
+        let mut busy = busy(14, 64);
+        busy.cores.committed = 14;
+        d.set_room("local", 1, 1, busy, 0, &mut yes());
+        // Room left can take no unit, but capacity can: the home's own zero
+        // charge fits now, so it is placed at once.
+        let placed = d.enqueue(home(0, &["local"], &need(1, 0)), 0, &mut yes());
+        assert_eq!(assigned_to(&placed), [("e0", "local")]);
+
+        // Hosting work wider than what is left, it is held for, not skipped.
+        let mut wide = home(1, &["local"], &need(1, 0));
+        wide.candidates.get_mut("local").unwrap().need = need(4, 1);
+        wide.seat = STOOD;
+        wide.reserve_from_unix_ms = 0;
+        let effects = d.enqueue(wide, 0, &mut yes());
+        assert_eq!(d.reserved_on("e1"), Some("local"), "{effects:?}");
+    }
+
+    #[test]
+    fn a_home_skips_a_machine_with_free_units_that_cannot_fit_its_batch() {
+        // Units free after residents, but fewer than the batch asks.
+        let mut d = Dispatcher::default();
+        d.attach("narrow", 1);
+        d.attach("wide", 1);
+        let mut narrow = room(12, 64);
+        narrow.standing.cores = 2;
+        narrow.cores.committed = 2;
+        d.set_room("narrow", 1, 1, narrow, 0, &mut yes());
+        d.set_room("wide", 1, 1, room(32, 64), 0, &mut yes());
+        let mut entry = home(0, &["narrow", "wide"], &need(11, 1));
+        entry.candidates.get_mut("narrow").unwrap().warm = true;
+        assert_eq!(
+            assigned_to(&d.enqueue(entry, 0, &mut yes())),
+            [("e0", "wide")]
+        );
+    }
+
+    /// A compile batch's home, its hosted need assembled as live placement
+    /// assembles it, on each machine at that machine's own slot width.
+    fn compile_home(
+        id: usize,
+        machines: &[(&str, CompileSlots)],
+        hosted: &super::super::HostedWork,
+    ) -> Waiting {
+        let names: Vec<&str> = machines.iter().map(|(name, _)| *name).collect();
+        let mut entry = waiting(id, &names, &need(0, 0));
+        for (name, slots) in machines {
+            let assembled = super::super::assignments::assemble_candidate(
+                super::super::assignments::CandidateInputs {
+                    reservation: &ResourceReservation {
+                        concurrency_units: 0,
+                        ..ResourceReservation::default()
+                    },
+                    command_class: CellCommandClass::Other,
+                    admission_kind: cairn_common::wire_vocabulary::CellAdmissionKind::Residency,
+                    interactive: false,
+                    work: PipeFloorWork::Process,
+                    needs_build_volume: true,
+                    provisions: None,
+                    slots: *slots,
+                    warm: false,
+                    key: HardKey::default(),
+                    away: false,
+                    executor_id: name,
+                    scratch_holder_executor_id: None,
+                    publication: false,
+                    work_class: super::super::PlacementWorkClass::AgentSessions,
+                    machine_role: super::super::MachineRole::General,
+                    hosted: Some(hosted),
+                },
+            );
+            entry.candidates.get_mut(*name).unwrap().hosted = assembled.hosted;
+        }
+        entry
+    }
+
+    /// A compile batch whose caller stated a memory floor: its home skips a
+    /// warm machine whose residents leave units and a compile slot but not
+    /// that much memory, and takes it once nothing states the floor.
+    #[test]
+    fn a_compile_batch_home_skips_a_machine_short_of_its_stated_floor() {
+        let narrow_slots = CompileSlots::net(12, 2);
+        let mut narrow = room(12, 64);
+        narrow.standing.cores = 2;
+        narrow.standing.memory_bytes = 32 * GIB;
+        narrow.cores.committed = 2;
+        narrow.slots = narrow_slots;
+        let wide = room(12, 64);
+        let machines = [("narrow", narrow_slots), ("wide", wide.slots)];
+        let place = |hosted: &super::super::HostedWork| {
+            let mut d = Dispatcher::default();
+            d.attach("narrow", 1);
+            d.attach("wide", 1);
+            d.set_room("narrow", 1, 1, narrow.clone(), 0, &mut yes());
+            d.set_room("wide", 1, 1, wide.clone(), 0, &mut yes());
+            let mut entry = compile_home(0, &machines, hosted);
+            entry.candidates.get_mut("narrow").unwrap().warm = true;
+            let hosted_there = entry.candidates["narrow"].hosted.clone().unwrap();
+            let placed = d.enqueue(entry, 0, &mut yes());
+            (
+                hosted_there,
+                assigned_to(&placed)
+                    .into_iter()
+                    .map(|(_, machine)| machine.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let stated = cairn_common::executor_protocol::StatedAdmission {
+            class: None,
+            memory_bytes: Some(40 * GIB),
+            exclusive: false,
+            companion_group: None,
+        };
+        let floored =
+            super::super::HostedWork::of_batch(CellCommandClass::CargoTest, Some(&stated));
+        let (hosted, chosen) = place(&floored);
+        assert!(hosted.compile && !hosted.interactive && hosted.stated);
+        assert_eq!(
+            hosted.cores, narrow_slots.width,
+            "the machine's own slot width"
+        );
+        assert_eq!(hosted.memory_bytes, 40 * GIB, "the stated floor");
+        assert_eq!(chosen, ["wide"]);
+
+        let unstated = super::super::HostedWork::of_batch(CellCommandClass::CargoTest, None);
+        let (hosted, chosen) = place(&unstated);
+        assert!(hosted.compile && !hosted.stated);
+        assert_eq!(chosen, ["narrow"], "its net slot width fits its net units");
     }
 
     #[test]
@@ -4507,6 +4775,7 @@ mod tests {
                 clamped: rng.gen_bool(0.2),
             },
             away: rng.gen_bool(0.1),
+            hosted: None,
         }
     }
 

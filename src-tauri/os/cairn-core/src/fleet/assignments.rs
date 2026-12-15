@@ -65,6 +65,8 @@ pub(super) struct CandidateInputs<'a> {
     pub(super) publication: bool,
     pub(super) work_class: PlacementWorkClass,
     pub(super) machine_role: MachineRole,
+    /// What a fresh home acquired by the entry hosts ([`HostedWork`]).
+    pub(super) hosted: Option<&'a HostedWork>,
 }
 
 /// The common admission need and initial preference policy for a resolved
@@ -93,6 +95,20 @@ pub(super) fn assemble_candidate(input: CandidateInputs<'_>) -> Candidate {
         },
         key: input.key,
         away: input.away,
+        // Judged as the hosted work's own command, never as interactive: an
+        // interactive need that compiles nothing fits before capacity is read.
+        hosted: input.hosted.map(|hosted| {
+            Need::of(
+                &hosted.reservation,
+                hosted.command_class,
+                CellAdmissionKind::Command,
+                false,
+                input.work,
+                input.needs_build_volume,
+                input.provisions,
+                input.slots,
+            )
+        }),
     }
 }
 
@@ -116,6 +132,7 @@ struct Pending {
     plan: Option<Arc<ReservationPlan>>,
     interactive: bool,
     execution_residency: Option<ResidencyFence>,
+    hosted_work: Option<HostedWork>,
     /// The profile resolved on each candidate machine: what an offer there
     /// charges.
     resolved: HashMap<String, resource_profiles::ResolvedResourceProfile>,
@@ -243,6 +260,34 @@ fn short_of_memory(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> bool
         RoomShort::Memory(_) => true,
         _ => false,
     }
+}
+
+/// What keeps `candidate` off a machine announcing `capacity` for as long as
+/// its standing residents remain, with the need it is judged by. A fresh
+/// home is judged by the work it hosts first, since its own need charges
+/// nothing.
+fn standing_shortfall<'a>(
+    candidate: &'a Candidate,
+    capacity: &AnnouncedRoom,
+) -> Option<(RoomShort, &'a Need)> {
+    use cairn_common::executor_protocol::fits;
+    candidate
+        .hosted
+        .as_ref()
+        .and_then(|hosted| fits(capacity, hosted).err().map(|short| (short, hosted)))
+        .or_else(|| {
+            fits(capacity, &candidate.need)
+                .err()
+                .map(|short| (short, &candidate.need))
+        })
+}
+
+/// A [`standing_shortfall`] in a placement account's words.
+fn standing_words(short: &RoomShort, need: &Need, capacity: &AnnouncedRoom) -> String {
+    format!(
+        "{}; this work can never fit here while standing residents remain",
+        describe_room_short(short, need, capacity)
+    )
 }
 
 fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> String {
@@ -537,19 +582,23 @@ fn account_rows(
                                     CheckCandidateStatus::RefusedTwice { room_seq: seq }
                                 }
                                 Some(Err(short)) => {
-                                    let need = &candidates[executor_id].need;
-                                    room_short = room_short_reason(&short, need);
+                                    let candidate = &candidates[executor_id];
+                                    let need = &candidate.need;
                                     let capacity = announced.capacity();
-                                    let (needs, memory, never_fits) = match cairn_common::executor_protocol::fits(&capacity, need) {
-                                        Err(capacity_short) => (
-                                            format!(
-                                                "{}; this work can never fit here while standing residents remain",
-                                                describe_room_short(&capacity_short, need, &capacity)
-                                            ),
-                                            short_of_memory(&capacity_short, need, &capacity),
+                                    let never = standing_shortfall(candidate, &capacity);
+                                    // A hosted shortfall is not of the home's
+                                    // own need, whose figures it would record.
+                                    room_short = match &never {
+                                        Some((_, judged)) if !std::ptr::eq(*judged, need) => None,
+                                        _ => room_short_reason(&short, need),
+                                    };
+                                    let (needs, memory, never_fits) = match never {
+                                        Some((capacity_short, judged)) => (
+                                            standing_words(&capacity_short, judged, &capacity),
+                                            short_of_memory(&capacity_short, judged, &capacity),
                                             true,
                                         ),
-                                        Ok(()) => (
+                                        None => (
                                             describe_room_short(&short, need, left),
                                             short_of_memory(&short, need, left),
                                             false,
@@ -1421,6 +1470,7 @@ impl Fleet {
         plan: Option<&ReservationPlan>,
         interactive: bool,
         execution_residency: Option<&ResidencyFence>,
+        hosted_work: Option<&HostedWork>,
         only: Option<&str>,
     ) -> Figured {
         let now = unix_time_ms();
@@ -1613,6 +1663,7 @@ impl Fleet {
                     publication: request.publication.is_some(),
                     work_class: request.placement_work_class,
                     machine_role: machine.machine_role,
+                    hosted: hosted_work,
                 }),
             );
             if let Some(resolved) = resolved {
@@ -1932,12 +1983,13 @@ impl Fleet {
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),
         };
-        let (interactive, execution_residency, queued_at, sequence) = self
+        let (interactive, execution_residency, hosted_work, queued_at, sequence) = self
             .queue
             .with_entry(entry_id, |entry| {
                 (
                     entry.interactive,
                     entry.execution_residency.clone(),
+                    entry.hosted_work.clone(),
                     entry.queued_at_unix_ms(),
                     entry.sequence(),
                 )
@@ -1959,6 +2011,7 @@ impl Fleet {
                     plan.as_deref(),
                     interactive,
                     execution_residency.as_ref(),
+                    hosted_work.as_ref(),
                     None,
                 )
                 .await;
@@ -2005,10 +2058,14 @@ impl Fleet {
                 // Every candidate has announced its room, and none could hold
                 // this work even with nothing running and every transient
                 // condition (a brake, a drain, a provisioning hold) lifted.
+                // A fresh home's machine must also fit the work it hosts.
                 let never = figured.candidates.iter().all(|(executor_id, candidate)| {
                     placing.core.room(executor_id).is_some_and(|(_, room, _)| {
-                        cairn_common::executor_protocol::fits(&room.capacity(), &candidate.need)
-                            .is_err()
+                        let capacity = room.capacity();
+                        cairn_common::executor_protocol::fits(&capacity, &candidate.need).is_err()
+                            || candidate.hosted.as_ref().is_some_and(|hosted| {
+                                cairn_common::executor_protocol::fits(&capacity, hosted).is_err()
+                            })
                     })
                 });
                 if never {
@@ -2016,7 +2073,9 @@ impl Fleet {
                         .candidates
                         .values()
                         .next()
-                        .map(|candidate| format!("{:?}", candidate.need))
+                        .map(|candidate| {
+                            format!("{:?}", candidate.hosted.as_ref().unwrap_or(&candidate.need))
+                        })
                         .unwrap_or_default();
                     return Err(executor_unavailable(format!(
                     "this work can never fit any announced machine while standing residents remain, even after running commands end: needs {need}"
@@ -2057,6 +2116,7 @@ impl Fleet {
                     plan,
                     interactive,
                     execution_residency,
+                    hosted_work,
                     resolved: figured.resolved,
                     stamp,
                     reserve_from_unix_ms: reserve_from,
@@ -3025,6 +3085,7 @@ impl Fleet {
             Option<Arc<ReservationPlan>>,
             bool,
             Option<ResidencyFence>,
+            Option<HostedWork>,
         );
         let entries: Vec<Work> = self
             .lock_placing()
@@ -3047,10 +3108,11 @@ impl Fleet {
                     pending.plan.clone(),
                     pending.interactive,
                     pending.execution_residency.clone(),
+                    pending.hosted_work.clone(),
                 )
             })
             .collect();
-        for (entry_id, request, plan, interactive, residency) in entries {
+        for (entry_id, request, plan, interactive, residency, hosted_work) in entries {
             // Whether a floored Mac may take a lane needing nesting turns on
             // every other Mac, so such a lane is figured over all of them.
             let only = only.filter(|_| !needs_nesting(&request));
@@ -3061,6 +3123,7 @@ impl Fleet {
                     plan.as_deref(),
                     interactive,
                     residency.as_ref(),
+                    hosted_work.as_ref(),
                     only,
                 )
                 .await;
@@ -3170,7 +3233,7 @@ fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> O
             "the machine to return from its drain or update".into(),
         ));
     }
-    let (_, _, left) = core.room(executor_id)?;
+    let (_, room, left) = core.room(executor_id)?;
     if core.refusal_stands(entry_id, executor_id) {
         return Some(KeptOff::Short(
             "room the machine has not announced since it refused this request".into(),
@@ -3182,6 +3245,14 @@ fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> O
         ));
     }
     if let Some(Err(short)) = core.shortfall(entry_id, executor_id, now) {
+        // A fresh home is told as the placement account tells it: by the
+        // work it hosts, against the room its residents leave.
+        if candidate.hosted.is_some() {
+            let capacity = room.capacity();
+            if let Some((never, judged)) = standing_shortfall(candidate, &capacity) {
+                return Some(KeptOff::Short(standing_words(&never, judged, &capacity)));
+            }
+        }
         return Some(KeptOff::Short(describe_room_short(
             &short,
             &candidate.need,
@@ -3270,6 +3341,7 @@ impl Fleet {
                 plan: None,
                 interactive: false,
                 execution_residency: None,
+                hosted_work: None,
                 resolved: HashMap::new(),
                 stamp: None,
                 reserve_from_unix_ms: 0,
@@ -3690,6 +3762,7 @@ mod candidate_assembly_tests {
                     publication: false,
                     work_class: PlacementWorkClass::ReviewChecks,
                     machine_role: MachineRole::General,
+                    hosted: None,
                 });
                 let expected = Need::of(
                     &reservation,
@@ -3803,6 +3876,7 @@ mod candidate_assembly_tests {
                         publication,
                         work_class: class,
                         machine_role: role,
+                        hosted: None,
                     });
                     let expected = Candidate {
                         need: Need::of(
@@ -3823,6 +3897,7 @@ mod candidate_assembly_tests {
                         },
                         key,
                         away,
+                        hosted: None,
                     };
                     // Exhaustive destructuring also makes a new candidate field
                     // require an explicit parity decision.
@@ -3832,7 +3907,9 @@ mod candidate_assembly_tests {
                         preference,
                         key,
                         away,
+                        hosted,
                     } = actual;
+                    assert_eq!(hosted, expected.hosted);
                     assert_eq!(need, expected.need);
                     assert_eq!(warm, expected.warm);
                     assert_eq!(preference, expected.preference);
@@ -3961,6 +4038,7 @@ mod parked_tests {
                     preference: Default::default(),
                     key: Default::default(),
                     away: false,
+                    hosted: None,
                 },
             )]
             .into(),
