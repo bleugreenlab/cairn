@@ -1236,7 +1236,11 @@ fn parse_lint_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
             .get("complete")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
-        selection: "unknown".to_string(),
+        selection: value
+            .get("selection")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
         tests: vec![],
         undeclared_skips: 0,
         parser: parser.to_string(),
@@ -3707,6 +3711,19 @@ real work
             assert!(parsed.is_incomplete_lint(), "{json}");
             assert!(parsed.report.is_none());
         }
+    }
+
+    /// A strict whole-tree rust-lint run says `full`, and the stored row keeps
+    /// it, which is what lets a landed batch's verdict be promoted as the suite.
+    #[test]
+    fn a_strict_rust_lint_result_stores_a_full_selection() {
+        let json = r#"{"schemaVersion":1,"parser":"rust-lint","complete":true,"selection":"full","undeclaredSkips":0,"tests":[],"failures":[],"report":"ok"}"#;
+        let parsed = parse_check_output("bun run check:rust", &result_line(json)).unwrap();
+        assert_eq!(parsed.parser, RUST_LINT_PARSER);
+        assert_eq!(parsed.selection, "full");
+        let stored = serde_json::to_string(&parsed).unwrap();
+        let reread: ParsedCheckResult = serde_json::from_str(&stored).unwrap();
+        assert_eq!(reread.selection, "full");
     }
 
     #[test]

@@ -2550,6 +2550,7 @@ version = "0.1.0"
             main_cadence: None,
             tree: Default::default(),
             narrow_memory_class: None,
+            merge_queue: None,
         }
     }
 

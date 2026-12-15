@@ -41,7 +41,11 @@ pub struct CandidateIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberScreen {
     /// Combined; `commit` is the candidate chain's commit for this member.
-    Included { entry_id: String, commit: String },
+    Included {
+        entry_id: String,
+        head_sha: String,
+        commit: String,
+    },
     /// Conflicts with the base itself.
     BaseConflict {
         entry_id: String,
@@ -74,22 +78,22 @@ impl TextualCandidate {
     }
 }
 
-enum Merge {
+pub(super) enum Merge {
     Clean(String),
     Conflict(Vec<String>),
 }
 
-fn git(git_dir: &Path) -> Command {
+pub(super) fn git(git_dir: &Path) -> Command {
     let mut command = cairn_platform::env::git();
     command.arg("--git-dir").arg(git_dir);
     command
 }
 
-fn run(command: &mut Command, what: &str) -> Result<Output, String> {
+pub(super) fn run(command: &mut Command, what: &str) -> Result<Output, String> {
     cairn_platform::process::bounded_command_output(command, GIT_TIMEOUT, what)
 }
 
-fn stdout_line(output: &Output, what: &str) -> Result<String, String> {
+pub(super) fn stdout_line(output: &Output, what: &str) -> Result<String, String> {
     if !output.status.success() {
         return Err(format!(
             "{what} failed: {}",
@@ -103,7 +107,7 @@ fn stdout_line(output: &Output, what: &str) -> Result<String, String> {
     Ok(line)
 }
 
-fn tree_of(git_dir: &Path, commit: &str) -> Result<String, String> {
+pub(super) fn tree_of(git_dir: &Path, commit: &str) -> Result<String, String> {
     let rev = format!("{commit}^{{tree}}");
     let output = run(
         git(git_dir).args(["rev-parse", "--verify", &rev]),
@@ -112,12 +116,12 @@ fn tree_of(git_dir: &Path, commit: &str) -> Result<String, String> {
     stdout_line(&output, "tree lookup")
 }
 
-fn merge_base(git_dir: &Path, a: &str, b: &str) -> Result<String, String> {
+pub(super) fn merge_base(git_dir: &Path, a: &str, b: &str) -> Result<String, String> {
     let output = run(git(git_dir).args(["merge-base", a, b]), "merge-base")?;
     stdout_line(&output, "merge-base").map_err(|_| format!("{b} shares no history with {a}"))
 }
 
-fn merge_tree(
+pub(super) fn merge_tree(
     git_dir: &Path,
     base: Option<&str>,
     ours: &str,
@@ -150,7 +154,7 @@ fn merge_tree(
     }
 }
 
-fn commit_tree(
+pub(super) fn commit_tree(
     git_dir: &Path,
     tree: &str,
     parent: &str,
@@ -197,7 +201,11 @@ fn screen_member(
         member.entry_id, member.head_sha
     );
     let commit = commit_tree(git_dir, &tree, tip, &message, identity)?;
-    Ok(MemberScreen::Included { entry_id, commit })
+    Ok(MemberScreen::Included {
+        entry_id,
+        head_sha: member.head_sha.clone(),
+        commit,
+    })
 }
 
 /// Screen `members` onto `base` in order. Fails only when the base itself
@@ -236,62 +244,7 @@ pub fn screen(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct Repo {
-        _dir: tempfile::TempDir,
-        work: std::path::PathBuf,
-    }
-
-    impl Repo {
-        fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let work = dir.path().to_path_buf();
-            let repo = Self { _dir: dir, work };
-            repo.git(&["init", "-q", "-b", "main"]);
-            repo
-        }
-
-        fn git(&self, args: &[&str]) -> String {
-            let output = cairn_platform::env::git()
-                .current_dir(&self.work)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        }
-
-        fn commit(&self, file: &str, content: &str) -> String {
-            std::fs::write(self.work.join(file), content).unwrap();
-            self.git(&["add", file]);
-            self.git(&["commit", "-q", "-m", file]);
-            self.git(&["rev-parse", "HEAD"])
-        }
-
-        fn branch_from(&self, at: &str, name: &str) {
-            self.git(&["checkout", "-q", "-b", name, at]);
-        }
-
-        fn show(&self, rev: &str, file: &str) -> String {
-            self.git(&["show", &format!("{rev}:{file}")])
-        }
-
-        fn git_dir(&self) -> std::path::PathBuf {
-            self.work.join(".git")
-        }
-    }
+    use crate::orchestrator::merge_queue::test_repo::Repo;
 
     fn member(entry_id: &str, head_sha: &str) -> ScreenMember {
         ScreenMember {

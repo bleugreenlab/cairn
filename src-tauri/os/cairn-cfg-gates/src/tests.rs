@@ -535,3 +535,114 @@ fn cairn_cores_macos_gated_tests_are_found_and_nothing_gated_is_missed() {
         Vec::<String>::new()
     );
 }
+
+const PLATFORM_FILE: &str = r#"use std::path::Path;
+
+pub fn shared() -> u32 {
+    1
+}
+
+#[cfg(windows)]
+fn windows_only() -> u32 {
+    2
+}
+
+#[cfg(not(windows))]
+fn elsewhere() -> u32 {
+    3
+}
+
+#[cfg_attr(target_os = "macos", ignore)]
+#[test]
+fn sometimes_ignored() {
+    assert_eq!(shared(), 1);
+}
+
+pub fn body() -> bool {
+    let on = cfg!(target_os = "linux");
+    on
+}
+
+#[cfg(target_os = "linux")]
+mod linux_only;
+"#;
+
+fn touched(edit: &str, with: &str, os: &str) -> Result<bool, String> {
+    assert!(PLATFORM_FILE.contains(edit), "{edit}");
+    let edited = PLATFORM_FILE.replacen(edit, with, 1);
+    changes_touch_os(Some(PLATFORM_FILE), Some(&edited), os)
+}
+
+#[test]
+fn an_edit_inside_a_windows_item_touches_windows_only() {
+    assert_eq!(touched("    2\n", "    20\n", "windows"), Ok(true));
+    assert_eq!(touched("    2\n", "    20\n", "macos"), Ok(false));
+}
+
+#[test]
+fn removing_a_negated_gate_touches_the_platform_it_named() {
+    assert_eq!(touched("#[cfg(not(windows))]\n", "", "windows"), Ok(true));
+    // The body of a `not(windows)` item never compiles on Windows.
+    assert_eq!(touched("    3\n", "    30\n", "windows"), Ok(false));
+}
+
+#[test]
+fn a_cfg_attr_item_is_touched_on_the_platform_its_condition_names() {
+    let edit = ("assert_eq!(shared(), 1);", "assert_eq!(shared(), 2);");
+    assert_eq!(touched(edit.0, edit.1, "macos"), Ok(true));
+    assert_eq!(touched(edit.0, edit.1, "windows"), Ok(false));
+}
+
+#[test]
+fn a_cfg_macro_added_in_a_function_body_is_found() {
+    assert_eq!(
+        touched("    on\n", "    on && cfg!(windows)\n", "windows"),
+        Ok(true)
+    );
+}
+
+#[test]
+fn ungated_and_linux_only_edits_trigger_no_other_platform() {
+    for os in ["windows", "macos"] {
+        assert_eq!(touched("    1\n", "    10\n", os), Ok(false), "{os}");
+        assert_eq!(
+            touched("mod linux_only;", "mod linux_specific;", os),
+            Ok(false),
+            "{os}"
+        );
+        assert_eq!(
+            touched(
+                "cfg!(target_os = \"linux\")",
+                "cfg!(target_os = \"linux\") && true",
+                os
+            ),
+            Ok(false),
+            "{os}"
+        );
+    }
+    assert_eq!(
+        changes_touch_os(Some(PLATFORM_FILE), Some(PLATFORM_FILE), "windows"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn deleting_or_adding_a_file_with_gated_code_touches_its_platform() {
+    assert_eq!(
+        changes_touch_os(Some(PLATFORM_FILE), None, "windows"),
+        Ok(true)
+    );
+    assert_eq!(
+        changes_touch_os(None, Some(PLATFORM_FILE), "macos"),
+        Ok(true)
+    );
+    assert_eq!(
+        changes_touch_os(None, Some("pub fn plain() {}\n"), "windows"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn an_unbalanced_side_is_an_error() {
+    assert!(touched("    1\n}\n", "    1\n", "windows").is_err());
+}

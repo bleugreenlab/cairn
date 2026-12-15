@@ -107,6 +107,11 @@ pub use crate::models::{
     CheckCommand, CheckPolicy, CheckResourceClass, CheckScopeSelector, CheckTree, CheckVocabulary,
     CheckWhen, MainCadence, NarrowMemoryClass, PopulateConfig, UnsupportedCheck,
 };
+pub use cairn_domain::merge_queue::{
+    BatchSizing, BreakerPolicy, ConfigDuration, MergeQueueLaneDecl, MergeQueueLaneRole,
+    MergeQueuePlatformTrigger, MergeQueueSelection, MergeQueueSettings, PlatformWaitPolicy,
+    SizingSignal,
+};
 
 /// Policy for a future upstream contribution, separate from normal project checks.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -482,6 +487,11 @@ pub struct ProjectSettingsFile {
     /// being landed onto. See [`LiveAt`] and docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_at: Option<String>,
+    /// The merge queue's opt-in, the inputs every lane reads, and its runtime
+    /// policy. Absent, the queue is unavailable. See docs/checks.md, "Merge
+    /// queue".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue: Option<cairn_domain::merge_queue::MergeQueueSettings>,
 }
 
 /// The values of `liveAt` this build knows.
@@ -1454,6 +1464,8 @@ struct LegacyProjectSettingsFile {
     /// rendering, so the criterion that reads it can say what it found.
     #[serde(default)]
     live_at: Option<serde_yaml::Value>,
+    #[serde(default)]
+    merge_queue: Option<cairn_domain::merge_queue::MergeQueueSettings>,
 }
 
 /// Legacy terminal command with persistent field
@@ -1765,6 +1777,7 @@ fn parse_project_settings_under(
             match read_declared_check(entry, vocabulary) {
                 Ok(DeclaredCheck::Supported(check)) => {
                     validate_check_cadence(&check).map_err(|error| refused(&error))?;
+                    validate_check_merge_queue(&check).map_err(|error| refused(&error))?;
                     supported.insert(name, *check);
                 }
                 Ok(DeclaredCheck::Unsupported(unsupported)) => {
@@ -1815,6 +1828,7 @@ fn parse_project_settings_under(
                 .map(|text| text.trim().to_string())
                 .unwrap_or_else(|_| format!("{other:?}")),
         }),
+        merge_queue: legacy.merge_queue,
     };
 
     if let Some(previews) = &settings.previews {
@@ -1837,6 +1851,10 @@ fn parse_project_settings_under(
     if let Some(commands) = &settings.approved_commands {
         validate_approved_commands(commands)
             .map_err(|error| format!("Failed to parse project config file: {error}"))?;
+    }
+    if let Some(queue) = &settings.merge_queue {
+        validate_merge_queue(queue)
+            .map_err(|error| format!("Failed to parse project config file: mergeQueue.{error}"))?;
     }
 
     if let Some(contribution) = &settings.contribution {
@@ -1887,6 +1905,87 @@ fn validate_check_cadence(check: &CheckCommand) -> Result<(), String> {
     }
     if check.policy == CheckPolicy::Gate {
         return Err(MAIN_ONLY_GATE.to_string());
+    }
+    Ok(())
+}
+
+/// The merge queue lane rules that relate a check's `mergeQueue` block to its
+/// other fields. A `fast` lane can admit a candidate to Pool M, so it may not
+/// be a whole-tree or platform lane; a platform lane runs on the one OS its
+/// check is placed on and whose verdict the project counts, and names at
+/// least one trigger.
+fn validate_check_merge_queue(check: &CheckCommand) -> Result<(), String> {
+    use cairn_domain::merge_queue::{MergeQueueLaneRole, MergeQueueSelection};
+    let Some(lane) = &check.merge_queue else {
+        return Ok(());
+    };
+    if lane.lane == MergeQueueLaneRole::Fast {
+        if lane.platform.is_some() {
+            return Err(
+                "mergeQueue: a `fast` lane cannot be a platform lane; declare \
+                        `lane: heavy`"
+                    .into(),
+            );
+        }
+        if lane.selection == Some(MergeQueueSelection::Full) {
+            return Err(
+                "mergeQueue: a `fast` lane cannot declare `selection: full`; a \
+                        whole-tree lane is `heavy`"
+                    .into(),
+            );
+        }
+    }
+    let Some(platform) = &lane.platform else {
+        return Ok(());
+    };
+    let os = platform.os.as_str();
+    if !cairn_domain::VERDICT_PLATFORMS.contains(&os) {
+        return Err(format!(
+            "mergeQueue.platform.os: `{os}` is not one of {}",
+            cairn_domain::VERDICT_PLATFORMS.join(", ")
+        ));
+    }
+    let placed = check
+        .executor
+        .as_ref()
+        .and_then(|selector| selector.os.as_deref());
+    if placed.is_none_or(|placed| !placed.eq_ignore_ascii_case(os)) {
+        return Err(format!(
+            "mergeQueue.platform.os: `{os}` must equal the check's `executor.os` (it is {}); \
+             a platform lane runs only on its platform",
+            placed.map_or("absent".to_string(), |placed| format!("`{placed}`"))
+        ));
+    }
+    if !check
+        .verdict_platforms
+        .iter()
+        .flatten()
+        .any(|platform| platform.eq_ignore_ascii_case(os))
+    {
+        return Err(format!(
+            "mergeQueue.platform.os: `{os}` must be one of the check's `verdictPlatforms`; \
+             a lane whose verdict the project does not count proves nothing"
+        ));
+    }
+    if platform.paths.is_empty() && !platform.cfg {
+        return Err(
+            "mergeQueue.platform declares no trigger: name `paths`, set `cfg: true`, or both"
+                .into(),
+        );
+    }
+    for glob in &platform.paths {
+        validate_repo_glob(glob).map_err(|error| format!("mergeQueue.platform.paths: {error}"))?;
+    }
+    Ok(())
+}
+
+/// The project `mergeQueue` block: its policy and its barrier globs.
+fn validate_merge_queue(
+    queue: &cairn_domain::merge_queue::MergeQueueSettings,
+) -> Result<(), String> {
+    queue.validate_policy()?;
+    for glob in &queue.barriers {
+        validate_repo_glob(glob).map_err(|error| format!("barriers: {error}"))?;
     }
     Ok(())
 }
@@ -2255,6 +2354,7 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "publish",
     "contribution",
     "liveAt",
+    "mergeQueue",
     // Legacy keys the load-path migration strips.
     "ciCommands",
     "copyFiles",
@@ -2357,6 +2457,7 @@ pub const PROJECT_SETTINGS_KEYS: &[&str] = &[
     "publish",
     "contribution",
     "liveAt",
+    "mergeQueue",
 ];
 
 /// Validate a newly supplied Workspace field, including keys serde normally ignores.
@@ -4376,6 +4477,97 @@ checks:
             reloaded.checks.unwrap()["frontend"].policy,
             CheckPolicy::Gate
         );
+    }
+
+    const MERGE_QUEUE: &str = r#"
+mergeQueue:
+  barriers: [src-tauri/Cargo.lock, "src-tauri/.cargo/**"]
+checks:
+  typecheck:
+    command: bunx tsc
+    mergeQueue: { lane: fast }
+  lint:
+    command: bun run check:rust
+    mergeQueue: { lane: heavy, selection: full }
+  windows:
+    command: cargo check
+    executor: { os: windows }
+    verdictPlatforms: [windows]
+    mergeQueue:
+      lane: heavy
+      platform: { os: windows, paths: ["src-tauri/src/**"], cfg: true }
+"#;
+
+    #[test]
+    fn merge_queue_declarations_parse_with_the_documented_defaults() {
+        use cairn_domain::merge_queue::{BatchSizing, MergeQueueLaneRole};
+        let (settings, _) = parse_project_settings(MERGE_QUEUE).unwrap();
+        let queue = settings.merge_queue.unwrap();
+        assert!(!queue.enabled);
+        assert_eq!(queue.sizing, BatchSizing::default());
+        assert_eq!(queue.breaker.rounds, 2);
+        assert_eq!(queue.breaker.window.seconds(), Ok(1800));
+        assert_eq!(queue.platform_wait.renotify.seconds(), Ok(1800));
+        let checks = settings.checks.unwrap();
+        let windows = checks["windows"].merge_queue.as_ref().unwrap();
+        assert_eq!(windows.lane, MergeQueueLaneRole::Heavy);
+        assert!(windows.platform.as_ref().unwrap().cfg);
+        assert!(settings.unsupported_checks.is_empty());
+    }
+
+    #[test]
+    fn merge_queue_declarations_refuse_what_could_not_run_as_written() {
+        for (from, to, refusal) in [
+            (
+                "{ lane: fast }",
+                "{ lane: fast, selection: full }",
+                "`fast` lane cannot declare",
+            ),
+            (
+                "{ lane: fast }",
+                "{ lane: fast, platform: { os: linux, cfg: true } }",
+                "cannot be a platform lane",
+            ),
+            (
+                "executor: { os: windows }",
+                "executor: { os: linux }",
+                "must equal the check's `executor.os`",
+            ),
+            (
+                "verdictPlatforms: [windows]",
+                "verdictPlatforms: [linux]",
+                "`verdictPlatforms`",
+            ),
+            (
+                "{ os: windows, paths: [\"src-tauri/src/**\"], cfg: true }",
+                "{ os: windows }",
+                "declares no trigger",
+            ),
+            ("\"src-tauri/src/**\"", "\"src-tauri/[src\"", "unclosed"),
+            (
+                "mergeQueue:\n  barriers",
+                "mergeQueue:\n  sizing: { initial: 9 }\n  barriers",
+                "floor <= initial <= ceiling",
+            ),
+            (
+                "mergeQueue:\n  barriers",
+                "mergeQueue:\n  breaker: { window: 0m }\n  barriers",
+                "not a positive duration",
+            ),
+            ("[src-tauri/Cargo.lock,", "[../Cargo.lock,", "climbs out"),
+        ] {
+            assert!(MERGE_QUEUE.contains(from), "{from}");
+            let error = parse_project_settings(&MERGE_QUEUE.replacen(from, to, 1)).unwrap_err();
+            assert!(error.contains(refusal), "{to}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_merge_queue_lane_this_build_cannot_read_sets_only_its_check_aside() {
+        let content = MERGE_QUEUE.replace("{ lane: fast }", "{ lane: medium }");
+        let (settings, _) = parse_project_settings(&content).unwrap();
+        assert_eq!(settings.unsupported_checks["typecheck"].field, "mergeQueue");
+        assert_eq!(settings.checks.unwrap().len(), 2);
     }
 
     #[test]

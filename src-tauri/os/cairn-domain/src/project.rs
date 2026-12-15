@@ -446,6 +446,13 @@ pub struct CheckCommand {
     /// "A learned resource profile".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrow_memory_class: Option<NarrowMemoryClass>,
+
+    /// The role this check's lane plays when the merge queue tests a
+    /// candidate. Absent, the queue never runs it. Not part of the check's
+    /// result identity: which candidates a lane judges does not change what a
+    /// verdict means. See docs/checks.md, "Merge queue".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue: Option<crate::merge_queue::MergeQueueLaneDecl>,
 }
 
 /// A check's `narrowMemoryClass:` declaration.
@@ -789,6 +796,16 @@ impl CheckVocabulary {
         if let Some(executor) = entry.get("executor") {
             if deserialize_executor_selector(executor.clone()).is_err() {
                 return unsupported("executor", render_inline(executor), Vec::new());
+            }
+        }
+        // The merge queue declaration nests closed vocabularies (lane roles,
+        // selections) and refuses unknown keys, so a later build's shape sets
+        // this one check aside rather than failing the file.
+        if let Some(declared) = entry.get("mergeQueue") {
+            if serde_yaml::from_value::<crate::merge_queue::MergeQueueLaneDecl>(declared.clone())
+                .is_err()
+            {
+                return unsupported("mergeQueue", render_inline(declared), Vec::new());
             }
         }
         // A key the build does not know is judged here rather than ignored by

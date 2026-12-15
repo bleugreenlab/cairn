@@ -524,6 +524,29 @@ fn changed_paths(
     })
 }
 
+/// The `landing.identifiers` names whose rule covers one of `paths`: a path
+/// inside a numbered directory, or a version heading's file.
+pub(crate) fn rules_touched<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    rules: &[(String, IdentifierRule)],
+) -> BTreeSet<String> {
+    let mut touched = BTreeSet::new();
+    for path in paths {
+        for (kind, rule) in rules {
+            let covers = match rule {
+                IdentifierRule::NumberedFile { directory, .. } => path
+                    .strip_prefix(directory.as_str())
+                    .is_some_and(|rest| rest.starts_with('/')),
+                IdentifierRule::VersionHeading { file, .. } => path == file,
+            };
+            if covers {
+                touched.insert(kind.clone());
+            }
+        }
+    }
+    touched
+}
+
 /// Whether the branch changed anything a declared identifier binds, since it
 /// left `target`. A branch that did not lands exactly as it would without a
 /// binder: it is not replayed or rewritten.
@@ -538,17 +561,203 @@ pub(crate) fn touches_identifiers(
         return Ok(false);
     }
     let changed = crate::jj::logical_changed_files(jj, store, target, source)?;
-    Ok(changed
-        .iter()
-        .flat_map(|change| std::iter::once(&change.path).chain(change.previous_path.iter()))
-        .any(|path| {
-            rules.iter().any(|(_, rule)| match rule {
-                IdentifierRule::NumberedFile { directory, .. } => {
-                    path.starts_with(&format!("{directory}/"))
-                }
-                IdentifierRule::VersionHeading { file, .. } => path == file,
+    Ok(!rules_touched(
+        changed.iter().flat_map(|change| {
+            std::iter::once(change.path.as_str()).chain(change.previous_path.as_deref())
+        }),
+        rules,
+    )
+    .is_empty())
+}
+
+/// What binding reads from two revisions of one repository: the names directly
+/// inside a directory, a file's text, and every text file `tip` changed
+/// against `target` with its content at `tip`.
+pub(crate) trait BindTrees {
+    fn names_in(&self, rev: &str, directory: &str) -> Result<BTreeSet<String>, String>;
+    fn text_at(&self, rev: &str, path: &str) -> Result<Option<String>, String>;
+    fn changed_texts(&self, target: &str, tip: &str) -> Result<PathTexts, String>;
+}
+
+/// [`BindTrees`] over a jj store.
+pub(crate) struct JjBindTrees<'a> {
+    pub jj: &'a crate::jj::JjEnv,
+    pub store: &'a Path,
+}
+
+impl BindTrees for JjBindTrees<'_> {
+    fn names_in(&self, rev: &str, directory: &str) -> Result<BTreeSet<String>, String> {
+        names_in(self.jj, self.store, rev, directory)
+    }
+
+    fn text_at(&self, rev: &str, path: &str) -> Result<Option<String>, String> {
+        crate::jj::text_at_revision(self.jj, self.store, rev, path)
+    }
+
+    fn changed_texts(&self, target: &str, tip: &str) -> Result<PathTexts, String> {
+        changed_texts(self.jj, self.store, target, tip)
+    }
+}
+
+/// [`BindTrees`] over a git object database. Reads commits jj may never have
+/// indexed, such as a merge queue candidate written with `git commit-tree`.
+// Merge-queue sealing is the caller; it is unwired until cairn/9525.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct GitBindTrees<'a> {
+    pub git_dir: &'a Path,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+const GIT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl GitBindTrees<'_> {
+    fn output(&self, args: &[&str], what: &str) -> Result<Vec<u8>, String> {
+        let mut command = crate::env::git();
+        command.arg("--git-dir").arg(self.git_dir).args(args);
+        let output =
+            cairn_platform::process::bounded_command_output(&mut command, GIT_READ_TIMEOUT, what)?;
+        if !output.status.success() {
+            return Err(format!(
+                "{what} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(output.stdout)
+    }
+
+    /// NUL-separated records of `git ... -z` output.
+    fn records(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
+        bytes
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+            .map(|record| String::from_utf8_lossy(record).into_owned())
+    }
+
+    /// The blob id of `path` at `rev`, when a file is there.
+    fn blob_at(&self, rev: &str, path: &str) -> Result<Option<String>, String> {
+        let listed = self.output(&["ls-tree", "-z", rev, "--", path], "git ls-tree (bind)")?;
+        let blob = Self::records(&listed).find_map(|record| {
+            let (meta, listed_path) = record.split_once('\t')?;
+            let mut fields = meta.split(' ');
+            let (_mode, kind, oid) = (fields.next()?, fields.next()?, fields.next()?);
+            (kind == "blob" && listed_path == path).then(|| oid.to_string())
+        });
+        Ok(blob)
+    }
+}
+
+impl BindTrees for GitBindTrees<'_> {
+    fn names_in(&self, rev: &str, directory: &str) -> Result<BTreeSet<String>, String> {
+        let prefix = format!("{directory}/");
+        let listed = self.output(
+            &["ls-tree", "-r", "--name-only", "-z", rev, "--", &prefix],
+            "git ls-tree (bind names)",
+        )?;
+        Ok(Self::records(&listed)
+            .filter_map(|path| {
+                path.strip_prefix(&prefix)
+                    .filter(|name| !name.contains('/'))
+                    .map(ToOwned::to_owned)
             })
-        }))
+            .collect())
+    }
+
+    fn text_at(&self, rev: &str, path: &str) -> Result<Option<String>, String> {
+        let Some(blob) = self.blob_at(rev, path)? else {
+            return Ok(None);
+        };
+        let bytes = self.output(&["cat-file", "blob", &blob], "git cat-file (bind)")?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| format!("`{path}` is not UTF-8 text at revision `{rev}`"))
+    }
+
+    fn changed_texts(&self, target: &str, tip: &str) -> Result<PathTexts, String> {
+        let listed = self.output(
+            &[
+                "diff-tree",
+                "-r",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                target,
+                tip,
+            ],
+            "git diff-tree (bind)",
+        )?;
+        let mut texts = Vec::new();
+        for path in Self::records(&listed) {
+            let Some(blob) = self.blob_at(tip, &path)? else {
+                continue;
+            };
+            let bytes = self.output(&["cat-file", "blob", &blob], "git cat-file (bind)")?;
+            if let Ok(text) = String::from_utf8(bytes) {
+                if text.len() <= REWRITE_SIZE_LIMIT {
+                    texts.push((path, text));
+                }
+            }
+        }
+        Ok(texts)
+    }
+}
+
+/// Why binding between two trees produced no plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BindError {
+    /// A tree could not be read.
+    Read(String),
+    /// The rules refuse what the tip authored; its author fixes it.
+    Refused(String),
+}
+
+/// Plan binding every identifier `tip` authored against `target`, reading
+/// both through `trees`. The one allocation path: a landing calls it through
+/// [`plan_onto`], and the merge queue calls it per member along its candidate
+/// chain.
+pub(crate) fn plan_between(
+    trees: &dyn BindTrees,
+    target: &str,
+    tip: &str,
+    rules: &[(String, IdentifierRule)],
+) -> Result<BindPlan, BindError> {
+    let mut plan = BindPlan::default();
+    let mut changed: Option<PathTexts> = None;
+    for (kind, rule) in rules {
+        match rule {
+            IdentifierRule::NumberedFile { directory, width } => {
+                let tip_names = trees.names_in(tip, directory).map_err(BindError::Read)?;
+                let target_names = trees.names_in(target, directory).map_err(BindError::Read)?;
+                if tip_names.difference(&target_names).next().is_none() {
+                    continue;
+                }
+                if changed.is_none() {
+                    changed = Some(trees.changed_texts(target, tip).map_err(BindError::Read)?);
+                }
+                plan_numbered_file(
+                    kind,
+                    directory,
+                    *width,
+                    &tip_names,
+                    &target_names,
+                    changed.as_deref().unwrap_or_default(),
+                    &mut plan,
+                )
+                .map_err(BindError::Refused)?;
+            }
+            IdentifierRule::VersionHeading { file, anchor } => {
+                let (Some(target_text), Some(tip_text)) = (
+                    trees.text_at(target, file).map_err(BindError::Read)?,
+                    trees.text_at(tip, file).map_err(BindError::Read)?,
+                ) else {
+                    continue;
+                };
+                plan_version_heading(kind, file, anchor, &tip_text, &target_text, &mut plan)
+                    .map_err(BindError::Refused)?;
+            }
+        }
+    }
+    Ok(plan)
 }
 
 /// Plan identifier binding at the exact prepared coordinate without installing
@@ -566,50 +775,16 @@ pub(crate) fn plan_onto(
     let [tip] = targets.as_slice() else {
         return Err(format!("bookmark `{branch}` did not resolve to one commit"));
     };
-    let tip = tip.clone();
     let refuse = |error: String| landing_refusal(branch, target_branch, &error);
     if tip != expected_head {
         return Err(refuse(format!(
             "the prepared source moved from {expected_head} to {tip}; prepare the landing again"
         )));
     }
-    let mut plan = BindPlan::default();
-    let mut changed: Option<Vec<(String, String)>> = None;
-    for (kind, rule) in rules {
-        match rule {
-            IdentifierRule::NumberedFile { directory, width } => {
-                let tip_names = names_in(jj, store, &tip, directory)?;
-                let target_names = names_in(jj, store, target, directory)?;
-                if tip_names.difference(&target_names).next().is_none() {
-                    continue;
-                }
-                if changed.is_none() {
-                    changed = Some(changed_texts(jj, store, target, &tip)?);
-                }
-                plan_numbered_file(
-                    kind,
-                    directory,
-                    *width,
-                    &tip_names,
-                    &target_names,
-                    changed.as_deref().unwrap_or_default(),
-                    &mut plan,
-                )
-                .map_err(refuse)?;
-            }
-            IdentifierRule::VersionHeading { file, anchor } => {
-                let (Some(target_text), Some(tip_text)) = (
-                    crate::jj::text_at_revision(jj, store, target, file)?,
-                    crate::jj::text_at_revision(jj, store, &tip, file)?,
-                ) else {
-                    continue;
-                };
-                plan_version_heading(kind, file, anchor, &tip_text, &target_text, &mut plan)
-                    .map_err(refuse)?;
-            }
-        }
-    }
-    Ok(plan)
+    plan_between(&JjBindTrees { jj, store }, target, tip, rules).map_err(|error| match error {
+        BindError::Read(error) => error,
+        BindError::Refused(error) => refuse(error),
+    })
 }
 
 /// Every text file `head` changed against `target`, with its content at `head`.
@@ -1329,6 +1504,94 @@ mod tests {
             .collect();
         assert_eq!(values, [("migration", 285), ("executor-protocol", 159)]);
         assert_eq!(plan.allocations[0].provisional, "NEXT_rowid");
+    }
+
+    /// The merge queue binds through git and a landing through jj; one fixture
+    /// read both ways plans the same edits and allocations.
+    #[test]
+    fn the_git_reader_plans_what_the_jj_reader_plans() {
+        use crate::jj::testing::{git, git_stdout, init_project};
+        let Some(bin) = crate::jj::testing::jj_bin() else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join(DIR)).unwrap();
+        std::fs::create_dir_all(repo.join("src-tauri/os/cairn-common/src")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        init_project(&repo);
+        std::fs::write(repo.join(DIR).join("0283_old.sql"), "SELECT 1;\n").unwrap();
+        std::fs::write(
+            repo.join(PROTOCOL),
+            format!("/// Version 157 adds main's.\n{CONSTANT}"),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "target"]);
+        let target = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "-b", "agent"]);
+        std::fs::write(repo.join(DIR).join("NEXT_b.sql"), "SELECT 2;\n").unwrap();
+        std::fs::write(repo.join(DIR).join("NEXT_a.sql"), "-- before NEXT_b\n").unwrap();
+        std::fs::write(repo.join("docs/notes.md"), "see NEXT_a.sql\n").unwrap();
+        std::fs::write(
+            repo.join(PROTOCOL),
+            format!("/// Version 157 adds main's.\n///\n/// Version NEXT (cairn/1) x.\n{CONSTANT}"),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "agent"]);
+        let tip = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "main"]);
+
+        let config_dir = root.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let jj = crate::jj::environment(&bin, &config_dir);
+        let store = crate::jj::project_store_dir(&config_dir, &repo);
+        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+
+        let rules = vec![
+            (
+                "migration".to_string(),
+                IdentifierRule::NumberedFile {
+                    directory: DIR.into(),
+                    width: 4,
+                },
+            ),
+            (
+                "executor-protocol".to_string(),
+                IdentifierRule::VersionHeading {
+                    file: PROTOCOL.into(),
+                    anchor: ANCHOR.into(),
+                },
+            ),
+        ];
+        let through_jj = plan_between(
+            &JjBindTrees {
+                jj: &jj,
+                store: &store,
+            },
+            &target,
+            &tip,
+            &rules,
+        )
+        .unwrap();
+        let git_dir = repo.join(".git");
+        let through_git =
+            plan_between(&GitBindTrees { git_dir: &git_dir }, &target, &tip, &rules).unwrap();
+        assert_eq!(through_git, through_jj);
+        let values: Vec<(&str, u64)> = through_git
+            .allocations
+            .iter()
+            .map(|allocation| (allocation.name.as_str(), allocation.value))
+            .collect();
+        assert_eq!(
+            values,
+            [("0284_a", 284), ("0285_b", 285), ("Version 158", 158)]
+        );
+        assert!(through_git.edits.contains(&FileEdit::Rewrite {
+            path: "docs/notes.md".into(),
+            content: "see 0284_a.sql\n".into(),
+        }));
     }
 
     #[test]

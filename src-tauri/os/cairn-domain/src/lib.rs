@@ -189,4 +189,5 @@ pub use search::{Excerpt, ExcerptSpan, SearchContentType, SearchFilters, SearchR
 pub use github::{EventDeliveryStatus, GitHubAppAuthorizationStatus, GitHubStatus};
 
 pub mod decision;
+pub mod merge_queue;
 pub mod question;

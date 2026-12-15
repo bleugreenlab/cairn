@@ -902,6 +902,7 @@ checks:
   # rows from verdictPlatforms. macOS is linted on main by rust-lint-macos.
   rust-lint:
     command: bun run check:rust
+    fullCommand: CAIRN_CHECK_RAW=1 bun run check:rust
     executor:
       requiredToolchains:
       - bun

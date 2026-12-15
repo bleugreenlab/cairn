@@ -31,6 +31,12 @@
 //! ungated code, `cfg_attr`, and gates written inside macros or function
 //! bodies. An absent span is therefore not a claim that code is the same on
 //! every platform.
+//!
+//! [`changes_touch_os`] answers a narrower question about one file's change,
+//! for the merge queue's platform lanes: whether it edits code gated to an OS
+//! (here `cfg_attr` counts), or adds, removes or edits a `cfg`, `cfg!` or
+//! `cfg_attr` predicate that mentions the OS anywhere in the file, including
+//! inside macros and function bodies.
 
 use serde::{Deserialize, Serialize};
 
@@ -433,6 +439,31 @@ fn attribute_requires_os(attr: &[Token], os: &str) -> bool {
     predicate.is_some_and(|predicate| predicate_requires_os(&predicate, os))
 }
 
+/// Whether a predicate names `os` in any polarity: `target_os = "<os>"`, or a
+/// platform family (`windows`, `unix`, `target_family`), which divides every
+/// OS. `not(windows)` mentions Windows as much as `windows` does.
+fn predicate_mentions_os(predicate: &Predicate, os: &str) -> bool {
+    match predicate {
+        Predicate::KeyValue(key, value) => {
+            (key == "target_os" && value == os)
+                || key == "target_family"
+                || (key == "target_vendor" && value == "apple" && os == "macos")
+        }
+        Predicate::Atom(name) => name == "windows" || name == "unix",
+        Predicate::Call(_, args) => args.iter().any(|arg| predicate_mentions_os(arg, os)),
+    }
+}
+
+/// Whether one attribute's tokens are a `cfg_attr` whose condition mentions
+/// `os`.
+fn cfg_attr_mentions_os(attr: &[Token], os: &str) -> bool {
+    if !is_ident_named(attr, 0, "cfg_attr") || !is_punct(attr, 1, "(") {
+        return false;
+    }
+    let (predicate, _) = parse_predicate(attr, 2);
+    predicate.is_some_and(|predicate| predicate_mentions_os(&predicate, os))
+}
+
 /// Whether `cfg` source text (`target_os = "macos"`, `all(test, ...)`) holds
 /// only on `os`.
 pub fn cfg_requires_os(cfg: &str, os: &str) -> bool {
@@ -645,13 +676,18 @@ struct GatedWalk<'a> {
     os: &'a str,
     read: &'a dyn ReadSource,
     found: Vec<GatedSpan>,
+    /// Whether `mod name;` is followed into its file.
+    follow_modules: bool,
+    /// Whether an item whose `cfg_attr` condition mentions the OS is a span.
+    cfg_attr: bool,
 }
 
 impl GatedWalk<'_> {
     fn requires_os(&self, attrs: &[Vec<Token>]) -> bool {
-        attrs
-            .iter()
-            .any(|attr| attribute_requires_os(attr, self.os))
+        attrs.iter().any(|attr| {
+            attribute_requires_os(attr, self.os)
+                || (self.cfg_attr && cfg_attr_mentions_os(attr, self.os))
+        })
     }
 
     fn span(&mut self, kind: SpanKind, path: String, file: &str, lines: (u32, u32, u32)) -> usize {
@@ -864,6 +900,9 @@ impl GatedWalk<'_> {
             self.body(tokens, at + 3, &inner, true, inside)?;
             return Ok(end + 1);
         }
+        if !self.follow_modules {
+            return Ok(at + 3);
+        }
         let candidates = match &explicit {
             Some(explicit) => vec![join(&ctx.path_attr_dir, explicit)],
             None => vec![
@@ -939,6 +978,8 @@ pub fn gated_spans(root: &str, os: &str, read: &dyn ReadSource) -> Result<Vec<Ga
         os,
         read,
         found: Vec::new(),
+        follow_modules: true,
+        cfg_attr: false,
     };
     let ctx = ModuleContext {
         path: Vec::new(),
@@ -948,6 +989,184 @@ pub fn gated_spans(root: &str, os: &str, read: &dyn ReadSource) -> Result<Vec<Ga
     };
     walk.file(&root, &source, &ctx, None)?;
     Ok(walk.found)
+}
+
+// ---------------------------------------------------------------------------
+// One file's change
+// ---------------------------------------------------------------------------
+
+/// A middle region larger than this many line pairs is not diffed line by
+/// line; every line in it counts as changed.
+const DIFF_CELL_LIMIT: usize = 4_000_000;
+
+/// The 1-based lines of `old` and of `new` that a line diff does not match.
+fn changed_lines(old: &str, new: &str) -> (Vec<u32>, Vec<u32>) {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a_mid, b_mid) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+    let line = |index: usize| (prefix + index + 1) as u32;
+    let (n, m) = (a_mid.len(), b_mid.len());
+    if n.saturating_mul(m) > DIFF_CELL_LIMIT {
+        return ((0..n).map(line).collect(), (0..m).map(line).collect());
+    }
+    // Longest common subsequence, filled from the end so the walk runs forward.
+    let width = m + 1;
+    let mut table = vec![0u32; (n + 1) * width];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i * width + j] = if a_mid[i] == b_mid[j] {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let (mut old_changed, mut new_changed) = (Vec::new(), Vec::new());
+    while i < n && j < m {
+        if a_mid[i] == b_mid[j] {
+            i += 1;
+            j += 1;
+        } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            old_changed.push(line(i));
+            i += 1;
+        } else {
+            new_changed.push(line(j));
+            j += 1;
+        }
+    }
+    old_changed.extend((i..n).map(line));
+    new_changed.extend((j..m).map(line));
+    (old_changed, new_changed)
+}
+
+/// Every bracket closes, in order. The tokenizer reads anything, so this is
+/// what an unreadable file looks like to it.
+fn balanced(tokens: &[Token]) -> Result<(), String> {
+    let mut open: Vec<(&str, u32)> = Vec::new();
+    for token in tokens.iter().filter(|token| token.kind == TokenKind::Punct) {
+        let closes = match token.text.as_str() {
+            "(" | "[" | "{" => {
+                open.push((token.text.as_str(), token.line));
+                continue;
+            }
+            ")" => "(",
+            "]" => "[",
+            "}" => "{",
+            _ => continue,
+        };
+        match open.pop() {
+            Some((opener, _)) if opener == closes => {}
+            _ => {
+                return Err(format!(
+                    "line {}: `{}` closes nothing it opened",
+                    token.line, token.text
+                ))
+            }
+        }
+    }
+    match open.last() {
+        Some((opener, line)) => Err(format!("line {line}: `{opener}` never closes")),
+        None => Ok(()),
+    }
+}
+
+/// The line ranges of every `cfg(..)`, `cfg!(..)` and `cfg_attr(..)` in
+/// `tokens` whose condition mentions `os`, wherever it is written.
+fn predicates_mentioning(tokens: &[Token], os: &str) -> Vec<(u32, u32)> {
+    let mut ranges = Vec::new();
+    for k in 0..tokens.len() {
+        let open = if is_ident_named(tokens, k, "cfg") || is_ident_named(tokens, k, "cfg_attr") {
+            if is_punct(tokens, k + 1, "(") {
+                k + 1
+            } else if is_ident_named(tokens, k, "cfg")
+                && is_punct(tokens, k + 1, "!")
+                && is_punct(tokens, k + 2, "(")
+            {
+                k + 2
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let (predicate, _) = parse_predicate(tokens, open + 1);
+        if predicate.is_some_and(|predicate| predicate_mentions_os(&predicate, os)) {
+            let close = matching(tokens, open).min(tokens.len() - 1);
+            ranges.push((tokens[k].line, tokens[close].line));
+        }
+    }
+    ranges
+}
+
+/// Whether one side of a change touches code that differs on `os`: a changed
+/// line inside a span gated to it, or inside a `cfg` predicate mentioning it.
+fn side_touches_os(source: &str, changed: &[u32], os: &str) -> Result<bool, String> {
+    let tokens = tokenize(source);
+    balanced(&tokens)?;
+    if changed.is_empty() {
+        return Ok(false);
+    }
+    let hit = |start: u32, end: u32| changed.iter().any(|line| (start..=end).contains(line));
+    if predicates_mentioning(&tokens, os)
+        .iter()
+        .any(|(start, end)| hit(*start, *end))
+    {
+        return Ok(true);
+    }
+    const FILE: &str = "changed.rs";
+    let mut walk = GatedWalk {
+        os,
+        read: &|_: &str| -> Option<String> { None },
+        found: Vec::new(),
+        follow_modules: false,
+        cfg_attr: true,
+    };
+    let ctx = ModuleContext {
+        path: Vec::new(),
+        file: FILE.to_string(),
+        child_dir: ".".to_string(),
+        path_attr_dir: ".".to_string(),
+    };
+    walk.body(&tokens, 0, &ctx, false, None)?;
+    Ok(walk
+        .found
+        .iter()
+        .any(|span| changed.iter().any(|line| span.covers(FILE, *line))))
+}
+
+/// Whether changing one Rust file from `old` to `new` (`None` where the file
+/// is absent) touches code that compiles differently on `os`, on either side:
+/// a changed line inside an item, module or test gated to `os` by `cfg` or
+/// conditioned on it by `cfg_attr`, or inside any `cfg`, `cfg!` or `cfg_attr`
+/// predicate that mentions `os` in any polarity (so removing a gate counts),
+/// including one written in a function body or a macro.
+///
+/// Only this file is read: a file gated whole by its parent's `mod`
+/// declaration is not seen here. A side whose brackets do not balance is an
+/// error, which a caller deciding whether to run a platform's lane reads as
+/// yes.
+pub fn changes_touch_os(old: Option<&str>, new: Option<&str>, os: &str) -> Result<bool, String> {
+    if old == new {
+        return Ok(false);
+    }
+    let (old_changed, new_changed) =
+        changed_lines(old.unwrap_or_default(), new.unwrap_or_default());
+    for (side, changed) in [(old, old_changed), (new, new_changed)] {
+        if let Some(source) = side {
+            if side_touches_os(source, &changed, os)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The nextest filterset selecting the test-bearing spans of `spans`: each

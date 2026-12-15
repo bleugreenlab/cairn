@@ -7,13 +7,24 @@
 //! forms a batch of one when it is first in line; otherwise ordinary heads
 //! fill the batch up to the cap, passing over solo heads behind them, which
 //! then lead the next admission. Nothing here waits for a batch to fill.
+//!
+//! A head is passed over, keeping its place, while it cannot run: a platform
+//! lane it needs has no ready host, or a live batch is binding an identifier
+//! rule the head also binds (two batches never allocate the same sequence
+//! against one base). Heads behind it still form batches, and the plan names
+//! each head it passed over and why.
+
+use std::collections::BTreeSet;
 
 use cairn_db::storage::merge_queue::{
     BatchPurpose, EntryPriority, EntryState, Pool, QueueEntry, RiskTier,
 };
 
-/// What the declared check-input graph proved about a head's scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use super::scope::ScopedLane;
+
+/// What the declared check-input graph proved about a head's scope: the
+/// planner's projection of [`super::scope::CandidateScope`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EntryScope {
     /// The pool its lanes run in; `None` when the graph could not prove one,
     /// which never makes a head eligible for Pool M.
@@ -21,6 +32,10 @@ pub struct EntryScope {
     /// The head changes inputs every lane reads (project or check config,
     /// workspace manifest, root lockfile, toolchain), so it runs alone.
     pub all_scope_barrier: bool,
+    /// The identifier rules the head binds.
+    pub identifier_rules: BTreeSet<String>,
+    /// The platform lanes the head needs.
+    pub platform_lanes: Vec<ScopedLane>,
 }
 
 impl EntryScope {
@@ -50,10 +65,20 @@ pub fn solo_reason(entry: &QueueEntry, scope: &EntryScope) -> Option<SoloReason>
 }
 
 /// A head the planner may admit, with its proven scope.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Candidate<'a> {
     pub entry: &'a QueueEntry,
     pub scope: EntryScope,
+}
+
+/// Why a queued head was passed over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockedOn {
+    /// These platform lanes have no ready host. The head waits; it never
+    /// lands on post-landing coverage alone.
+    Platform { lanes: Vec<String> },
+    /// A live batch is binding these identifier rules.
+    IdentifierRules { rules: Vec<String> },
 }
 
 /// The next batch to assemble.
@@ -66,6 +91,14 @@ pub struct Admission {
     pub solo: Option<SoloReason>,
 }
 
+/// One pool's plan: the batch to assemble, if any, and the heads passed over,
+/// in admission order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolPlan {
+    pub admission: Option<Admission>,
+    pub blocked: Vec<(String, BlockedOn)>,
+}
+
 fn admission_key(entry: &QueueEntry) -> (u8, i64, i64, &str) {
     (
         entry.priority.rank(),
@@ -75,45 +108,85 @@ fn admission_key(entry: &QueueEntry) -> (u8, i64, i64, &str) {
     )
 }
 
-/// The next batch for `pool` from `candidates`, or `None` when no queued head
-/// belongs to it. `cap` is at least one.
-pub fn plan_next(pool: Pool, candidates: &[Candidate<'_>], cap: u32) -> Option<Admission> {
+/// Why `scope` cannot run now, if it cannot.
+fn blocked_on(
+    scope: &EntryScope,
+    ready: &dyn Fn(&ScopedLane) -> bool,
+    busy_identifier_rules: &BTreeSet<String>,
+) -> Option<BlockedOn> {
+    let waiting: Vec<String> = scope
+        .platform_lanes
+        .iter()
+        .filter(|lane| !ready(lane))
+        .map(ScopedLane::lane_key)
+        .collect();
+    if !waiting.is_empty() {
+        return Some(BlockedOn::Platform { lanes: waiting });
+    }
+    let busy: Vec<String> = scope
+        .identifier_rules
+        .intersection(busy_identifier_rules)
+        .cloned()
+        .collect();
+    (!busy.is_empty()).then_some(BlockedOn::IdentifierRules { rules: busy })
+}
+
+/// The next batch for `pool` from `candidates`. `cap` is at least one;
+/// `ready` answers whether a platform lane has a host that can run it now;
+/// `busy_identifier_rules` are the rules live sealed batches bind.
+pub fn plan_next(
+    pool: Pool,
+    candidates: &[Candidate<'_>],
+    cap: u32,
+    ready: &dyn Fn(&ScopedLane) -> bool,
+    busy_identifier_rules: &BTreeSet<String>,
+) -> PoolPlan {
     let mut eligible: Vec<&Candidate<'_>> = candidates
         .iter()
         .filter(|c| c.entry.state == EntryState::Queued && c.scope.pool() == pool)
         .collect();
     eligible.sort_by(|a, b| admission_key(a.entry).cmp(&admission_key(b.entry)));
-    let first = eligible.first()?;
-    if let Some(reason) = solo_reason(first.entry, &first.scope) {
-        let purpose = if reason == SoloReason::P0Unblock {
-            BatchPurpose::MainRedFix
-        } else {
-            BatchPurpose::Ordinary
-        };
-        return Some(Admission {
+    let mut plan = PoolPlan::default();
+    let mut runnable: Vec<&Candidate<'_>> = Vec::with_capacity(eligible.len());
+    for candidate in eligible {
+        match blocked_on(&candidate.scope, ready, busy_identifier_rules) {
+            Some(reason) => plan.blocked.push((candidate.entry.id.clone(), reason)),
+            None => runnable.push(candidate),
+        }
+    }
+    let Some(first) = runnable.first() else {
+        return plan;
+    };
+    plan.admission = Some(match solo_reason(first.entry, &first.scope) {
+        Some(reason) => Admission {
             pool,
-            purpose,
+            purpose: if reason == SoloReason::P0Unblock {
+                BatchPurpose::MainRedFix
+            } else {
+                BatchPurpose::Ordinary
+            },
             members: vec![first.entry.id.clone()],
             solo: Some(reason),
-        });
-    }
-    let members = eligible
-        .iter()
-        .filter(|c| solo_reason(c.entry, &c.scope).is_none())
-        .take(cap.max(1) as usize)
-        .map(|c| c.entry.id.clone())
-        .collect();
-    Some(Admission {
-        pool,
-        purpose: BatchPurpose::Ordinary,
-        members,
-        solo: None,
-    })
+        },
+        None => Admission {
+            pool,
+            purpose: BatchPurpose::Ordinary,
+            members: runnable
+                .iter()
+                .filter(|c| solo_reason(c.entry, &c.scope).is_none())
+                .take(cap.max(1) as usize)
+                .map(|c| c.entry.id.clone())
+                .collect(),
+            solo: None,
+        },
+    });
+    plan
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::project_settings::MergeQueueLaneRole;
 
     fn entry(id: &str, priority: EntryPriority, at: i64) -> QueueEntry {
         QueueEntry {
@@ -140,13 +213,23 @@ mod tests {
         }
     }
 
-    const H: EntryScope = EntryScope {
-        pool: Some(Pool::H),
-        all_scope_barrier: false,
-    };
+    fn h() -> EntryScope {
+        EntryScope {
+            pool: Some(Pool::H),
+            ..EntryScope::default()
+        }
+    }
 
-    fn members(admission: Option<Admission>) -> Vec<String> {
-        admission.map(|a| a.members).unwrap_or_default()
+    fn always(_: &ScopedLane) -> bool {
+        true
+    }
+
+    fn none_busy() -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    fn members(plan: PoolPlan) -> Vec<String> {
+        plan.admission.map(|a| a.members).unwrap_or_default()
     }
 
     #[test]
@@ -159,13 +242,16 @@ mod tests {
         ];
         let candidates: Vec<_> = entries
             .iter()
-            .map(|entry| Candidate { entry, scope: H })
+            .map(|entry| Candidate { entry, scope: h() })
             .collect();
         assert_eq!(
-            members(plan_next(Pool::H, &candidates, 3)),
+            members(plan_next(Pool::H, &candidates, 3, &always, &none_busy())),
             ["fix", "early", "mid"]
         );
-        assert_eq!(plan_next(Pool::M, &candidates, 3), None);
+        assert_eq!(
+            plan_next(Pool::M, &candidates, 3, &always, &none_busy()),
+            PoolPlan::default()
+        );
     }
 
     #[test]
@@ -178,21 +264,25 @@ mod tests {
             entry("b", EntryPriority::Ordinary, 30),
             entry("cfg", EntryPriority::Ordinary, 40),
         ];
-        let scope = |entry: &QueueEntry| EntryScope {
-            all_scope_barrier: entry.id == "cfg",
-            ..H
-        };
         let candidates: Vec<_> = entries
             .iter()
             .map(|entry| Candidate {
                 entry,
-                scope: scope(entry),
+                scope: EntryScope {
+                    all_scope_barrier: entry.id == "cfg",
+                    ..h()
+                },
             })
             .collect();
-        assert_eq!(members(plan_next(Pool::H, &candidates, 4)), ["a", "b"]);
+        assert_eq!(
+            members(plan_next(Pool::H, &candidates, 4, &always, &none_busy())),
+            ["a", "b"]
+        );
         // Once `a` is batched, the high-risk head leads and runs alone.
         let rest: Vec<_> = candidates[1..].to_vec();
-        let solo = plan_next(Pool::H, &rest, 4).unwrap();
+        let solo = plan_next(Pool::H, &rest, 4, &always, &none_busy())
+            .admission
+            .unwrap();
         assert_eq!(
             (solo.members, solo.solo),
             (vec!["risky".to_string()], Some(SoloReason::HighRisk))
@@ -205,20 +295,105 @@ mod tests {
             entry("old", EntryPriority::Ordinary, 1),
             entry("p0", EntryPriority::P0Unblock, 50),
         ];
-        let unknown = EntryScope {
-            pool: None,
-            all_scope_barrier: false,
+        let candidates: Vec<_> = entries
+            .iter()
+            .map(|entry| Candidate {
+                entry,
+                scope: EntryScope::default(),
+            })
+            .collect();
+        let admission = plan_next(Pool::H, &candidates, 4, &always, &none_busy())
+            .admission
+            .unwrap();
+        assert_eq!(admission.purpose, BatchPurpose::MainRedFix);
+        assert_eq!(admission.members, ["p0"]);
+        assert_eq!(
+            plan_next(Pool::M, &candidates, 4, &always, &none_busy()),
+            PoolPlan::default()
+        );
+    }
+
+    #[test]
+    fn a_head_waiting_on_a_platform_host_keeps_its_place_while_the_next_heads_batch() {
+        let entries = [
+            entry("win", EntryPriority::Ordinary, 10),
+            entry("next", EntryPriority::Ordinary, 20),
+            entry("after", EntryPriority::Ordinary, 30),
+        ];
+        let windows = ScopedLane {
+            suite: "executor-windows-check".into(),
+            role: MergeQueueLaneRole::Heavy,
+            selection: None,
+            platform: Some("windows".into()),
         };
         let candidates: Vec<_> = entries
             .iter()
             .map(|entry| Candidate {
                 entry,
-                scope: unknown,
+                scope: EntryScope {
+                    platform_lanes: if entry.id == "win" {
+                        vec![windows.clone()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..h()
+                },
             })
             .collect();
-        let admission = plan_next(Pool::H, &candidates, 4).unwrap();
-        assert_eq!(admission.purpose, BatchPurpose::MainRedFix);
-        assert_eq!(admission.members, ["p0"]);
-        assert_eq!(plan_next(Pool::M, &candidates, 4), None);
+        let no_windows = |lane: &ScopedLane| lane.platform.as_deref() != Some("windows");
+        let plan = plan_next(Pool::H, &candidates, 4, &no_windows, &none_busy());
+        assert_eq!(
+            plan.blocked,
+            [(
+                "win".to_string(),
+                BlockedOn::Platform {
+                    lanes: vec!["executor-windows-check@windows".into()]
+                }
+            )]
+        );
+        assert_eq!(members(plan), ["next", "after"]);
+        // With its host back, it leads again.
+        assert_eq!(
+            members(plan_next(Pool::H, &candidates, 1, &always, &none_busy())),
+            ["win"]
+        );
+    }
+
+    #[test]
+    fn a_head_binding_a_busy_identifier_rule_waits_and_leads_once_it_is_free() {
+        let entries = [
+            entry("migrates", EntryPriority::Ordinary, 10),
+            entry("plain", EntryPriority::Ordinary, 20),
+        ];
+        let candidates: Vec<_> = entries
+            .iter()
+            .map(|entry| Candidate {
+                entry,
+                scope: EntryScope {
+                    identifier_rules: if entry.id == "migrates" {
+                        BTreeSet::from(["migration".to_string()])
+                    } else {
+                        BTreeSet::new()
+                    },
+                    ..h()
+                },
+            })
+            .collect();
+        let busy = BTreeSet::from(["migration".to_string()]);
+        let plan = plan_next(Pool::H, &candidates, 4, &always, &busy);
+        assert_eq!(
+            plan.blocked,
+            [(
+                "migrates".to_string(),
+                BlockedOn::IdentifierRules {
+                    rules: vec!["migration".into()]
+                }
+            )]
+        );
+        assert_eq!(members(plan), ["plain"]);
+        assert_eq!(
+            members(plan_next(Pool::H, &candidates, 4, &always, &none_busy())),
+            ["migrates", "plain"]
+        );
     }
 }
