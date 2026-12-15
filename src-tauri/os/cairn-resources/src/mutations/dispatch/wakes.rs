@@ -204,11 +204,12 @@ pub(super) async fn dispatch(
                     parse_wake_filter(index, item, value, "subscribe")?,
                 )?;
                 if filter.kind == "terminal" {
-                    subscribe_terminal_wake(
+                    let summary = subscribe_terminal_wake(
                         orch, index, item, &job_id, &filter, created_by, dry_run, project, *number,
                         *exec_seq, node_id,
                     )
-                    .await?
+                    .await?;
+                    cairn_common::adjustment::with_summary(summary, &filter.adjustments)
                 } else if filter.kind == "checks" {
                     subscribe_checks_wake(
                         orch, index, item, &job_id, &filter, created_by, dry_run, project, *number,
@@ -265,6 +266,16 @@ pub(super) async fn dispatch(
                     parse_home_wake_reference(index, item, value, "mute")?
                 {
                     refuse_measure_toggle(index, item, kind)?;
+                    if payload.get("until").is_some() {
+                        return Err(build_failure(
+                            index,
+                            item,
+                            format!(
+                                "payload.until does not apply to a {label} mute: it stays muted until patch {{unmute:{{kind:\"{label}\",ref:ID}}}}",
+                                label = kind.label()
+                            ),
+                        ));
+                    }
                     let thread_id = cairn_core::internal::orchestrator::wakes::thread_home_for_job(
                         orch.db.for_project(project).await.as_ref(),
                         &job_id,
@@ -999,17 +1010,24 @@ async fn subscribe_rebuild_wake(
 pub(super) struct WakeFilterPayload {
     pub(super) kind: String,
     pub(super) reference: Option<String>,
+    /// Generic kinds and posts on subscribe and mute; posts only on unmute and
+    /// unsubscribe. Refused on terminal, checks, rebuild, and `until`.
     pub(super) fact_kinds: Option<Vec<String>>,
-    /// Terminal subscriptions only: `"exit"` (default) or `"output"`.
+    /// Terminal subscribe only: `"exit"` (default) or `"output"`; on unsubscribe
+    /// only as `"output"` beside a phrase. `kind:"process"` with `on` or a
+    /// phrase is read as terminal.
     pub(super) on: Option<String>,
-    /// Terminal `on:"output"` subscriptions only: the literal phrase to watch for.
+    /// Terminal output subscribe and unsubscribe only: the literal phrase to
+    /// watch for, or the one output watch to remove.
     pub(super) phrase: Option<String>,
     /// Only ever set to be REFUSED: a checks wake watches a whole node, and
     /// accepting a suite silently would subscribe to something other than what
     /// was asked for.
     pub(super) suite: Option<String>,
-    /// Rebuild subscriptions only: the commit or issue a boot must contain.
+    /// Rebuild filters only: the commit or issue a boot must contain.
     pub(super) contains: Option<String>,
+    /// What the parse boundary rewrote on the way in, for the reply.
+    pub(super) adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1271,6 +1289,19 @@ fn parse_home_wake_reference(
         }
         _ => return Ok(None),
     };
+    if let Some(key) = obj
+        .keys()
+        .find(|key| !matches!(key.as_str(), "kind" | "ref"))
+    {
+        return Err(build_failure(
+            index,
+            item,
+            format!(
+                "payload.{field}.{key} does not apply to kind:\"{label}\"; a {label} is named by kind and ref only: {{{field}:{{kind:\"{label}\",ref:ID}}}}",
+                label = kind.label()
+            ),
+        ));
+    }
     let id = obj
         .get("ref")
         .and_then(serde_json::Value::as_str)
@@ -1294,6 +1325,40 @@ pub(super) fn parse_wake_filter(
     let obj = value
         .as_object()
         .ok_or_else(|| build_failure(index, item, format!("payload.{field} must be an object")))?;
+    if let Some(unknown) = obj
+        .keys()
+        .find(|key| !WAKE_FILTER_KEYS.contains(&key.as_str()))
+    {
+        let suggestion = cairn_common::adjustment::nearest(unknown, WAKE_FILTER_KEYS)
+            .map(|meant| format!(" (did you mean {meant}?)"))
+            .unwrap_or_default();
+        return Err(build_failure(
+            index,
+            item,
+            format!(
+                "payload.{field}.{unknown} is not a wake filter key{suggestion}; a filter takes kind, ref, factKinds, on, phrase, suite, and contains"
+            ),
+        ));
+    }
+    for spellings in WAKE_FILTER_ALIASES {
+        let written: Vec<&str> = spellings
+            .iter()
+            .copied()
+            .filter(|key| obj.contains_key(*key))
+            .collect();
+        if written.len() > 1 {
+            return Err(build_failure(
+                index,
+                item,
+                format!(
+                    "payload.{field} names {} {} ways ({}); keep one spelling",
+                    spellings[0],
+                    written.len(),
+                    written.join(", ")
+                ),
+            ));
+        }
+    }
     let kind = obj
         .get("kind")
         .or_else(|| obj.get("sourceKind"))
@@ -1321,13 +1386,20 @@ pub(super) fn parse_wake_filter(
             ));
         }
     }
-    let reference = obj
+    // An omitted ref is a meaningful selector (a standing peer watch, every row
+    // of a kind), so a malformed one is refused rather than read as omitted.
+    let reference = match obj
         .get("ref")
         .or_else(|| obj.get("sourceRef"))
         .or_else(|| obj.get("source_ref"))
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string);
+    {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+        Some(_) => {
+            let message = format!("payload.{field}.ref {MALFORMED_REF}");
+            return Err(build_failure(index, item, message));
+        }
+    };
     let fact_kinds = obj
         .get("factKinds")
         .or_else(|| obj.get("fact_kinds"))
@@ -1369,11 +1441,29 @@ pub(super) fn parse_wake_filter(
             "request settlement uses kind:\"requests\" with ref: cairn://requests/N",
         ));
     }
-    let on = obj
-        .get("on")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string);
+    let text = |key: &str| -> ResourceMutationResult<Option<&str>> {
+        obj.get(key)
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    build_failure(
+                        index,
+                        item,
+                        format!("payload.{field}.{key} must be a string"),
+                    )
+                })
+            })
+            .transpose()
+    };
+    let on = match text("on")? {
+        Some("") => {
+            return Err(build_failure(
+                index,
+                item,
+                format!("payload.{field}.on must be \"exit\" or \"output\""),
+            ))
+        }
+        on => on.map(ToString::to_string),
+    };
     let phrase = obj
         .get("phrase")
         .map(|value| {
@@ -1386,24 +1476,208 @@ pub(super) fn parse_wake_filter(
             })
         })
         .transpose()?;
-    let suite = obj
-        .get("suite")
-        .and_then(|value| value.as_str())
-        .map(ToString::to_string);
-    let contains = obj
-        .get("contains")
-        .and_then(|value| value.as_str())
+    let suite = text("suite")?.map(ToString::to_string);
+    let contains = text("contains")?
         .filter(|value| !value.trim().is_empty())
         .map(ToString::to_string);
-    Ok(WakeFilterPayload {
-        kind,
-        reference,
-        fact_kinds,
-        on,
-        phrase,
-        suite,
-        contains,
-    })
+    let present = PresentFilterKeys {
+        fact_kinds: ["factKinds", "fact_kinds", "kinds"]
+            .iter()
+            .any(|key| obj.contains_key(*key)),
+        on: obj.contains_key("on"),
+        phrase: obj.contains_key("phrase"),
+        suite: obj.contains_key("suite"),
+        contains: obj.contains_key("contains"),
+    };
+    apply_filter_key_rules(
+        index,
+        item,
+        WakeFilterPayload {
+            kind,
+            reference,
+            fact_kinds,
+            on,
+            phrase,
+            suite,
+            contains,
+            adjustments: Vec::new(),
+        },
+        field,
+        present,
+    )
+}
+
+/// The spellings of one logical filter key, canonical first. Only one may be
+/// written: reading the first would silently discard the others.
+const WAKE_FILTER_ALIASES: &[&[&str]] = &[
+    &["kind", "sourceKind", "source_kind"],
+    &["ref", "sourceRef", "source_ref"],
+    &["factKinds", "fact_kinds", "kinds"],
+];
+
+const MALFORMED_REF: &str = "must be a non-empty string; omit ref to name no single source";
+
+/// Every key a wake filter accepts, in every spelling. Anything else is
+/// refused by name, so a misspelled key never subscribes to something other
+/// than what was asked for.
+const WAKE_FILTER_KEYS: &[&str] = &[
+    "kind",
+    "sourceKind",
+    "source_kind",
+    "ref",
+    "sourceRef",
+    "source_ref",
+    "factKinds",
+    "fact_kinds",
+    "kinds",
+    "on",
+    "phrase",
+    "suite",
+    "contains",
+];
+
+/// Which optional filter keys the request carried, whatever their values: a key
+/// that is present but unused by its kind is refused, not dropped.
+#[derive(Clone, Copy)]
+struct PresentFilterKeys {
+    fact_kinds: bool,
+    on: bool,
+    phrase: bool,
+    suite: bool,
+    contains: bool,
+}
+
+const PROCESS_PHRASE_IS_TERMINAL_OUTPUT: &str =
+    "a phrase watches a terminal's output, so a process watch with one is that terminal watch";
+
+/// The one rule every wake verb shares at the parse boundary: each optional key
+/// applies to some kinds and verbs, and anywhere else it is refused naming the
+/// key, the kind, and the form that does apply.
+///
+/// It sees the kind as the agent wrote it, before the posts, checks, and
+/// rebuild aliases compile to their stored kinds. The one rewrite it makes is
+/// `kind:"process"` with `phrase` or `on` on subscribe or unsubscribe, which is
+/// read as the `kind:"terminal"` watch it can only mean: the terminal path then
+/// resolves the ref (refusing one that names no terminal) and stores the same
+/// one-shot output row a terminal subscribe stores.
+fn apply_filter_key_rules(
+    index: usize,
+    item: &ChangeItem,
+    mut filter: WakeFilterPayload,
+    field: &str,
+    present: PresentFilterKeys,
+) -> ResourceMutationResult<WakeFilterPayload> {
+    let refuse = |message: String| Err(build_failure(index, item, message));
+    let filters_one_watch = matches!(field, "subscribe" | "unsubscribe");
+
+    if filters_one_watch && filter.kind == "process" && (present.phrase || present.on) {
+        filter.kind = "terminal".to_string();
+        let mut applied = "`kind:\"terminal\"`".to_string();
+        if present.phrase && !present.on {
+            applied.push_str(", `on:\"output\"`");
+        }
+        let received = if present.phrase {
+            "`kind:\"process\"` with `phrase`"
+        } else {
+            "`kind:\"process\"` with `on`"
+        };
+        filter
+            .adjustments
+            .push(cairn_common::adjustment::Adjustment::new(
+                format!("payload.{field}"),
+                received,
+                applied,
+                PROCESS_PHRASE_IS_TERMINAL_OUTPUT,
+            ));
+    }
+
+    // A phrase is only ever watched on output, so it implies on:"output".
+    if filter.kind == "terminal" && present.phrase && !present.on {
+        filter.on = Some("output".to_string());
+    }
+
+    let kind = filter.kind.as_str();
+    let terminal = kind == "terminal";
+
+    if field == "until" && matches!(kind, "rebuild" | "terminal") {
+        return refuse(format!(
+            "payload.until does not take kind:\"{kind}\": a mute lifts on a stored source named by kind and ref (an issue, peer, process, resource, condition, checks, or posts), and a {kind} wake is not one"
+        ));
+    }
+    let output_example = format!(
+        "{{{field}:{{kind:\"terminal\",ref:\"cairn:~/terminal/<slug>\",on:\"output\",phrase:\"...\"}}}}"
+    );
+
+    if present.phrase {
+        if !filters_one_watch {
+            return refuse(format!(
+                "payload.{field}.phrase does not apply to {field}: a {field} covers a whole source, not one phrase; remove one output watch with delete {{unsubscribe:{{kind:\"terminal\",ref:\"cairn:~/terminal/<slug>\",phrase:\"...\"}}}}"
+            ));
+        }
+        if !terminal {
+            return refuse(format!(
+                "payload.{field}.phrase does not apply to kind:\"{kind}\"; a phrase watches a terminal's output: {output_example}"
+            ));
+        }
+        if let Some(on) = filter.on.as_deref().filter(|on| *on != "output") {
+            return refuse(format!(
+                "payload.{field}.phrase applies only with on:\"output\", not on:\"{on}\": {output_example}"
+            ));
+        }
+    }
+
+    if present.on {
+        if !filters_one_watch {
+            return refuse(format!(
+                "payload.{field}.on does not apply to {field}: a {field} covers a whole source, whatever it fires on"
+            ));
+        }
+        if !terminal {
+            return refuse(format!(
+                "payload.{field}.on does not apply to kind:\"{kind}\"; on chooses between a terminal's exit and its output: {{{field}:{{kind:\"terminal\",ref:\"cairn:~/terminal/<slug>\",on:\"exit\"}}}}"
+            ));
+        }
+        if field == "unsubscribe" && (filter.on.as_deref() != Some("output") || !present.phrase) {
+            return refuse(
+                "payload.unsubscribe.on applies only as on:\"output\" with a phrase: an unsubscribe without a phrase removes every watch on the terminal, and a phrase removes its one output watch: {unsubscribe:{kind:\"terminal\",ref:\"cairn:~/terminal/<slug>\",phrase:\"...\"}}"
+                    .to_string(),
+            );
+        }
+    }
+
+    if present.suite && kind != "checks" {
+        return refuse(format!(
+            "payload.{field}.suite does not apply to kind:\"{kind}\"; only a checks watch is addressed by suite, and it refuses one with guidance"
+        ));
+    }
+
+    if present.contains && kind != "rebuild" {
+        return refuse(format!(
+            "payload.{field}.contains does not apply to kind:\"{kind}\"; contains names a rebuild wake's target: {{{field}:{{kind:\"rebuild\",contains:\"93c7ec699fc2\"}}}}"
+        ));
+    }
+
+    if present.fact_kinds {
+        let posts = matches!(kind, "posts" | "post");
+        if matches!(kind, "terminal" | "checks" | "rebuild") {
+            return refuse(format!(
+                "payload.{field}.factKinds does not apply to kind:\"{kind}\"; that watch fixes its own fact kinds"
+            ));
+        }
+        if field == "until" {
+            return refuse(
+                "payload.until.factKinds does not apply: until names the source that lifts the mute by kind and ref only"
+                    .to_string(),
+            );
+        }
+        if matches!(field, "unmute" | "unsubscribe") && !posts {
+            return refuse(format!(
+                "payload.{field}.factKinds does not apply to {field}: it addresses every watch on kind:\"{kind}\" and its ref, whatever fact kinds they scope"
+            ));
+        }
+    }
+
+    Ok(filter)
 }
 
 /// Subscribe an agent-facing `kind:"checks"` wake: resume this node when the

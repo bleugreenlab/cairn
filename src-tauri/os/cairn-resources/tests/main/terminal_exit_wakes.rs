@@ -298,6 +298,100 @@ async fn subscribe_running_terminal_creates_one_shot_process_subscription() {
             || (sub.match_phrase.is_none() && sub.state.as_str() == "unsubscribed")));
 }
 
+/// A phrase on a filter that cannot watch one is refused, and nothing is stored:
+/// a process ref that names no terminal, and a kind with no output at all.
+#[tokio::test(flavor = "current_thread")]
+async fn a_phrase_that_cannot_be_watched_is_refused_and_stores_nothing() {
+    let (_t, db, orch) = resource_orchestrator_fixture().await;
+    seed_node(&db).await;
+    insert_terminal(&db, "run-1", "running", None, None).await;
+    for subscribe in [
+        json!({"kind": "process", "ref": "cairn://posts/1", "phrase": "ready"}),
+        json!({"kind": "posts", "phrase": "ready"}),
+    ] {
+        let out = change_resource(
+            &orch,
+            json!([{
+                "target": "cairn://p/txw/1/1/builder/wakes",
+                "mode": "append",
+                "payload": {"subscribe": subscribe.clone()}
+            }]),
+        )
+        .await;
+        assert!(!out.contains("Subscribed"), "{subscribe}: {out}");
+        if subscribe["kind"] == "posts" {
+            assert!(out.contains("phrase does not apply"), "{out}");
+        }
+        assert!(
+            wakes::list_subscriptions_for_job(&db, "job-1")
+                .await
+                .unwrap()
+                .is_empty(),
+            "{subscribe} stored a row: {out}"
+        );
+    }
+}
+
+/// A selector a verb cannot carry out is refused before anything is touched: a
+/// stray key on a home wake's id (refused ahead of the thread lookup that would
+/// precede deleting it), and an `until` naming a wake kind no mute can lift on.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unusable_selector_is_refused_before_any_wake_is_touched() {
+    let (_t, db, orch) = resource_orchestrator_fixture().await;
+    seed_node(&db).await;
+    let target = "cairn://p/txw/1/1/builder/wakes";
+    let out = change_resource(
+        &orch,
+        json!([{
+            "target": target,
+            "mode": "delete",
+            "payload": {"unsubscribe": {"kind": "schedule", "ref": "sched-1", "phrase": "ready"}}
+        }]),
+    )
+    .await;
+    assert!(
+        out.contains("phrase does not apply to kind:\"schedule\""),
+        "{out}"
+    );
+    let out = change_resource(
+        &orch,
+        json!([{
+            "target": target,
+            "mode": "append",
+            "payload": {
+                "mute": {"kind": "issue", "ref": "cairn://p/txw/1"},
+                "until": {"kind": "rebuild", "contains": "93c7ec699fc2"}
+            }
+        }]),
+    )
+    .await;
+    assert!(
+        out.contains("payload.until does not take kind:\"rebuild\""),
+        "{out}"
+    );
+    // A schedule mute has no until: it would otherwise become indefinite.
+    let out = change_resource(
+        &orch,
+        json!([{
+            "target": target,
+            "mode": "append",
+            "payload": {
+                "mute": {"kind": "schedule", "ref": "sched-1"},
+                "until": {"kind": "issue", "ref": "cairn://p/txw/1"}
+            }
+        }]),
+    )
+    .await;
+    assert!(
+        out.contains("payload.until does not apply to a schedule mute"),
+        "{out}"
+    );
+    assert!(wakes::list_subscriptions_for_job(&db, "job-1")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn same_slug_terminal_in_another_job_does_not_cross_wake() {
     let (_t, db, orch) = resource_orchestrator_fixture().await;
@@ -548,6 +642,108 @@ async fn project_terminal_wake_requires_agent_caller_before_spawning() {
         "{out}"
     );
     assert_eq!(terminal_count(&db, "no-agent").await, 0);
+}
+
+/// A process watch with a phrase on a terminal ref is the terminal output watch:
+/// it stores the one-shot phrase row and fires when the phrase is printed,
+/// rather than an all-facts process row that dropped the phrase.
+#[tokio::test(flavor = "current_thread")]
+async fn a_process_watch_with_a_phrase_fires_on_the_terminals_output() {
+    if cairn_sandbox::skip_without_nested_sandbox(
+        "a_process_watch_with_a_phrase_fires_on_the_terminals_output",
+    ) {
+        return;
+    }
+    let (t, db, orch) = real_pty_orchestrator_fixture().await;
+    let repo_path = t.path().join("repo");
+    seed_node(&db).await;
+    prepare_terminal_repository(&db, &repo_path, &t.path().join("config")).await;
+    let terminal_uri = "cairn://p/txw/1/1/builder/terminal/build";
+    change_resource_as_run(
+        &orch,
+        json!([{"target": terminal_uri, "mode": "create", "payload": {"command": "sh -i"}}]),
+        "r-1",
+    )
+    .await;
+    assert_eq!(terminal_state(&db, "build").await.0, "running");
+
+    let response = change_resource_as_run(
+        &orch,
+        json!([{
+            "target": "cairn://p/txw/1/1/builder/wakes",
+            "mode": "append",
+            "payload": {"subscribe": {"kind": "process", "ref": terminal_uri, "phrase": "PROC_PHRASE"}}
+        }]),
+        "r-1",
+    )
+    .await;
+    assert!(
+        response.contains("Subscribed") && response.contains("PROC_PHRASE"),
+        "{response}"
+    );
+    assert!(response.contains("Adjusted:"), "{response}");
+    // The terminal spelling with a phrase and no `on` is the same watch.
+    let response = change_resource_as_run(
+        &orch,
+        json!([{
+            "target": "cairn://p/txw/1/1/builder/wakes",
+            "mode": "append",
+            "payload": {"subscribe": {"kind": "terminal", "ref": terminal_uri, "phrase": "TERM_PHRASE"}}
+        }]),
+        "r-1",
+    )
+    .await;
+    assert!(response.contains("TERM_PHRASE"), "{response}");
+    let subs = wakes::list_subscriptions_for_job(&db, "job-1")
+        .await
+        .unwrap();
+    assert_eq!(subs.len(), 2, "{subs:?}");
+    for phrase in ["PROC_PHRASE", "TERM_PHRASE"] {
+        let row = subs
+            .iter()
+            .find(|row| row.match_phrase.as_deref() == Some(phrase))
+            .unwrap_or_else(|| panic!("no {phrase} row in {subs:?}"));
+        assert!(row.one_shot);
+        assert_eq!(
+            row.fact_kinds.as_deref(),
+            Some(&["terminal_exit".to_string(), "terminal_output".to_string()][..])
+        );
+    }
+
+    // Split the literal so the PTY's echo of the command cannot trigger the watch.
+    change_resource_as_run(
+        &orch,
+        json!([{
+            "target": terminal_uri,
+            "mode": "append",
+            "payload": {"content": "printf '%s%s\\n' PROC_ PHRASE"}
+        }]),
+        "r-1",
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = terminal_wake_messages(&db, "[Terminal output match]%").await;
+            if rows
+                .iter()
+                .any(|row| row.contains("watched phrase \"PROC_PHRASE\""))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("output match queued");
+
+    let operator = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        cairn_core::internal::orchestrator::lifecycle::kill_session(&operator, "r-1")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    wait_for_terminal_exit(&db, "build").await;
 }
 
 /// cairn/6410, through a real PTY: a kill the job continues past (watchdog

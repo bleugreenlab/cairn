@@ -287,6 +287,225 @@ fn parse_wake_filter_reads_terminal_output_on_and_phrase() {
     assert_eq!(filter.phrase.as_deref(), Some("ready"));
 }
 
+fn wake_filter_error(value: serde_json::Value, field: &str) -> String {
+    let it = item(
+        "cairn://p/cairn/1/1/builder/wakes",
+        ChangeMode::Append,
+        None,
+    );
+    parse_wake_filter(0, &it, &value, field)
+        .map(|filter| panic!("{value} on {field} parsed to {filter:?}"))
+        .unwrap_err()
+        .error
+}
+
+/// A process watch with a phrase can only mean the terminal output watch, so
+/// subscribe reads it as one (and says so) instead of storing an all-facts
+/// process row that drops the phrase.
+#[test]
+fn a_process_filter_with_a_phrase_is_read_as_a_terminal_output_watch() {
+    let it = item(
+        "cairn://p/cairn/1/1/builder/wakes",
+        ChangeMode::Append,
+        None,
+    );
+    let value = serde_json::json!({
+        "kind": "process",
+        "ref": "cairn://p/rs/host/terminal/relay50",
+        "phrase": "listening",
+    });
+    for field in ["subscribe", "unsubscribe"] {
+        let filter = parse_wake_filter(0, &it, &value, field).unwrap();
+        assert_eq!(filter.kind, "terminal");
+        assert_eq!(filter.on.as_deref(), Some("output"));
+        assert_eq!(filter.phrase.as_deref(), Some("listening"));
+        assert_eq!(filter.adjustments.len(), 1, "{field}");
+    }
+    let plain =
+        serde_json::json!({ "kind": "process", "ref": "cairn://p/rs/host/terminal/relay50" });
+    assert_eq!(
+        parse_wake_filter(0, &it, &plain, "subscribe").unwrap().kind,
+        "process"
+    );
+}
+
+/// Every key a kind or verb does not use is refused by name rather than
+/// dropped, so a request either does what it says or does nothing.
+#[test]
+fn a_wake_filter_refuses_every_key_its_kind_or_verb_would_ignore() {
+    use serde_json::json;
+    let terminal = "cairn:~/terminal/dev";
+    for kind in ["posts", "checks", "requests", "rebuild", "issue"] {
+        let error = wake_filter_error(json!({ "kind": kind, "phrase": "x" }), "subscribe");
+        assert!(error.contains("phrase"), "{kind}: {error}");
+    }
+    let cases = [
+        (
+            json!({ "kind": "issue", "ref": "cairn://p/c/1", "on": "output" }),
+            "subscribe",
+            "on",
+        ),
+        (
+            json!({ "kind": "issue", "ref": "cairn://p/c/1", "phrase": "x" }),
+            "mute",
+            "phrase",
+        ),
+        (
+            json!({ "kind": "terminal", "ref": terminal, "phrase": "x" }),
+            "unmute",
+            "phrase",
+        ),
+        (
+            json!({ "kind": "terminal", "ref": terminal, "on": "exit", "phrase": "x" }),
+            "subscribe",
+            "on:\"output\"",
+        ),
+        (
+            json!({ "kind": "terminal", "ref": terminal, "on": "exit" }),
+            "unsubscribe",
+            "on",
+        ),
+        (
+            json!({ "kind": "issue", "ref": "cairn://p/c/1", "contains": "abc" }),
+            "subscribe",
+            "contains",
+        ),
+        (
+            json!({ "kind": "issue", "ref": "cairn://p/c/1", "suite": "lint" }),
+            "subscribe",
+            "suite",
+        ),
+        (
+            json!({ "kind": "terminal", "ref": terminal, "factKinds": ["terminal_exit"] }),
+            "subscribe",
+            "factKinds",
+        ),
+        (
+            json!({ "kind": "rebuild", "contains": "abc", "factKinds": ["x"] }),
+            "subscribe",
+            "factKinds",
+        ),
+        (
+            json!({ "kind": "issue", "ref": "cairn://p/c/1", "factKinds": ["review"] }),
+            "unsubscribe",
+            "factKinds",
+        ),
+        (
+            json!({ "kind": "issue", "ref": "cairn://p/c/1", "factKinds": ["review"] }),
+            "until",
+            "factKinds",
+        ),
+        (
+            json!({ "kind": "terminal", "ref": terminal, "phrases": "x" }),
+            "subscribe",
+            "phrases",
+        ),
+    ];
+    for (value, field, named) in cases {
+        let error = wake_filter_error(value.clone(), field);
+        assert!(error.contains(named), "{value} on {field}: {error}");
+    }
+    for (value, field, named) in [
+        (
+            json!({ "kind": "terminal", "ref": terminal, "on": "", "phrase": "x" }),
+            "subscribe",
+            "on",
+        ),
+        (json!({ "kind": "peer", "ref": 42 }), "subscribe", "ref"),
+        (
+            json!({ "kind": "peer", "ref": null, "sourceRef": "cairn://p/c/1/1/b" }),
+            "unsubscribe",
+            "ref, sourceRef",
+        ),
+        (
+            json!({ "kind": "issue", "sourceKind": "peer" }),
+            "subscribe",
+            "kind, sourceKind",
+        ),
+        (
+            json!({ "kind": "issue", "ref": "cairn://p/c/1", "factKinds": [], "kinds": ["review"] }),
+            "mute",
+            "factKinds, kinds",
+        ),
+        (json!({ "kind": "peer", "ref": " " }), "unsubscribe", "ref"),
+        (
+            json!({ "kind": "rebuild", "contains": "abc" }),
+            "until",
+            "until",
+        ),
+    ] {
+        let error = wake_filter_error(value.clone(), field);
+        assert!(error.contains(named), "{value} on {field}: {error}");
+    }
+    assert!(parse_schedule_reference(
+        0,
+        &item(
+            "cairn://p/cairn/1/1/builder/wakes",
+            ChangeMode::Delete,
+            None
+        ),
+        &json!({ "kind": "schedule", "ref": "sched-1", "phrase": "x" }),
+        "unsubscribe",
+    )
+    .unwrap_err()
+    .error
+    .contains("phrase"));
+    // The keys each kind does use still parse.
+    let filter = parse_wake_filter(
+        0,
+        &item(
+            "cairn://p/cairn/1/1/builder/wakes",
+            ChangeMode::Append,
+            None,
+        ),
+        &json!({ "kind": "terminal", "ref": terminal, "phrase": "x" }),
+        "subscribe",
+    )
+    .unwrap();
+    assert_eq!(
+        filter.on.as_deref(),
+        Some("output"),
+        "a phrase implies output"
+    );
+    let filter = parse_wake_filter(
+        0,
+        &item(
+            "cairn://p/cairn/1/1/builder/wakes",
+            ChangeMode::Append,
+            None,
+        ),
+        &json!({ "kind": "peer", "ref": null }),
+        "subscribe",
+    )
+    .unwrap();
+    assert!(filter.reference.is_none(), "a null ref is an omitted ref");
+    let it = item(
+        "cairn://p/cairn/1/1/builder/wakes",
+        ChangeMode::Append,
+        None,
+    );
+    for (value, field) in [
+        (
+            json!({ "kind": "issue", "ref": "cairn://p/c/1", "factKinds": ["review"] }),
+            "mute",
+        ),
+        (
+            json!({ "kind": "posts", "factKinds": ["post_created"] }),
+            "unsubscribe",
+        ),
+        (
+            json!({ "kind": "terminal", "ref": terminal, "on": "output", "phrase": "x" }),
+            "unsubscribe",
+        ),
+        (json!({ "kind": "rebuild", "contains": "abc" }), "mute"),
+    ] {
+        assert!(
+            parse_wake_filter(0, &it, &value, field).is_ok(),
+            "{value} on {field}"
+        );
+    }
+}
+
 /// `kind:"posts"` is what an agent writes; a `{fact: post_created}` clause is
 /// what the wake schema stores. Normalizing at the mutation boundary is what
 /// keeps the two from becoming two vocabularies: the alias, the legacy
