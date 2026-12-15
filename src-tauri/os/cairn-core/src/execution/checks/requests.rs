@@ -36,6 +36,7 @@ pub use crate::execution::selection::RequestedSelection;
 
 mod answered;
 mod delivery;
+mod merge_queue;
 mod planned;
 mod seat;
 mod supersession;
@@ -44,6 +45,12 @@ pub(crate) use answered::{note_at_resolution, observation_recorded, NOT_PLACED_B
 pub(crate) use delivery::Unplaced;
 pub(crate) use delivery::REQUESTED_CADENCE;
 pub use delivery::{request_at, watch_request, AddressedRequest, RequestWatch};
+pub use merge_queue::{
+    abort_merge_queue_batch, cell_key as merge_queue_cell_key, lane_request_id,
+    merge_queue_pool_ready, reconcile_merge_queue_batch, submit_merge_queue_batch,
+    MergeQueueBatchSubmission, MergeQueueIsolation, MergeQueueLaneStatus, MergeQueueRowLane,
+    SealedLane,
+};
 #[cfg(test)]
 pub(crate) use planned::install_granted_write_for_test;
 pub(crate) use planned::{
@@ -71,11 +78,13 @@ pub(crate) const OPEN_STATES: &str = "('accepted','queued','granted','running')"
 const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,consumer,
     requester_ref,requester_job_id,state,commit_sha,request_id,executor,diagnostic,held_by,held_at_ms,
     held_count,pinned_executor,waiting_to_learn,observation_id,outcome_json,evidence,cancel_requested_by,
-    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason";
+    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason,
+    merge_queue_batch_id,merge_queue_lane,merge_queue_recovery,merge_queue_isolation";
 
 // SELECTs that append extra fields start after the row decoder's last column.
 const SEAT_REASON_COLUMN: usize = 35;
-const ROW_COLUMN_COUNT: usize = SEAT_REASON_COLUMN + 1;
+const MERGE_QUEUE_ISOLATION_COLUMN: usize = 39;
+const ROW_COLUMN_COUNT: usize = MERGE_QUEUE_ISOLATION_COLUMN + 1;
 
 /// This runner's identity on the rows it drives, the one the team admission
 /// authority leases ordinary work to.
@@ -125,6 +134,8 @@ pub struct CheckRequestRow {
     pub selection: RequestedSelection,
     pub seat: Option<String>,
     pub seat_reason: Option<String>,
+    /// The merge-queue batch and lane this request is, when it is one.
+    pub merge_queue: Option<MergeQueueRowLane>,
 }
 
 impl CheckRequestRow {
@@ -166,6 +177,12 @@ impl CheckRequestRow {
             queued_replacement_reason: row.opt_text(33)?,
             seat: row.opt_text(34)?,
             seat_reason: row.opt_text(SEAT_REASON_COLUMN)?,
+            merge_queue: MergeQueueRowLane::from_columns(
+                row.opt_text(36)?,
+                row.opt_text(37)?,
+                row.opt_i64(38)?,
+                row.opt_text(MERGE_QUEUE_ISOLATION_COLUMN)?,
+            ),
         })
     }
 
@@ -748,6 +765,7 @@ async fn file_requested(
         None,
         None,
         filed_at_own_head,
+        None,
     )
     .await?;
     let uri = request_uri(&spec.project_key, accepted.number);
@@ -1099,7 +1117,7 @@ pub async fn accept(
     suite: &str,
     coordinate: &Coordinate,
 ) -> Result<Accepted, String> {
-    accept_row(db, spec, suite, coordinate, None, None, false).await
+    accept_row(db, spec, suite, coordinate, None, None, false, None).await
 }
 
 /// [`accept`], for a planned lane: the row also takes its immutable
@@ -1114,13 +1132,14 @@ async fn accept_with_context(
     stable_id: Option<&str>,
     context: Option<(&str, &cairn_db::storage::check_transports::TransportPayload)>,
 ) -> Result<Accepted, String> {
-    accept_row(db, spec, suite, coordinate, stable_id, context, false).await
+    accept_row(db, spec, suite, coordinate, stable_id, context, false, None).await
 }
 
 /// The one insert-or-join behind [`accept`] and [`accept_with_context`].
-/// `filed_at_own_head` is written by the insert itself, so the row is never
-/// visible without it, and a filing that joins an open row leaves the original
-/// filing's value as it was.
+/// `filed_at_own_head` and a merge-queue lane's facts are written by the
+/// insert itself, so the row is never visible without them, and a filing that
+/// joins an open row leaves the original filing's values as they were.
+#[allow(clippy::too_many_arguments)]
 async fn accept_row(
     db: &LocalDb,
     spec: &CheckRequestSpec,
@@ -1129,6 +1148,7 @@ async fn accept_row(
     stable_id: Option<&str>,
     context: Option<(&str, &cairn_db::storage::check_transports::TransportPayload)>,
     filed_at_own_head: bool,
+    merge_queue: Option<&MergeQueueRowLane>,
 ) -> Result<Accepted, String> {
     let (context, transport) = match context {
         Some((context, transport)) => (Some(context), Some(transport.clone())),
@@ -1190,6 +1210,10 @@ async fn accept_row(
             filing_sha.clone(),
             i64::from(filed_at_own_head),
             i64::from(spec.paced_origin),
+            merge_queue.map(|lane| lane.batch_id.clone()),
+            merge_queue.map(|lane| lane.lane.clone()),
+            merge_queue.map(|lane| i64::from(lane.recovery)),
+            merge_queue.map(|lane| lane.isolation.as_str()),
         ]
         .into_iter()
         .collect::<Result<_, _>>()
@@ -1213,8 +1237,10 @@ async fn accept_row(
                             "INSERT INTO check_requests(id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,
                                 consumer,requester_ref,requester_job_id,priority,state,commit_sha,pinned_executor,
                                 open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection,filing_sha,
-                                filed_at_own_head,paced_origin)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20,?21,?22)
+                                filed_at_own_head,paced_origin,merge_queue_batch_id,merge_queue_lane,merge_queue_recovery,
+                                merge_queue_isolation)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20,?21,?22,
+                                ?23,?24,?25,?26)
                              ON CONFLICT DO NOTHING",
                             values,
                         )
@@ -1340,6 +1366,8 @@ enum Drive {
     Fresh(Option<ManualCheckRevision>),
     /// Re-bind to a lane an earlier runner granted.
     Adopt(Box<crate::storage::check_lane_adoptions::Claim>),
+    /// Run a merge-queue lane at its candidate ([`merge_queue::drive`]).
+    MergeQueue,
 }
 
 fn spawn_driver(
@@ -1369,6 +1397,7 @@ fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
                 Box::pin(drive_fresh(&task_orch, db, &task_id, revision)).await
             }
             Drive::Adopt(claim) => Box::pin(drive_adopted(&task_orch, db, &task_id, *claim)).await,
+            Drive::MergeQueue => Box::pin(merge_queue::drive(&task_orch, db, &task_id)).await,
         }
         DRIVERS.lock().unwrap().remove(&task_id);
     });
@@ -1987,6 +2016,20 @@ pub async fn settle(
     row: &CheckRequestRow,
     answer: CheckRequestAnswer,
 ) {
+    settle_row(orch, db, row, answer).await;
+    if row.merge_queue.is_some() {
+        // A settled lane frees its lane for the next batch. Told only once
+        // the row has left the open states, so a probe woken by it sees that.
+        orch.fleet.note_merge_queue_room_changed();
+    }
+}
+
+async fn settle_row(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &CheckRequestRow,
+    answer: CheckRequestAnswer,
+) {
     // A cancel stands unless the lane recorded a verdict anyway: what the
     // check said is the truth about the commit, whoever stopped waiting.
     let answer = if let Some(reason) = &row.queued_replacement_reason {
@@ -2105,13 +2148,37 @@ fn cancelled_reason(row: &CheckRequestRow, by: &str) -> String {
 
 // --- cancel ----------------------------------------------------------------
 
+/// The refusal every cancel path but the coordinator's abort meets on a
+/// merge-queue lane.
+pub const MERGE_QUEUE_CANCEL_REFUSAL: &str =
+    "merge-queue lanes are aborted only by the merge-queue coordinator";
+
 /// Withdraw an open request on `by`'s behalf.
 ///
 /// The cancel is written to the row first, so a restart before it takes effect
 /// still honours it. A request not yet submitted settles at once; a queued or
 /// running one has its physical lane withdrawn or stopped, and settles as
 /// cancelled when its driver hears so, never as passed.
+///
+/// Every cancel of a request passes here, so this is where a merge-queue lane
+/// is refused: an operator, a resolution, a requester's stop or a parent
+/// thread never interrupts one (tenet 1547). Only
+/// [`abort_merge_queue_batch`] cancels it.
 pub async fn cancel_check_request(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &CheckRequestRow,
+    by: &str,
+) -> Result<String, String> {
+    if row.consumer == super::CheckConsumer::MergeQueue.as_str() {
+        return Err(MERGE_QUEUE_CANCEL_REFUSAL.into());
+    }
+    cancel_row(orch, db, row, by).await
+}
+
+/// [`cancel_check_request`] without the merge-queue refusal: the body the
+/// coordinator's abort shares.
+async fn cancel_row(
     orch: &Orchestrator,
     db: &LocalDb,
     row: &CheckRequestRow,
@@ -2623,6 +2690,9 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
         // Never granted, or granted and recorded without this row learning
         // which observation: driving it again reuses that verdict from the
         // ledger rather than running the check a second time.
+        _ if row.merge_queue.is_some() => {
+            spawn(orch, db.clone(), row.id.clone(), Drive::MergeQueue)
+        }
         _ => spawn_driver(orch, db.clone(), row.id.clone(), None),
     }
 }

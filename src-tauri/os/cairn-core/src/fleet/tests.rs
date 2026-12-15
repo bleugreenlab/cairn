@@ -3742,6 +3742,7 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
     demand.stated = Some(cairn_common::executor_protocol::StatedReservation {
         floor_bytes: Some(64 * GIB),
         exclusive: false,
+        companion_group: None,
     });
     let reason =
         super::selection::stated_floor_rejection(&small, &demand).expect("refused outright");
@@ -3834,6 +3835,7 @@ fn a_result_names_the_admission_to_state_or_correct() {
     let stated = super::selection::StatedBatchAdmission {
         floor_bytes: Some(64 * GIB),
         exclusive: true,
+        companion_group: None,
         stated_class: None,
         classified: CellCommandClass::Other,
         items: vec![0],
@@ -9920,6 +9922,7 @@ async fn a_stated_floor_no_machine_admits_is_refused_at_once_naming_each_machine
                 class: None,
                 memory_bytes: Some(64 * GIB),
                 exclusive: false,
+                companion_group: None,
             }),
             ..cache_batch_item(Vec::new())
         }],
@@ -14305,6 +14308,7 @@ fn materialization_read_cell(
         }),
         occupancy: CellOccupancy::default(),
         seeded_from: None,
+        sticky_until_unix_ms: None,
     }
 }
 
@@ -18522,6 +18526,7 @@ fn resident_process_cell(
             clone_source: None,
         },
         seeded_from: None,
+        sticky_until_unix_ms: None,
     }
 }
 

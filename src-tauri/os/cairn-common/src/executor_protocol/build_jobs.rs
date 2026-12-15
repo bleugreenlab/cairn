@@ -446,6 +446,7 @@ mod tests {
             super::super::AloneHold {
                 request_id: "r1".into(),
                 reason: AloneReason::CommandSetsJobs,
+                group: None,
             }
             .describe(),
             "request r1 runs alone: it sets its own build jobs, which nothing priced; \

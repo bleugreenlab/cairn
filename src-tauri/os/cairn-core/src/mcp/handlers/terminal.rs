@@ -6522,6 +6522,7 @@ mod terminal_finalize_tests {
                 clone_source: None,
             },
             seeded_from: None,
+            sticky_until_unix_ms: None,
         }
     }
 

@@ -3439,6 +3439,8 @@ pub(super) struct StatedBatchAdmission {
     /// run one at a time, and the sum of a parallel batch's.
     pub(super) floor_bytes: Option<u64>,
     pub(super) exclusive: bool,
+    /// The companion group an exclusive item admits beside it.
+    pub(super) companion_group: Option<u64>,
     /// The heaviest class an item stated.
     pub(super) stated_class: Option<cairn_common::executor_protocol::CellCommandClass>,
     /// The heaviest class an item's command classifies as on its own.
@@ -3473,6 +3475,7 @@ impl StatedBatchAdmission {
         Some(Self {
             floor_bytes,
             exclusive: stated.iter().any(|(_, stated)| stated.exclusive),
+            companion_group: stated.iter().find_map(|(_, stated)| stated.companion_group),
             stated_class: stated
                 .iter()
                 .filter_map(|(_, stated)| stated.class)
@@ -3504,6 +3507,7 @@ impl StatedBatchAdmission {
         resolved.reservation.stated = Some(StatedReservation {
             floor_bytes: self.floor_bytes,
             exclusive: self.exclusive,
+            companion_group: self.companion_group,
         });
         resolved.rationale.stated_admission = Some(StatedAdmissionRationale {
             classified: self.classified,

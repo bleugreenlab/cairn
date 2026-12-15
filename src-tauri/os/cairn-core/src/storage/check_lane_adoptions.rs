@@ -232,7 +232,10 @@ impl Waiter {
     /// A check request's waiter (`consumer_ref` is its `check_requests` id):
     /// the request's driver adopts the lane after a restart.
     pub(crate) fn is_request_adopter(&self) -> bool {
-        matches!(self.consumer.as_str(), "requested" | "write") && self.owns_adoption()
+        matches!(
+            self.consumer.as_str(),
+            "requested" | "write" | "merge_queue"
+        ) && self.owns_adoption()
     }
 
     fn owns_adoption(&self) -> bool {

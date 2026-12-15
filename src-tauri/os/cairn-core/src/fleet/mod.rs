@@ -25,6 +25,7 @@ pub mod link_clock;
 pub mod load;
 pub mod machine_services;
 pub mod management;
+mod merge_queue_readiness;
 pub mod models;
 mod narrow_compile;
 mod object_mirrors;
@@ -1378,6 +1379,9 @@ pub struct Fleet {
     /// Re-arms the placement deadline task when an entry joins, since its
     /// deadlines may be earlier than the one the task sleeps to.
     placing_deadline: Arc<tokio::sync::Notify>,
+    /// Moves whenever merge-queue room may have changed
+    /// ([`Fleet::merge_queue_room_changes`]).
+    merge_queue_room: merge_queue_readiness::MergeQueueRoomChanges,
     /// Whether this fleet's placement deadline task has been started.
     placing_task: Arc<std::sync::atomic::AtomicBool>,
     /// Every execution this runner has admitted but not yet settled: waiting to

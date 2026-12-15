@@ -674,6 +674,7 @@ fn terminal_cell(
         }),
         occupancy: CellOccupancy::default(),
         seeded_from: None,
+        sticky_until_unix_ms: None,
     }
 }
 /// Attach a colocated executor reporting `cell`, and answer every residency

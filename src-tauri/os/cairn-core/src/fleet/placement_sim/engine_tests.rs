@@ -1,13 +1,13 @@
 use super::*;
 use serde_json::json;
 
-/// The frozen fixtures' capture era: their runner and every machine spoke protocol 196. A
+/// The frozen fixtures' capture era: their runner and every machine spoke protocol 197. A
 /// literal, never derived from the current protocol constants, so the era moves only by an edit.
 /// Replay refuses an era below the supported minimum ([`PeerProtocolEra::of`]): it cannot read an
 /// older capture faithfully once the gates that era needed are deleted. A raise of the minimum past
 /// this era therefore carries the fixtures forward to the new minimum, and the assertion below
 /// stops the build at that raise rather than leaving every replay test to fail at run time.
-pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 196;
+pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 197;
 const _: () = assert!(
     HISTORICAL_FIXTURE_PEER_PROTOCOL >= MIN_SUPPORTED_EXECUTOR_PROTOCOL,
     "the placement-sim fixtures' era is below the supported executor minimum, which replay refuses: raise HISTORICAL_FIXTURE_PEER_PROTOCOL to the new minimum"

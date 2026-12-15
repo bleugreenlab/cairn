@@ -2869,6 +2869,19 @@ fn render_pool_slots(executor: &ExecutorInspection) -> String {
         if let Some(seed) = &cell.seeded_from {
             out.push_str(&format!("  - Seeded: {}\n", seed.describe()));
         }
+        if let Some(key) = &cell.last_affinity_key {
+            // A merge-queue lane's pin (`sticky until`) holds the cell against
+            // the idle ceiling and pressure band; a plain key only orders
+            // eviction.
+            let pin = match cell.sticky_until_unix_ms {
+                Some(until) if until > executor.captured_at_unix_ms => {
+                    format!(", sticky for {}", age(until - executor.captured_at_unix_ms))
+                }
+                Some(_) => ", sticky (expired)".to_string(),
+                None => String::new(),
+            };
+            out.push_str(&format!("  - Affinity: {key}{pin}\n"));
+        }
         if let Some(budget) = &executor.health.disk.cell_target_budget {
             if let Some(usage) = budget
                 .usages

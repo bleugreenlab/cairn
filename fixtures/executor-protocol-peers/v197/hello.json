@@ -1,8 +1,8 @@
 {
-  "description": "Derived from the v195 fixture: v196 changed residency admission, not this frame.",
+  "description": "Derived from the v196 fixture: v197 added branch-preview residencies, not this frame.",
   "frame": {
     "type": "hello",
-    "protocol_version": 196,
+    "protocol_version": 197,
     "advertisement": {
       "identity": {
         "deviceId": "d",
@@ -34,7 +34,7 @@
       "mode": "colocated",
       "supervision_nonce": "nonce"
     },
-    "executor_build_id": "v196-build",
+    "executor_build_id": "v197-build",
     "last_update": {
       "state": "succeeded",
       "fromBuild": "old-build",

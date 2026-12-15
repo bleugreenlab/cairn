@@ -2462,6 +2462,22 @@ impl Fleet {
             .and_then(|selector| selector.containment.clone())
     }
 
+    /// The batch a one-suite verdict request runs as: its one item, under
+    /// the containment its selector names. Merge-queue readiness prices the
+    /// same batch.
+    pub(super) fn verdict_process_batch(
+        request: &CellRequest,
+        process: ProcessBatchItem,
+        runner_context_id: Option<String>,
+    ) -> ProcessBatch {
+        Self::check_process_batch(
+            vec![process],
+            runner_context_id,
+            Self::check_batch_containment(request),
+            Self::REVIEW_CHECK_SILENCE_BOUND_MS,
+        )
+    }
+
     pub(super) fn check_process_batch(
         mut items: Vec<ProcessBatchItem>,
         runner_context_id: Option<String>,
@@ -2844,12 +2860,8 @@ impl Fleet {
                 );
                 Some(id)
             };
-            let batch = Self::check_process_batch(
-                vec![item.process],
-                runner_context_id.clone(),
-                Self::check_batch_containment(&request),
-                Self::REVIEW_CHECK_SILENCE_BOUND_MS,
-            );
+            let batch =
+                Self::verdict_process_batch(&request, item.process, runner_context_id.clone());
             let pool = self.clone();
             let orch = orch.clone();
             let completion_guard = CoalescedLeaderCompletionGuard {
@@ -3542,9 +3554,27 @@ impl Fleet {
 
     /// Resolve what running `request` needs from this runner, and stamp the
     /// project's placement requirements onto it so every placement of it (and
-    /// of every copy made from it) asks the same eligibility question.
+    /// of every copy made from it) asks the same eligibility question. What
+    /// the preparation learned about the project is then recorded for the
+    /// fleet ([`Self::record_preparation`]).
     #[allow(clippy::result_large_err)]
     pub(super) async fn prepare_execution(
+        &self,
+        orch: &Orchestrator,
+        request: &mut CellRequest,
+    ) -> Result<PreparedExecution, CellOutcome> {
+        let prepared = self.prepare_request(orch, request).await?;
+        self.record_preparation(request, &prepared);
+        Ok(prepared)
+    }
+
+    /// [`Self::prepare_execution`] without recording anything: what `request`
+    /// needs, stamped onto it, leaving every piece of fleet state as it was.
+    /// Merge-queue readiness prepares a lane that may never be filed this way,
+    /// so a hypothetical revision's setup or population never moves where
+    /// other work routes.
+    #[allow(clippy::result_large_err)]
+    pub(super) async fn prepare_request(
         &self,
         orch: &Orchestrator,
         request: &mut CellRequest,
@@ -3638,12 +3668,7 @@ impl Fleet {
             // the snapshot sealed when it was planned, so one arriving without
             // a seal is refused rather than prepared from today's HEAD with
             // runners free to read the checkout's declarations.
-            if context.is_workspace()
-                && matches!(
-                    request.placement_work_class,
-                    PlacementWorkClass::ReviewChecks | PlacementWorkClass::WriteChecks
-                )
-            {
+            if context.is_workspace() && request.placement_work_class.is_check_lane() {
                 return Err(CellOutcome::Unavailable {
                     reason: CellUnavailableReason::Preparation,
                     diagnostic: Self::UNSEALED_WORKSPACE_CHECK.into(),
@@ -3655,13 +3680,12 @@ impl Fleet {
                     diagnostic: project_config_refusal(&error),
                 })?
         };
-        self.stamp_project_requirements(
+        *request.project_requirements = self.project_requirements_for(
             request,
             &project_policy.setup_commands,
             &project_policy.requires,
             project_path,
         );
-        self.note_colocated_population(&request.project_id, !project_policy.populate.is_empty());
         Ok(PreparedExecution {
             cell_client_env: cell_build_service_env(orch, &request.repository),
             placement_policy: ActivePlacementPolicy {
@@ -3686,21 +3710,21 @@ impl Fleet {
         })
     }
 
-    /// Stamp what the project's preparation needs onto `request`, remember it,
-    /// and forget refusals recorded under a setup the project no longer runs.
+    /// What the project's preparation needs of the machine that runs
+    /// `request`. Reads the fleet's learned capabilities and changes nothing.
     ///
     /// Synchronous and kept out of line on purpose: in an async function every
     /// temporary claims space in the poll frame, and `prepare_execution` sits
     /// deep under residency operations whose stacks are already near the limit
     /// in debug builds.
     #[inline(never)]
-    pub(super) fn stamp_project_requirements(
+    pub(super) fn project_requirements_for(
         &self,
-        request: &mut CellRequest,
+        request: &CellRequest,
         setup_commands: &[String],
         declared: &[ProjectCapability],
         project_path: &str,
-    ) {
+    ) -> ProjectPlacementRequirements {
         // Declared and learned capabilities hold whether or not setup runs:
         // a build fetches its dependencies in a live checkout too.
         let mut capabilities = declared.to_vec();
@@ -3708,11 +3732,29 @@ impl Fleet {
         // A live checkout is never prepared, so it is held to nothing the
         // setup needs; what its checkout declares about building still holds.
         if runs_project_setup(&request.repository) {
-            *request.project_requirements = project_placement_requirements(
-                setup_commands,
-                &capabilities,
-                Path::new(project_path),
-            );
+            project_placement_requirements(setup_commands, &capabilities, Path::new(project_path))
+        } else {
+            let declared =
+                project_placement_requirements(&[], &capabilities, Path::new(project_path));
+            ProjectPlacementRequirements {
+                prerequisite_scripts: declared.prerequisite_scripts,
+                capabilities: declared.capabilities,
+                ..ProjectPlacementRequirements::default()
+            }
+        }
+    }
+
+    /// Record what preparing `request` learned about its project: the
+    /// requirements a prepared project runs under, refusals recorded under a
+    /// setup it no longer runs forgotten, and whether it populates its
+    /// worktree (which routes its residencies to the colocated machine).
+    /// Only a request that will execute records this.
+    #[inline(never)]
+    pub(super) fn record_preparation(&self, request: &CellRequest, prepared: &PreparedExecution) {
+        if matches!(request.repository, RepositoryLocator::ScratchOnly { .. }) {
+            return;
+        }
+        if runs_project_setup(&request.repository) {
             self.known_project_requirements.lock().unwrap().insert(
                 request.project_id.clone(),
                 (*request.project_requirements).clone(),
@@ -3721,14 +3763,34 @@ impl Fleet {
                 &request.project_id,
                 &request.project_requirements.setup_identity,
             );
-        } else {
-            let declared =
-                project_placement_requirements(&[], &capabilities, Path::new(project_path));
-            *request.project_requirements = ProjectPlacementRequirements {
-                prerequisite_scripts: declared.prerequisite_scripts,
-                capabilities: declared.capabilities,
-                ..ProjectPlacementRequirements::default()
-            };
+        }
+        self.note_colocated_population(
+            &request.project_id,
+            !prepared.executor_config.populate.is_empty(),
+        );
+    }
+
+    /// Stamp `request`'s project requirements and record them, as a prepared
+    /// project's preparation does.
+    #[cfg(test)]
+    pub(super) fn stamp_project_requirements(
+        &self,
+        request: &mut CellRequest,
+        setup_commands: &[String],
+        declared: &[ProjectCapability],
+        project_path: &str,
+    ) {
+        *request.project_requirements =
+            self.project_requirements_for(request, setup_commands, declared, project_path);
+        if runs_project_setup(&request.repository) {
+            self.known_project_requirements.lock().unwrap().insert(
+                request.project_id.clone(),
+                (*request.project_requirements).clone(),
+            );
+            self.forget_superseded_setup_refusals(
+                &request.project_id,
+                &request.project_requirements.setup_identity,
+            );
         }
     }
 
@@ -3828,6 +3890,25 @@ impl Fleet {
         executed
     }
 
+    /// What placement prices a prepared `request` by: the pin to the
+    /// colocated machine that worktree population needs, then the reservation
+    /// plan over `batch`, where a batch's stated admission is applied after
+    /// learned pricing. Every execution plans here, and merge-queue readiness
+    /// prices the same plan.
+    pub(super) fn prepared_plan(
+        request: &mut CellRequest,
+        batch: Option<&ProcessBatch>,
+        prepared: &PreparedExecution,
+    ) -> Result<ReservationPlan, String> {
+        require_colocated_population(request, &prepared.executor_config)?;
+        Ok(ReservationPlan::with_compile_closures(
+            prepared.db.clone(),
+            request,
+            batch,
+            &prepared.batch_compile_closures,
+        ))
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) async fn submit_bound_for_test(
         &self,
@@ -3864,6 +3945,19 @@ impl Fleet {
         stop: Option<&PlacementStop>,
         binding: Option<GrantBinding>,
     ) -> ExecutedRequest {
+        let mut request = request;
+        let plan = match Self::prepared_plan(&mut request, batch.as_ref(), &prepared) {
+            Ok(plan) => plan,
+            Err(diagnostic) => {
+                return CellOutcome::Unavailable {
+                    reason: CellUnavailableReason::NoMatchingExecutor {
+                        rejected: Vec::new(),
+                    },
+                    diagnostic,
+                }
+                .into();
+            }
+        };
         let PreparedExecution {
             executor_config,
             object_plane,
@@ -3871,24 +3965,8 @@ impl Fleet {
             cell_client_env,
             placement_policy,
             source_store,
-            batch_compile_closures,
+            batch_compile_closures: _,
         } = prepared;
-        let mut request = request;
-        if let Err(diagnostic) = require_colocated_population(&mut request, &executor_config) {
-            return CellOutcome::Unavailable {
-                reason: CellUnavailableReason::NoMatchingExecutor {
-                    rejected: Vec::new(),
-                },
-                diagnostic,
-            }
-            .into();
-        }
-        let plan = ReservationPlan::with_compile_closures(
-            db.clone(),
-            &request,
-            batch.as_ref(),
-            &batch_compile_closures,
-        );
         let key = (request.request_id.clone(), request.attempt_id.clone());
         // Nothing queued after the stop could be waited on by anyone.
         if let Some(stopped_at) = self.runner_stop.at() {

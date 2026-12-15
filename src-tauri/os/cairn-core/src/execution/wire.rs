@@ -176,6 +176,18 @@ pub(crate) fn check_placement_work_class(
     }
 }
 
+/// The placement class of a planned check batch: a merge-queue lane by its
+/// seat, every other batch by its priority ([`check_placement_work_class`]).
+pub(crate) fn batch_placement_work_class(
+    priority: CellPriority,
+    seat: &crate::fleet::seat::CheckSeat,
+) -> crate::fleet::PlacementWorkClass {
+    match seat.merge_queue_cell() {
+        Some(_) => crate::fleet::PlacementWorkClass::MergeQueue,
+        None => check_placement_work_class(priority),
+    }
+}
+
 pub(crate) struct CheckBatchWire {
     pub(crate) request: CellRequest,
     pub(crate) items: Vec<PureVerdictBatchItem>,
@@ -210,50 +222,72 @@ pub(crate) fn build_check_batch_wire(
         .map(|item| item.name.as_str())
         .collect::<Vec<_>>()
         .join(" · ");
-    let request = durable_check_request(|wait_horizon_unix_ms| CellRequest {
-        request_id,
-        attempt_id,
-        project_id: batch.project_id.clone(),
-        repository: RepositoryLocator::ColocatedPath {
+    let merge_queue = batch.seat.merge_queue_cell();
+    // A batch-isolated merge-queue lane states exclusive admission within its
+    // batch's companion group: its siblings run beside it, nothing else
+    // compiles beside it.
+    let stated_admission = merge_queue
+        .and_then(|cell| cell.companion_group)
+        .map(|group| cairn_common::executor_protocol::StatedAdmission {
+            exclusive: true,
+            companion_group: Some(group),
+            ..Default::default()
+        });
+    let request =
+        durable_check_request(|wait_horizon_unix_ms| CellRequest {
+            request_id,
+            attempt_id,
             project_id: batch.project_id.clone(),
-            repository_id: batch.project_id.clone(),
-            absolute_path: batch.repository.clone(),
-        },
-        base_commit: batch.sealed_commit.clone(),
-        command_class: batch_command_class(&batch.items),
-        placement_work_class: check_placement_work_class(batch.priority),
-        command,
-        owner: Some(batch.owner.clone()),
-        cwd: String::new(),
-        env: batch.env.clone(),
-        priority: batch.priority,
-        wait_horizon_unix_ms,
-        waiting_since_unix_ms: unix_time_ms(),
-        timeout_ms,
-        mutation_policy: batch.mutation_policy.clone(),
-        requesting_job_id: Some(batch.requesting_job_id.clone()),
-        affinity_key: None,
-        executor,
-        pinned_executor_id: None,
-        placement_mobility: batch_placement_mobility(&batch.mutation_policy),
-        verdict_platforms,
-        avoided_executor_ids: avoided_executor_ids.clone(),
-        sealed_workspace_check: batch
-            .items
-            .first()
-            .and_then(|item| item.sealed_workspace_check.clone()),
-        project_requirements: Default::default(),
-        command_resource_identity: None,
-        resource_reservation: declared_batch_reservation(&batch.items),
-        learned_estimate: None,
-        scratch_sync: None,
-        home_affinity: None,
-        publication: batch.publication,
-        // A cadence check's items run in the batch's own mode and carry no
-        // per-item override, so they need nothing an older executor lacks.
-        required_peer_features: Vec::new(),
-        fenced_spawn: false,
-    });
+            repository: RepositoryLocator::ColocatedPath {
+                project_id: batch.project_id.clone(),
+                repository_id: batch.project_id.clone(),
+                absolute_path: batch.repository.clone(),
+            },
+            base_commit: batch.sealed_commit.clone(),
+            command_class: batch_command_class(&batch.items),
+            placement_work_class: batch_placement_work_class(batch.priority, &batch.seat),
+            command,
+            owner: Some(batch.owner.clone()),
+            cwd: String::new(),
+            env: batch.env.clone(),
+            priority: batch.priority,
+            wait_horizon_unix_ms,
+            waiting_since_unix_ms: unix_time_ms(),
+            timeout_ms,
+            mutation_policy: batch.mutation_policy.clone(),
+            requesting_job_id: Some(batch.requesting_job_id.clone()),
+            affinity_key: merge_queue.map(|cell| cell.affinity_key.clone()),
+            executor,
+            pinned_executor_id: None,
+            placement_mobility: batch_placement_mobility(&batch.mutation_policy),
+            verdict_platforms,
+            avoided_executor_ids: avoided_executor_ids.clone(),
+            sealed_workspace_check: batch
+                .items
+                .first()
+                .and_then(|item| item.sealed_workspace_check.clone()),
+            project_requirements: Default::default(),
+            command_resource_identity: None,
+            resource_reservation: declared_batch_reservation(&batch.items),
+            learned_estimate: None,
+            scratch_sync: None,
+            // A merge-queue lane prefers the machine holding its warm cell, among
+            // the machines that fit; it never waits for it.
+            home_affinity: merge_queue.and_then(|cell| cell.warm_executor.clone()).map(
+                |executor_id| cairn_common::executor_protocol::HomeAffinity {
+                    runner_os: std::env::consts::OS.to_string(),
+                    previous_executor_id: Some(executor_id),
+                },
+            ),
+            publication: batch.publication,
+            // A cadence check's items run in the batch's own mode and carry no
+            // per-item override; only a merge-queue lane's class, pin and
+            // companion group need a newer executor.
+            required_peer_features: merge_queue
+                .map(|_| vec![cairn_common::executor_protocol::PeerFeature::MergeQueueLanes])
+                .unwrap_or_default(),
+            fenced_spawn: false,
+        });
     let items = batch
         .items
         .iter()
@@ -265,7 +299,7 @@ pub(crate) fn build_check_batch_wire(
             ),
             process: ProcessBatchItem {
                 stop_grace_ms: None,
-                stated_admission: None,
+                stated_admission,
                 header: item.name.clone(),
                 stream_id: item.stream_id.clone(),
                 execution: ProcessBatchExecution::Direct,

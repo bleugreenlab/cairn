@@ -4237,6 +4237,24 @@ pub struct PlacementPolicyEvidence {
     pub constrained_by_mobility: bool,
 }
 
+/// How long a merge-queue lane's cell stays pinned after the lane claims it
+/// ([`CellRequest::sticky_hold_ms`]), on the executor's own clock: long enough
+/// that a queue landing batches through a working day keeps each lane's warm
+/// target, short enough that a stopped queue frees its cells the same day.
+pub const MERGE_QUEUE_STICKY_HOLD_MS: u64 = 6 * 60 * 60 * 1000;
+
+impl CellRequest {
+    /// How long the cell this request claims stays pinned against idle
+    /// eviction: [`MERGE_QUEUE_STICKY_HOLD_MS`] for a merge-queue lane that
+    /// names its cell key, so the next batch on the lane builds
+    /// incrementally there; `None` for everything else, whose affinity only
+    /// orders eviction.
+    pub fn sticky_hold_ms(&self) -> Option<u64> {
+        (self.placement_work_class == PlacementWorkClass::MergeQueue && self.affinity_key.is_some())
+            .then_some(MERGE_QUEUE_STICKY_HOLD_MS)
+    }
+}
+
 /// The operator-facing class used to choose placement policy for a unit of work.
 ///
 /// This is deliberately separate from [`CellCommandClass`], which describes the
@@ -4249,6 +4267,11 @@ pub struct PlacementPolicyEvidence {
 pub enum PlacementWorkClass {
     ReviewChecks,
     WriteChecks,
+    /// A merge-queue batch lane (tenet 1547): a check whose verdict decides
+    /// whether a candidate lands on `main`. Placed like a check lane, ranked
+    /// ahead of every other kind of waiting work by the runner, and
+    /// interrupted only by the merge-queue coordinator itself.
+    MergeQueue,
     /// The conservative protocol default. A request from an older peer must not
     /// become newly spillable merely because it predates placement profiles.
     #[default]
@@ -4259,13 +4282,24 @@ pub enum PlacementWorkClass {
 
 impl PlacementWorkClass {
     /// Every class, in the order surfaces list them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ReviewChecks,
         Self::WriteChecks,
+        Self::MergeQueue,
         Self::AgentSessions,
         Self::DevInstances,
         Self::Services,
     ];
+
+    /// Whether this class is a check lane. A check lane builds a cell of its
+    /// own for a verdict, so it is never resident work, never given a node's
+    /// scratch, and never prepared from an unsealed workspace.
+    pub fn is_check_lane(self) -> bool {
+        match self {
+            Self::ReviewChecks | Self::WriteChecks | Self::MergeQueue => true,
+            Self::AgentSessions | Self::DevInstances | Self::Services => false,
+        }
+    }
 
     /// The wire spelling, for refusal text that has to match what a caller
     /// writes in a profile or reads in a placement record.
@@ -4273,6 +4307,7 @@ impl PlacementWorkClass {
         match self {
             Self::ReviewChecks => "reviewChecks",
             Self::WriteChecks => "writeChecks",
+            Self::MergeQueue => "mergeQueue",
             Self::AgentSessions => "agentSessions",
             Self::DevInstances => "devInstances",
             Self::Services => "services",
@@ -4380,6 +4415,7 @@ impl MachineRole {
             Self::BuildsOnly => match class {
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
+                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances
                 | PlacementWorkClass::Services => true,
@@ -4387,6 +4423,7 @@ impl MachineRole {
             Self::InferenceOnly => match class {
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
+                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances
                 | PlacementWorkClass::Services => false,
@@ -4395,6 +4432,7 @@ impl MachineRole {
                 PlacementWorkClass::Services => true,
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
+                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances => false,
             },
@@ -4404,6 +4442,7 @@ impl MachineRole {
             Self::PublishOnly => match class {
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
+                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances
                 | PlacementWorkClass::Services => false,
@@ -11490,7 +11529,9 @@ pub struct LearnedResourceEstimate {
 /// rather than a stated refusal, and it would charge Vite a full unit. Preview
 /// work is placed on the colocated executor alone, and there only when that
 /// peer supports the gate. An older runner never sends the variants.
-/// Older executors: gated by [`PeerFeature::BranchPreviewResidency`].
+/// Older executors: raises the minimum to this version, because cairn/9431's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/8583 does not move the number. CellRequest carries optional runner-side
 /// sealed Workspace preparation metadata. Preparation resolves it before dispatch
@@ -11869,7 +11910,21 @@ pub struct LearnedResourceEstimate {
 /// cairn/9163 record. So a runner gets nothing wrong talking to an older
 /// executor; it sees that executor's blips as storage failures, as it
 /// always has.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 204;
+///
+/// Version 205 (cairn/9431) carries merge-queue batch lanes (tenet 1547):
+/// the [`PlacementWorkClass::MergeQueue`] class; [`CellRequest::sticky_hold_ms`],
+/// which pins the cell a lane's affinity key claims against idle-ceiling and
+/// pressure-band eviction until the hold lapses (the critical band still takes
+/// it, after every unpinned idle cell); and a companion group on stated
+/// exclusive admission ([`StatedAdmission::companion_group`],
+/// [`StatedReservation::companion_group`], [`AloneHold::group`]), so lanes of
+/// one batch run beside each other and nothing outside the group compiles
+/// beside them. What a runner gets wrong talking to an older executor: that
+/// executor cannot decode the class, ignores the hold so a batch's warm cell is
+/// evicted like any other, and runs a grouped lane alone, serializing the
+/// batch. Merge-queue lanes are placed only on a peer at this version.
+/// Older executors: gated by [`PeerFeature::MergeQueueLanes`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11975,10 +12030,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// [`ResidencyHolder::BranchPreview`] and
-    /// [`ResidentProcessKind::BranchPreview`]. An older peer cannot decode
-    /// them, so no branch preview is held or spawned there.
-    BranchPreviewResidency,
     /// A batch whose caller stated a memory floor or exclusive admission
     /// ([`StatedAdmission`]). An older peer drops the statement: it admits
     /// interactive work under the floor and compile work beside the hold, so
@@ -12009,11 +12060,14 @@ pub enum PeerFeature {
     StandingGrants,
     /// A batch can refuse to start unless its accepted scratch head is available.
     HeldScratchInput,
+    /// Merge-queue batch lanes: the [`PlacementWorkClass::MergeQueue`] class,
+    /// a sticky cell hold, and companion-group exclusivity. An older peer
+    /// cannot decode the class, so no merge-queue lane is placed there.
+    MergeQueueLanes,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::BranchPreviewResidency,
         Self::StatedAdmission,
         Self::ObjectPlaneMirror,
         Self::WithheldLogins,
@@ -12021,6 +12075,7 @@ impl PeerFeature {
         Self::PreviewTemp,
         Self::StandingGrants,
         Self::HeldScratchInput,
+        Self::MergeQueueLanes,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12031,7 +12086,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::BranchPreviewResidency => "BranchPreviewResidency",
             Self::StatedAdmission => "StatedAdmission",
             Self::ObjectPlaneMirror => "ObjectPlaneMirror",
             Self::WithheldLogins => "WithheldLogins",
@@ -12039,13 +12093,13 @@ impl PeerFeature {
             Self::PreviewTemp => "PreviewTemp",
             Self::StandingGrants => "StandingGrants",
             Self::HeldScratchInput => "HeldScratchInput",
+            Self::MergeQueueLanes => "MergeQueueLanes",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::BranchPreviewResidency => "a branch preview's residency and processes",
             Self::StatedAdmission => {
                 "a batch whose caller stated a memory floor or exclusive admission"
             }
@@ -12060,6 +12114,9 @@ impl PeerFeature {
             Self::StandingGrants => "a cited standing grant's widening",
             Self::HeldScratchInput => {
                 "verification of an accepted scratch head before starting work"
+            }
+            Self::MergeQueueLanes => {
+                "a merge-queue lane's class, sticky cell and companion exclusivity"
             }
         }
     }
@@ -12179,8 +12236,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v196 executor sends, as v196's serializer writes
-    /// them (its wire shape is v184's recording with v196's number), read by
+    /// The frames a deployed v197 executor sends, as v197's serializer writes
+    /// them (its wire shape is v184's recording with v197's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -12191,32 +12248,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v196/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v197/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v196/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v197/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v196/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v197/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v196 Hello decodes as a Hello");
+            panic!("a v197 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v196"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v197"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v196 batch Result decodes as a completed outcome");
+            panic!("a v197 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -14612,6 +14669,10 @@ pub struct StatedReservation {
     /// admission until its process tree is gone.
     #[serde(default, skip_serializing_if = "is_false")]
     pub exclusive: bool,
+    /// The companion group an exclusive hold admits beside it
+    /// ([`StatedAdmission::companion_group`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_group: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -14635,12 +14696,21 @@ pub struct StatedAdmission {
     pub memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub exclusive: bool,
+    /// With `exclusive`, the work holds its machine alone except for work of
+    /// the same group: a merge-queue batch's lanes run beside each other, and
+    /// no compile outside the batch runs beside them (tenet 1547). An
+    /// identity, not a name: `merge-queue:{project}:{batch}` hashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_group: Option<u64>,
 }
 
 impl StatedAdmission {
     /// Whether it states nothing at all.
     pub fn is_empty(&self) -> bool {
-        self.class.is_none() && self.memory_bytes.is_none() && !self.exclusive
+        self.class.is_none()
+            && self.memory_bytes.is_none()
+            && !self.exclusive
+            && self.companion_group.is_none()
     }
 
     /// One batch's item statements as one: the heaviest stated class, the
@@ -14667,6 +14737,7 @@ impl StatedAdmission {
                 floors.reduce(u64::saturating_add)
             },
             exclusive: stated.iter().any(|stated| stated.exclusive),
+            companion_group: stated.iter().find_map(|stated| stated.companion_group),
         })
     }
 }
@@ -14758,6 +14829,13 @@ impl ResourceReservation {
     /// Whether the work's caller stated that it holds its machine alone.
     pub fn stated_exclusive(&self) -> bool {
         self.stated.is_some_and(|stated| stated.exclusive)
+    }
+
+    /// The companion group an exclusive statement admits beside the work.
+    pub fn companion_group(&self) -> Option<u64> {
+        self.stated
+            .filter(|stated| stated.exclusive)
+            .and_then(|stated| stated.companion_group)
     }
 
     /// What a lane of this work is charged once its test phase has been
@@ -15756,6 +15834,9 @@ pub struct Need {
     /// Its caller stated that it holds the machine alone: it is not admitted
     /// beside another lane that runs alone ([`fits`]).
     pub exclusive: bool,
+    /// The companion group of an exclusive statement: a lane running alone
+    /// in the same group is room for it ([`fits`]).
+    pub companion_group: Option<u64>,
     /// What the work asks of the fresh-pipe floor.
     pub work: crate::pipe_health::PipeFloorWork,
     /// Whether the work needs a cell on the machine's build volume.
@@ -15810,6 +15891,7 @@ impl Need {
             interactive,
             stated: reservation.stated.is_some(),
             exclusive: reservation.stated_exclusive(),
+            companion_group: reservation.companion_group(),
             work,
             needs_build_volume,
             provisions: provisions.map(str::to_string),
@@ -16163,7 +16245,11 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
         })
     };
     if need.compile || need.unclassified || need.exclusive {
-        if let Some(alone) = &room.alone {
+        // A lane running alone admits its own companion group beside it:
+        // while it holds, nothing outside the group compiles there.
+        if let Some(alone) = room.alone.as_ref().filter(|alone| {
+            need.companion_group.is_none() || alone.hold.group != need.companion_group
+        }) {
             return Err(memory_short(
                 need.memory_bytes.saturating_add(alone.charge_bytes),
                 Some(alone.hold.clone()),
@@ -16400,6 +16486,43 @@ impl AnnouncedRoom {
             closures: Vec::new(),
             ..drained
         }
+    }
+
+    /// This room once `need` is admitted to it: what a second need judged
+    /// against the same machine finds. Exclusive work leaves its alone hold,
+    /// so only its own companion group fits beside it.
+    pub fn admitting(&self, need: &Need) -> Self {
+        let mut room = self.clone();
+        if let Some(memory) = room.memory.as_mut() {
+            memory.owed_bytes = memory.owed_bytes.saturating_add(need.memory_bytes);
+        }
+        room.cores.committed = room
+            .cores
+            .committed
+            .saturating_add(u64::from(need.charged_cores));
+        if need.compile {
+            room.compiling = room.compiling.saturating_add(1);
+        }
+        if let Some(budget) = room.memory_budget.as_mut() {
+            budget.committed = budget.committed.saturating_add(need.budget_memory_bytes);
+        }
+        if let Some(budget) = room.disk_budget.as_mut() {
+            budget.committed = budget.committed.saturating_add(need.disk_bytes);
+        }
+        if let Some(disk) = room.disk.as_mut() {
+            disk.reserved_bytes = disk.reserved_bytes.saturating_add(need.disk_bytes);
+        }
+        if need.exclusive && room.alone.is_none() {
+            room.alone = Some(AloneRoom {
+                hold: AloneHold {
+                    request_id: String::new(),
+                    reason: AloneReason::CallerStated,
+                    group: need.companion_group,
+                },
+                charge_bytes: need.budget_memory_bytes,
+            });
+        }
+        room
     }
 
     /// Compile slots free, independent of the ordinary units testing pays.
@@ -17001,6 +17124,7 @@ mod room_tests {
         let floored = lane(Some(StatedReservation {
             floor_bytes: Some(18 * GIB),
             exclusive: false,
+            companion_group: None,
         }));
         assert_eq!(floored.test_phase_charge_bytes(4), Some(18 * GIB));
         let (charged, _) = lane_memory_charge(
@@ -17026,6 +17150,7 @@ mod room_tests {
                     stated: Some(StatedReservation {
                         floor_bytes: floor,
                         exclusive,
+                        companion_group: None,
                     }),
                     ..reservation(memory_bytes)
                 },
@@ -17071,6 +17196,7 @@ mod room_tests {
             hold: AloneHold {
                 request_id: "r1".into(),
                 reason: AloneReason::CallerStated,
+                group: None,
             },
             charge_bytes: 20 * GIB,
         });
@@ -17079,6 +17205,7 @@ mod room_tests {
                 stated: Some(StatedReservation {
                     floor_bytes: None,
                     exclusive: true,
+                    companion_group: None,
                 }),
                 ..reservation(GIB)
             },
@@ -17131,6 +17258,7 @@ mod room_tests {
             hold: AloneHold {
                 request_id: "r1".into(),
                 reason: AloneReason::CommandSetsJobs,
+                group: None,
             },
             charge_bytes: 20 * GIB,
         });
@@ -17232,6 +17360,7 @@ mod room_tests {
             hold: AloneHold {
                 request_id: "lane".into(),
                 reason: AloneReason::CommandSetsJobs,
+                group: None,
             },
             charge_bytes: 20 * GIB,
         });
@@ -17288,6 +17417,7 @@ mod room_tests {
             hold: AloneHold {
                 request_id: "r1".into(),
                 reason: AloneReason::CommandSetsJobs,
+                group: None,
             },
             charge_bytes: 20 * GIB,
         });
@@ -17320,6 +17450,7 @@ mod room_tests {
         let hold = AloneHold {
             request_id: "r1".into(),
             reason: AloneReason::CommandSetsJobs,
+            group: None,
         };
         assert_eq!(
             describe_memory_short(63 * GIB, Some(64 * GIB), 0, &[], 2 * GIB, Some(&hold)),
@@ -18095,6 +18226,10 @@ pub enum JobsSetBy {
 pub struct AloneHold {
     pub request_id: String,
     pub reason: AloneReason,
+    /// The companion group admitted beside the hold
+    /// ([`StatedAdmission::companion_group`]), when the caller named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -20469,6 +20604,22 @@ pub struct PersistentCellState {
     /// name it after the fact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeded_from: Option<CellSeed>,
+    /// Until when this cell is pinned against idle eviction, on this
+    /// executor's clock: set when a merge-queue lane claims it
+    /// ([`CellRequest::sticky_hold_ms`]), cleared when another cell claims the
+    /// same key. The idle ceiling and the pressure band never take a pinned
+    /// cell; the critical band takes it only after every unpinned idle cell.
+    /// The disk floors hold whatever is pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_until_unix_ms: Option<u64>,
+}
+
+impl PersistentCellState {
+    /// Whether the cell's merge-queue pin still holds at `now`.
+    pub fn is_sticky(&self, now_unix_ms: u64) -> bool {
+        self.sticky_until_unix_ms
+            .is_some_and(|until| now_unix_ms < until)
+    }
 }
 
 /// The latest completion of one work class in a cell.
@@ -31076,13 +31227,6 @@ impl ProcessBatch {
         {
             features.push(PeerFeature::HeldScratchInput);
         }
-        if self
-            .execution_residency
-            .as_ref()
-            .is_some_and(|fence| matches!(fence.holder, ResidencyHolder::BranchPreview { .. }))
-        {
-            features.push(PeerFeature::BranchPreviewResidency);
-        }
         features
     }
 
@@ -37337,6 +37481,7 @@ mod tests {
                 clone_source: None,
             },
             seeded_from: None,
+            sticky_until_unix_ms: None,
         };
         // Two more residencies, both dev instances: one launched against an
         // agent branch, which the row names by the work it belongs to, and one
@@ -41558,6 +41703,7 @@ mod stated_admission_tests {
             class: Some(CellCommandClass::ReleaseBuild),
             memory_bytes: Some(18 << 30),
             exclusive: true,
+            companion_group: None,
         };
         assert_eq!(
             item(Some(release)).command_class(),
@@ -41594,6 +41740,7 @@ mod stated_admission_tests {
             class: Some(CellCommandClass::ReleaseBuild),
             memory_bytes: None,
             exclusive: false,
+            companion_group: None,
         };
         assert!(!batch(vec![item(Some(class_only))])
             .required_peer_features()
@@ -41618,7 +41765,8 @@ mod stated_admission_tests {
         assert_eq!(
             AloneHold {
                 request_id: "r1".into(),
-                reason: AloneReason::CallerStated
+                reason: AloneReason::CallerStated,
+                group: None,
             }
             .describe(),
             "request r1 runs alone: its caller stated exclusive admission for work the executor cannot see; compile-class and unclassified work wait until it ends"

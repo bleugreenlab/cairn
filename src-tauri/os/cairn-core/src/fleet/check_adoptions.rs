@@ -2321,7 +2321,10 @@ mod tests {
 
     #[tokio::test]
     async fn remote_check_adoption_shutdown_guard_preserves_only_adoptable_remote_work() {
-        for consumer in ["main_cadence", "turn_end"] {
+        // A merge-queue lane survives an orderly stop like a cadence lane:
+        // its request's driver adopts it after the restart.
+        for consumer in ["main_cadence", "turn_end", "merge_queue"] {
+            let preserved = consumer != "turn_end";
             let claim = claim(consumer, "running");
             let (fleet, _db, mut remote) = fixture(claim.clone()).await;
             let key = identity(&claim);
@@ -2369,11 +2372,13 @@ mod tests {
                 take_frames(&mut remote)
                     .iter()
                     .any(|f| matches!(f, ExecutorMessage::Cancel { .. })),
-                consumer != "main_cadence"
+                !preserved,
+                "{consumer}"
             );
             assert_eq!(
                 fleet.left_running_attempt(&key).is_some(),
-                consumer == "main_cadence"
+                preserved,
+                "{consumer}"
             );
         }
     }

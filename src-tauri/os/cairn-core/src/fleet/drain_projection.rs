@@ -121,11 +121,7 @@ pub(super) fn protocol_refusal(blockers: &[DrainBlocker]) -> bool {
 /// there: a residency pin to it, for anything but a check lane. A check lane
 /// builds its own cell, so it is a new environment even when pinned.
 pub(super) fn resident_scope(pinned_here: bool, work_class: PlacementWorkClass) -> bool {
-    pinned_here
-        && !matches!(
-            work_class,
-            PlacementWorkClass::ReviewChecks | PlacementWorkClass::WriteChecks
-        )
+    pinned_here && !work_class.is_check_lane()
 }
 
 pub(super) fn resident_work(request: &CellRequest, executor_id: &str) -> bool {

@@ -208,7 +208,6 @@ pub(crate) async fn route_checks_settled_edge(
     }
     route_checks_settled(orch, &coords.node_segment, &uri, &snapshot)
         .await
-        .map(|_| ())
         .map_err(|error| {
             log::warn!("checks-settled edge for {uri}: routing failed ({error})");
             format!("{uri}: routing failed ({error})")

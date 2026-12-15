@@ -93,6 +93,9 @@ impl Snapshot {
             crate::fleet::seat::CheckSeat::Cadence { .. } => {
                 return Err("a write lane never answers a cadence".into())
             }
+            crate::fleet::seat::CheckSeat::MergeQueue { .. } => {
+                return Err("a write lane never answers a merge-queue batch".into())
+            }
         };
         if request.on_complete.is_some() || request.publication.is_some() {
             return Err(

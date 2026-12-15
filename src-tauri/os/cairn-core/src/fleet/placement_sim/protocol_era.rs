@@ -10,8 +10,7 @@
 //! capacity-replacement event's machine) and extraction read nothing else.
 use super::corpus::{Arrival, Corpus, Machine};
 use cairn_common::executor_protocol::{
-    judged_admission_kind, PeerFeature, PeerProtocol, EXECUTOR_PROTOCOL_VERSION,
-    MIN_SUPPORTED_EXECUTOR_PROTOCOL,
+    PeerFeature, PeerProtocol, EXECUTOR_PROTOCOL_VERSION, MIN_SUPPORTED_EXECUTOR_PROTOCOL,
 };
 use cairn_common::wire_vocabulary::CellAdmissionKind;
 use serde::Serialize;
@@ -44,7 +43,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 12] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 13] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -146,6 +145,14 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 12] = [
         gated_at: "0f0e9a48574e77cb063785c38074a89c4688f707",
         retired_by: "cairn://p/cairn/9344",
         minimum_raised_to: 196,
+    },
+    RetiredPeerFeature {
+        name: "BranchPreviewResidency",
+        since: 197,
+        retired_in: 205,
+        gated_at: "5986db18e954",
+        retired_by: "cairn://p/cairn/9431",
+        minimum_raised_to: 197,
     },
 ];
 
@@ -285,7 +292,10 @@ impl PeerProtocolEra {
         let peer = self
             .machine(machine.peer_protocol_version)
             .map_err(|error| format!("machine {}: {error}", machine.id))?;
-        Ok(judged_admission_kind(kind, peer))
+        // Every peer replay accepts is at or above the minimum, past the retired
+        // `ResidencyBesideAlone` gate, so it judges each kind as itself.
+        let _ = peer;
+        Ok(kind)
     }
 
     /// The distinct retired names `arrival` requires.
@@ -516,12 +526,8 @@ mod tests {
             let era = PeerProtocolEra::of(basis).unwrap();
             for recorded in MIN_SUPPORTED_EXECUTOR_PROTOCOL..=basis {
                 machine.peer_protocol_version = recorded;
-                let peer = PeerProtocol::accept(recorded).unwrap();
                 for kind in [Command, Residency] {
-                    assert_eq!(
-                        era.judged_kind(kind, &machine),
-                        Ok(judged_admission_kind(kind, peer))
-                    );
+                    assert_eq!(era.judged_kind(kind, &machine), Ok(kind));
                 }
             }
             for refused in [basis + 1, MIN_SUPPORTED_EXECUTOR_PROTOCOL - 1] {
@@ -685,6 +691,14 @@ mod tests {
                     "cairn://p/cairn/9344",
                     196
                 ),
+                (
+                    "BranchPreviewResidency",
+                    197,
+                    205,
+                    "5986db18e954",
+                    "cairn://p/cairn/9431",
+                    197
+                ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
@@ -733,17 +747,17 @@ mod tests {
         let mut resident = corpus.traces[0].arrivals[0].clone();
         resident.id = "retired-resident".into();
         resident.required_peer_features =
-            vec!["HealthOnlyUpdate".into(), "OperatorLoginShell".into()];
+            vec!["OperatorLoginShell".into(), "BlobPeerTransfer".into()];
         corpus.traces[0].initial_running.push(InitialRunning {
             arrival: resident,
             machine: "m01".into(),
             remaining_ms: 500,
         });
-        corpus.traces[0].arrivals[0].required_peer_features = vec!["HealthOnlyUpdate".into()];
+        corpus.traces[0].arrivals[0].required_peer_features = vec!["OperatorLoginShell".into()];
         let bytes = corpus.to_jsonl().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
-        let arrival = r#""required_peer_features":["HealthOnlyUpdate"]"#;
-        let seeded = r#""required_peer_features":["HealthOnlyUpdate","OperatorLoginShell"]"#;
+        let arrival = r#""required_peer_features":["OperatorLoginShell"]"#;
+        let seeded = r#""required_peer_features":["OperatorLoginShell","BlobPeerTransfer"]"#;
         assert!(text.contains(arrival) && text.contains(seeded));
         let parsed = Corpus::parse_jsonl(&bytes, Split::Tuning).unwrap();
         assert_eq!(parsed.to_jsonl().unwrap(), bytes);
@@ -752,13 +766,14 @@ mod tests {
             json!({"basis": HISTORICAL, "machine_versions": {HISTORICAL.to_string(): 1},
                 "capacity_event_versions": {},
                 "retired_requirements": {
-                    "BlobPeerTransfer": {"arrivals": 0, "seeded_occupants": 0},
+                    "BlobPeerTransfer": {"arrivals": 0, "seeded_occupants": 1},
                     "BoundedBatchPreparation": {"arrivals": 0, "seeded_occupants": 0},
-                    "HealthOnlyUpdate": {"arrivals": 1, "seeded_occupants": 1},
+                    "BranchPreviewResidency": {"arrivals": 0, "seeded_occupants": 0},
+                    "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
                     "ItemSandboxMode": {"arrivals": 0, "seeded_occupants": 0},
                     "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},
                     "LocalWeightReuse": {"arrivals": 0, "seeded_occupants": 0},
-                    "OperatorLoginShell": {"arrivals": 0, "seeded_occupants": 1},
+                    "OperatorLoginShell": {"arrivals": 1, "seeded_occupants": 1},
                     "OperatorUnsandboxed": {"arrivals": 0, "seeded_occupants": 0},
                     "ResidencyBesideAlone": {"arrivals": 0, "seeded_occupants": 0},
                     "PreviewSandbox": {"arrivals": 0, "seeded_occupants": 0},
@@ -776,10 +791,10 @@ mod tests {
         assert!(error.contains("peer_protocol_basis 0"), "{error}");
         // At its retirement a retired name is refused, and an unknown name is never dropped.
         let mut retired = corpus.clone();
-        retired.header.peer_protocol_basis = 197;
-        retired.machines[0].peer_protocol_version = 197;
+        retired.header.peer_protocol_basis = 198;
+        retired.machines[0].peer_protocol_version = 198;
         let error = retired.validate().unwrap_err();
-        assert!(error.contains("HealthOnlyUpdate"), "{error}");
+        assert!(error.contains("OperatorLoginShell"), "{error}");
         let mut unknown = fixture();
         unknown.traces[0].arrivals[1].required_peer_features = vec!["Unknown".into()];
         let error = unknown.validate().unwrap_err();

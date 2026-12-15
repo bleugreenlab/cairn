@@ -68,6 +68,7 @@ fn open_row(id: &str, suite: &str, commit: Option<&str>, state: &str) -> CheckRe
         cadence: Some(HANDOFF.into()),
         number: 1,
         selection: super::super::requests::RequestedSelection::Related,
+        merge_queue: None,
     }
 }
 

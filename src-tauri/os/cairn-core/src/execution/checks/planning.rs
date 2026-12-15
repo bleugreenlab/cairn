@@ -1020,7 +1020,10 @@ impl CheckPatience {
         Self {
             waiting_since_unix_ms: unix_time_ms_for_checks(),
             mobility: batch_placement_mobility(&batch.mutation_policy),
-            work_class: crate::execution::wire::check_placement_work_class(batch.priority),
+            work_class: crate::execution::wire::batch_placement_work_class(
+                batch.priority,
+                &batch.seat,
+            ),
         }
     }
 
@@ -1553,19 +1556,37 @@ pub(super) fn merge_batch_avoid(items: &[PlannedCheckBatchItem]) -> Result<Vec<S
     Ok(avoid)
 }
 
-pub(super) async fn submit_single_planned_check_batch(
-    orch: &Orchestrator,
-    batch: PlannedCheckBatchRequest,
-    wait: &GroupWait,
-    patience: &CheckPatience,
-) -> Result<PlannedCheckBatchOutcome, String> {
-    // Configuration conflicts are deterministic caller errors and must surface
-    // before any transient infrastructure preflight can obscure them.
+/// Why a planned batch has no wire to submit.
+pub(super) enum BatchWireRefusal {
+    /// Its items' configuration conflicts: the caller's mistake.
+    Configuration(String),
+    /// No single machine is clear for every item: a live condition of the
+    /// fleet ([`merge_batch_avoid`]).
+    NoSingleMachine(String),
+}
+
+impl std::fmt::Display for BatchWireRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configuration(error) | Self::NoSingleMachine(error) => f.write_str(error),
+        }
+    }
+}
+
+/// The wire `batch` is submitted as: one cell request under its items'
+/// merged selector, verdict platforms and avoided machines, carrying their
+/// one sealed configuration, and the items it runs. Every planned submission
+/// is built here, and merge-queue readiness prices the same wire.
+pub(super) fn planned_batch_wire(
+    batch: &PlannedCheckBatchRequest,
+    request_id: String,
+    attempt_id: String,
+) -> Result<crate::execution::wire::CheckBatchWire, BatchWireRefusal> {
     if batch.mutation_policy == MutationPolicy::PureVerdict && batch.items.len() != 1 {
-        return Err(format!(
+        return Err(BatchWireRefusal::Configuration(format!(
             "a verdict request carries exactly one suite, not {}",
             batch.items.len()
-        ));
+        )));
     }
     let sealed_workspace_check = batch
         .items
@@ -1576,21 +1597,49 @@ pub(super) async fn submit_single_planned_check_batch(
         .iter()
         .any(|item| item.sealed_workspace_check != sealed_workspace_check)
     {
-        return Err("checks in one batch name different sealed configurations".into());
+        return Err(BatchWireRefusal::Configuration(
+            "checks in one batch name different sealed configurations".into(),
+        ));
     }
-    let (executor, verdict_platforms) = merge_batch_selector(&batch.items)?;
-    // Unlike the two above, this is not a configuration error: it is a live
-    // condition of the fleet, so it is reported as a substrate refusal per item
-    // rather than as a caller mistake. Nothing is dispatched either way.
-    let avoided_executor_ids = match merge_batch_avoid(&batch.items) {
-        Ok(avoided) => avoided,
-        Err(conflict) => {
-            return Ok(PlannedCheckBatchOutcome::failed(
-                batch.items.iter().map(|item| item.index).collect(),
-                SubstrateFailure::new(SubstrateFailureShape::Dispatch, conflict),
-            ))
-        }
-    };
+    let (executor, verdict_platforms) =
+        merge_batch_selector(&batch.items).map_err(BatchWireRefusal::Configuration)?;
+    let avoided_executor_ids =
+        merge_batch_avoid(&batch.items).map_err(BatchWireRefusal::NoSingleMachine)?;
+    let mut wire = build_check_batch_wire(
+        batch,
+        request_id,
+        attempt_id,
+        executor,
+        verdict_platforms,
+        avoided_executor_ids,
+    );
+    wire.request.sealed_workspace_check = sealed_workspace_check;
+    Ok(wire)
+}
+
+pub(super) async fn submit_single_planned_check_batch(
+    orch: &Orchestrator,
+    batch: PlannedCheckBatchRequest,
+    wait: &GroupWait,
+    patience: &CheckPatience,
+) -> Result<PlannedCheckBatchOutcome, String> {
+    // Configuration conflicts are deterministic caller errors and must surface
+    // before any transient infrastructure preflight can obscure them.
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let wire =
+        match planned_batch_wire(&batch, request_id.clone(), uuid::Uuid::new_v4().to_string()) {
+            Ok(wire) => wire,
+            Err(BatchWireRefusal::Configuration(error)) => return Err(error),
+            // A live condition of the fleet, not a caller mistake, so it is
+            // reported as a substrate refusal per item. Nothing is dispatched
+            // either way.
+            Err(BatchWireRefusal::NoSingleMachine(conflict)) => {
+                return Ok(PlannedCheckBatchOutcome::failed(
+                    batch.items.iter().map(|item| item.index).collect(),
+                    SubstrateFailure::new(SubstrateFailureShape::Dispatch, conflict),
+                ))
+            }
+        };
     if let Some(failure) =
         active_build_service_failure(&orch.build_service_diagnostic_snapshot("sccache"))
     {
@@ -1600,7 +1649,6 @@ pub(super) async fn submit_single_planned_check_batch(
                 .implicating_build_service(),
         ));
     }
-    let request_id = uuid::Uuid::new_v4().to_string();
     let mut temporary_ref = match publish_check_commit_ref(
         orch,
         Path::new(&batch.repository),
@@ -1620,21 +1668,12 @@ pub(super) async fn submit_single_planned_check_batch(
     };
     // What the parked forecast is re-read against while the batch waits.
     let wait_scope = (
-        executor.clone(),
-        verdict_platforms.clone(),
-        avoided_executor_ids.clone(),
-    );
-    let wire = build_check_batch_wire(
-        &batch,
-        request_id,
-        uuid::Uuid::new_v4().to_string(),
-        executor,
-        verdict_platforms,
-        avoided_executor_ids,
+        wire.request.executor.clone(),
+        wire.request.verdict_platforms.clone(),
+        wire.request.avoided_executor_ids.clone(),
     );
     let indexed: Vec<_> = batch.items.iter().map(|item| item.index).collect();
     let mut request = wire.request;
-    request.sealed_workspace_check = sealed_workspace_check;
     // All groups, including capacity retries, share the wave's waiting origin.
     // Check requests retain the wire's durable parked horizon; elapsed time has
     // no authority to turn an unanswered check into a verdict.

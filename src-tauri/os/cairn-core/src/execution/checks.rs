@@ -1155,6 +1155,10 @@ pub enum CheckConsumer {
     Write,
     TurnEnd,
     MainCadence,
+    /// A merge-queue batch lane (tenet 1547). Filed and aborted only by the
+    /// merge-queue coordinator; never superseded, never joined to another
+    /// consumer's execution.
+    MergeQueue,
 }
 
 impl CheckConsumer {
@@ -1164,6 +1168,7 @@ impl CheckConsumer {
             Self::Write => "write",
             Self::TurnEnd => "turn_end",
             Self::MainCadence => "main_cadence",
+            Self::MergeQueue => "merge_queue",
         }
     }
 
@@ -1173,6 +1178,7 @@ impl CheckConsumer {
             Self::Write => "write",
             Self::TurnEnd => "review",
             Self::MainCadence => "main",
+            Self::MergeQueue => "merge_queue",
         }
     }
 }

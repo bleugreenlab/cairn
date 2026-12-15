@@ -4535,6 +4535,7 @@ mod process_peak_tests {
                             class: Some(CellCommandClass::ReleaseBuild),
                             memory_bytes: Some(18 * GIB),
                             exclusive: true,
+                            companion_group: None,
                         }),
                         ..BuildJobs::new(20)
                     }),

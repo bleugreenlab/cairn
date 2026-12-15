@@ -2223,6 +2223,168 @@ pub(crate) struct CheckRunProducer {
     pub(crate) seat: crate::fleet::seat::CheckSeat,
 }
 
+/// What a resolved contract submits for its verdict, less each attempt's
+/// command and stream: the item every attempt carries, the rank it waits at,
+/// and whose request it is.
+#[derive(Clone)]
+pub(super) struct ContractSubmission {
+    producer: CheckProducer,
+    project_id: String,
+    repository: String,
+    store_dir: PathBuf,
+    sealed_commit: String,
+    requesting_job_id: String,
+    owner_job_id: Option<String>,
+    node_kind: String,
+    priority: CellPriority,
+    pub(super) item: PlannedCheckBatchItem,
+    seat: crate::fleet::seat::CheckSeat,
+}
+
+impl ContractSubmission {
+    /// The request one attempt submits.
+    pub(super) fn request(
+        self,
+        command: String,
+        stream_id: String,
+        status_board: Option<CheckStatusBoard>,
+    ) -> PlannedCheckRequest {
+        PlannedCheckRequest {
+            producer: self.producer,
+            project_id: self.project_id.clone(),
+            repository: self.repository,
+            store_dir: self.store_dir,
+            sealed_commit: self.sealed_commit,
+            requesting_job_id: self.requesting_job_id,
+            owner: cairn_common::executor_protocol::CellOwnerRef {
+                project_id: self.project_id,
+                project_key: None,
+                issue_number: None,
+                job_id: self.owner_job_id,
+                execution_seq: None,
+                node_kind: Some(self.node_kind),
+            },
+            priority: self.priority,
+            env: Vec::new(),
+            item: PlannedCheckBatchItem {
+                command,
+                stream_id,
+                ..self.item
+            },
+            run_context: None,
+            status_board,
+            on_complete: None,
+            seat: self.seat,
+            publication: None,
+        }
+    }
+}
+
+/// The [`ContractSubmission`] of a resolved contract run as `producer`: the
+/// base-relative transport it ships, the suppression counters it is live
+/// against, and its rank (a merge-queue lane's write-check rank, the
+/// executor's rank above review; every other configured run's review rank).
+/// A run submits it; merge-queue readiness prices it
+/// ([`contract_verdict_wire`]).
+pub(super) async fn contract_submission(
+    orch: &Orchestrator,
+    contract: &CheckContractSnapshot,
+    producer: &CheckRunProducer,
+) -> Result<ContractSubmission, String> {
+    let check_name = contract.plan.name.as_str();
+    let transport_env = {
+        let change = contract.change.clone();
+        let name = check_name.to_string();
+        tokio::task::spawn_blocking(move || base_relative_transport_for(&change, &name))
+            .await
+            .map_err(|error| format!("manual check transport task failed: {error}"))
+            .and_then(|transport| transport)
+    }
+    .map_err(|error| {
+        format!(
+            "Manual-check planning infrastructure failure: could not compute the base-relative \
+             inputs {check_name} runs against: {error}"
+        )
+    })?;
+    let priority = if producer.seat.merge_queue_cell().is_some() {
+        CellPriority::WriteCheck
+    } else {
+        CellPriority::ReviewCheck
+    };
+    let context = &contract.context;
+    let infra_scopes = plan_infra_scopes(
+        Some(orch),
+        InfraScopeInputs {
+            project_id: &context.project_id,
+            workspace_policy: contract.workspace_policy.as_ref(),
+            job_id: &context.job_id,
+            commit_sha: &context.commit_sha,
+            repository: &contract.repository_path,
+            mutation_policy: MutationPolicy::PureVerdict,
+            work_class: crate::execution::wire::batch_placement_work_class(
+                priority,
+                &producer.seat,
+            ),
+        },
+        &[CheckPlacementQuestion {
+            selector: contract.placement.selector.clone(),
+            verdict_platforms: contract.placement.verdict_platforms.clone(),
+            compiles_rust: CheckPlacementQuestion::command_compiles_rust(&contract.plan.command),
+        }],
+    )
+    .await;
+    let mut item = manual_check_batch_item(
+        check_name,
+        &context.input_hash,
+        &contract.configured_check,
+        &contract.placement,
+        contract.plan.resource_class,
+        contract.plan.memory_class,
+        contract.timeout_ms,
+        infra_scopes[0].clone(),
+        transport_env,
+    );
+    item.sealed_workspace_check = contract.sealed_workspace_check.clone();
+    Ok(ContractSubmission {
+        producer: producer.identity.clone(),
+        project_id: context.project_id.clone(),
+        repository: contract.repository_path.clone(),
+        store_dir: crate::jj::project_store_dir(
+            &orch.config_dir,
+            Path::new(&contract.repository_path),
+        ),
+        sealed_commit: context.commit_sha.clone(),
+        requesting_job_id: context.job_id.clone(),
+        owner_job_id: producer.owner_job_id.clone(),
+        node_kind: producer.node_kind.clone(),
+        priority,
+        item,
+        seat: producer.seat.clone(),
+    })
+}
+
+/// The wire a run of `contract` as `producer` would submit, built exactly as
+/// the run builds it, for merge-queue readiness to price without placing.
+pub(super) async fn contract_verdict_wire(
+    orch: &Orchestrator,
+    contract: &CheckContractSnapshot,
+    producer: &CheckRunProducer,
+) -> Result<crate::execution::wire::CheckBatchWire, String> {
+    let request = contract_submission(orch, contract, producer)
+        .await?
+        .request(
+            contract.plan.command.clone(),
+            format!("{}:readiness", contract.plan.name),
+            None,
+        );
+    super::planning::planned_batch_wire(
+        &request.into_batch(MutationPolicy::PureVerdict),
+        format!("readiness:{}", uuid::Uuid::new_v4()),
+        "readiness".into(),
+    )
+    .map_err(|refusal| refusal.to_string())
+}
+
 /// Execute one resolved configured-check contract and record its observation.
 /// The executing half of the trusted manual producer, shared with the main
 /// cadence.
@@ -2257,30 +2419,14 @@ pub(crate) async fn execute_check_contract(
             .filter(|capture| capture.head_after == result.commit_sha);
         return Ok(result);
     }
+    let mut submission = contract_submission(orch, &contract, &producer).await?;
     let check_name = contract.plan.name.clone();
     let check_name = check_name.as_str();
     let capture = contract.capture;
     let related = contract.related;
     let placement = contract.placement;
     let context = contract.context;
-    let sealed_workspace_check = contract.sealed_workspace_check;
-    let repository_path = contract.repository_path;
-    let repository = PathBuf::from(&repository_path);
     let plan = contract.plan;
-    let transport_env = {
-        let change = contract.change;
-        let name = check_name.to_string();
-        tokio::task::spawn_blocking(move || base_relative_transport_for(&change, &name))
-            .await
-            .map_err(|error| format!("manual check transport task failed: {error}"))
-            .and_then(|transport| transport)
-    }
-    .map_err(|error| {
-        format!(
-            "Manual-check planning infrastructure failure: could not compute the base-relative \
-             inputs {check_name} runs against: {error}"
-        )
-    })?;
     let keyed = vec![(plan.clone(), context.input_hash.clone())];
     let sealed_coordinates = vec![contract.sealed_coordinate];
     let progress_notify = progress.clone();
@@ -2294,69 +2440,28 @@ pub(crate) async fn execute_check_contract(
         }),
     );
     status_board.request = request_cell;
-    let timeout_ms = contract.timeout_ms;
-    let store_dir = crate::jj::project_store_dir(&orch.config_dir, &repository);
     let CheckRunProducer {
         identity: producer_identity,
         tool_use_id,
-        node_kind,
-        owner_job_id,
-        seat,
-        adopt: _,
+        ..
     } = producer;
     let project_id = context.project_id.clone();
     let job_id = context.job_id.clone();
     let commit_sha = context.commit_sha.clone();
-    let command_check = contract.configured_check;
-    let submission_orch = orch.clone();
-    let submission_repo = repository_path.clone();
-    let submission_store = store_dir.clone();
-    let submission_project = project_id.clone();
-    let submission_job = job_id.clone();
-    let submission_commit = commit_sha.clone();
-    let submission_tool = tool_use_id.clone();
     let snapshot_command = plan.command.clone();
-    let infra_scopes = plan_infra_scopes(
-        Some(orch),
-        InfraScopeInputs {
-            project_id: &project_id,
-            workspace_policy: contract.workspace_policy.as_ref(),
-            job_id: &job_id,
-            commit_sha: &commit_sha,
-            repository: &repository_path,
-            mutation_policy: MutationPolicy::PureVerdict,
-            work_class: crate::fleet::PlacementWorkClass::ReviewChecks,
-        },
-        &[CheckPlacementQuestion {
-            selector: placement.selector.clone(),
-            verdict_platforms: placement.verdict_platforms.clone(),
-            compiles_rust: CheckPlacementQuestion::command_compiles_rust(&plan.command),
-        }],
-    )
-    .await;
-    let mut item_template = manual_check_batch_item(
-        check_name,
-        &context.input_hash,
-        &command_check,
-        &placement,
-        plan.resource_class,
-        plan.memory_class,
-        timeout_ms,
-        infra_scopes[0].clone(),
-        transport_env,
-    );
-    item_template.sealed_workspace_check = sealed_workspace_check;
-    item_template.recording_plan = Some(CheckAdoptionRecordingPlan::new(
+    submission.item.recording_plan = Some(CheckAdoptionRecordingPlan::new(
         &plan,
         &sealed_coordinates[0],
         &job_id,
         &tool_use_id,
-        &item_template.env,
+        &submission.item.env,
         &producer_identity,
     ));
+    let infra_scopes = vec![submission.item.infra_scopes.clone()];
+    let submission_orch = orch.clone();
+    let submission_tool = tool_use_id.clone();
     let attempts = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
     let submitted_attempts = attempts.clone();
-    let submitted_producer = producer_identity.clone();
     let outcomes = run_planned_checks_with_board(
         db.clone(),
         &project_id,
@@ -2378,52 +2483,16 @@ pub(crate) async fn execute_check_contract(
         retry,
         move |_index, command, stream_id| {
             let orch = submission_orch.clone();
-            let repository = submission_repo.clone();
-            let store_dir = submission_store.clone();
-            let project_id = submission_project.clone();
-            let job_id = submission_job.clone();
-            let commit_sha = submission_commit.clone();
+            let submission = submission.clone();
             let tool_use_id = submission_tool.clone();
-            let item_template = item_template.clone();
             let snapshot_command = snapshot_command.clone();
             let status_board = status_board.clone();
-            let node_kind = node_kind.clone();
-            let owner_job_id = owner_job_id.clone();
-            let seat = seat.clone();
             let attempts = submitted_attempts.clone();
-            let submitted_producer = submitted_producer.clone();
             async move {
                 require_snapshot_command(&snapshot_command, &command)?;
                 let mut batch_outcome = submit_planned_check(
                     &orch,
-                    PlannedCheckRequest {
-                        producer: submitted_producer.clone(),
-                        project_id: project_id.clone(),
-                        repository,
-                        store_dir,
-                        sealed_commit: commit_sha,
-                        requesting_job_id: job_id.clone(),
-                        owner: cairn_common::executor_protocol::CellOwnerRef {
-                            project_id,
-                            project_key: None,
-                            issue_number: None,
-                            job_id: owner_job_id,
-                            execution_seq: None,
-                            node_kind: Some(node_kind),
-                        },
-                        priority: CellPriority::ReviewCheck,
-                        env: Vec::new(),
-                        item: PlannedCheckBatchItem {
-                            command,
-                            stream_id,
-                            ..item_template
-                        },
-                        run_context: None,
-                        status_board: Some(status_board.clone()),
-                        on_complete: None,
-                        seat,
-                        publication: None,
-                    },
+                    submission.request(command, stream_id, Some(status_board)),
                 )
                 .await?;
                 if let Some(request) = &batch_outcome.request {

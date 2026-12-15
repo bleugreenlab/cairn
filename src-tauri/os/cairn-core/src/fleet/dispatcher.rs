@@ -1475,12 +1475,8 @@ impl Dispatcher {
             return Effects::default();
         }
         entry.waiting.seat = seat;
-        if let Seat::Cadence {
-            standing_from_unix_ms,
-            ..
-        } = seat
-        {
-            let stands = standing_from_unix_ms.max(now_unix_ms);
+        if let Some(entitled_from) = seat.entitled_from() {
+            let stands = entitled_from.max(now_unix_ms);
             if stands < entry.waiting.reserve_from_unix_ms {
                 self.deadlines
                     .remove(&(entry.waiting.reserve_from_unix_ms, entry_id.to_string()));
@@ -3587,6 +3583,33 @@ mod tests {
             assert_eq!(offered(&freed), [if lifted { "e0" } else { "e1" }]);
             assert!(d.stranded(now).is_empty());
         }
+    }
+
+    /// A merge-queue lane takes freed room before an older, aged review entry
+    /// and before a main-cadence lane past its ceiling, whatever their age.
+    #[test]
+    fn a_merge_queue_lane_goes_before_aged_review_and_a_standing_cadence_lane() {
+        let now = 60_000;
+        let each = need(16, 40);
+        let mut review = waiting(0, &["a"], &each);
+        review.queued_at_unix_ms = 0;
+        let mut cadence = waiting(1, &["a"], &each);
+        cadence.seat = Seat::cadence(0);
+        cadence.queued_at_unix_ms = 1_000;
+        let mut merge = waiting(2, &["a"], &each);
+        merge.seat = Seat::MergeQueue { recovery: false };
+        merge.queued_at_unix_ms = 50_000;
+        assert!(merge.rank(now) > cadence.rank(now));
+        assert!(cadence.rank(now) > review.rank(now));
+
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+        for entry in [review, cadence, merge] {
+            d.enqueue(entry, now, &mut yes());
+        }
+        let freed = d.set_room("a", 1, 2, room(32, 64), now, &mut yes());
+        assert_eq!(offered(&freed), ["e2"]);
     }
 
     /// Yielding never strands idle room: a lone one-off run is offered at

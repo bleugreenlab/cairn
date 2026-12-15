@@ -1004,6 +1004,282 @@ async fn cancel_settles_queued_before_placement_and_running_as_incomplete() {
     let settled = row(&orch, &running).await;
     assert_eq!(settled.state, "cancelled");
 }
+/// A merge-queue lane is refused by every cancel path but the coordinator's
+/// abort, which cancels it once and leaves it settled on a second call.
+#[tokio::test]
+async fn only_the_merge_queue_abort_cancels_a_merge_queue_lane() {
+    let (_root, orch) = row_fixture().await;
+    let lane = insert_request(
+        &orch,
+        "queued",
+        "consumer='merge_queue',requester_job_id=NULL,merge_queue_batch_id='b1',
+         merge_queue_lane='rust-tests',merge_queue_recovery=1,merge_queue_isolation='batch'",
+    )
+    .await;
+    let open = row(&orch, &lane).await;
+    assert_eq!(
+        open.merge_queue,
+        Some(MergeQueueRowLane {
+            batch_id: "b1".into(),
+            lane: "rust-tests".into(),
+            recovery: true,
+            isolation: MergeQueueIsolation::Batch,
+        })
+    );
+    for by in ["operator", "the merge of its requester's issue"] {
+        assert_eq!(
+            cancel_check_request(&orch, &orch.db.local, &open, by).await,
+            Err(MERGE_QUEUE_CANCEL_REFUSAL.to_string())
+        );
+    }
+    cancel_requests_of_stopped_job(&orch, "j").await;
+    assert!(
+        row(&orch, &lane).await.is_open(),
+        "no requester stop reaches it"
+    );
+
+    let aborted = abort_merge_queue_batch(&orch, "b1", "ejected")
+        .await
+        .unwrap();
+    assert_eq!(aborted, vec![lane.clone()]);
+    let settled = row(&orch, &lane).await;
+    assert_eq!(settled.state, "cancelled");
+    assert!(settled
+        .evidence
+        .as_deref()
+        .is_some_and(|evidence| evidence.contains("merge-queue:ejected")));
+    assert!(abort_merge_queue_batch(&orch, "b1", "ejected")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// A merge-queue lane's settlement wakes readiness only once the row has
+/// left the open states, so a probe woken by that change alone finds the
+/// lane free.
+#[tokio::test]
+async fn a_merge_queue_settlement_wakes_readiness_once_the_lane_is_free() {
+    let (_root, orch) = row_fixture().await;
+    insert_request(
+        &orch,
+        "queued",
+        "consumer='merge_queue',requester_job_id=NULL,merge_queue_batch_id='b2',
+         merge_queue_lane='rust-lint',merge_queue_recovery=0,merge_queue_isolation='shared'",
+    )
+    .await;
+    let mut wake = orch.fleet.merge_queue_room_changes();
+    wake.borrow_and_update();
+    abort_merge_queue_batch(&orch, "b2", "ejected")
+        .await
+        .unwrap();
+    assert!(
+        wake.has_changed().unwrap(),
+        "the settlement wakes readiness"
+    );
+    let open = orch
+        .db
+        .local
+        .query_opt_text(
+            format!(
+                "SELECT id FROM check_requests
+                  WHERE merge_queue_lane='rust-lint' AND state IN {OPEN_STATES}"
+            ),
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(open, None, "on that wake alone, the lane reads free");
+}
+
+/// A project whose `main` declares the compile suites `tests` and `lint`.
+async fn readiness_fixture(bin: &str) -> BranchFixture {
+    readiness_fixture_with(bin, "").await
+}
+
+/// [`readiness_fixture`], with `policy` (more `.cairn/config.yaml` keys)
+/// declared beside the suites.
+async fn readiness_fixture_with(bin: &str, policy: &str) -> BranchFixture {
+    let policy = policy.to_string();
+    branch_fixture_with(
+        bin,
+        move |repo| {
+            use crate::jj::testing::git;
+            std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+            std::fs::write(
+                repo.join(".cairn/config.yaml"),
+                format!("checks:\n  tests:\n    command: cargo test\n    when: review\n  lint:\n    command: cargo clippy\n    when: review\n{policy}"),
+            )
+            .unwrap();
+            git(repo, &["add", "-A"]);
+            git(repo, &["commit", "-q", "-m", "declare suites"]);
+        },
+        "",
+    )
+    .await
+}
+
+/// Sealed `lanes` given as (lane key, suite, the machine an explicit selector
+/// names).
+fn sealed(lanes: &[(&str, &str, Option<&str>)]) -> Vec<SealedLane> {
+    lanes
+        .iter()
+        .map(|(key, suite, machine)| SealedLane {
+            lane_key: key.to_string(),
+            suite: suite.to_string(),
+            selection: RequestedSelection::Full,
+            executor: machine.map(|name| cairn_common::executor_protocol::ExecutorSelector {
+                name: Some(name.into()),
+                ..Default::default()
+            }),
+        })
+        .collect()
+}
+
+/// Readiness asks about the lanes submission would file: every suite of a
+/// multi-suite batch, a lane its explicit selector routes to one machine
+/// (ready only when that machine has room, however much room another has),
+/// and an open batch found under the lane key its row was filed with.
+#[tokio::test]
+async fn readiness_models_each_sealed_lane_as_submission_files_it() {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = readiness_fixture(&bin).await;
+    let orch = &fixture.orch;
+    let _alpha = orch.fleet.attach_reported_remote_for_test("alpha", "p");
+    let _beta = orch.fleet.attach_reported_remote_for_test("beta", "p");
+    let routed = sealed(&[
+        ("tests", "tests", None),
+        ("lint@beta", "lint", Some("beta")),
+    ]);
+    let unrouted = sealed(&[("tests", "tests", None), ("lint", "lint", None)]);
+    let main = fixture.main.as_str();
+    let ready = |lanes: Vec<SealedLane>| async move {
+        merge_queue_pool_ready(orch, "p", main, MergeQueueIsolation::Shared, &lanes)
+            .await
+            .unwrap()
+    };
+    assert!(ready(routed.clone()).await);
+
+    orch.fleet.announce_memory_for_test("beta", 1);
+    assert!(
+        !ready(routed.clone()).await,
+        "the routed lane waits for beta, though alpha has room for it"
+    );
+    assert!(ready(unrouted.clone()).await);
+
+    orch.fleet.announce_memory_for_test("beta", 512);
+    orch.fleet.set_update_hold_for_test("beta", true);
+    assert!(
+        !ready(routed.clone()).await,
+        "dispatch offers an updating beta nothing, however much room it announced"
+    );
+    assert!(ready(unrouted.clone()).await);
+    orch.fleet.set_update_hold_for_test("beta", false);
+    assert!(ready(routed.clone()).await);
+
+    insert_request(
+        orch,
+        "queued",
+        "consumer='merge_queue',requester_job_id=NULL,merge_queue_batch_id='earlier',
+         merge_queue_lane='lint@beta',merge_queue_recovery=0,merge_queue_isolation='shared'",
+    )
+    .await;
+    assert!(!ready(routed).await, "a batch is open on lint@beta");
+    assert!(ready(unrouted).await);
+}
+
+/// Asking readiness records nothing about the project: a revision that sets
+/// up and populates its worktree leaves the fleet's known requirements and
+/// colocated routing as they were, since no lane may ever be filed.
+#[tokio::test]
+async fn readiness_records_nothing_a_revisions_policy_would_route_by() {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = readiness_fixture_with(
+        &bin,
+        "setupCommands:\n  - bun install\nmaterialization:\n  populate:\n    copy: [.env]\n",
+    )
+    .await;
+    let orch = &fixture.orch;
+    let _alpha = orch.fleet.attach_reported_remote_for_test("alpha", "p");
+    let lanes = sealed(&[("tests", "tests", None), ("lint", "lint", None)]);
+    merge_queue_pool_ready(
+        orch,
+        "p",
+        &fixture.main,
+        MergeQueueIsolation::Shared,
+        &lanes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        orch.fleet.recorded_preparation_for_test("p"),
+        (false, false),
+        "no known requirements and no colocated population were recorded"
+    );
+}
+
+/// A lane is priced as its execution would price it: by what its suite has
+/// been learned to need on the machine, with a batch-isolated lane's
+/// exclusive admission within its batch applied over that learned need.
+#[tokio::test]
+async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
+    const GIB: u64 = 1 << 30;
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = readiness_fixture(&bin).await;
+    let orch = &fixture.orch;
+    let _alpha = orch.fleet.attach_reported_remote_for_test("alpha", "p");
+    orch.fleet.announce_memory_for_test("alpha", 48);
+    let lanes = sealed(&[("tests", "tests", None)]);
+    let batch = MergeQueueIsolation::Batch;
+    let needs = || async {
+        let wires =
+            super::merge_queue::merge_queue_lane_wires(orch, "p", &fixture.main, batch, &lanes)
+                .await
+                .unwrap()
+                .expect("no batch is open");
+        let identity = wires[0].items[0]
+            .process
+            .command_resource_identity
+            .clone()
+            .expect("a configured suite names its identity");
+        let mut needs = orch
+            .fleet
+            .merge_queue_lane_needs(orch, wires)
+            .await
+            .unwrap();
+        (
+            identity,
+            needs.remove(0).remove("alpha").expect("alpha is offered"),
+        )
+    };
+    let (identity, prior) = needs().await;
+    let group = Some(super::merge_queue::companion_group("p", "readiness"));
+    assert!(prior.exclusive && prior.companion_group == group);
+    assert!(prior.memory_bytes < 48 * GIB);
+    let ready = || async {
+        merge_queue_pool_ready(orch, "p", &fixture.main, batch, &lanes)
+            .await
+            .unwrap()
+    };
+    assert!(ready().await);
+
+    orch.fleet
+        .seed_learned_peak_for_test(orch.db.local.clone(), "alpha", &identity, 64 * GIB)
+        .await;
+    let (_, learned) = needs().await;
+    assert!(learned.memory_bytes >= 64 * GIB, "{}", learned.memory_bytes);
+    assert!(
+        learned.exclusive && learned.companion_group == group,
+        "the batch's admission stands over the learned need"
+    );
+    assert!(!ready().await);
+}
+
 /// A row whose lane recorded before the restart takes that observation at
 /// re-arm and runs nothing.
 #[tokio::test]

@@ -39,6 +39,10 @@ pub(crate) struct PlacementDemand {
     selector: Option<ExecutorSelector>,
     pinned_executor_id: Option<String>,
     avoided_executor_ids: BTreeSet<String>,
+    /// A merge-queue lane's cell key. A merge-queue lane keeps an execution
+    /// of its own: it carries its own cell pin and admission, and no other
+    /// consumer's withdrawal may take it down (tenet 1547).
+    merge_queue_lane: Option<String>,
 }
 
 impl PlacementDemand {
@@ -55,6 +59,9 @@ impl PlacementDemand {
                 .filter(|selector| !selector.is_empty()),
             pinned_executor_id: request.pinned_executor_id.clone(),
             avoided_executor_ids: request.avoided_executor_ids.iter().cloned().collect(),
+            merge_queue_lane: (request.placement_work_class
+                == cairn_common::executor_protocol::PlacementWorkClass::MergeQueue)
+                .then(|| request.affinity_key.clone().unwrap_or_default()),
         }
     }
 
@@ -81,7 +88,8 @@ impl PlacementDemand {
             (None, Some(_)) => false,
             (Some(held), Some(wanted)) => selector_meets(held, wanted),
         };
-        platforms && pinned && avoided && selector
+        let merge_queue = self.merge_queue_lane == wanted.merge_queue_lane;
+        platforms && pinned && avoided && selector && merge_queue
     }
 }
 

@@ -133,7 +133,7 @@ struct Pending {
 /// The dispatcher and the runner state its decisions are carried out with.
 #[derive(Default)]
 pub(super) struct Placing {
-    core: Dispatcher,
+    pub(super) core: Dispatcher,
     pending: HashMap<String, Pending>,
     /// Each attached machine's placement facts as last figured, so a post
     /// that changes none of them figures nothing.
@@ -685,10 +685,10 @@ fn account_rows(
 
 /// What one entry needs on the machines it may run on.
 #[derive(Default)]
-struct Figured {
+pub(super) struct Figured {
     restart_dependent: bool,
     restart: Option<preference_inputs::RestartFigures>,
-    candidates: HashMap<String, Candidate>,
+    pub(super) candidates: HashMap<String, Candidate>,
     resolved: HashMap<String, resource_profiles::ResolvedResourceProfile>,
     /// Machines whose size can never hold one process of this work, and
     /// older executors that cannot take the reservation resolved there until
@@ -1125,18 +1125,13 @@ impl Fleet {
         let seat = self.seat_of(leader);
         placing.seat_reads += 1;
         let read = placing.seat_reads;
-        if let (
-            Seat::Cadence {
-                standing_from_unix_ms,
-                ..
-            },
-            Some(pending),
-        ) = (seat, placing.pending.get_mut(&entry_id))
+        if let (Some(entitled_from), Some(pending)) =
+            (seat.entitled_from(), placing.pending.get_mut(&entry_id))
         {
             if !pending.interactive {
                 pending.reserve_from_unix_ms = pending
                     .reserve_from_unix_ms
-                    .min(standing_from_unix_ms.max(unix_time_ms()));
+                    .min(entitled_from.max(unix_time_ms()));
             }
         }
         self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
@@ -1147,7 +1142,7 @@ impl Fleet {
         self.queue.set_seat(leader, seat, read);
     }
 
-    fn lock_placing(&self) -> std::sync::MutexGuard<'_, Placing> {
+    pub(super) fn lock_placing(&self) -> std::sync::MutexGuard<'_, Placing> {
         self.placing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1400,7 +1395,7 @@ impl Fleet {
 
     /// What this entry needs on each machine it may run on, worked out off
     /// every lock. `only` limits it to one machine.
-    async fn figure(
+    pub(super) async fn figure(
         &self,
         request: &CellRequest,
         plan: Option<&ReservationPlan>,
@@ -1562,10 +1557,7 @@ impl Fleet {
                 assemble_candidate(CandidateInputs {
                     reservation,
                     command_class: request.command_class,
-                    admission_kind: cairn_common::executor_protocol::judged_admission_kind(
-                        super::residency_routes::admission_kind(request),
-                        machine.peer_protocol,
-                    ),
+                    admission_kind: super::residency_routes::admission_kind(request),
                     interactive,
                     work: pipe_floor_work(request),
                     needs_build_volume: cairn_common::executor_protocol::needs_build_volume(
@@ -2021,19 +2013,18 @@ impl Fleet {
             // its freshness ceiling passes, the same instant it stops
             // yielding, so it never holds room while it yields (tenet 1502);
             // one that also answers ordinary work is entitled as that is too.
+            // A merge-queue lane is entitled at once, so smaller work cannot
+            // keep filling the room a batch waits for (tenet 1547).
             // A machine honours an authorization only from its stated instant.
-            let reserve_from = match seat {
-                Seat::Cadence {
-                    standing_from_unix_ms,
-                    answers_ordinary,
-                } if !interactive => {
-                    let stands = standing_from_unix_ms.max(now);
-                    if answers_ordinary {
-                        stands.min(planned_reserve_from)
-                    } else {
-                        stands
-                    }
-                }
+            let reserve_from = match (seat, seat.entitled_from()) {
+                (
+                    Seat::Cadence {
+                        answers_ordinary: true,
+                        ..
+                    },
+                    Some(entitled_from),
+                ) if !interactive => entitled_from.max(now).min(planned_reserve_from),
+                (_, Some(entitled_from)) if !interactive => entitled_from.max(now),
                 _ => planned_reserve_from,
             };
             let (deliveries, receiver) = mpsc::unbounded_channel();
@@ -2839,6 +2830,8 @@ impl Fleet {
             })
             .collect();
         drop(placing);
+        // After the room is accepted, so a probe woken by this reads it.
+        self.note_merge_queue_room_changed();
         self.queue.journal_room_closures(&holds, unix_time_ms());
         if needs_refigure {
             self.spawn_refigure(Some(executor_id.to_string()));
@@ -2866,6 +2859,7 @@ impl Fleet {
             self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
                 core.attach_link(executor_id, generation, now, &mut admit)
             });
+            self.note_merge_queue_room_changed();
             match facts {
                 Some(facts) => placing.facts.insert(executor_id.to_string(), facts),
                 None => placing.facts.remove(executor_id),
@@ -2909,6 +2903,7 @@ impl Fleet {
             .any(|pending| needs_nesting(&pending.request) || pending.restart_dependent);
         drop(placing);
         drop(connections);
+        self.note_merge_queue_room_changed();
         // A departing candidate may also have supplied a cadence lane's
         // longest learned run. All waiting lanes must see that departure.
         if nesting {
@@ -3443,6 +3438,7 @@ mod room_short_tests {
             work: PipeFloorWork::Process,
             needs_build_volume: false,
             provisions: None,
+            companion_group: None,
         }
     }
 
@@ -3488,6 +3484,7 @@ mod room_short_tests {
             hold: AloneHold {
                 request_id: "ab9af0a3".into(),
                 reason: AloneReason::CommandSetsJobs,
+                group: None,
             },
             charge_bytes: 0,
         });
@@ -3872,6 +3869,7 @@ mod parked_tests {
                 hold: AloneHold {
                     request_id: "slot-872".into(),
                     reason: AloneReason::CommandSetsJobs,
+                    group: None,
                 },
                 charge_bytes: 31 * GIB,
             }),

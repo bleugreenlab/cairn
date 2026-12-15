@@ -5573,6 +5573,7 @@ mod tests {
             }),
             occupancy: CellOccupancy::default(),
             seeded_from: None,
+            sticky_until_unix_ms: None,
         }
     }
 
