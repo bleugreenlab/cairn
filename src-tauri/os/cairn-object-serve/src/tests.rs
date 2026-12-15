@@ -117,25 +117,48 @@ impl PackSource for CountingSource {
     }
 }
 
+/// `len` xorshift bytes from `seed`, which will not compress.
+fn incompressible(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
 /// A repository of six commits, each adding 4 KiB that will not compress, so
 /// the closure needs several packs under [`small_packs`].
 fn six_blob_repository(repository: &Path) -> String {
     testutil::init_repo(repository);
     let mut tip = String::new();
     for index in 0..6u8 {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(index + 1);
-        let bytes: Vec<u8> = (0..4096)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state as u8
-            })
-            .collect();
+        let bytes = incompressible(0x9e37_79b9_7f4a_7c15u64 ^ u64::from(index + 1), 4096);
         testutil::write_file(repository, &format!("blob-{index}"), &bytes);
         tip = testutil::commit_all(repository, &format!("blob {index}"));
     }
     tip
+}
+
+const LARGE_BLOB_BYTES: usize = 4 * crate::FETCH_STREAM_CHUNK_BYTES;
+
+/// One commit holding a single blob of [`LARGE_BLOB_BYTES`] that will not
+/// compress, so its one pack spans more stream chunks than the channel holds.
+fn one_large_blob_repository(repository: &Path) -> String {
+    testutil::init_repo(repository);
+    testutil::write_file(
+        repository,
+        "large",
+        &incompressible(0x2545_f491_4f6c_dd1d, LARGE_BLOB_BYTES),
+    );
+    testutil::commit_all(repository, "large")
+}
+
+fn one_large_pack() -> PackLimits {
+    PackLimits::new(16 * 1024 * 1024, 1_000_000, u64::MAX)
 }
 
 struct Fixture {
@@ -214,34 +237,99 @@ struct Received {
     /// Each pack's SHA-256, in order.
     packs: Vec<String>,
     objects: Vec<u64>,
+    /// Each pack's declared size.
+    sizes: Vec<u64>,
+    /// Packs whose data arrived whole and matched their SHA-256.
+    completed: usize,
+    /// Pack data received, across every pack.
+    pack_bytes: u64,
     ended: bool,
     failure: Option<ObjectFetchFailure>,
+}
+
+impl Received {
+    fn record(&mut self, event: object_fetch_stream::StreamEvent<'_>) {
+        match event {
+            object_fetch_stream::StreamEvent::PackStart(pack) => {
+                self.packs.push(pack.sha256);
+                self.objects.push(pack.object_count);
+                self.sizes.push(pack.byte_count);
+            }
+            object_fetch_stream::StreamEvent::PackBytes(data) => {
+                self.pack_bytes += data.len() as u64
+            }
+            object_fetch_stream::StreamEvent::PackEnd(_) => self.completed += 1,
+            object_fetch_stream::StreamEvent::End(_) => self.ended = true,
+            object_fetch_stream::StreamEvent::Error(failure) => self.failure = Some(failure),
+            object_fetch_stream::StreamEvent::Begin(_)
+            | object_fetch_stream::StreamEvent::Shallow(_) => {}
+        }
+    }
+}
+
+/// A stream decoded as its chunks arrive, so a test can act at a frame
+/// boundary it has observed.
+struct Receiving {
+    decoder: object_fetch_stream::StreamDecoder,
+    received: Received,
+}
+
+impl Receiving {
+    fn new() -> Self {
+        Self {
+            decoder: object_fetch_stream::StreamDecoder::new(u64::MAX),
+            received: Received::default(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let received = &mut self.received;
+        self.decoder
+            .push(bytes, &mut |event| {
+                received.record(event);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+    }
+
+    /// Read until `packs` packs have arrived whole.
+    async fn until_packs_complete(&mut self, stream: &mut RunnerFetchStream, packs: usize) {
+        while self.received.completed < packs {
+            let chunk = tokio::time::timeout(Duration::from_secs(10), stream.chunks.recv())
+                .await
+                .expect("a stream chunk within ten seconds")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the stream closed after {} of {packs} packs",
+                        self.received.completed
+                    )
+                });
+            self.push(&chunk);
+        }
+    }
+
+    /// Read the rest of the stream, returning what arrived and whether the
+    /// decoder accepts where it ended.
+    async fn drain(mut self, mut stream: RunnerFetchStream) -> (Received, Result<(), String>) {
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), stream.chunks.recv())
+            .await
+            .expect("a stream chunk or its end within ten seconds")
+        {
+            self.push(&chunk);
+        }
+        let finished = self.decoder.finish();
+        (self.received, finished)
+    }
 }
 
 async fn receive(stream: RunnerFetchStream) -> Received {
     let body = axum::body::to_bytes(stream.into_response().into_body(), usize::MAX)
         .await
         .unwrap();
-    let mut decoder = object_fetch_stream::StreamDecoder::new(u64::MAX);
-    let mut received = Received::default();
-    decoder
-        .push(&body, &mut |event| {
-            match event {
-                object_fetch_stream::StreamEvent::PackStart(pack) => {
-                    received.packs.push(pack.sha256);
-                    received.objects.push(pack.object_count);
-                }
-                object_fetch_stream::StreamEvent::End(_) => received.ended = true,
-                object_fetch_stream::StreamEvent::Error(failure) => {
-                    received.failure = Some(failure)
-                }
-                _ => {}
-            }
-            Ok::<(), ()>(())
-        })
-        .unwrap();
-    decoder.finish().unwrap();
-    received
+    let mut receiving = Receiving::new();
+    receiving.push(&body);
+    receiving.decoder.finish().unwrap();
+    receiving.received
 }
 
 /// Poll `condition` for up to `within`.
@@ -728,7 +816,7 @@ async fn cancel_all_ends_every_stream_and_build_and_refuses_new_requests() {
     let source = CountingSource::new(&fixture.repository, true);
     let coalescer = fixture.coalescer(u64::MAX);
     let (sink, mut outcomes) = outcomes();
-    let stream = coalescer
+    let mut stream = coalescer
         .open(
             fixture.request(source.clone(), &tip, &[], small_packs()),
             authorized(&tip, "request"),
@@ -736,16 +824,24 @@ async fn cancel_all_ends_every_stream_and_build_and_refuses_new_requests() {
         )
         .await
         .unwrap();
+    // Once pack 0 has arrived whole the stream has no shutdown check left
+    // inside it, and the held build never publishes pack 1, so shutdown is
+    // met between packs, where it is framed as an Error record.
+    let mut receiving = Receiving::new();
+    receiving.until_packs_complete(&mut stream, 1).await;
     tokio::time::timeout(Duration::from_secs(5), coalescer.cancel_all())
         .await
         .expect("cancel_all quiesced");
     assert_eq!(source.running.load(Ordering::SeqCst), 0);
+    assert!(source.cancelled.load(Ordering::SeqCst));
     assert!(fixture.cache_entries().is_empty());
     assert_eq!(
         next_outcome(&mut outcomes).await.result,
         StreamResult::Aborted
     );
-    let received = receive(stream).await;
+    let (received, finished) = receiving.drain(stream).await;
+    finished.unwrap();
+    assert_eq!(received.completed, 1);
     assert_eq!(
         received.failure.map(|failure| failure.code),
         Some(ObjectFetchFailureCode::ServiceUnavailable)
@@ -758,4 +854,57 @@ async fn cancel_all_ends_every_stream_and_build_and_refuses_new_requests() {
         )
         .await;
     assert!(refused.is_err());
+}
+
+/// Shutdown met inside a pack cannot be framed: the stream is cut short, and
+/// the requester's decoder refuses the partial pack rather than taking it.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_all_mid_pack_cuts_the_stream_and_the_decoder_refuses_it() {
+    let fixture = Fixture::new();
+    let tip = one_large_blob_repository(&fixture.repository);
+    let source = CountingSource::new(&fixture.repository, true);
+    let coalescer = fixture.coalescer(u64::MAX);
+    let (sink, mut outcomes) = outcomes();
+    let stream = coalescer
+        .open(
+            fixture.request(source.clone(), &tip, &[], one_large_pack()),
+            authorized(&tip, "request"),
+            sink(),
+        )
+        .await
+        .unwrap();
+    // Unread, the channel fills with the Begin record, pack 0's header and
+    // its first two data chunks; pack 0 spans at least four chunks, so the
+    // stream is parked inside the pack.
+    assert!(
+        eventually(Duration::from_secs(10), || stream.chunks.len()
+            == stream.chunks.max_capacity())
+        .await,
+        "the stream filled its channel"
+    );
+    tokio::time::timeout(Duration::from_secs(5), coalescer.cancel_all())
+        .await
+        .expect("cancel_all quiesced");
+    assert_eq!(
+        next_outcome(&mut outcomes).await.result,
+        StreamResult::Aborted
+    );
+    assert_eq!(source.running.load(Ordering::SeqCst), 0);
+    assert!(source.cancelled.load(Ordering::SeqCst));
+    assert!(fixture.cache_entries().is_empty());
+
+    let (received, finished) = Receiving::new().drain(stream).await;
+    assert_eq!(received.packs.len(), 1, "{received:?}");
+    assert_eq!(received.completed, 0, "no partial pack arrives as whole");
+    assert!(received.failure.is_none(), "{:?}", received.failure);
+    assert!(
+        received.pack_bytes < received.sizes[0],
+        "{} of {} bytes",
+        received.pack_bytes,
+        received.sizes[0]
+    );
+    assert_eq!(
+        finished,
+        Err("object fetch stream ended inside pack 0".to_string())
+    );
 }
