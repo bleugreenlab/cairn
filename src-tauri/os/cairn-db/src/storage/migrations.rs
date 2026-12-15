@@ -1976,6 +1976,62 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn preview_failure_log_backfills_legacy_output() {
+        let temp = tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("preview-log.db"))
+            .await
+            .unwrap();
+        db.execute_batch("CREATE TABLE previews (id TEXT PRIMARY KEY, failure TEXT)")
+            .await
+            .unwrap();
+        let cases = [
+            (
+                "envelope",
+                "Build failed\n[{\"header\":\"cargo build\",\"body\":\"one\\ntwo\"}]".to_owned(),
+            ),
+            (
+                "plain",
+                format!("Vite exited\r\n{}last line", "a".repeat(20_000)),
+            ),
+            ("invalid", "Build failed\n[{\"header\":".to_owned()),
+            ("summary", "Already short".to_owned()),
+        ];
+        for (id, failure) in cases {
+            db.execute("INSERT INTO previews VALUES (?1, ?2)", (id, failure))
+                .await
+                .unwrap();
+        }
+        let migration = &TURSO_MIGRATIONS[migration_position("preview_failure_log")];
+        db.execute_batch(migration.sql()).await.unwrap();
+        let rows = db
+            .query_all(
+                "SELECT failure, failure_log FROM previews ORDER BY id",
+                (),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap();
+        let section = |index: usize| -> serde_json::Value {
+            serde_json::from_str(rows[index].1.as_deref().unwrap()).unwrap()
+        };
+        assert_eq!(rows[0].0, "Build failed");
+        assert_eq!(
+            section(0),
+            serde_json::json!([{"header": "cargo build", "body": "one\ntwo"}])
+        );
+        assert_eq!(
+            section(1),
+            serde_json::json!([{"header": "output", "body": "[{\"header\":"}])
+        );
+        assert_eq!(rows[2].0, "Vite exited");
+        assert_eq!(
+            section(2),
+            serde_json::json!([{"header": "output", "body": format!("{}last line", "a".repeat(16_375))}])
+        );
+        assert_eq!(rows[3], ("Already short".to_owned(), None));
+    }
+
     async fn seed_restart_rollout(db: &LocalDb, cases: &[(&str, &str, Option<i64>, i64)]) {
         db.execute(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)

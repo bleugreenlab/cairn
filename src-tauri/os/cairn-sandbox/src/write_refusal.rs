@@ -33,16 +33,20 @@ const PSEUDO_FILESYSTEMS: [&str; 3] = ["/proc", "/sys", "/dev"];
 
 /// Wording shared by the executor's output and consumers of its denial evidence.
 pub fn sandbox_denial_note(path: &Path, operation: Option<&str>) -> String {
+    format!("Cairn: {}.", sandbox_denial_clause(path, operation))
+}
+
+pub fn sandbox_denial_clause(path: &Path, operation: Option<&str>) -> String {
     let path = path.display();
     match operation {
         Some(operation) if operation.starts_with("file-read-") => {
-            format!("Cairn: the sandbox denied a read of `{path}`.")
+            format!("the sandbox denied a read of {path}")
         }
         Some(operation) if operation.starts_with("file-write-") => {
-            format!("Cairn: the sandbox denied a write to `{path}`.")
+            format!("the sandbox denied a write to {path}")
         }
-        Some(operation) => format!("Cairn: the sandbox denied `{operation}` on `{path}`."),
-        None => format!("Cairn: the sandbox denied access to `{path}`."),
+        Some(operation) => format!("the sandbox denied {operation} on {path}"),
+        None => format!("the sandbox denied access to {path}"),
     }
 }
 
@@ -320,7 +324,7 @@ mod tests {
         for (operation, diagnosis) in [
             (Some("file-read-data"), "denied a read of"),
             (Some("file-write-data"), "denied a write to"),
-            (Some("process-exec"), "denied `process-exec` on"),
+            (Some("process-exec"), "denied process-exec on"),
             (None, "denied access to"),
         ] {
             assert_eq!(
@@ -331,7 +335,7 @@ mod tests {
                     Some((&path, operation)),
                 ),
                 Some(format!(
-                    "Cairn: the sandbox {diagnosis} `{}`.",
+                    "Cairn: the sandbox {diagnosis} {}.",
                     path.display()
                 ))
             );

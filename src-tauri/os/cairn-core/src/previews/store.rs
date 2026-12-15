@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::{LocalDb, RowExt};
 
+use super::lifecycle::{failure_summary, PreviewFailure};
+
 /// A route an agent asked the preview to open, shown as a link.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,7 +38,7 @@ pub struct PreviewRecord {
     /// `branch` or `cairn` for launch failures; `cairn` also marks a capture
     /// harness outage on a still-ready preview.
     pub failure_attribution: Option<String>,
-    pub failure: Option<String>,
+    pub failure: Option<PreviewFailure>,
     pub routes: Vec<Route>,
     pub vite_port: Option<u16>,
     pub runner_port: Option<u16>,
@@ -58,7 +60,7 @@ impl PreviewRecord {
 
 const COLUMNS: &str = "id, project_id, branch, issue_id, job_id, commit_id, runner_kind, \
      runner_commit, backend_key, state, failure_attribution, failure, routes, vite_port, \
-     runner_port, url, seed_built_at, started_at, ready_at, stopped_at, stop_reason, touched_at";
+     runner_port, url, seed_built_at, started_at, ready_at, stopped_at, stop_reason, touched_at, failure_log";
 
 fn read_record(row: &cairn_db::turso::Row) -> crate::storage::DbResult<PreviewRecord> {
     let opt_u64 = |index| -> crate::storage::DbResult<Option<u64>> {
@@ -68,6 +70,16 @@ fn read_record(row: &cairn_db::turso::Row) -> crate::storage::DbResult<PreviewRe
         Ok(row
             .opt_i64(index)?
             .and_then(|value| u16::try_from(value).ok()))
+    };
+    let failure = match row.opt_text(11)? {
+        Some(summary) => Some(PreviewFailure {
+            summary,
+            sections: row
+                .opt_text(22)?
+                .and_then(|log| serde_json::from_str(&log).ok())
+                .unwrap_or_default(),
+        }),
+        None => None,
     };
     Ok(PreviewRecord {
         id: row.text(0)?,
@@ -81,7 +93,7 @@ fn read_record(row: &cairn_db::turso::Row) -> crate::storage::DbResult<PreviewRe
         backend_key: row.opt_text(8)?,
         state: row.text(9)?,
         failure_attribution: row.opt_text(10)?,
-        failure: row.opt_text(11)?,
+        failure,
         routes: serde_json::from_str(&row.text(12)?).unwrap_or_default(),
         vite_port: opt_port(13)?,
         runner_port: opt_port(14)?,
@@ -147,17 +159,31 @@ pub async fn save(db: &LocalDb, record: &PreviewRecord) -> Result<(), String> {
     let record = record.clone();
     let id = record.id.clone();
     let routes = serde_json::to_string(&record.routes).unwrap_or_else(|_| "[]".into());
+    let (failure, failure_log) = match record.failure {
+        Some(failure) => {
+            let log = if failure.sections.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&failure.sections)
+                        .map_err(|error| format!("encode preview failure log: {error}"))?,
+                )
+            };
+            (Some(failure.summary), log)
+        }
+        None => (None, None),
+    };
     let as_i64 = |value: Option<u64>| value.map(|value| value as i64);
     db.execute(
         format!(
             "INSERT INTO previews ({COLUMNS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22) \
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23) \
              ON CONFLICT(project_id, branch) DO UPDATE SET \
              id = excluded.id, issue_id = excluded.issue_id, job_id = excluded.job_id, \
              commit_id = excluded.commit_id, runner_kind = excluded.runner_kind, \
              runner_commit = excluded.runner_commit, backend_key = excluded.backend_key, \
              state = excluded.state, failure_attribution = excluded.failure_attribution, \
-             failure = excluded.failure, routes = excluded.routes, vite_port = excluded.vite_port, \
+             failure = excluded.failure, failure_log = excluded.failure_log, routes = excluded.routes, vite_port = excluded.vite_port, \
              runner_port = excluded.runner_port, url = excluded.url, \
              seed_built_at = excluded.seed_built_at, started_at = excluded.started_at, \
              ready_at = excluded.ready_at, stopped_at = excluded.stopped_at, \
@@ -175,7 +201,7 @@ pub async fn save(db: &LocalDb, record: &PreviewRecord) -> Result<(), String> {
             record.backend_key,
             record.state,
             record.failure_attribution,
-            record.failure,
+            failure,
             routes,
             record.vite_port.map(i64::from),
             record.runner_port.map(i64::from),
@@ -185,7 +211,8 @@ pub async fn save(db: &LocalDb, record: &PreviewRecord) -> Result<(), String> {
             as_i64(record.ready_at),
             as_i64(record.stopped_at),
             record.stop_reason,
-            record.touched_at as i64
+            record.touched_at as i64,
+            failure_log
         ],
     )
     .await
@@ -339,7 +366,7 @@ pub async fn current_cairn_unavailable(
                 .ok()?
                 .get("message")?
                 .as_str()
-                .map(str::to_owned)
+                .map(failure_summary)
         })
     })
     .map_err(|error| format!("read trusted preview failure: {error}"))
@@ -357,14 +384,14 @@ pub(crate) async fn record_capture_failure(
     at: u64,
 ) -> Result<(), String> {
     let record = record.clone();
-    let message = message.to_string();
+    let message = failure_summary(message);
     db.write(move |conn| {
         let record = record.clone();
         let message = message.clone();
         let actor = actor.clone();
         Box::pin(async move {
             let changed = conn.execute(
-                "UPDATE previews SET failure_attribution = 'cairn', failure = ?1 \
+                "UPDATE previews SET failure_attribution = 'cairn', failure = ?1, failure_log = NULL \
                  WHERE id = ?2 AND commit_id IS ?3 AND started_at = ?4 \
                  AND ready_at IS ?5 AND routes = ?6 AND state = 'ready'",
                 params![
@@ -410,7 +437,7 @@ pub(crate) async fn clear_capture_failure(
     record: &PreviewRecord,
 ) -> Result<(), String> {
     db.execute(
-        "UPDATE previews SET failure_attribution = NULL, failure = NULL \
+        "UPDATE previews SET failure_attribution = NULL, failure = NULL, failure_log = NULL \
          WHERE id = ?1 AND commit_id IS ?2 AND started_at = ?3 \
          AND ready_at IS ?4 AND routes = ?5 AND state = 'ready'",
         params![

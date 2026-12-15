@@ -95,7 +95,7 @@ pub(crate) const NODE_PREVIEW_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::NodePreview,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/preview",
     name: "Branch preview",
-    description: "The real Cairn app for this node's branch, served live over a sanitized copy of the operator's data. A read shows its state (building, starting, ready, failed or stopped), URL, routes, runner kind and commit, timings, a failure with whether the branch or Cairn owns it, the idle deadline, and a log tail; reading it counts as use. Create ensures it and waits for ready or failed; open the URL in cairn:~/browser. A preview belongs to the branch, so a delegated task's cairn:~/preview is its owning node's. It stops after 30 minutes unused, when the branch merges, or when the issue resolves.",
+    description: "The real Cairn app for this node's branch, served live over a sanitized copy of the operator's data. A read shows its state (building, starting, ready, failed or stopped), URL, routes, runner kind and commit, timings, a failure summary and log with whether the branch or Cairn owns it, the idle deadline, and a log tail; reading it counts as use. Create ensures it and waits for ready or failed; open the URL in cairn:~/browser. A preview belongs to the branch, so a delegated task's cairn:~/preview is its owning node's. It stops after 30 minutes unused, when the branch merges, or when the issue resolves.",
     read_projections: PREVIEW_PROJECTIONS,
     related: PREVIEW_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

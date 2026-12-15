@@ -318,7 +318,21 @@ pub(crate) fn render_preview(view: &PreviewView) -> String {
     }
 
     if let Some(failure) = &view.failure {
-        let _ = writeln!(out, "\n## Failure\n\n{failure}");
+        let _ = writeln!(out, "\n## Failure\n\n{}", failure.summary);
+        for section in &failure.sections {
+            let longest = section
+                .body
+                .split(|ch| ch != '`')
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            let fence = "`".repeat(3.max(longest + 1));
+            let _ = writeln!(
+                out,
+                "\n### {}\n\n{fence}text\n{}\n{fence}",
+                section.header, section.body
+            );
+        }
     }
 
     if !view.routes.is_empty() {

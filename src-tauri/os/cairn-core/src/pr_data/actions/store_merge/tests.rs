@@ -1332,7 +1332,10 @@ async fn ui_change_with_preview(bin: &str, state: PreviewState) -> MergeFixture 
             backend_key: None,
             state: state.into(),
             failure_attribution: attribution.map(str::to_string),
-            failure: attribution.map(|_| "vite exited 1".to_string()),
+            failure: attribution.map(|_| crate::previews::lifecycle::PreviewFailure {
+                summary: "vite exited 1".into(),
+                sections: Vec::new(),
+            }),
             routes: vec![route.clone()],
             vite_port: None,
             runner_port: None,

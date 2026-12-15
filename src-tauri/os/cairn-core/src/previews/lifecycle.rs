@@ -131,7 +131,7 @@ pub struct PreviewView {
     pub state: String,
     /// `branch` or `cairn` when launch failed, or `cairn` for a capture outage.
     pub failure_attribution: Option<String>,
-    pub failure: Option<String>,
+    pub failure: Option<PreviewFailure>,
     /// `shared` or `branch`.
     pub runner_kind: String,
     pub runner_commit: Option<String>,
@@ -149,6 +149,19 @@ pub struct PreviewView {
     pub idle_deadline_unix_ms: Option<u64>,
     pub timings: PreviewTimings,
     pub log_tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewFailure {
+    pub summary: String,
+    pub sections: Vec<FailureSection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureSection {
+    pub header: String,
+    pub body: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -179,24 +192,55 @@ impl Attribution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
+#[error("{summary}")]
 struct Failure {
     attribution: Attribution,
-    message: String,
+    summary: String,
+    sections: Vec<FailureSection>,
+}
+
+pub(super) fn failure_summary(message: &str) -> String {
+    let line = message.split(['\r', '\n']).next().unwrap_or_default();
+    match line.char_indices().nth(400) {
+        Some(_) => line.chars().take(399).chain(std::iter::once('…')).collect(),
+        None => line.to_owned(),
+    }
+}
+
+impl Failure {
+    fn new(attribution: Attribution, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let summary = failure_summary(&message);
+        let mut failure = Self {
+            attribution,
+            summary,
+            sections: Vec::new(),
+        };
+        if let Some((_, details)) = message.split_once(['\r', '\n']) {
+            failure.add_section("details", details.trim_start_matches('\n'));
+        } else if failure.summary != message {
+            failure.add_section("details", &message);
+        }
+        failure
+    }
+
+    fn add_section(&mut self, header: impl Into<String>, output: &str) {
+        let body = output_tail(output);
+        if !body.is_empty() {
+            self.sections.push(FailureSection {
+                header: header.into(),
+                body,
+            });
+        }
+    }
 }
 
 fn cairn_failure(message: impl Into<String>) -> Failure {
-    Failure {
-        attribution: Attribution::Cairn,
-        message: message.into(),
-    }
+    Failure::new(Attribution::Cairn, message)
 }
 
 fn branch_failure(message: impl Into<String>) -> Failure {
-    Failure {
-        attribution: Attribution::Branch,
-        message: message.into(),
-    }
+    Failure::new(Attribution::Branch, message)
 }
 
 /// Which runner a preview talks to.
@@ -1139,7 +1183,7 @@ async fn follow_branch_head(orch: &Orchestrator, project_id: &str, branch: &str,
     let reselected = match resolve(orch, project_id, branch).await {
         Ok(resolved) => RunnerKind::of(&resolved.choice),
         Err(failure) => {
-            tracing::warn!(project_id, branch, message = %failure.message, "a preview could not re-resolve its branch");
+            tracing::warn!(project_id, branch, message = %failure.summary, "a preview could not re-resolve its branch");
             return;
         }
     };
@@ -1325,7 +1369,7 @@ fn previews_root(orch: &Orchestrator) -> Result<PathBuf, Failure> {
 
 /// The previews root, or why there is none.
 pub(crate) fn previews_root_of(orch: &Orchestrator) -> Result<PathBuf, String> {
-    previews_root(orch).map_err(|failure| failure.message)
+    previews_root(orch).map_err(|failure| failure.summary)
 }
 
 /// What a launch with no seed says about where one will come from.
@@ -1452,27 +1496,39 @@ async fn run_launch(orch: &Orchestrator, id: &str) {
                 super::capture::spawn_capture(orch, id);
             }
         }
-        Some(failure) => {
+        Some(mut failure) => {
             let live = SERVICE.live.lock().await.remove(id);
-            let mut problems = Vec::new();
             if let Some(live) = live {
-                problems = teardown(orch, live).await;
-                // A failure keeps its log tail visible on the row's message.
+                if failure.sections.is_empty() {
+                    let log = live.log.lock().unwrap();
+                    let tail = log
+                        .iter()
+                        .rev()
+                        .take(40)
+                        .rev()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    failure.add_section("preview log", &tail);
+                }
+                let problems = teardown(orch, live).await;
+                failure.add_section("teardown", &problems.join("\n"));
             }
-            let message = if problems.is_empty() {
-                failure.message.clone()
-            } else {
-                format!("{} (teardown: {})", failure.message, problems.join("; "))
-            };
+            let Failure {
+                attribution,
+                summary,
+                sections,
+            } = failure;
+            let failure = PreviewFailure { summary, sections };
             if let Some(record) = transition(orch, id, |record| {
                 record.state = "failed".into();
-                record.failure_attribution = Some(failure.attribution.as_str().into());
-                record.failure = Some(message.clone());
+                record.failure_attribution = Some(attribution.as_str().into());
+                record.failure = Some(failure.clone());
                 record.stopped_at = Some(now_ms());
             })
             .await
             {
-                let kind = match failure.attribution {
+                let kind = match attribution {
                     Attribution::Branch => EventKind::FailedBranch,
                     Attribution::Cairn => EventKind::CairnUnavailable,
                 };
@@ -1484,7 +1540,7 @@ async fn run_launch(orch: &Orchestrator, id: &str) {
                     actor,
                     Some(serde_json::json!({
                         "runnerKind": record.runner_kind,
-                        "message": message,
+                        "message": failure.summary,
                     })),
                 )
                 .await;
@@ -1704,21 +1760,9 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
         RunnerKind::Shared => Attribution::Cairn,
         RunnerKind::Branch => Attribution::Branch,
     };
-    wait_for(
-        &format!("http://127.0.0.1:{runner_port}/api/health"),
-        &exits,
-        RUNNER_KEY,
-        runner_attribution,
-    )
-    .await?;
+    wait_for(runner_port, &exits, RUNNER_KEY, runner_attribution).await?;
     let runner_ready_ms = runner_started.elapsed().as_millis() as u64;
-    wait_for(
-        &format!("http://localhost:{vite_port}/"),
-        &exits,
-        VITE_KEY,
-        Attribution::Branch,
-    )
-    .await?;
+    wait_for(vite_port, &exits, VITE_KEY, Attribution::Branch).await?;
     warm_dependency_optimizer(vite_port).await;
     let vite_ready_ms = vite_started.elapsed().as_millis() as u64;
     update_live(id, |live| {
@@ -1874,11 +1918,19 @@ fn started_process_generation(result: ResidencyResult, key: &str) -> Result<u64,
             .processes
             .get(key)
             .map(|process| process.generation)
-            .ok_or_else(|| cairn_failure(format!("the executor started no `{key}`"))),
-        other => Err(cairn_failure(
-            crate::fleet::residency::acquisition_refusal_text(&other)
-                .unwrap_or_else(|| format!("{other:?}")),
-        )),
+            .ok_or_else(|| cairn_failure(format!("the executor started no {key} process"))),
+        other => Err(
+            match crate::fleet::residency::acquisition_refusal_text(&other) {
+                Some(diagnostic) => cairn_failure(diagnostic),
+                None => {
+                    let mut failure = cairn_failure(
+                        "The executor did not confirm that the preview process started.",
+                    );
+                    failure.add_section("executor diagnostic", &format!("{other:?}"));
+                    failure
+                }
+            },
+        ),
     }
 }
 
@@ -2193,13 +2245,7 @@ async fn shared_runner(
         )
         .await
         .map_err(|diagnostic| cairn_failure(format!("starting the shared runner: {diagnostic}")))?;
-        wait_for(
-            &format!("http://127.0.0.1:{port}/api/health"),
-            &exits,
-            RUNNER_KEY,
-            Attribution::Cairn,
-        )
-        .await?;
+        wait_for(port, &exits, RUNNER_KEY, Attribution::Cairn).await?;
         Ok::<_, Failure>(SharedRunner {
             keepalive: spawn_keepalive(orch, fence.clone(), log.clone()),
             fence: fence.clone(),
@@ -2274,13 +2320,7 @@ async fn restart_shared_process(
     )
     .await
     .map_err(|diagnostic| cairn_failure(format!("restarting the shared runner: {diagnostic}")))?;
-    wait_for(
-        &format!("http://127.0.0.1:{}/api/health", runner.port),
-        &exits,
-        RUNNER_KEY,
-        Attribution::Cairn,
-    )
-    .await?;
+    wait_for(runner.port, &exits, RUNNER_KEY, Attribution::Cairn).await?;
     runner.origins = origins;
     Ok(())
 }
@@ -2327,7 +2367,7 @@ async fn reconcile_shared(orch: &Orchestrator, project_id: &str) {
     if let Some(runner) = shared.get_mut(project_id) {
         if runner.origins != origins {
             if let Err(failure) = restart_shared_process(orch, runner, origins).await {
-                tracing::warn!(message = %failure.message, "the shared preview runner did not restart");
+                tracing::warn!(message = %failure.summary, "the shared preview runner did not restart");
             }
         }
     }
@@ -2499,7 +2539,7 @@ fn runner_build_steps(repo: &Path, target: &Path, tmp: &Path) -> [BuildStep; 2] 
 fn crate_fetch_result(outcome: BatchOutcome, branch_build: bool) -> Result<(), Failure> {
     let lock_refused = matches!(
         &outcome,
-        BatchOutcome::Failed { output } if output.lines().any(|line| {
+        BatchOutcome::Failed { output, .. } if output.lines().rev().take(40).any(|line| {
             line.starts_with("error:") && line.contains("--locked was passed to prevent this")
         })
     );
@@ -2508,7 +2548,7 @@ fn crate_fetch_result(outcome: BatchOutcome, branch_build: bool) -> Result<(), F
     } else {
         Attribution::Cairn
     };
-    process_result(outcome, attribution, "preview crate fetch").map(|_| ())
+    process_result(outcome, attribution, Phase::CrateFetch).map(|_| ())
 }
 
 /// `cargo build -p cairn-orch` into `target`, one preview build at a time,
@@ -2544,7 +2584,7 @@ async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<
     } else {
         Attribution::Cairn
     };
-    let width = process_result(outcome, attribution, "preview runner build")?;
+    let width = process_result(outcome, attribution, Phase::RunnerBuild)?;
     Ok(Built { ms, width })
 }
 
@@ -2649,7 +2689,7 @@ async fn install_dependencies(
     )
     .await;
     let _ = std::fs::remove_dir_all(&staged);
-    process_result(filled, attribution, "preview dependency cache")?;
+    process_result(filled, attribution, Phase::DependencyCache)?;
     let installed = run_batch(
         orch,
         BatchSpec {
@@ -2668,7 +2708,7 @@ async fn install_dependencies(
         },
     )
     .await;
-    process_result(installed, attribution, "preview dependency install").map(|_| ())
+    process_result(installed, attribution, Phase::DependencyInstall).map(|_| ())
 }
 
 fn commit_has_path(repo: &Path, commit: &str, path: &str) -> Result<bool, String> {
@@ -2756,36 +2796,129 @@ struct BatchSpec<'a> {
 }
 
 enum BatchOutcome {
-    Succeeded { width: Option<u32> },
-    Failed { output: String },
-    SandboxDenied { note: String, output: String },
-    Unavailable(String),
+    Succeeded {
+        width: Option<u32>,
+    },
+    Failed {
+        header: String,
+        output: String,
+        exit_code: Option<i32>,
+        timed_out: bool,
+    },
+    SandboxDenied {
+        header: String,
+        denial: (String, String),
+        output: String,
+    },
+    Unavailable {
+        header: String,
+        diagnostic: String,
+    },
+    Undecodable {
+        output: String,
+        has_sandbox_denial: bool,
+    },
+}
+
+impl BatchOutcome {
+    fn unavailable(diagnostic: String) -> Self {
+        Self::Unavailable {
+            header: "executor diagnostic".into(),
+            diagnostic,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    CrateFetch,
+    RunnerBuild,
+    DependencyCache,
+    DependencyInstall,
+}
+
+impl Phase {
+    fn failed(self) -> &'static str {
+        match self {
+            Self::CrateFetch => "Couldn't fetch the preview runner's crates",
+            Self::RunnerBuild => "Couldn't build the preview runner",
+            Self::DependencyCache => "Couldn't fill the dependency cache",
+            Self::DependencyInstall => "Couldn't install the branch's dependencies",
+        }
+    }
 }
 
 /// Use phase ownership only when the command itself delivered a verdict.
 fn process_result(
     outcome: BatchOutcome,
     attribution: Attribution,
-    context: &str,
+    phase: Phase,
 ) -> Result<Option<u32>, Failure> {
-    match outcome {
-        BatchOutcome::Succeeded { width } => Ok(width),
-        BatchOutcome::Failed { output } => Err(Failure {
-            attribution,
-            message: format!("{context} failed:\n{output}"),
-        }),
-        BatchOutcome::SandboxDenied { note, output } => {
-            Err(cairn_failure(format!("{context} failed: {note}\n{output}")))
+    let failed = phase.failed();
+    let (owner, summary, header, output) = match outcome {
+        BatchOutcome::Succeeded { width } => return Ok(width),
+        BatchOutcome::Failed {
+            header,
+            output,
+            exit_code,
+            timed_out,
+        } => {
+            let summary = if timed_out {
+                format!("{failed}: it timed out.")
+            } else if let Some(code) = exit_code {
+                format!("{failed}: it exited with code {code}.")
+            } else {
+                failed.into()
+            };
+            (attribution, summary, header, output)
         }
-        BatchOutcome::Unavailable(diagnostic) => Err(cairn_failure(format!(
-            "{context} could not run: {diagnostic}"
-        ))),
-    }
+        BatchOutcome::SandboxDenied {
+            header,
+            denial: (path, operation),
+            output,
+        } => {
+            let clause = cairn_sandbox::sandbox_denial_clause(Path::new(&path), Some(&operation));
+            (
+                Attribution::Cairn,
+                format!("{failed}: {clause}."),
+                header,
+                output,
+            )
+        }
+        BatchOutcome::Unavailable { header, diagnostic } => (
+            Attribution::Cairn,
+            format!("{failed}: the executor could not run it."),
+            header,
+            diagnostic,
+        ),
+        BatchOutcome::Undecodable {
+            output,
+            has_sandbox_denial,
+        } => (
+            if has_sandbox_denial {
+                Attribution::Cairn
+            } else {
+                attribution
+            },
+            failed.into(),
+            "executor output (could not be decoded)".into(),
+            output,
+        ),
+    };
+    let mut failure = Failure::new(owner, summary);
+    failure.add_section(header, &output);
+    Err(failure)
 }
 
 fn output_tail(output: &str) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    lines[lines.len().saturating_sub(40)..].join("\n")
+    const MAX_BYTES: usize = 16 * 1024;
+    let mut start = output.len().saturating_sub(MAX_BYTES);
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut lines: Vec<_> = output[start..].lines().rev().take(40).collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 /// One bash item on the colocated executor, through `local`'s ordinary
@@ -2884,50 +3017,80 @@ fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
         CellOutcome::Completed {
             output,
             sandbox_denials,
+            exit_code,
+            timed_out,
             ..
         } => {
-            // The stderr fallback can name a path, but only a kernel record
-            // supplies an operation. Branch text cannot override phase ownership.
-            let note = sandbox_denials.iter().find_map(|evidence| {
+            // Only kernel evidence supplies an operation; branch text cannot override phase ownership.
+            let denial = sandbox_denials.iter().find_map(|evidence| {
                 match (&evidence.denial, evidence.operation.as_deref()) {
-                    (SandboxDenial::Path(path), Some(operation)) if !operation.is_empty() => Some(
-                        cairn_sandbox::sandbox_denial_note(Path::new(path), Some(operation)),
-                    ),
+                    (SandboxDenial::Path(path), Some(operation)) if !operation.is_empty() => {
+                        Some((path.clone(), operation.to_owned()))
+                    }
                     _ => None,
                 }
             });
-            let items = serde_json::from_str::<Vec<ProcessBatchItemOutcome>>(&output).ok();
-            let body = items.as_ref().and_then(|items| items.first());
-            let output = body.map_or(output.as_str(), |item| item.body.as_str());
-            if let Some(note) = note {
-                // The executor can also append the same note to the item body.
-                let output = output.replace(&format!("\n\n{note}"), "");
-                BatchOutcome::SandboxDenied {
-                    note,
-                    output: output_tail(&output),
+            let item = match serde_json::from_str::<Vec<ProcessBatchItemOutcome>>(&output) {
+                Ok(items) => items.into_iter().next().or_else(|| {
+                    tracing::warn!("preview executor returned an empty item array");
+                    None
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, "could not decode preview executor output");
+                    None
                 }
-            } else if body.is_some_and(|item| item.stop == Some(CommandStop::Cancelled)) {
-                BatchOutcome::Unavailable(output_tail(output))
+            };
+            let Some(item) = item else {
+                return BatchOutcome::Undecodable {
+                    output,
+                    has_sandbox_denial: denial.is_some(),
+                };
+            };
+            if let Some((path, operation)) = denial {
+                let note = cairn_sandbox::sandbox_denial_note(Path::new(&path), Some(&operation));
+                // The executor can also append the same note to the item body.
+                let output = item.body.replace(&format!("\n\n{note}"), "");
+                BatchOutcome::SandboxDenied {
+                    header: item.header,
+                    denial: (path, operation),
+                    output,
+                }
+            } else if item.stop == Some(CommandStop::Cancelled) {
+                BatchOutcome::Unavailable {
+                    header: item.header,
+                    diagnostic: item.body,
+                }
             } else {
                 BatchOutcome::Failed {
-                    output: output_tail(output),
+                    header: item.header,
+                    output: item.body,
+                    exit_code,
+                    timed_out,
                 }
             }
         }
         CellOutcome::Unavailable { diagnostic, .. }
         | CellOutcome::FailedAfterExecution { diagnostic, .. }
-        | CellOutcome::StorageFailure { diagnostic, .. } => BatchOutcome::Unavailable(diagnostic),
-        CellOutcome::Cancelled { .. } => BatchOutcome::Unavailable("cancelled".into()),
+        | CellOutcome::StorageFailure { diagnostic, .. } => BatchOutcome::unavailable(diagnostic),
+        CellOutcome::Cancelled { .. } => BatchOutcome::unavailable("cancelled".into()),
     }
 }
 
-/// Poll `url` until it answers, failing early when the process `key` exits.
+/// Poll a local preview process until it answers, failing early if it exits.
 async fn wait_for(
-    url: &str,
+    port: u16,
     exits: &Exits,
     key: &str,
     attribution: Attribution,
 ) -> Result<(), Failure> {
+    let (name, url) = if key == VITE_KEY {
+        ("Vite", format!("http://localhost:{port}/"))
+    } else {
+        (
+            "The preview runner",
+            format!("http://127.0.0.1:{port}/api/health"),
+        )
+    };
     let client = cairn_tls::client_builder()
         .timeout(Duration::from_secs(5))
         .no_proxy()
@@ -2941,24 +3104,25 @@ async fn wait_for(
             .iter()
             .find(|(process, _)| process == key)
         {
-            return Err(Failure {
+            let status = code.map_or_else(String::new, |code| format!(" with code {code}"));
+            return Err(Failure::new(
                 attribution,
-                message: format!("`{key}` exited ({code:?}) before it answered {url}"),
-            });
+                format!("{name} exited{status} before it answered on port {port}."),
+            ));
         }
-        if let Ok(response) = client.get(url).send().await {
+        if let Ok(response) = client.get(url.as_str()).send().await {
             if response.status().is_success() {
                 return Ok(());
             }
         }
         if Instant::now() >= deadline {
-            return Err(Failure {
+            return Err(Failure::new(
                 attribution,
-                message: format!(
-                    "`{key}` did not answer {url} within {}s",
+                format!(
+                    "{name} did not answer on port {port} within {} seconds.",
                     READY_TIMEOUT.as_secs()
                 ),
-            });
+            ));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

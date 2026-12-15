@@ -381,7 +381,23 @@ async fn a_headless_runner_records_nothing() {
     project(&db, repo.path()).await;
     let (mut orch, _config) = orchestrator(db, None);
     let head = git(repo.path(), &["rev-parse", "HEAD"]);
-    store::save(&orch.db.local, &ready(&head)).await.unwrap();
+    use crate::previews::lifecycle::{FailureSection, PreviewFailure};
+
+    let mut prior = ready(&head);
+    prior.failure = Some(PreviewFailure {
+        summary: "Prior failure".into(),
+        sections: vec![FailureSection {
+            header: "preview log".into(),
+            body: "first line\nlast line".into(),
+        }],
+    });
+    store::save(&orch.db.local, &prior).await.unwrap();
+    let loaded = store::load_by_id(&orch.db.local, &prior.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.failure, prior.failure);
+
     let CaptureOutcome::Failed(reason) = capture_if_needed(&orch, "preview-1", QUICK).await else {
         panic!("a headless runner cannot capture");
     };
@@ -390,6 +406,13 @@ async fn a_headless_runner_records_nothing() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        record.failure,
+        Some(PreviewFailure {
+            summary: reason.clone(),
+            sections: Vec::new()
+        })
+    );
     assert_eq!(
         record.state, "ready",
         "capture failure does not stop the app"
@@ -413,6 +436,7 @@ async fn a_headless_runner_records_nothing() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(recovered.failure, None);
     assert!(store::current_cairn_unavailable(&orch.db.local, &recovered)
         .await
         .unwrap()

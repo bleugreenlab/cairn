@@ -56,7 +56,7 @@ fn the_seed_line_shows_its_age_and_a_postponed_refresh() {
 
 #[test]
 fn a_failed_preview_renders_the_stored_label_and_diagnostic() {
-    let diagnostic = "Cairn: the sandbox denied a read of `/build/cache/bin/cairn-rust-cache`.";
+    let diagnostic = "Cairn: the sandbox denied a read of /build/cache/bin/cairn-rust-cache.";
     let mut view = PreviewView {
         id: "preview".into(),
         project_id: "project".into(),
@@ -64,7 +64,13 @@ fn a_failed_preview_renders_the_stored_label_and_diagnostic() {
         issue_id: None,
         state: "failed".into(),
         failure_attribution: Some("cairn".into()),
-        failure: Some(diagnostic.into()),
+        failure: Some(cairn_core::previews::lifecycle::PreviewFailure {
+            summary: diagnostic.into(),
+            sections: vec![cairn_core::previews::lifecycle::FailureSection {
+                header: "preview command".into(),
+                body: "compiler output\nlast line".into(),
+            }],
+        }),
         runner_kind: "branch".into(),
         runner_commit: None,
         commit_id: None,
@@ -82,7 +88,9 @@ fn a_failed_preview_renders_the_stored_label_and_diagnostic() {
     };
     let rendered = render_preview(&view);
     assert!(rendered.contains("**State:** failed, in Cairn (not the branch's fault)"));
-    assert!(rendered.contains(diagnostic));
+    assert!(rendered.contains(&format!("## Failure\n\n{diagnostic}")));
+    assert!(rendered.contains("### preview command\n\n```text\ncompiler output\nlast line\n```"));
+    assert!(!rendered.contains("\"header\":"));
 
     view.failure_attribution = Some("branch".into());
     let rendered = render_preview(&view);

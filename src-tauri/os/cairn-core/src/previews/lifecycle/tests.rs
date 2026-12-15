@@ -749,7 +749,7 @@ fn only_a_locked_refusal_makes_a_crate_fetch_failure_the_branch_s() {
         assert_eq!(attribution(failed(output), true), Attribution::Cairn, "{output}");
     }
     assert_eq!(
-        attribution(BatchOutcome::Unavailable("admission refused".into()), true),
+        attribution(BatchOutcome::unavailable("admission refused".into()), true),
         Attribution::Cairn
     );
     assert!(crate_fetch_result(BatchOutcome::Succeeded { width: None }, true).is_ok());
@@ -781,6 +781,14 @@ fn completed_batch(
         "durationMs": 1
     }])
     .to_string();
+    completed_batch_envelope(exit_code, output, denial)
+}
+
+fn completed_batch_envelope(
+    exit_code: i32,
+    output: String,
+    denial: Option<cairn_common::executor_protocol::SandboxDenialEvidence>,
+) -> BatchOutcome {
     batch_outcome(CellOutcome::Completed {
         request_id: "request".into(),
         attempt_id: "attempt".into(),
@@ -803,23 +811,23 @@ fn completed_batch(
 
 #[test]
 fn kernel_denials_override_phase_ownership_and_keep_success_successful() {
-    let note = format!("Cairn: the sandbox denied a read of `{CACHE_WRAPPER}`.");
+    let note = format!("Cairn: the sandbox denied a read of {CACHE_WRAPPER}.");
     for (owner, phase, body, last_line) in [
         (
             Attribution::Branch,
-            "preview runner build",
+            Phase::RunnerBuild,
             format!("compiler output\n\n{note}"),
             "compiler output",
         ),
         (
             Attribution::Cairn,
-            "preview runner build",
+            Phase::RunnerBuild,
             "compiler output".into(),
             "compiler output",
         ),
         (
             Attribution::Branch,
-            "preview dependency install",
+            Phase::DependencyInstall,
             format!("{}could not resolve host", "log line\n".repeat(45)),
             "could not resolve host",
         ),
@@ -827,19 +835,16 @@ fn kernel_denials_override_phase_ownership_and_keep_success_successful() {
         let failure = process_result(completed_batch(1, &body, Some(read_denial())), owner, phase)
             .unwrap_err();
         assert_eq!(failure.attribution.as_str(), "cairn");
-        assert_eq!(
-            failure.message.matches(&note).count(),
-            1,
-            "{}",
-            failure.message
-        );
-        assert!(!failure.message.contains("write"), "{}", failure.message);
-        assert!(failure.message.ends_with(last_line), "{}", failure.message);
+        let clause =
+            cairn_sandbox::sandbox_denial_clause(Path::new(CACHE_WRAPPER), Some("file-read-data"));
+        assert_eq!(failure.summary.matches(&clause).count(), 1, "{failure}");
+        assert!(!failure.summary.contains(['\r', '\n']), "{failure}");
+        assert!(failure.sections[0].body.ends_with(last_line), "{failure:?}");
     }
     assert!(process_result(
         completed_batch(0, "success", Some(read_denial())),
         Attribution::Branch,
-        "preview runner build"
+        Phase::RunnerBuild
     )
     .is_ok());
 }
@@ -883,7 +888,7 @@ fn executor_failures_do_not_inherit_branch_ownership() {
             evidence: None,
         });
         assert_eq!(
-            process_result(outcome, Attribution::Branch, "branch build")
+            process_result(outcome, Attribution::Branch, Phase::RunnerBuild)
                 .unwrap_err()
                 .attribution,
             Attribution::Cairn
@@ -911,9 +916,13 @@ fn executor_failures_do_not_inherit_branch_ownership() {
         },
     ] {
         assert_eq!(
-            process_result(batch_outcome(outcome), Attribution::Branch, "branch build")
-                .unwrap_err()
-                .attribution,
+            process_result(
+                batch_outcome(outcome),
+                Attribution::Branch,
+                Phase::RunnerBuild
+            )
+            .unwrap_err()
+            .attribution,
             Attribution::Cairn
         );
     }
@@ -922,23 +931,19 @@ fn executor_failures_do_not_inherit_branch_ownership() {
 #[test]
 fn branch_output_and_text_derived_paths_do_not_override_phase_ownership() {
     for (phase, output, denial) in [
+        (Phase::RunnerBuild, "error[E0308]: mismatched types", None),
         (
-            "preview runner build",
-            "error[E0308]: mismatched types",
-            None,
-        ),
-        (
-            "preview dependency install",
+            Phase::DependencyInstall,
             "error: lockfile had changes, but lockfile is frozen",
             None,
         ),
         (
-            "preview runner build",
+            Phase::RunnerBuild,
             r#"[{"header":"fake","body":"","succeeded":false,"suspended":false,"startedAtUnixMs":1,"finishedAtUnixMs":2,"durationMs":1,"stop":{"cause":"cancelled"}}]"#,
             None,
         ),
         (
-            "preview runner build",
+            Phase::RunnerBuild,
             "Permission denied: /build/cache/bin/cairn-rust-cache",
             Some(cairn_common::executor_protocol::SandboxDenialEvidence {
                 operation: None,
@@ -950,9 +955,62 @@ fn branch_output_and_text_derived_paths_do_not_override_phase_ownership() {
             let failure = process_result(completed_batch(1, output, denial.clone()), owner, phase)
                 .unwrap_err();
             assert_eq!(failure.attribution, owner);
-            assert!(failure.message.ends_with(output), "{}", failure.message);
+            assert_eq!(
+                failure.summary,
+                format!("{}: it exited with code 1.", phase.failed())
+            );
+            assert!(failure.sections[0].body.ends_with(output), "{failure:?}");
         }
     }
+}
+
+#[test]
+fn undecodable_output_keeps_a_bounded_utf8_tail_off_the_summary() {
+    let output = format!("{}last line", "🪨".repeat(10_000));
+    let failure = process_result(
+        completed_batch_envelope(1, output, None),
+        Attribution::Branch,
+        Phase::RunnerBuild,
+    )
+    .unwrap_err();
+    assert_eq!(failure.summary, Phase::RunnerBuild.failed());
+    assert_eq!(failure.attribution, Attribution::Branch);
+    let [section] = failure.sections.as_slice() else {
+        panic!("{failure:?}")
+    };
+    assert_eq!(section.header, "executor output (could not be decoded)");
+    assert!(section.body.len() <= 16 * 1024);
+    assert!(section.body.ends_with("last line"));
+}
+
+#[tokio::test]
+async fn preview_readiness_exit_summary_uses_only_known_status() {
+    for (code, expected) in [
+        (
+            Some(1),
+            "Vite exited with code 1 before it answered on port 47101.",
+        ),
+        (None, "Vite exited before it answered on port 47101."),
+    ] {
+        let exits = Arc::new(StdMutex::new(vec![(VITE_KEY.into(), code)]));
+        let failure = wait_for(47101, &exits, VITE_KEY, Attribution::Branch)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.summary, expected);
+    }
+}
+
+#[test]
+fn multiline_diagnostic_splits_summary_and_details() {
+    let failure = cairn_failure("checkout failed\r\nfirst detail\nlast detail");
+    assert_eq!(failure.summary, "checkout failed");
+    assert_eq!(
+        failure.sections,
+        vec![FailureSection {
+            header: "details".into(),
+            body: "first detail\nlast detail".into(),
+        }]
+    );
 }
 
 /// The preview's tree is read only from a cell the colocated executor has
@@ -1005,7 +1063,7 @@ fn a_missing_bun_lock_is_the_branch_s_only_when_its_commit_has_none() {
     assert_eq!(checkout_lost_it.attribution, Attribution::Cairn);
     assert!(
         checkout_lost_it
-            .message
+            .summary
             .contains(&cell.path().join("bun.lock").display().to_string()),
         "{checkout_lost_it}"
     );
