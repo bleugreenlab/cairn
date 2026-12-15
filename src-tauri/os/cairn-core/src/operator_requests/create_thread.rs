@@ -321,6 +321,7 @@ pub async fn file(
         satisfied_by_attempt: None,
         withdrawal: None,
         created_at: 0,
+        filer_appearance: None,
     };
     let mut filed = store::file_thread_request(
         &orch.db.local,

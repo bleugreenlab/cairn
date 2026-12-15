@@ -3447,6 +3447,7 @@ mod fenced_command_acceptance {
                     satisfied_by_attempt: None,
                     withdrawal: None,
                     created_at: 0,
+                    filer_appearance: None,
                 },
             },
             filing_generation,
@@ -11471,6 +11472,186 @@ async fn ordinary_scratch_grant_waits_for_resolution_and_refuses_a_resolved_issu
         .await
         .unwrap_err();
     assert!(error.contains("cannot open writable scratch"), "{error}");
+}
+
+/// An appearance as the transport resolves one, varied by who it names, the
+/// transport, the credential it carries and whether it was verified.
+fn invoke_appearance(
+    principal: PrincipalRef,
+    transport: AppearanceTransport,
+    method: VerificationMethod,
+    credential: Option<&str>,
+    status: VerificationStatus,
+) -> AppearanceSnapshot {
+    // A verified JWT names its issuer and subject; every other method here
+    // names neither.
+    let (issuer, subject) = match &principal {
+        PrincipalRef::Human {
+            issuer, subject, ..
+        } if method == VerificationMethod::JwtOperator => {
+            (Some(issuer.clone()), Some(subject.clone()))
+        }
+        _ => (None, None),
+    };
+    let verification = VerificationRecord::new(
+        method,
+        status,
+        issuer,
+        subject,
+        None,
+        credential.map(|credential| CredentialRef::new(credential).unwrap()),
+        VerificationStrength::new("local_shared_secret").unwrap(),
+        1,
+        if method == VerificationMethod::JwtOperator {
+            vec![cairn_common::identity::ProofAlgorithm::Ed25519]
+        } else {
+            Vec::new()
+        },
+    )
+    .unwrap();
+    let address = match &principal {
+        PrincipalRef::Machine { device_id } => Address::Desktop {
+            device_id: device_id.clone(),
+        },
+        _ => Address::Invoke { origin: None },
+    };
+    let evidence = AppearanceEvidence::new(transport, address, verification, 1, None).unwrap();
+    AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap()
+}
+
+/// Only an operator's verified appearance becomes an operator origin: the
+/// desktop operator credential or a signed-in owner's operator transport.
+/// The runner session token, a member's invoke, an unverified local call and
+/// a principal the appearance does not name are refused. An origin files
+/// only the frozen `adopt` of a round; a run's filing still needs its run.
+#[tokio::test]
+async fn only_an_operator_origin_files_and_only_an_adopt() {
+    let authority = InvokeAuthority::new();
+    let machine = PrincipalRef::Machine {
+        device_id: "test-device".into(),
+    };
+    let person = PrincipalRef::Human {
+        issuer: "https://auth.example".into(),
+        subject: "owner".into(),
+        organization: Some("org".into()),
+    };
+    let desktop = |credential: &str, status| {
+        invoke_appearance(
+            machine.clone(),
+            AppearanceTransport::AuthenticatedDesktop,
+            VerificationMethod::DesktopCredential,
+            Some(credential),
+            status,
+        )
+    };
+    let signed_in = |transport| {
+        invoke_appearance(
+            person.clone(),
+            transport,
+            VerificationMethod::JwtOperator,
+            None,
+            VerificationStatus::Verified,
+        )
+    };
+    for (principal, appearance) in [
+        operator(),
+        (
+            person.clone(),
+            signed_in(AppearanceTransport::AuthenticatedOperator),
+        ),
+    ] {
+        assert!(authority.operator_origin(principal, appearance).is_ok());
+    }
+    for (why, principal, appearance) in [
+        (
+            "runner session",
+            machine.clone(),
+            desktop("runner_session_token", VerificationStatus::Verified),
+        ),
+        (
+            "member invoke",
+            person.clone(),
+            signed_in(AppearanceTransport::NonOperatorInvoke),
+        ),
+        (
+            "unverified local call",
+            machine.clone(),
+            invoke_appearance(
+                machine.clone(),
+                AppearanceTransport::LocalInvoke,
+                VerificationMethod::DesktopCredential,
+                None,
+                VerificationStatus::None,
+            ),
+        ),
+        (
+            "another principal",
+            PrincipalRef::Machine {
+                device_id: "other-device".into(),
+            },
+            desktop("desktop_operator_credential", VerificationStatus::Verified),
+        ),
+    ] {
+        assert!(
+            authority.operator_origin(principal, appearance).is_err(),
+            "{why}"
+        );
+    }
+
+    let orch = fixture().await;
+    let (principal, appearance) = operator();
+    let origin = authority.operator_origin(principal, appearance).unwrap();
+    let filer = Filer::Operator {
+        origin: &origin,
+        issue_id: "issue",
+    };
+    let update = upstream_contribution::encode(&upstream_contribution::Filing {
+        act: ContributionAct::Update,
+        project_id: "project".into(),
+        execution_id: "execution".into(),
+        contribution: crate::models::ContributionTarget {
+            contribution_id: "c".into(),
+            upstream_full_name: "jundot/omlx".into(),
+            pr_number: 5780,
+            head_repository: "bleugreen/omlx".into(),
+            head_ref: "perf/x".into(),
+            base_ref: "main".into(),
+        },
+        branch: Some("agent/x".into()),
+    })
+    .unwrap();
+    let mut contribution = input(RequestKind::UpstreamContribution, None, "push it");
+    contribution.waiting.clear();
+    let refusal = file_frozen(&orch, filer, contribution, update.clone())
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("only the adopt act"), "{refusal}");
+    let refusal = file_frozen(
+        &orch,
+        filer,
+        input(RequestKind::Rebuild, None, "rebuild"),
+        update,
+    )
+    .await
+    .unwrap_err();
+    assert!(refusal.contains("only the adopt act"), "{refusal}");
+    // An agent's filing with no run is refused at its origin, as before.
+    register(&orch, RequestKind::Rebuild);
+    assert!(file(
+        &orch,
+        &CallbackRequest::default(),
+        input(RequestKind::Rebuild, None, "no run")
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_i64("SELECT COUNT(*) FROM requests", ())
+            .await
+            .unwrap(),
+        Some(0)
+    );
 }
 
 #[cfg(unix)]

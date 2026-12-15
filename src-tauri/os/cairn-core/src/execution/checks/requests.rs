@@ -38,7 +38,7 @@ mod answered;
 mod delivery;
 mod merge_queue;
 mod planned;
-mod seat;
+pub(super) mod seat;
 mod supersession;
 pub use answered::reuse_note;
 pub(crate) use answered::{note_at_resolution, observation_recorded, NOT_PLACED_BOUND_MS};
@@ -1649,32 +1649,16 @@ async fn drive_fresh(
             }
         },
     };
-    let seat = if row.cadence.as_deref() == Some(REQUESTED_CADENCE) {
-        let decision = seat::requested_seat(orch, &row, &revision, redrive).await;
-        match db
-            .execute(
-                format!("UPDATE check_requests SET seat=?2,seat_reason=?3 WHERE id=?1 AND state IN {OPEN_STATES}"),
-                (id.to_string(), decision.seat_code(), decision.reason.code()),
-            )
-            .await
-        {
-            Ok(0) => return,
-            Ok(_) => decision.seat,
-            Err(error) => {
-                settle(
-                    orch,
-                    &db,
-                    &row,
-                    CheckRequestAnswer::Failed {
-                        error: format!("could not record check request placement seat: {error}"),
-                    },
-                )
-                .await;
-                return;
-            }
-        }
+    // The seat is judged on the commit the capture fixes and recorded with it
+    // (tenet 1530); only what the revision itself settles is read here.
+    let judge = if row.cadence.as_deref() == Some(REQUESTED_CADENCE) {
+        Some(seat::judge_for(orch, &row, &revision, redrive).await)
     } else {
-        crate::fleet::seat::CheckSeat::Ordinary
+        None
+    };
+    let seat = match &judge {
+        Some(judge) => super::ManualSeat::Requested(judge),
+        None => super::ManualSeat::Chosen(crate::fleet::seat::CheckSeat::Ordinary),
     };
     let (progress, writer) = progress_writer(orch, db.clone(), id.to_string());
     let result = super::run_manual_configured_check_with_progress(
@@ -1705,6 +1689,8 @@ async fn drive_fresh(
         Ok(result) => CheckRequestAnswer::Complete {
             result: Box::new(result),
         },
+        // Whoever closed the request settled it.
+        Err(ManualCheckError::RequestClosed) => return,
         Err(error) => answer_from_error(error),
     };
     conclude(orch, &db, id, row, answer).await;

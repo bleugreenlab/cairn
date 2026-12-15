@@ -1,3 +1,4 @@
+use super::requests::seat::RequestedSeat;
 use super::*;
 use cairn_config::project_source::ConfigRevision;
 
@@ -283,6 +284,9 @@ pub(super) struct ManualCheckCoordinate {
 #[derive(Debug)]
 pub(crate) enum ManualCheckError {
     Capture(crate::runs::branch::RevisionCaptureError),
+    /// The check request closed before its resolution and seat were
+    /// recorded; whoever closed it settled it.
+    RequestClosed,
     Other(String),
 }
 
@@ -296,6 +300,7 @@ impl std::fmt::Display for ManualCheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Capture(error) => write!(f, "{error}"),
+            Self::RequestClosed => write!(f, "the check request closed before it was seated"),
             Self::Other(error) => write!(f, "{error}"),
         }
     }
@@ -1471,8 +1476,34 @@ pub(crate) struct ManualCheckRequest<'a> {
     pub selection: RequestedSelection,
     /// The `check_requests` row this run resolves and records under.
     pub check_request: Option<ManualCheckRequestRow<'a>>,
-    /// The seat chosen by the request driver before submission (tenet 1530).
-    pub seat: crate::fleet::seat::CheckSeat,
+    /// The seat the run is placed in.
+    pub seat: ManualSeat<'a>,
+}
+
+/// Where a manual run's seat comes from.
+pub(crate) enum ManualSeat<'a> {
+    /// A seat the caller fixed.
+    Chosen(crate::fleet::seat::CheckSeat),
+    /// Tenet 1530: judged on the captured commit and recorded with it.
+    Requested(&'a super::requests::seat::SeatJudge),
+}
+
+impl ManualSeat<'_> {
+    /// The seat placement receives for `judged_commit`, and the judgment the
+    /// request's row records with that commit when the seat was judged.
+    pub(super) async fn resolve(
+        self,
+        orch: &Orchestrator,
+        judged_commit: &str,
+    ) -> (crate::fleet::seat::CheckSeat, Option<RequestedSeat>) {
+        match self {
+            Self::Chosen(seat) => (seat, None),
+            Self::Requested(judge) => {
+                let decision = judge.decide(orch, judged_commit).await;
+                (decision.seat.clone(), Some(decision))
+            }
+        }
+    }
 }
 
 /// The durable check request a manual run serves: its row id, and the number
@@ -1495,11 +1526,17 @@ pub(crate) struct ManualCheckRequestRow<'a> {
 /// The commit is fixed the first time it is written: a re-driven request
 /// judges that commit again, never a head that moved on while the runner was
 /// down, and a capture that resolved elsewhere is refused.
+///
+/// A `seat` judged on that commit is written in the same update, so the row
+/// never holds a judged commit beside a seat judged on another. Only an open
+/// request is seated: a closed one answers [`ManualCheckError::RequestClosed`].
 pub(super) async fn record_request_resolution(
     db: &LocalDb,
     handle: &str,
     contract: &CheckContractSnapshot,
+    seat: Option<&RequestedSeat>,
 ) -> Result<(), ManualCheckError> {
+    use super::requests::OPEN_STATES;
     let recovery = ManualCheckRecoveryContext {
         governing_revision: Some(contract.governing_revision.clone()),
         project_key: contract.context.project_key.clone(),
@@ -1523,25 +1560,49 @@ pub(super) async fn record_request_resolution(
         .plan
         .allows_key_reuse()
         .then(|| super::planning::effective_verdict_environment_hash(&contract.plan, &[]));
+    let open_only = if seat.is_some() {
+        format!(" AND state IN {OPEN_STATES}")
+    } else {
+        String::new()
+    };
     let updated = db
         .execute(
-            "UPDATE check_requests SET context_json=?1,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition='fresh',
-                    reuse_environment_hash=?9,
+            format!(
+                "UPDATE check_requests SET context_json=?1,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition='fresh',
+                    reuse_environment_hash=?9,seat=COALESCE(?10,seat),seat_reason=COALESCE(?11,seat_reason),
                     state=CASE WHEN state='accepted' THEN 'queued' ELSE state END,
                     queued_at_ms=COALESCE(queued_at_ms,?7),updated_ms=?7
              WHERE project_id=?2 AND id=?3 AND (commit_sha IS NULL OR commit_sha=?4)
                AND (context_json IS NULL OR context_json=?1
-                    OR (?8=1 AND json_extract(context_json,'$.governing_revision') IS NULL))",
+                    OR (?8=1 AND json_extract(context_json,'$.governing_revision') IS NULL)){open_only}"
+            ),
             cairn_db::turso::params![
                 context, contract.context.project_id.as_str(), handle,
                 contract.context.commit_sha.as_str(), contract.context.tree_hash.as_str(),
                 contract.context.input_hash.as_str(), chrono::Utc::now().timestamp_millis(),
                 i64::from(matches!(contract.governing_revision, ConfigRevision::InTreeCommit(_))),
                 reuse_environment,
+                seat.map(|seat| seat.seat_code().to_string()),
+                seat.map(|seat| seat.reason.code().to_string()),
             ],
         )
         .await
         .map_err(|error| format!("could not persist check request context: {error}"))?;
+    if updated != 1 && seat.is_some() {
+        let closed = db
+            .query_opt_i64(
+                format!(
+                    "SELECT 1 FROM check_requests
+                      WHERE project_id=?1 AND id=?2 AND state NOT IN {OPEN_STATES}"
+                ),
+                (contract.context.project_id.clone(), handle.to_string()),
+            )
+            .await
+            .map_err(|error| format!("could not read check request {handle}: {error}"))?;
+        if closed.is_some() {
+            return Err(ManualCheckError::RequestClosed);
+        }
+    }
     if updated != 1 {
         return Err(ManualCheckError::Other(format!(
             "check request {handle} has no durable row, or it already resolved to a different sealed contract than {}",
@@ -1605,6 +1666,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         selection,
     )
     .await?;
+    let (seat, judged_seat) = seat.resolve(orch, &contract.context.commit_sha).await;
     let answer_from_record = check_request.is_some_and(|request| request.answer_from_record);
     let check_request = check_request.map(|request| request.id);
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
@@ -1613,7 +1675,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     let job_id = contract.context.job_id.clone();
     let request_pin_refusal = request_pin_refusal(orch, placement.as_ref(), &contract);
     if let Some(handle) = check_request {
-        record_request_resolution(&db, handle, &contract).await?;
+        record_request_resolution(&db, handle, &contract, judged_seat.as_ref()).await?;
         if let Some(refusal) = request_pin_refusal {
             return Ok(request_pin_refused_result(check_name, contract, refusal));
         }

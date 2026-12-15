@@ -40,11 +40,22 @@ async fn branch_fixture_with(
     setup: impl FnOnce(&std::path::Path),
     extra_sql: &str,
 ) -> BranchFixture {
+    branch_fixture_from(bin, |_| {}, setup, extra_sql).await
+}
+/// [`branch_fixture_with`], with `shared` run on `main` before the agent
+/// branch forks from it.
+async fn branch_fixture_from(
+    bin: &str,
+    shared: impl FnOnce(&std::path::Path),
+    setup: impl FnOnce(&std::path::Path),
+    extra_sql: &str,
+) -> BranchFixture {
     use crate::jj::testing::{git, git_stdout, init_project};
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     init_project(&repo);
+    shared(&repo);
     git(&repo, &["checkout", "-q", "-b", AGENT_BRANCH]);
     std::fs::write(repo.join("shared.rs"), "agent\n").unwrap();
     git(&repo, &["commit", "-q", "-am", "agent work"]);
@@ -463,7 +474,7 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         "an owner's own request leaves only the one carry note"
     );
 
-    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract)
+    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract, None)
         .await
         .unwrap();
     let pinned = row(orch, &accepted.id).await;
@@ -498,9 +509,8 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
     for revision_spec in [None, Some(NODE_URI.into())] {
         let mut filed = pinned.clone();
         filed.revision_spec = revision_spec;
-        let decision = seat::requested_seat(orch, &filed, &replay, true).await;
         assert_eq!(
-            decision.reason,
+            judged_reason(orch, &filed, &replay, true, &carried).await,
             seat::SeatReason::MissingVerdictOnHandedOffHead
         );
     }
@@ -513,9 +523,7 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
             .await
             .unwrap();
         assert_eq!(
-            seat::requested_seat(orch, &pinned, &revision, false)
-                .await
-                .reason,
+            judged_reason(orch, &pinned, &revision, false, &carried).await,
             expected
         );
     }
@@ -527,9 +535,7 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         let mut filed = pinned.clone();
         filed.suite = suite.into();
         assert_eq!(
-            seat::requested_seat(orch, &filed, &replay, true)
-                .await
-                .reason,
+            judged_reason(orch, &filed, &replay, true, &carried).await,
             expected
         );
     }
@@ -548,9 +554,7 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         .unwrap();
     assert_ne!(head_now, carried, "the job's head moved on");
     assert_eq!(
-        seat::requested_seat(orch, &pinned, &replay, true)
-            .await
-            .reason,
+        judged_reason(orch, &pinned, &replay, true, &carried).await,
         seat::SeatReason::NotANodeHead
     );
     orch.db
@@ -559,9 +563,14 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         .await
         .unwrap();
     assert_eq!(
-        seat::requested_seat(orch, &pinned, &ManualCheckRevision::OwnHead, false)
-            .await
-            .reason,
+        judged_reason(
+            orch,
+            &pinned,
+            &ManualCheckRevision::OwnHead,
+            false,
+            &head_now
+        )
+        .await,
         seat::SeatReason::NodeResolved
     );
 
@@ -579,6 +588,329 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         other => panic!("a re-drive did not judge the recorded commit: {other:?}"),
     }
 }
+
+/// The reason a request is seated for when its capture fixed `commit`.
+async fn judged_reason(
+    orch: &Orchestrator,
+    row: &CheckRequestRow,
+    revision: &ManualCheckRevision,
+    redrive: bool,
+    commit: &str,
+) -> seat::SeatReason {
+    seat::judge_for(orch, row, revision, redrive)
+        .await
+        .decide(orch, commit)
+        .await
+        .reason
+}
+
+/// What occupies a branch head and would defer a request judged on it.
+#[derive(Debug, Clone, Copy)]
+enum HeadBusy {
+    /// A review wave planned at the head has published its board, with
+    /// `unit` queued.
+    Wave,
+    /// The head's `unit` lane is held by a main compile break.
+    Held,
+}
+
+impl HeadBusy {
+    fn reason(self) -> seat::SeatReason {
+        match self {
+            Self::Wave => seat::SeatReason::AnswerInFlight,
+            Self::Held => seat::SeatReason::VerdictOnHead,
+        }
+    }
+
+    /// Occupy `head`, whose change is measured from `base`. A wave stays live
+    /// for as long as the returned slot is held.
+    async fn seed(
+        self,
+        orch: &Orchestrator,
+        head: &str,
+        base: &str,
+    ) -> Option<crate::orchestrator::TurnEndSlot> {
+        let attempt = format!("{self:?}-{}", &head[..12]);
+        let attempt_row = |state: &'static str| {
+            orch.db.local.execute(
+                "INSERT INTO turn_end_check_attempts(id, job_id, state, created_at, updated_at, sealed_commit)
+                 VALUES (?1, 'j', ?2, 1, 1, ?3)",
+                cairn_db::turso::params![attempt.as_str(), state, head],
+            )
+        };
+        match self {
+            Self::Wave => {
+                let slot = orch
+                    .try_begin_turn_end_checks("j", &attempt)
+                    .expect("the slot is free");
+                attempt_row("submitted").await.unwrap();
+                orch.db
+                    .local
+                    .execute(
+                        "UPDATE jobs SET turn_end_check_attempt_id = ?1 WHERE id = 'j'",
+                        (attempt.clone(),),
+                    )
+                    .await
+                    .unwrap();
+                slot.cancel().set_runtime_status(
+                    &attempt,
+                    Arc::new(crate::execution::checks_turn_end::WavePlan {
+                        head: head.into(),
+                        governing_revision: None,
+                        base: base.into(),
+                        tree_hash: "tree".into(),
+                        checks: std::collections::HashMap::new(),
+                        applicable_names: std::collections::HashSet::from(["unit".to_string()]),
+                        input_hashes: std::collections::HashMap::new(),
+                        expected_toolchain: String::new(),
+                        unsupported: Default::default(),
+                        capture: None,
+                        base_lint: None,
+                    }),
+                );
+                // The board the wave publishes once it submits: `unit` waits
+                // for its machine.
+                slot.cancel()
+                    .set_wave_board(crate::execution::checks::CheckStatusBoard::observed(
+                        "unit",
+                        Arc::new(|_| {}),
+                    ));
+                Some(slot)
+            }
+            Self::Held => {
+                use crate::execution::checks_base_compile::store::{
+                    self, HoldEvidence, HoldKey, HoldOrigin,
+                };
+                attempt_row("completed").await.unwrap();
+                let key = HoldKey {
+                    job_id: "j".into(),
+                    sealed_commit: head.into(),
+                    attempt_id: attempt.clone(),
+                    check_name: "unit".into(),
+                };
+                let evidence = HoldEvidence {
+                    project_id: "p".into(),
+                    input_hash: "input-unit".into(),
+                    origin: HoldOrigin::Admission,
+                    merge_base: "base".into(),
+                    observed_commit: "base".into(),
+                    fingerprint_json: r#"{"crates":["cairn-core"],"diagnostics":[]}"#.into(),
+                    observation_id: "obs".into(),
+                    observation_uri: "cairn://p/proj/check-observations/obs".into(),
+                    incident_uri: None,
+                };
+                assert!(store::settle(&orch.db.local, key, evidence, 10)
+                    .await
+                    .unwrap());
+                None
+            }
+        }
+    }
+}
+
+/// Mark job `j` as having handed off a pull request.
+async fn hand_off(orch: &Orchestrator) {
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO artifacts (id,job_id,artifact_type,schema_version,data,version,
+                                 output_name,confirmed,created_at,updated_at)
+         VALUES ('pr','j','create-pr',1,'{}',1,'create-pr',1,1,1);",
+        )
+        .await
+        .unwrap();
+}
+
+/// A request that carries its branch onto an advanced base is seated on the
+/// carried head, whatever occupied the head before the carry, and the row
+/// records that seat with the carried commit.
+#[tokio::test]
+async fn a_carried_request_is_seated_on_its_carried_head() {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    for busy in [HeadBusy::Wave, HeadBusy::Held] {
+        carried_request_seat(&bin, busy).await;
+    }
+}
+
+async fn carried_request_seat(bin: &str, busy: HeadBusy) {
+    use crate::fleet::seat::CheckSeat;
+    use seat::SeatReason::MissingVerdictOnHandedOffHead;
+    let fixture = declared_behind_base_fixture(bin).await;
+    let orch = &fixture.orch;
+    hand_off(orch).await;
+    let fork = crate::jj::testing::git_stdout(
+        &fixture.repo,
+        &["rev-parse", &format!("{}~1", fixture.agent)],
+    );
+    let wave = busy.seed(orch, &fixture.agent, &fork).await;
+
+    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, None).await.unwrap();
+    let accepted = accept(&orch.db.local, &spec("unit", None), "unit", &coordinate)
+        .await
+        .unwrap();
+    let judge = seat::judge_for(orch, &row(orch, &accepted.id).await, &revision, false).await;
+    assert_eq!(
+        judge.decide(orch, &fixture.agent).await.reason,
+        busy.reason(),
+        "{busy:?}: judged before the carry, the request would be deferred"
+    );
+
+    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
+        orch,
+        SUBJECT_JOB,
+        "unit",
+        revision,
+        None,
+        Some(accepted.number),
+        RequestedSelection::Related,
+    )
+    .await
+    .unwrap();
+    assert!(
+        contract
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.advanced),
+        "{busy:?}: the branch was behind its base"
+    );
+    let carried = contract.context.commit_sha.clone();
+    assert_ne!(carried, fixture.agent);
+
+    let (dispatched, decision) = super::super::ManualSeat::Requested(&judge)
+        .resolve(orch, &carried)
+        .await;
+    let decision = decision.expect("a requested seat is judged");
+    assert_eq!(decision.reason, MissingVerdictOnHandedOffHead, "{busy:?}");
+    assert_eq!(
+        dispatched,
+        CheckSeat::Ordinary,
+        "{busy:?}: placement gets the recorded seat"
+    );
+    super::super::manual::record_request_resolution(
+        &orch.db.local,
+        &accepted.id,
+        &contract,
+        Some(&decision),
+    )
+    .await
+    .unwrap();
+    let seated = row(orch, &accepted.id).await;
+    assert_eq!(
+        (
+            seated.commit_sha.as_deref(),
+            seated.seat.as_deref(),
+            seated.seat_reason.as_deref(),
+            seated.state.as_str()
+        ),
+        (
+            Some(carried.as_str()),
+            Some("ordinary"),
+            Some("missing-verdict-on-handed-off-head"),
+            "queued"
+        ),
+        "{busy:?}"
+    );
+
+    // A restart re-judges the recorded carried commit, never the head before it.
+    let replay = revision_for_redrive(orch, &seated, SUBJECT_JOB)
+        .await
+        .unwrap();
+    assert_eq!(
+        judged_reason(orch, &seated, &replay, true, &carried).await,
+        MissingVerdictOnHandedOffHead,
+        "{busy:?}"
+    );
+    // The wave the carry asked to stop never finishes here, and releasing its
+    // slot would arm a real successor wave on the carried head.
+    std::mem::forget(wave);
+}
+
+/// A request on a branch already on its base carries nothing, so whatever
+/// occupies the head seats it, and a request closed before its resolution
+/// is neither seated nor resolved.
+#[tokio::test]
+async fn an_uncarried_request_is_seated_by_its_own_head() {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    for busy in [HeadBusy::Wave, HeadBusy::Held] {
+        uncarried_request_seat(&bin, busy).await;
+    }
+}
+
+async fn uncarried_request_seat(bin: &str, busy: HeadBusy) {
+    use crate::fleet::seat::CheckSeat;
+    let fixture = branch_fixture_from(
+        bin,
+        |repo| declare_suites(repo, "linux", "macos"),
+        |_| {},
+        "",
+    )
+    .await;
+    let orch = &fixture.orch;
+    hand_off(orch).await;
+    let _wave = busy.seed(orch, &fixture.agent, &fixture.main).await;
+
+    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, None).await.unwrap();
+    let accepted = accept(&orch.db.local, &spec("unit", None), "unit", &coordinate)
+        .await
+        .unwrap();
+    let judge = seat::judge_for(orch, &row(orch, &accepted.id).await, &revision, false).await;
+    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
+        orch,
+        SUBJECT_JOB,
+        "unit",
+        revision,
+        None,
+        Some(accepted.number),
+        RequestedSelection::Related,
+    )
+    .await
+    .unwrap();
+    assert!(
+        contract
+            .capture
+            .as_ref()
+            .is_none_or(|capture| !capture.advanced),
+        "{busy:?}: nothing to carry"
+    );
+    assert_eq!(contract.context.commit_sha, fixture.agent);
+    let decision = judge.decide(orch, &fixture.agent).await;
+    assert_eq!(
+        (decision.reason, decision.seat.clone()),
+        (busy.reason(), CheckSeat::Deferred),
+        "{busy:?}"
+    );
+
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_requests SET state='cancelled' WHERE id=?1",
+            (accepted.id.clone(),),
+        )
+        .await
+        .unwrap();
+    let refused = super::super::manual::record_request_resolution(
+        &orch.db.local,
+        &accepted.id,
+        &contract,
+        Some(&decision),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(ManualCheckError::RequestClosed)),
+        "{busy:?}: {refused:?}"
+    );
+    let closed = row(orch, &accepted.id).await;
+    assert_eq!(
+        (closed.commit_sha, closed.seat, closed.seat_reason),
+        (None, None, None),
+        "{busy:?}"
+    );
+}
+
 /// The branch fixture with one commit on `main` the agent branch lacks, which
 /// also declares the `unit` suite: a branch behind its base.
 async fn behind_base_fixture(bin: &str) -> BranchFixture {
@@ -586,18 +918,33 @@ async fn behind_base_fixture(bin: &str) -> BranchFixture {
 }
 
 async fn behind_base_fixture_with_platforms(bin: &str, first: &str, second: &str) -> BranchFixture {
+    branch_fixture_with(bin, |repo| declare_suites(repo, first, second), "").await
+}
+
+/// Commit the `unit`, `unit-macos`, `main-only` and `outside-impact` suites.
+fn declare_suites(repo: &std::path::Path, first: &str, second: &str) {
     use crate::jj::testing::git;
-    branch_fixture_with(
+    std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+    std::fs::write(
+        repo.join(".cairn/config.yaml"),
+        format!("checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [{first}]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [{second}]\n  main-only:\n    command: echo main\n    when: main\n    mainCadence: {{platforms: [linux], notify: testing}}\n  outside-impact:\n    command: echo outside\n    when: review\n    impact: [outside/**]\n"),
+    )
+    .unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "declare the suites"]);
+}
+
+/// The suites declared where the agent branch forks, and `main` one commit
+/// past that: a branch behind its base whose own head declares `unit`.
+async fn declared_behind_base_fixture(bin: &str) -> BranchFixture {
+    use crate::jj::testing::git;
+    branch_fixture_from(
         bin,
+        |repo| declare_suites(repo, "linux", "macos"),
         |repo| {
-            std::fs::create_dir_all(repo.join(".cairn")).unwrap();
-            std::fs::write(
-                repo.join(".cairn/config.yaml"),
-                format!("checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [{first}]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [{second}]\n  main-only:\n    command: echo main\n    when: main\n    mainCadence: {{platforms: [linux], notify: testing}}\n  outside-impact:\n    command: echo outside\n    when: review\n    impact: [outside/**]\n"),
-            )
-            .unwrap();
+            std::fs::write(repo.join("base.rs"), "base\n").unwrap();
             git(repo, &["add", "."]);
-            git(repo, &["commit", "-q", "-m", "declare unit on the base"]);
+            git(repo, &["commit", "-q", "-m", "advance main"]);
         },
         "",
     )
@@ -697,7 +1044,7 @@ async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
     let capture = contract.capture.clone().expect("a managed capture");
     assert!(capture.advanced);
     let (before, after) = (fixture.agent.clone(), capture.head_after.clone());
-    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract)
+    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract, None)
         .await
         .unwrap();
 

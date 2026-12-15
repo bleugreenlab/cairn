@@ -539,6 +539,98 @@ fn whole_test_files_are_skipped_by_the_gate_on_their_declaration() {
     );
 }
 
+/// The operator reaches core as a request filer only through the invoke
+/// authority, which the orchestrator hands out once, to the transport state as
+/// it is built (`cairn-transport/src/state.rs`). Nothing else takes it, so no
+/// other code can mint an `OperatorOrigin`.
+#[test]
+fn only_the_transport_state_takes_the_invoke_authority() {
+    assert_only_in(
+        &["take_invoke_authority("],
+        &[
+            "cairn-core/src/orchestrator/mod.rs",
+            "cairn-transport/src/state.rs",
+        ],
+        "the invoke authority is taken only by the transport state's construction",
+    );
+}
+
+/// An `OperatorOrigin` is minted in one place: the transport's slot, called
+/// only from `identity::operator_origin` after the invoke's credentials carried
+/// operator authority. Nothing else mints one, whatever it holds.
+#[test]
+fn only_the_credential_checked_invoke_mints_an_operator_origin() {
+    assert_only_in(
+        &[".operator_origin("],
+        &["cairn-transport/src/state.rs"],
+        "only the transport's invoke authority slot mints an operator origin",
+    );
+    assert_only_in(
+        &["mint_operator_origin("],
+        &[
+            "cairn-transport/src/state.rs",
+            "cairn-transport/src/routes/invoke/sync_commands/identity.rs",
+        ],
+        "only the credential-checked invoke helper mints an operator origin",
+    );
+}
+
+/// The storage door that writes an operator's runless `adopt` takes no
+/// capability (cairn-db cannot name `OperatorOrigin`), so its one caller is
+/// pinned: core's `file_inner`, reached only with a minted origin.
+#[test]
+fn only_core_filing_opens_the_operator_adopt_door() {
+    assert_only_in(
+        &["file_operator_adopt("],
+        &[
+            "cairn-db/src/storage/requests.rs",
+            "cairn-core/src/operator_requests/mod.rs",
+        ],
+        "only core's operator filing calls the operator adopt storage door",
+    );
+}
+
+/// The appearance an operator filed a request under is attribution, never
+/// authority: acceptance verifies its own operator. Its field and column are
+/// both spelled `filer_appearance`, a name nothing else carries, so any reader
+/// names it whatever its binding is called. The request store pins its own
+/// readers function by function; everywhere else only two spellings stand:
+/// a contribution built with none, and core's filing building it from the
+/// filer's origin.
+#[test]
+fn a_request_filers_appearance_is_read_only_by_the_request_store() {
+    const NEEDLE: &str = "filer_appearance";
+    let files = workspace_rust_files();
+    let test_only = test_only_module_files(&files);
+    let stands = |path: &str, line: &str| {
+        let line = line.trim();
+        line == "filer_appearance: None,"
+            || (path.ends_with("cairn-core/src/operator_requests/mod.rs")
+                && line == "filer_appearance: appearance,")
+    };
+    let mut offenders = Vec::new();
+    for (path, source) in &files {
+        let display = path.to_string_lossy();
+        if !source.contains(NEEDLE)
+            || test_only.contains(path)
+            || display.ends_with("tests/main/source_structure.rs")
+            || display.ends_with("cairn-common/src/requests.rs")
+            || display.ends_with("cairn-db/src/storage/requests.rs")
+        {
+            continue;
+        }
+        for (number, line) in non_test_lines(source) {
+            if line.contains(NEEDLE) && !stands(&display, line) {
+                offenders.push(format!("{display}:{number}: {}", line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a contribution's appearance decides nothing outside filing: {offenders:?}"
+    );
+}
+
 #[test]
 fn credential_stores_are_reached_only_through_the_broker() {
     assert_only_in(

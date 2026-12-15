@@ -15,6 +15,8 @@ pub mod cut;
 pub mod filing;
 pub(crate) mod github;
 pub mod refresh;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing;
 
 /// What a launch carries toward upstream, frozen into its snapshot: a
 /// stewarded pull request or a cut of fork landings, never both.

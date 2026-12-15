@@ -384,6 +384,9 @@ pub struct StartedExecution {
     /// model}`, where `agent` and `model` are the first agent step's and
     /// `state` is the execution's at filing.
     pub record: serde_json::Value,
+    /// The launched execution as inserted, for a door that answers with the
+    /// typed model.
+    pub execution: crate::models::Execution,
 }
 
 /// Start a new execution for an issue from an append to its executions
@@ -436,6 +439,41 @@ pub async fn start_execution(
     after: Vec<crate::routes::TriggerClause>,
     upstream: Option<impl Into<crate::upstream_contributions::UpstreamLaunch>>,
 ) -> Result<StartedExecution, String> {
+    start_execution_placed(
+        orch,
+        project_key,
+        number,
+        filing,
+        branch_target,
+        continuity,
+        overrides.map(crate::models::LaunchCustomization::Deltas),
+        intent,
+        after,
+        upstream.map(Into::into),
+        Some("external"),
+        crate::execution::recipe::LaunchPlacement::default(),
+    )
+    .await
+}
+
+/// [`start_execution`] with any launch customization (the composer's
+/// finished graph as well as an agent's deltas), its own `initiated_via`
+/// stamp, and the machine and initiator the launch is placed on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_execution_placed(
+    orch: &Orchestrator,
+    project_key: &str,
+    number: i32,
+    filing: ExecutionFiling,
+    branch_target: Option<crate::models::BranchTarget>,
+    continuity: Option<crate::models::Continuity>,
+    customization: Option<crate::models::LaunchCustomization>,
+    intent: crate::execution::recipe::LaunchIntent,
+    after: Vec<crate::routes::TriggerClause>,
+    upstream: Option<crate::upstream_contributions::UpstreamLaunch>,
+    initiated_via: Option<&str>,
+    placement: crate::execution::recipe::LaunchPlacement,
+) -> Result<StartedExecution, String> {
     // Route the issue lookup to the database that OWNS the project: a team
     // project's issue rows live wholly in its synced replica (CAIRN-2181), so
     // resolving against the private DB would never find a team issue and the
@@ -463,16 +501,17 @@ pub async fn start_execution(
         &issue_id,
         recipe,
         &project_id,
-        Some("external"),
+        initiated_via,
         branch_target,
         continuity,
-        overrides.map(crate::models::LaunchCustomization::Deltas),
+        customization,
         crate::models::TriggerType::Manual,
         intent,
         &after,
         filing.principal.clone(),
         crate::execution::recipe::FilingCapture::Caller,
-        upstream.map(Into::into),
+        upstream,
+        placement,
     )
     .await?;
     let execution = launched.execution;
@@ -642,6 +681,7 @@ pub async fn start_execution(
         account,
         filing: filing_reply.clone(),
         record: record.clone(),
+        execution: execution.clone(),
     };
 
     if let Some(evaluation) = held {

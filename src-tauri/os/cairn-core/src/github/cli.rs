@@ -51,11 +51,11 @@ impl UpstreamRepo {
 
     /// `gh api repos/<owner>/<name>/pulls/<number>`, a GET, unable to prompt.
     pub(crate) fn pr_read(&self, number: i64) -> Command {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         let mut command = testing::pr_read_double(&self.full_name)
             .map(Command::new)
             .unwrap_or_else(crate::env::gh);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-utils")))]
         let mut command = crate::env::gh();
         command
             .args(["api", &format!("repos/{}/pulls/{number}", self.full_name)])
@@ -195,7 +195,7 @@ impl OriginRepo {
 /// resolves through the process's cached user PATH, which no test can point
 /// elsewhere; a program registered for an upstream repository is run in its
 /// place, with `gh`'s arguments.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) mod testing {
     use std::collections::HashMap;
     use std::path::PathBuf;

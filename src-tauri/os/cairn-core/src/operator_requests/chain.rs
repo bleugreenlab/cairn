@@ -399,6 +399,7 @@ async fn file_child(orch: &Orchestrator, chain: &store::RequestChain) -> Result<
             satisfied_by_attempt: None,
             withdrawal: None,
             created_at: 0,
+            filer_appearance: None,
         },
     };
     store::file_chained_request(

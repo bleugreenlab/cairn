@@ -649,7 +649,7 @@ pub(super) async fn drive(orch: &Orchestrator, db: Arc<LocalDb>, id: &str) {
         }
     };
     if let Err(error) =
-        crate::execution::checks::manual::record_request_resolution(&db, id, &contract).await
+        crate::execution::checks::manual::record_request_resolution(&db, id, &contract, None).await
     {
         settle(orch, &db, &row, failed(error.to_string())).await;
         return;

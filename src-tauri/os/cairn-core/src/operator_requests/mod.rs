@@ -12,6 +12,7 @@ pub(crate) mod delivery;
 pub mod fenced_command;
 pub mod grant;
 pub(crate) mod not_started;
+pub mod operator_origin;
 pub mod registry;
 pub(crate) mod republish;
 pub(crate) mod resolution;
@@ -41,6 +42,7 @@ use crate::security::Sanitizer;
 use crate::storage::RowExt;
 use crate::threads::headlines;
 use cairn_common::adjustment::Adjustment;
+pub use operator_origin::{InvokeAuthority, OperatorOrigin};
 use registry::{ActorFacts, ConsumerReport, RequestConsumer};
 
 fn now() -> i64 {
@@ -305,6 +307,68 @@ pub(crate) struct Origin {
     acting_thread_id: Option<String>,
     pub(crate) run_id: String,
     pub(crate) principal: PrincipalRef,
+    /// The operator's appearance, for an operator's filing; a run's own
+    /// credentials attribute it otherwise.
+    appearance: Option<AppearanceSnapshot>,
+}
+
+/// Who files a request: a live run, or the operator who started a
+/// stewardship round on an issue from the composer.
+#[derive(Clone, Copy)]
+pub(crate) enum Filer<'a> {
+    Run(&'a CallbackRequest),
+    Operator {
+        origin: &'a OperatorOrigin,
+        issue_id: &'a str,
+    },
+}
+
+impl Filer<'_> {
+    async fn origin(self, orch: &Orchestrator) -> Result<Origin, String> {
+        match self {
+            Filer::Run(request) => origin(orch, request).await,
+            Filer::Operator { origin, issue_id } => {
+                operator_filing_origin(orch, origin, issue_id).await
+            }
+        }
+    }
+}
+
+/// An operator's filing on an issue: the issue is its origin and the only
+/// place its outcome is read, the issue's thread (or the issue) its owner,
+/// both from stored lineage, and no run.
+async fn operator_filing_origin(
+    orch: &Orchestrator,
+    operator: &OperatorOrigin,
+    issue_id: &str,
+) -> Result<Origin, String> {
+    let db = crate::execution::routing::routing_db_for_id(&orch.db, issue_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let issue_id = issue_id.to_string();
+    let (uri, owner) = db
+        .read(move |conn| {
+            let issue_id = issue_id.clone();
+            Box::pin(async move {
+                use cairn_db::lineage;
+                let uri = lineage::issue_uri_conn(conn, &issue_id).await?;
+                let owner = lineage::issue_parent_thread_conn(conn, &issue_id)
+                    .await?
+                    .map_or_else(|| uri.clone(), |(_, uri)| uri);
+                Ok((uri, owner))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Origin {
+        home: uri.clone(),
+        uri,
+        owner,
+        acting_thread_id: None,
+        run_id: String::new(),
+        principal: operator.principal().clone(),
+        appearance: Some(operator.appearance().clone()),
+    })
 }
 
 /// Attribution is always resolved from a live run and its structural owners.
@@ -354,6 +418,7 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
         acting_thread_id,
         run_id: agent.run_id,
         principal,
+        appearance: None,
     })
 }
 
@@ -547,28 +612,49 @@ pub(crate) async fn file_for(
     input: FileOperatorRequest,
     answered_by_call: bool,
 ) -> Result<FiledOperatorRequest, String> {
-    file_inner(orch, request, input, None, answered_by_call).await
+    file_inner(orch, Filer::Run(request), input, None, answered_by_call).await
 }
 
 /// Files a request whose frozen target Cairn built itself, never the filer:
 /// an `upstream_contribution` `adopt`, filed on behalf of the run naming the
-/// PR in an execution.
+/// PR in an execution, or of the operator starting the round.
 pub(crate) async fn file_frozen(
     orch: &Orchestrator,
-    request: &CallbackRequest,
+    filer: Filer<'_>,
     input: FileOperatorRequest,
     frozen: String,
 ) -> Result<FiledOperatorRequest, String> {
-    file_inner(orch, request, input, Some(frozen), false).await
+    file_inner(orch, filer, input, Some(frozen), false).await
 }
 
 async fn file_inner(
     orch: &Orchestrator,
-    request: &CallbackRequest,
+    filer: Filer<'_>,
     input: FileOperatorRequest,
     frozen: Option<String>,
     answered_by_call: bool,
 ) -> Result<FiledOperatorRequest, String> {
+    // An operator files the frozen `adopt` of the round it starts, and
+    // nothing else.
+    let request = match filer {
+        Filer::Run(request) => Some(request),
+        Filer::Operator { .. } => {
+            let adopt = input.kind == RequestKind::UpstreamContribution
+                && !answered_by_call
+                && frozen.as_deref().is_some_and(|frozen| {
+                    upstream_contribution::decode(Some(frozen))
+                        .is_ok_and(|filing| filing.act == ContributionAct::Adopt)
+                });
+            if !adopt {
+                return Err("The operator files only the adopt act of a stewardship round it starts; nothing was filed".into());
+            }
+            None
+        }
+    };
+    let kind = input.kind;
+    let run_request = move || {
+        request.ok_or_else(|| format!("{} is filed by a run, not by the operator", kind.as_str()))
+    };
     if input.kind == RequestKind::CreateThread {
         return Err("A thread is requested by appending {name, jurisdiction} to the threads collection it would live in (cairn://p/PROJECT/threads, or a parent thread's cairn:~/threads), which checks who may ask and files the request; it is not filed here.".into());
     }
@@ -592,8 +678,9 @@ async fn file_inner(
         owner: owner_uri,
         run_id,
         principal,
+        appearance,
         ..
-    } = origin(orch, request).await?;
+    } = filer.origin(orch).await?;
     if input.rationale.trim().is_empty() || input.rationale.len() > 65_536 {
         return Err(
             "An operator request requires a nonblank rationale of at most 65536 bytes".into(),
@@ -602,8 +689,10 @@ async fn file_inner(
     let mut waiting = waiting_uris(input.waiting)?;
     // A run request is the filer's own blocker, so with no waiting work named
     // its own issue or thread is the one waiting: the bell and the issue's
-    // attention point at the requester.
+    // attention point at the requester. An operator's filing blocks no run:
+    // its round is held on the request itself.
     if waiting.is_empty()
+        && request.is_some()
         && matches!(
             input.kind,
             RequestKind::FencedCommand
@@ -636,16 +725,17 @@ async fn file_inner(
     // anything reads it, so facts, filing identity and storage name one act.
     let target_text = match input.kind {
         RequestKind::FencedCommand => Some(fenced_command::encode_act(
-            &fenced_command::freeze(orch, request, input.target.as_ref()).await?,
+            &fenced_command::freeze(orch, run_request()?, input.target.as_ref()).await?,
         )?),
         RequestKind::SecretSlot => slot.as_ref().map(|slot| slot.slot.name.clone()),
         RequestKind::Grant => Some(grant::encode_act(
-            &grant::freeze(orch, request, input.target.as_ref()).await?,
+            &grant::freeze(orch, run_request()?, input.target.as_ref()).await?,
         )?),
         RequestKind::UpstreamContribution => Some(match frozen {
             Some(frozen) => frozen,
             None => {
-                upstream_contribution::freeze_update(orch, request, filed_target, input.act).await?
+                upstream_contribution::freeze_update(orch, run_request()?, filed_target, input.act)
+                    .await?
             }
         }),
         kind => text_target(kind, input.target)?,
@@ -828,8 +918,25 @@ async fn file_inner(
         satisfied_by_attempt: None,
         withdrawal: None,
         created_at: 0,
+        filer_appearance: appearance,
     };
-    let filing_issue = resolution::filing_issue(orch, input.kind, target.as_deref()).await?;
+    let normalized = store::NormalizedRequest {
+        workspace_id: crate::authorization::WORKSPACE_ID.into(),
+        kind: input.kind,
+        target,
+        target_identity: identity,
+        coalescing_key: Some(key),
+        contribution,
+    };
+    if request.is_none() {
+        let mut filed = store::file_operator_adopt(&orch.db.local, &normalized, now())
+            .await
+            .map_err(|error| error.to_string())?;
+        filed.request = require_request(orch, &filed.request.id).await?;
+        return Ok(filed);
+    }
+    let filing_issue =
+        resolution::filing_issue(orch, input.kind, normalized.target.as_deref()).await?;
     let filing_guard = if let Some(issue) = &filing_issue {
         Some(issue.lock().await)
     } else {
@@ -844,21 +951,10 @@ async fn file_inner(
     } else {
         None
     };
-    let mut filed = store::file_request_from_issue(
-        &orch.db.local,
-        &store::NormalizedRequest {
-            workspace_id: crate::authorization::WORKSPACE_ID.into(),
-            kind: input.kind,
-            target,
-            target_identity: identity,
-            coalescing_key: Some(key),
-            contribution,
-        },
-        filing_generation,
-        now(),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let mut filed =
+        store::file_request_from_issue(&orch.db.local, &normalized, filing_generation, now())
+            .await
+            .map_err(|error| error.to_string())?;
     drop(filing_guard);
     // A concurrent join invalidates this refresh rather than letting older
     // actor facts describe the newer card.
@@ -1165,6 +1261,36 @@ pub(crate) async fn withdraw(
         reason: None,
     };
     Ok(withdraw_as(orch, actor, id, input).await?.request)
+}
+
+/// Roll back an operator's filing whose round did not start: exactly the one
+/// contribution it made, withdrawn by its issue. A runless contribution has
+/// no run to tell, so nothing is queued for it.
+pub(crate) async fn withdraw_operator_filing(
+    orch: &Orchestrator,
+    _operator: &OperatorOrigin,
+    filed: &FiledOperatorRequest,
+) -> Result<OperatorRequest, String> {
+    let withdrawn = store::withdraw_selected_request(
+        &orch.db.local,
+        &filed.request.id,
+        store::WithdrawalSelection {
+            origin: filed.origin_uri.clone(),
+            contribution_ids: vec![filed.contribution_id.clone()],
+            attribution: RequestWithdrawal {
+                withdrawer_uri: filed.origin_uri.clone(),
+                withdrawer_home: None,
+                reason: None,
+                at: now(),
+            },
+            parent: None,
+            interrupted: None,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    delivery::kick();
+    Ok(withdrawn)
 }
 
 /// The facts standing now for an open request, and the facts version a card

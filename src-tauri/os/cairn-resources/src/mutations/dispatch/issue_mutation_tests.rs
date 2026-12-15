@@ -258,6 +258,7 @@ async fn file_unrelated_run_request(
                 satisfied_by_attempt: None,
                 created_at: 1,
                 withdrawal: None,
+                filer_appearance: None,
             },
         },
         1,

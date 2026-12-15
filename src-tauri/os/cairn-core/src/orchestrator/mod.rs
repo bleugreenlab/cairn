@@ -963,6 +963,9 @@ impl OrchestratorBuilder {
             operator_requests: Arc::new(
                 crate::operator_requests::registry::RequestRegistry::default(),
             ),
+            invoke_authority: Arc::new(std::sync::Mutex::new(Some(
+                crate::operator_requests::InvokeAuthority::new(),
+            ))),
             codex_pool: Arc::new(crate::backends::codex::pool::CodexAppServerPool::default()),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1792,6 +1795,9 @@ pub struct Orchestrator {
     pub(crate) hold_sources: Arc<crate::notifications::HoldRegistry>,
     /// Closed, runner-owned adapter slots; never populated from agent input.
     pub(crate) operator_requests: Arc<crate::operator_requests::registry::RequestRegistry>,
+    /// The capability to name the operator behind an authenticated invoke,
+    /// held until the one transport state serving this orchestrator takes it.
+    invoke_authority: Arc<std::sync::Mutex<Option<crate::operator_requests::InvokeAuthority>>>,
     /// Runner-owned persistent commit-addressed execution workspaces.
     pub fleet: Arc<crate::fleet::Fleet>,
     /// Runtime-only object-channel credentials and staged managed-executor uploads.
@@ -2203,6 +2209,16 @@ fn default_host_memory() -> Arc<dyn crate::agent_process::memory::MemoryProbe> {
 }
 
 impl Orchestrator {
+    /// Hand out the invoke authority, exactly once for this orchestrator and
+    /// all its clones. The transport's state takes it as it is built and
+    /// refuses to start without it, so no later caller can obtain one.
+    pub fn take_invoke_authority(&self) -> Option<crate::operator_requests::InvokeAuthority> {
+        self.invoke_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
     /// Reclaim and promote durable ordinary session requests after host restart.
     pub async fn recover_ordinary_admissions_on_startup(&self) {
         crate::execution::jobs::recover_ordinary_admissions_on_startup(self).await;

@@ -576,6 +576,8 @@ pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFac
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CreatorKind {
     Cli,
+    /// The operator, from the desktop composer.
+    Desktop,
     Thread,
     Agent,
     RouteDispatcher,
@@ -587,6 +589,7 @@ impl CreatorKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cli => "cli",
+            Self::Desktop => "desktop",
             Self::Thread => "thread",
             Self::Agent => "agent",
             Self::RouteDispatcher => "route_dispatcher",
@@ -606,6 +609,13 @@ impl ResolutionCreator {
     pub fn system() -> Self {
         Self {
             kind: CreatorKind::System,
+            uri: None,
+        }
+    }
+
+    pub fn desktop() -> Self {
+        Self {
+            kind: CreatorKind::Desktop,
             uri: None,
         }
     }

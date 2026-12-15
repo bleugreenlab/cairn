@@ -188,6 +188,7 @@ pub use search::{Excerpt, ExcerptSpan, SearchContentType, SearchFilters, SearchR
 // GitHub status types
 pub use github::{EventDeliveryStatus, GitHubAppAuthorizationStatus, GitHubStatus};
 
+pub mod contribution_filing;
 pub mod decision;
 pub mod merge_queue;
 pub mod question;

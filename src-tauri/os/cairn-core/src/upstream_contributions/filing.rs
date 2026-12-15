@@ -30,8 +30,10 @@ use cairn_db::storage::upstream_contributions as store;
 use super::github::{self, ReadError, UpstreamPr};
 use super::refresh::ClaimOutcome;
 use crate::execution::filing::{ExecutionFiling, StartedExecution};
+use crate::execution::recipe::LaunchPlacement;
 use crate::github::cli::{OriginRepo, UpstreamRepo};
-use crate::models::{BranchTarget, Continuity, ContributionTarget};
+use crate::models::{BranchTarget, Continuity, ContributionTarget, LaunchCustomization};
+use crate::operator_requests::{Filer, OperatorOrigin};
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 
@@ -565,17 +567,74 @@ pub async fn check_round_after(
     .map_err(|error| error.to_string())
 }
 
-/// Check the composer before any seed validation or launch can write. The
-/// composer cannot file a frozen adopt on behalf of a live agent run.
-pub async fn check_desktop_admission(
+/// Why the composer cannot start a stewardship round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerRefusal {
+    /// The invoke carries no operator authority. Only the operator files a
+    /// round's adoption request without a run.
+    NotOperator,
+    /// The round itself cannot start; the sentence says why and what to do.
+    Refused(String),
+}
+
+impl ComposerRefusal {
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotOperator => format!(
+                "Only the operator starts a stewardship round from the composer: the Cairn \
+                 desktop app, or a signed-in owner or admin. {NOTHING_FILED}"
+            ),
+            Self::Refused(why) => why.clone(),
+        }
+    }
+}
+
+impl From<String> for ComposerRefusal {
+    fn from(why: String) -> Self {
+        Self::Refused(why)
+    }
+}
+
+/// A stewardship round the composer checked, with the operator who starts it.
+pub struct ComposerRound {
+    checked: CheckedContribution,
+    operator: OperatorOrigin,
+}
+
+impl ComposerRound {
+    pub fn checked(&self) -> &CheckedContribution {
+        &self.checked
+    }
+}
+
+impl std::fmt::Debug for ComposerRound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComposerRound")
+            .field("checked", &self.checked)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The composer's check of a launch on an issue that stewards an upstream PR,
+/// before any seed validation or launch can write: `None` for an issue that
+/// stewards nothing, which launches as it always has; otherwise the PR checked
+/// on GitHub and ready to file. The composer's own refusals come first, then
+/// the operator, then the one GitHub read.
+///
+/// `operator` resolves the invoke's operator (`None` for a caller without
+/// operator authority). It is called only once the issue is known to steward
+/// a PR, so resolving it can never fail an ordinary launch.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_composer_round(
     orch: &Orchestrator,
+    operator: impl FnOnce() -> Result<Option<OperatorOrigin>, String>,
     project_id: &str,
     issue_id: &str,
     recipe_id: Option<&str>,
-    customization: Option<crate::models::LaunchCustomization>,
+    customization: Option<LaunchCustomization>,
     branch: Option<BranchTarget>,
     seeded: bool,
-) -> Result<(), String> {
+) -> Result<Option<ComposerRound>, ComposerRefusal> {
     let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -583,18 +642,22 @@ pub async fn check_desktop_admission(
         .await
         .map_err(|error| error.to_string())?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    const AGENT_REMEDY: &str = "Ask an agent in Cairn to start a Build execution for this issue, then accept the adoption request in Cairn.";
     if seeded {
         return Err(format!(
-            "Seeded nodes cannot start a stewardship round. {AGENT_REMEDY}"
-        ));
+            "Seeded nodes cannot start a stewardship round: the round waits for its adoption to \
+             be accepted before any node runs. Start Build without seeded nodes. {NOTHING_FILED}"
+        )
+        .into());
     }
-    let recipe_id = recipe_id.ok_or("Select Build to configure a stewardship round.")?;
+    let recipe_id =
+        recipe_id.ok_or("Select Build to configure a stewardship round.".to_string())?;
     if branch == Some(BranchTarget::Base) {
         return Err(
-            "A stewardship round cannot commit to the base branch. Choose New branch.".into(),
+            "A stewardship round cannot commit to the base branch. Choose New branch."
+                .to_string()
+                .into(),
         );
     }
     crate::execution::recipe::check_issue_launch(
@@ -615,8 +678,8 @@ pub async fn check_desktop_admission(
             "This recipe needs a review that follows the builder on its branch and produces a verdict. Select Build or restore its review and verdict steps in the composer.".into(),
         _ => error,
     })?;
-    if let Some(upstream) = named.repository {
-        let contribution = store::find_by_pr(&db, project_id, &upstream, named.number)
+    if let Some(upstream) = named.repository.as_deref() {
+        let contribution = store::find_by_pr(&db, project_id, upstream, named.number)
             .await
             .map_err(|error| error.to_string())?;
         if let Some(contribution) = contribution {
@@ -626,18 +689,96 @@ pub async fn check_desktop_admission(
             {
                 return Err(format!(
                     "{upstream}#{} already has a live round: {}/{} execution {} is {}. Open that issue in Cairn and stop the execution, or wait for it to finish. Nothing was filed.",
-                    named.number,
-                    round.project_key,
-                    round.issue_number,
-                    round.execution_seq,
-                    round.status,
-                ));
+                    named.number, round.project_key, round.issue_number, round.execution_seq, round.status,
+                ).into());
             }
         }
     }
-    Err(format!(
-        "The composer cannot start a round for an existing upstream pull request. {AGENT_REMEDY}"
-    ))
+    let operator = operator()?.ok_or(ComposerRefusal::NotOperator)?;
+    let (key, number) = issue_address(&db, issue_id).await?;
+    let checked = check(orch, &key, Some(number), &named, branch, None)
+        .await
+        .map_err(ComposerRefusal::Refused)?;
+    Ok(Some(ComposerRound { checked, operator }))
+}
+
+/// An issue's project key and number.
+async fn issue_address(db: &LocalDb, issue_id: &str) -> Result<(String, i32), String> {
+    let issue_id = issue_id.to_string();
+    db.read(move |conn| {
+        let issue_id = issue_id.clone();
+        Box::pin(async move {
+            use crate::storage::RowExt;
+            let mut rows = conn
+                .query(
+                    "SELECT p.key, i.number FROM issues i JOIN projects p ON p.id = i.project_id
+                      WHERE i.id = ?1",
+                    (issue_id,),
+                )
+                .await?;
+            match rows.next().await? {
+                Some(row) => Ok(Some((row.text(0)?, row.i64(1)? as i32))),
+                None => Ok(None),
+            }
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| format!("The issue no longer exists. {NOTHING_FILED}"))
+}
+
+/// File the round the composer prepared ([`prepare_composer_round`]) for the
+/// operator who started it: the same claim, frozen `adopt` and held launch an
+/// agent's filing makes, with the operator as the adoption's filer. The issue,
+/// its number and the recipe are resolved here from `issue_id`, never from
+/// caller text. The launched execution is held with no jobs until the
+/// operator accepts the adoption.
+pub async fn file_composer_round(
+    orch: &Orchestrator,
+    round: ComposerRound,
+    issue_id: &str,
+    recipe_id: &str,
+    customization: Option<LaunchCustomization>,
+    placement: LaunchPlacement,
+) -> Result<crate::models::Execution, ComposerRefusal> {
+    let ComposerRound { checked, operator } = round;
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &checked.project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (key, number) = issue_address(&db, issue_id).await?;
+    let mut filing = crate::execution::filing::resolve_filing(
+        orch,
+        &key,
+        number,
+        Some(recipe_id),
+        crate::execution::recipe_resolution::ResolutionCreator::desktop(),
+        None,
+    )
+    .await?;
+    filing.principal = Some(crate::execution::gates::cancellation::Actor {
+        kind: "operator".into(),
+        id: None,
+    });
+    let started = file_after_claim_as(
+        orch,
+        Filer::Operator {
+            origin: &operator,
+            issue_id,
+        },
+        &key,
+        number,
+        checked,
+        filing,
+        None,
+        customization,
+        crate::execution::recipe::LaunchIntent::NewAttempt,
+        Vec::new(),
+        async { Ok(()) },
+        None,
+        placement,
+    )
+    .await?;
+    Ok(started.execution)
 }
 
 /// A named contribution on an issue filing, with the run filing it: its
@@ -843,6 +984,40 @@ pub async fn file_after_claim(
     after: Vec<crate::routes::TriggerClause>,
     before_start: impl Future<Output = Result<(), String>>,
 ) -> Result<StartedExecution, String> {
+    file_after_claim_as(
+        orch,
+        Filer::Run(filer),
+        project_key,
+        number,
+        checked,
+        filing,
+        continuity,
+        overrides.map(LaunchCustomization::Deltas),
+        intent,
+        after,
+        before_start,
+        Some("external"),
+        LaunchPlacement::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn file_after_claim_as(
+    orch: &Orchestrator,
+    filer: Filer<'_>,
+    project_key: &str,
+    number: i32,
+    checked: CheckedContribution,
+    filing: ExecutionFiling,
+    continuity: Option<Continuity>,
+    customization: Option<LaunchCustomization>,
+    intent: crate::execution::recipe::LaunchIntent,
+    after: Vec<crate::routes::TriggerClause>,
+    before_start: impl Future<Output = Result<(), String>>,
+    initiated_via: Option<&str>,
+    placement: LaunchPlacement,
+) -> Result<StartedExecution, String> {
     let db = orch.db.for_project(project_key).await;
     let issue_id = db
         .query_opt_text(
@@ -881,9 +1056,11 @@ pub async fn file_after_claim(
             target,
             filing,
             continuity,
-            overrides,
+            customization,
             intent,
             after,
+            initiated_via,
+            placement,
         )
         .await
     })
@@ -895,20 +1072,23 @@ pub async fn file_after_claim(
 }
 
 /// File the round's `adopt` act and start the execution held on its `done`.
-/// A start that fails withdraws the request.
+/// A start that fails withdraws the request: a run's filing as its own
+/// withdrawal, an operator's as exactly the one contribution it made.
 #[allow(clippy::too_many_arguments)]
 async fn adopt_and_start(
     orch: &Orchestrator,
-    filer: &CallbackRequest,
+    filer: Filer<'_>,
     project_key: &str,
     number: i32,
     execution_id: String,
     target: ContributionTarget,
     filing: ExecutionFiling,
     continuity: Option<Continuity>,
-    overrides: Option<crate::models::LaunchDeltas>,
+    customization: Option<LaunchCustomization>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
+    initiated_via: Option<&str>,
+    placement: LaunchPlacement,
 ) -> Result<StartedExecution, String> {
     let adopt = crate::operator_requests::upstream_contribution::file_adopt(
         orch,
@@ -924,23 +1104,29 @@ async fn adopt_and_start(
             target.display()
         )
     })?;
-    let started = match adopted_gate(&adopt.uri) {
+    let uri = adopt.request.uri.clone();
+    let started = match adopted_gate(&uri) {
         Ok(adopt_gate) => {
-            crate::execution::filing::start_execution(
+            crate::execution::filing::start_execution_placed(
                 orch,
                 project_key,
                 number,
                 filing,
                 None,
                 continuity,
-                overrides,
+                customization,
                 intent,
                 after,
-                Some(ContributionLaunch {
-                    execution_id,
-                    target,
-                    adopt_gate,
-                }),
+                Some(
+                    ContributionLaunch {
+                        execution_id,
+                        target,
+                        adopt_gate,
+                    }
+                    .into(),
+                ),
+                initiated_via,
+                placement,
             )
             .await
         }
@@ -950,12 +1136,19 @@ async fn adopt_and_start(
         Ok(started) => return Ok(started),
         Err(error) => error,
     };
-    let withdrawn = match crate::operator_requests::withdraw(orch, filer, &adopt.id).await {
-        Ok(_) => format!("The adopt request {} was withdrawn.", adopt.uri),
+    let withdrawn = match filer {
+        Filer::Run(request) => {
+            crate::operator_requests::withdraw(orch, request, &adopt.request.id).await
+        }
+        Filer::Operator { origin, .. } => {
+            crate::operator_requests::withdraw_operator_filing(orch, origin, &adopt).await
+        }
+    };
+    let withdrawn = match withdrawn {
+        Ok(_) => format!("The adopt request {uri} was withdrawn."),
         Err(withdraw) => format!(
-            "The adopt request {} could not be withdrawn ({withdraw}); withdraw it before \
-             filing again.",
-            adopt.uri
+            "The adopt request {uri} could not be withdrawn ({withdraw}); withdraw it before \
+             filing again."
         ),
     };
     Err(format!("{error} {withdrawn}"))

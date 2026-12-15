@@ -7,13 +7,22 @@ use crate::orchestrator::Orchestrator;
 use crate::runs::branch::RevisionAuthority;
 use crate::storage::RowExt;
 
-pub(super) struct RequestedSeat {
+pub(crate) struct RequestedSeat {
     pub seat: CheckSeat,
     pub reason: SeatReason,
 }
 
 impl RequestedSeat {
-    pub(super) fn seat_code(&self) -> &'static str {
+    fn of(reason: SeatReason) -> Self {
+        let seat = if reason.promotes() {
+            CheckSeat::Ordinary
+        } else {
+            CheckSeat::Deferred
+        };
+        Self { seat, reason }
+    }
+
+    pub(crate) fn seat_code(&self) -> &'static str {
         if self.reason.promotes() {
             "ordinary"
         } else {
@@ -25,10 +34,10 @@ impl RequestedSeat {
 macro_rules! seat_reasons {
     ($($variant:ident => ($code:literal, $description:literal)),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub(super) enum SeatReason { $($variant),+ }
+        pub(crate) enum SeatReason { $($variant),+ }
 
         impl SeatReason {
-            pub(super) fn code(self) -> &'static str {
+            pub(crate) fn code(self) -> &'static str {
                 match self { $(Self::$variant => $code),+ }
             }
 
@@ -88,57 +97,101 @@ async fn paced_requester(orch: &Orchestrator, row: &CheckRequestRow) -> bool {
     .map_or(true, |paced| paced.unwrap_or(0) != 0)
 }
 
+/// A requested check's seat, half decided: what the request's row and
+/// revision settle before capture, waiting for the commit capture fixes.
+///
+/// The seat is judged on the commit the request dispatches, never on the
+/// head before a carry: a verdict, hold or wave on that earlier head says
+/// nothing about the carried one (tenet 1530).
+pub(crate) struct SeatJudge {
+    row: CheckRequestRow,
+    target: JudgeTarget,
+}
+
+enum JudgeTarget {
+    /// Settled before capture: a paced filer, no node head, or an
+    /// unreadable target.
+    Decided(SeatReason),
+    /// The node whose head the request judges.
+    Job(String),
+}
+
 /// Only a gap on a reviewable, open PR's head earns the ordinary seat, and
 /// only for a request no paced turn filed: that requester's provenance is
 /// the row's own, persisted at filing, so it holds on every re-drive and
 /// whatever head the request targets. Otherwise this classifies the target
 /// head, not the filing actor.
-pub(super) async fn requested_seat(
+///
+/// Runs before capture, which consumes `revision`.
+pub(super) async fn judge_for(
     orch: &Orchestrator,
     row: &CheckRequestRow,
     revision: &ManualCheckRevision,
     redrive: bool,
-) -> RequestedSeat {
-    if paced_requester(orch, row).await {
-        return RequestedSeat {
-            seat: CheckSeat::Deferred,
-            reason: SeatReason::PacedRequester,
-        };
-    }
-    let reason = bounded_reason(LANE_SNAPSHOT_BOUND, async {
-        if let Some(job_id) = target_job(row, revision) {
-            return reason_at_head(orch, row, job_id, None).await;
-        }
-        // A re-drive keeps its captured commit even if the branch moved.
-        // Recover its original head authority only to decide the seat, and
-        // only while the captured commit is still the target's logical head.
-        if let (true, ManualCheckRevision::Captured(capture), Some(subject)) =
-            (redrive, revision, row.subject_job_id.as_deref())
-        {
-            let original = match row.revision_spec.as_deref() {
-                Some(spec) if spec.starts_with("cairn://") => {
-                    super::super::classify_manual_check_revision(orch, subject, spec)
-                        .await
-                        .ok()
-                }
-                None if super::owns_managed_branch(orch, subject).await == Ok(true) => {
-                    Some(ManualCheckRevision::OwnHead)
-                }
-                _ => None,
-            };
-            if let Some(job_id) = original.as_ref().and_then(|rev| target_job(row, rev)) {
-                return reason_at_head(orch, row, job_id, Some(&capture.commit_id)).await;
-            }
-        }
-        SeatReason::NotANodeHead
-    })
-    .await;
-    let seat = if reason.promotes() {
-        CheckSeat::Ordinary
+) -> SeatJudge {
+    let target = if paced_requester(orch, row).await {
+        JudgeTarget::Decided(SeatReason::PacedRequester)
     } else {
-        CheckSeat::Deferred
+        tokio::time::timeout(LANE_SNAPSHOT_BOUND, target(orch, row, revision, redrive))
+            .await
+            .unwrap_or(JudgeTarget::Decided(SeatReason::ProjectionUnreadable))
     };
-    RequestedSeat { seat, reason }
+    SeatJudge {
+        row: row.clone(),
+        target,
+    }
+}
+
+async fn target(
+    orch: &Orchestrator,
+    row: &CheckRequestRow,
+    revision: &ManualCheckRevision,
+    redrive: bool,
+) -> JudgeTarget {
+    if let Some(job_id) = target_job(row, revision) {
+        return JudgeTarget::Job(job_id.to_string());
+    }
+    // A re-drive keeps its captured commit even if the branch moved. Recover
+    // its original head authority only to decide the seat; the judgment then
+    // holds only while that commit is still the target's logical head.
+    if let (true, ManualCheckRevision::Captured(_), Some(subject)) =
+        (redrive, revision, row.subject_job_id.as_deref())
+    {
+        let original = match row.revision_spec.as_deref() {
+            Some(spec) if spec.starts_with("cairn://") => {
+                super::super::classify_manual_check_revision(orch, subject, spec)
+                    .await
+                    .ok()
+            }
+            None if super::owns_managed_branch(orch, subject).await == Ok(true) => {
+                Some(ManualCheckRevision::OwnHead)
+            }
+            _ => None,
+        };
+        if let Some(job_id) = original.as_ref().and_then(|rev| target_job(row, rev)) {
+            return JudgeTarget::Job(job_id.to_string());
+        }
+    }
+    JudgeTarget::Decided(SeatReason::NotANodeHead)
+}
+
+impl SeatJudge {
+    /// The seat of the request judging `judged_commit`, the commit its one
+    /// capture fixed. A commit that is no longer the node's logical head
+    /// (a replay, or a head its owner moved after capture) is not one.
+    pub(crate) async fn decide(&self, orch: &Orchestrator, judged_commit: &str) -> RequestedSeat {
+        let reason = match &self.target {
+            JudgeTarget::Decided(reason) => *reason,
+            JudgeTarget::Job(job_id) => {
+                bounded_reason(
+                    LANE_SNAPSHOT_BOUND,
+                    reason_at_head(orch, &self.row, job_id, judged_commit),
+                )
+                .await
+            }
+        };
+        RequestedSeat::of(reason)
+    }
 }
 
 async fn bounded_reason(
@@ -154,7 +207,7 @@ async fn reason_at_head(
     orch: &Orchestrator,
     row: &CheckRequestRow,
     job_id: &str,
-    pinned_head: Option<&str>,
+    judged_commit: &str,
 ) -> SeatReason {
     use SeatReason::*;
     let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
@@ -186,7 +239,7 @@ async fn reason_at_head(
     let Ok(head) = crate::execution::cache::resolve_job_logical_head(orch, job_id).await else {
         return ProjectionUnreadable;
     };
-    if pinned_head.is_some_and(|commit| commit != head) {
+    if judged_commit != head {
         return NotANodeHead;
     }
     let Some((checks, applicable)) =

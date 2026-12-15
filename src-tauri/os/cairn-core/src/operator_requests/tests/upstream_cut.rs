@@ -634,6 +634,7 @@ async fn a_cut_on_a_stewarded_issue_is_refused() {
         None,
         crate::execution::recipe::FilingCapture::NoReply,
         Some(crate::upstream_contributions::UpstreamLaunch::Cut(cut)),
+        Default::default(),
     )
     .await
     else {

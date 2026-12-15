@@ -192,8 +192,19 @@ pub(crate) async fn start_recipe_execution_and_advance(
         None,
         FilingCapture::NoReply,
         None,
+        LaunchPlacement::default(),
     )
     .await
+}
+
+/// Which machine owns a launched execution and whose credentials its jobs
+/// resolve. The default is this machine and no initiator, as every filing
+/// but the composer's has it.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchPlacement {
+    /// The machine that should own the execution; `None` stamps this one.
+    pub runner_device_id: Option<String>,
+    pub initiator: Option<Initiator>,
 }
 
 /// Who captures the filing reply. Callers that evaluate gates before replying
@@ -223,6 +234,7 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
     // An execution stewarding an upstream PR, under the id its `adopt`
     // request already names, or one porting fork landings upstream.
     upstream: Option<crate::upstream_contributions::UpstreamLaunch>,
+    placement: LaunchPlacement,
 ) -> Result<Launched, String> {
     use crate::upstream_contributions::{UpstreamLaunch, UpstreamWork};
     let mut gates = after.to_vec();
@@ -251,6 +263,7 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
         principal,
         filing_capture,
         upstream,
+        placement,
     )
     .await
 }
@@ -287,6 +300,7 @@ pub(crate) async fn start_recipe_execution_and_advance_as(
         None,
         FilingCapture::NoReply,
         None,
+        LaunchPlacement::default(),
     )
     .await
 }
@@ -308,6 +322,7 @@ async fn start_and_advance(
     principal: Option<crate::execution::gates::cancellation::Actor>,
     filing_capture: FilingCapture,
     upstream: Option<crate::upstream_contributions::UpstreamWork>,
+    placement: LaunchPlacement,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
     let launched = launch_recipe_execution(
@@ -317,9 +332,9 @@ async fn start_and_advance(
         recipe_id,
         project_id,
         customization,
-        None,
+        placement.initiator,
         initiated_via,
-        None,
+        placement.runner_device_id,
         branch_target,
         continuity,
         trigger_type,

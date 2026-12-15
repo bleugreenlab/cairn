@@ -24,11 +24,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
-    ContributionAct, FileOperatorRequest, OperatorRequest, RequestAcceptance, RequestKind,
+    ContributionAct, FileOperatorRequest, FiledOperatorRequest, RequestAcceptance, RequestKind,
     UpstreamContributionAct,
 };
 use cairn_db::storage::upstream_contributions as rows;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::registry::{ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
@@ -39,7 +38,7 @@ use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 use crate::upstream_contributions::github::{self, ReadError, UpstreamPr};
 
-pub const KIND: &str = "upstream_contribution";
+pub use crate::models::contribution_filing::KIND;
 pub const ACTOR: &str = "github.contribution";
 
 /// The credential an act runs on, as the journal records it. Cairn cannot
@@ -55,60 +54,22 @@ pub(crate) const VISIBILITY: &str = "This push updates a pull request upstream's
 const NOT_STEWARD: &str = "upstream_contribution is filed only by the job of an execution that \
      stewards an upstream PR (filed with `execution.contribution`); nothing was filed";
 
-/// What a request is about, frozen at filing as its stored target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Filing {
-    pub act: ContributionAct,
-    pub project_id: String,
-    /// The round: the execution an `adopt` starts, or whose head an `update`
-    /// pushes.
-    pub execution_id: String,
-    pub contribution: ContributionTarget,
-    /// `update` only: the job's bookmark whose head is pushed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-}
+// The frozen filing is the request store's contract too, so it lives in
+// cairn-domain where storage admission decodes it the same way.
+pub(crate) use crate::models::contribution_filing::{
+    coalescing_key, decode, encode, ContributionFiling as Filing,
+};
 
-impl Filing {
-    /// The PR's head branch on origin as a full ref.
-    pub(crate) fn head_ref(&self) -> String {
-        format!("refs/heads/{}", self.contribution.head_ref)
-    }
-}
-
-/// The one stored encoding of a filing: the store, the digest's `target` and
-/// the coalescing key all name the same bytes.
-pub(crate) fn encode(filing: &Filing) -> Result<String, String> {
-    serde_json::to_string(filing)
-        .map_err(|error| format!("upstream_contribution filing is unencodable: {error}"))
-}
-
-pub(crate) fn decode(target: Option<&str>) -> Result<Filing, String> {
-    let target = target.ok_or("upstream_contribution request has no frozen filing")?;
-    let filing: Filing = serde_json::from_str(target)
-        .map_err(|error| format!("upstream_contribution filing is unreadable: {error}"))?;
-    if encode(&filing)? != target {
-        return Err("upstream_contribution filing is not in canonical form".into());
-    }
-    Ok(filing)
-}
-
-/// One open card per act and round: a second `update` from the same round
-/// joins the first.
-pub(crate) fn coalescing_key(filing: &Filing) -> String {
-    format!("{KIND}:{}:{}", filing.act.as_str(), filing.execution_id)
-}
-
-/// File this round's `adopt` act on behalf of the run filing the execution.
-/// The execution need not exist yet: everything the facts read is in the
-/// filing and the `upstream_contributions` row.
+/// File this round's `adopt` act on behalf of whoever files the execution: a
+/// run, or the operator starting it from the composer. The execution need not
+/// exist yet: everything the facts read is in the filing and the
+/// `upstream_contributions` row.
 pub(crate) async fn file_adopt(
     orch: &Orchestrator,
-    request: &CallbackRequest,
+    filer: super::Filer<'_>,
     contribution: &ContributionTarget,
     execution_id: &str,
-) -> Result<OperatorRequest, String> {
+) -> Result<FiledOperatorRequest, String> {
     // Every project's rows live in the local database today; the row names
     // its project, which is what routes everything after it.
     let row = rows::get(&orch.db.local, &contribution.contribution_id)
@@ -143,9 +104,7 @@ pub(crate) async fn file_adopt(
         waiting: vec![],
         requirements: Default::default(),
     };
-    super::file_frozen(orch, request, input, encode(&filing)?)
-        .await
-        .map(|filed| filed.request)
+    super::file_frozen(orch, filer, input, encode(&filing)?).await
 }
 
 /// The frozen target of an agent's `update` filing, from its own run: the

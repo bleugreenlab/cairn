@@ -163,6 +163,67 @@ pub struct RequestContribution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawal: Option<RequestWithdrawal>,
     pub created_at: i64,
+    /// The appearance of an operator who filed this contribution with no run
+    /// ([`operator_filer`]); `None` for a run's filing and for Cairn's own.
+    /// Attribution for the card and the audit trail, never authority:
+    /// acceptance verifies its own operator. Its name is unique in the
+    /// workspace so that every reader spells it, whatever its binding is
+    /// called: `source_structure` and the request store's own test pin where.
+    #[serde(
+        rename = "appearance",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub filer_appearance: Option<AppearanceSnapshot>,
+}
+
+/// The credential the desktop app presents on its operator invokes, as an
+/// appearance's verification names it.
+pub const DESKTOP_OPERATOR_CREDENTIAL_REF: &str = "desktop_operator_credential";
+
+/// The credential every local process on a no-JWT install can present. It
+/// attributes a call and never carries operator authority.
+pub const RUNNER_SESSION_CREDENTIAL_REF: &str = "runner_session_token";
+
+/// Whether `appearance` may stand as the filer of a contribution that names no
+/// run: verified, direct, attributed to `principal`, and either this install's
+/// machine over the desktop operator credential or a person over an
+/// authenticated operator transport. The runner session token never
+/// qualifies. Core checks it where the transport hands the operator over, and
+/// storage checks it again at admission.
+pub fn operator_filer(
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<(), &'static str> {
+    use crate::identity::{AppearanceTransport, VerificationStatus};
+
+    appearance
+        .validate()
+        .map_err(|_| "the filing operator's appearance is invalid")?;
+    let evidence = appearance.evidence();
+    let credential = evidence
+        .verification
+        .credential_ref()
+        .map(|credential| credential.as_str());
+    if appearance.principal() != principal
+        || evidence.verification.status() != VerificationStatus::Verified
+        || !appearance.delegation().is_empty()
+        || appearance.terminal_represented().is_some()
+        || credential == Some(RUNNER_SESSION_CREDENTIAL_REF)
+    {
+        return Err("an operator filing needs a verified, direct operator appearance");
+    }
+    let desktop = matches!(principal, PrincipalRef::Machine { .. })
+        && evidence.transport == AppearanceTransport::AuthenticatedDesktop
+        && credential == Some(DESKTOP_OPERATOR_CREDENTIAL_REF);
+    let signed_in = matches!(principal, PrincipalRef::Human { .. })
+        && evidence.transport == AppearanceTransport::AuthenticatedOperator;
+    if !(desktop || signed_in) {
+        return Err(
+            "an operator filing comes from the desktop operator credential or a signed-in owner or admin",
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

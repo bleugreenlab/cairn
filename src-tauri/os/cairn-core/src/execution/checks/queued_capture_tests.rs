@@ -155,7 +155,7 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
                     retry: false,
                     selection: crate::execution::selection::RequestedSelection::Related,
                     check_request: None,
-                    seat: crate::fleet::seat::CheckSeat::Ordinary,
+                    seat: ManualSeat::Chosen(crate::fleet::seat::CheckSeat::Ordinary),
                 },
                 Arc::new(|_| {}),
             )

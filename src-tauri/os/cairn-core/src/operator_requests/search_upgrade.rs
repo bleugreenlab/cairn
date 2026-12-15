@@ -154,6 +154,7 @@ pub(crate) async fn ensure_filed(orch: &Orchestrator) -> Result<Option<OperatorR
         satisfied_by_attempt: None,
         withdrawal: None,
         created_at: 0,
+        filer_appearance: None,
     };
     let filed = store::file_system_request(
         &orch.db.local,
@@ -530,6 +531,7 @@ mod tests {
                     satisfied_by_attempt: None,
                     withdrawal: None,
                     created_at: 0,
+                    filer_appearance: None,
                 },
             },
             1,

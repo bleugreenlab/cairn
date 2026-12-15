@@ -47,9 +47,10 @@ fn id() -> String {
 fn nonblank(s: &str) -> bool {
     !s.trim().is_empty()
 }
-/// A contribution Cairn filed itself ([`file_system_request`]): it names no
-/// run, so there is no filer to wake and no owner to tell.
-fn system_filed(c: &RequestContribution) -> bool {
+/// A contribution that names no run: Cairn's own ([`file_system_request`]) or
+/// an operator's ([`file_operator_adopt`]). There is no run to wake and no
+/// owner to tell. It decides delivery only, never what is allowed.
+fn runless(c: &RequestContribution) -> bool {
     c.run_id.is_empty()
 }
 async fn text<P: crate::turso::params::IntoParams + Send>(
@@ -73,7 +74,7 @@ async fn contributions(
     conn: &TrackedConnection,
     request: &str,
 ) -> DbResult<Vec<RequestContribution>> {
-    let mut rows=conn.query("SELECT id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,active,satisfied_by_attempt,created_at,owner_uri,answered_by_call,withdrawal_json FROM request_requesters WHERE request_id=?1 ORDER BY created_at,id",params![request]).await?;
+    let mut rows=conn.query("SELECT id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,active,satisfied_by_attempt,created_at,owner_uri,answered_by_call,withdrawal_json,filer_appearance_json FROM request_requesters WHERE request_id=?1 ORDER BY created_at,id",params![request]).await?;
     let mut out = vec![];
     while let Some(r) = rows.next().await? {
         out.push(RequestContribution {
@@ -93,6 +94,7 @@ async fn contributions(
             owner_uri: r.text(13)?,
             answered_by_call: r.i64(14)? != 0,
             withdrawal: r.opt_text(15)?.map(|value| decode(&value)).transpose()?,
+            filer_appearance: r.opt_text(16)?.map(|value| decode(&value)).transpose()?,
             waiting: vec![],
         });
     }
@@ -868,7 +870,7 @@ async fn changed_many(
     for (r, c) in &settled {
         if withdrawer.is_some()
             || c.answered_by_call
-            || system_filed(c)
+            || runless(c)
             || !nonblank(&c.wake_destination)
         {
             continue;
@@ -888,7 +890,7 @@ async fn changed_many(
     }
     let mut owners: BTreeMap<String, Owner> = BTreeMap::new();
     for (r, c) in settled.iter().filter(|_| lines) {
-        if system_filed(c)
+        if runless(c)
             || !nonblank(&c.owner_uri)
             || c.owner_uri == c.wake_destination
             || withdrawer == Some(c.owner_uri.as_str())
@@ -1082,6 +1084,7 @@ pub async fn file_request_from_issue(
         || !nonblank(&input.contribution.wake_destination)
         || !nonblank(&input.contribution.owner_uri)
         || !nonblank(&input.contribution.rationale)
+        || input.contribution.filer_appearance.is_some()
     {
         return Err(error(
             "filing requires normalized identity and verified run attribution",
@@ -1155,11 +1158,12 @@ async fn file_conn(
     let contribution = duplicate.clone().unwrap_or_else(id);
     let mut modified = duplicate.is_none();
     if duplicate.is_none() {
-        conn.execute("INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,created_at,owner_uri,answered_by_call) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14)",
-                params![contribution.clone(),request.clone(),c.origin_uri.clone(),c.run_id.clone(),encode(&c.principal)?,c.wake_destination.clone(),c.rationale.clone(),requirements,c.minimum_target.clone(),normalized,filing_key,now,c.owner_uri.clone(),i64::from(c.answered_by_call)]).await?;
+        let appearance = c.filer_appearance.as_ref().map(encode).transpose()?;
+        conn.execute("INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,created_at,owner_uri,answered_by_call,filer_appearance_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15)",
+                params![contribution.clone(),request.clone(),c.origin_uri.clone(),c.run_id.clone(),encode(&c.principal)?,c.wake_destination.clone(),c.rationale.clone(),requirements,c.minimum_target.clone(),normalized,filing_key,now,c.owner_uri.clone(),i64::from(c.answered_by_call),appearance]).await?;
         // The owner sees what its children ask the operator for as a card,
         // passively; the filer already holds the filing's reply.
-        if !system_filed(c) {
+        if !runless(c) {
             enqueue(conn,&request,"reference",Some(&c.owner_uri),json!({"request_id":request,"request_uri":request_uri_conn(conn,&request).await?,"run_id":c.run_id,"origin_uri":c.origin_uri}),now).await?;
         }
     } else {
@@ -1223,7 +1227,8 @@ pub async fn file_system_request(
 ) -> DbResult<FiledOperatorRequest> {
     let c = &input.contribution;
     if !input.kind.filed_by_cairn()
-        || !system_filed(c)
+        || !runless(c)
+        || c.filer_appearance.is_some()
         || !nonblank(&input.workspace_id)
         || !nonblank(&input.target_identity)
         || input
@@ -1248,6 +1253,108 @@ pub async fn file_system_request(
     })
     .await
 }
+/// Files the `adopt` act of an upstream contribution round an operator
+/// started, with no run behind it. Exactly one shape is admitted: an
+/// `upstream_contribution` whose stored filing is `adopt` for one execution,
+/// keyed to that execution, naming no run, with the operator's appearance
+/// ([`operator_filer`]) and nothing waiting. Where it comes from is read from
+/// storage, not taken from the caller ([`operator_adopt_lineage`]). Nothing is
+/// told on filing and its outcome wakes nobody; the held execution's gate is
+/// what reads it.
+pub async fn file_operator_adopt(
+    db: &LocalDb,
+    input: &NormalizedRequest,
+    now: i64,
+) -> DbResult<FiledOperatorRequest> {
+    let c = &input.contribution;
+    use cairn_domain::contribution_filing;
+    // The complete frozen filing, in its canonical form: what core reads to
+    // act on the request, so nothing it cannot read is ever admitted.
+    let round = contribution_filing::decode(input.target.as_deref())
+        .ok()
+        .filter(|filing| filing.act == ContributionAct::Adopt && nonblank(&filing.execution_id));
+    let admitted = input.kind == RequestKind::UpstreamContribution
+        && round.as_ref().is_some_and(|filing| {
+            input.coalescing_key.as_deref()
+                == Some(contribution_filing::coalescing_key(filing).as_str())
+                && input.target_identity == filing.contribution.contribution_id
+                && c.normalized_target.get("act") == Some(&json!("adopt"))
+                && c.normalized_target.get("executionId") == Some(&json!(filing.execution_id))
+        })
+        && c.run_id.is_empty()
+        && c.filer_appearance
+            .as_ref()
+            .is_some_and(|appearance| operator_filer(&c.principal, appearance).is_ok())
+        && nonblank(&input.workspace_id)
+        && nonblank(&input.target_identity)
+        && c.wake_destination == c.origin_uri
+        && c.waiting.is_empty()
+        && !c.answered_by_call
+        && nonblank(&c.rationale);
+    let (true, Some(round)) = (admitted, round) else {
+        return Err(error(
+            "an operator files only an upstream_contribution adopt for one round, naming no run, under its own verified appearance, with nothing waiting",
+        ));
+    };
+    let input_owned = input.clone();
+    db.exclusive(move |conn| {
+        let input = input_owned.clone();
+        let round = round.clone();
+        Box::pin(async move {
+            operator_adopt_lineage(conn, &input, &round).await?;
+            file_conn(conn, &input, now).await
+        })
+    })
+    .await
+}
+/// What an operator's `adopt` must agree with in storage, read in the
+/// transaction that files it. The PR's reservation is held for this round,
+/// and the issue holding it is the contribution's origin; the owner is that
+/// issue's thread, or the issue when it has none. A round has one operator
+/// adopt: the same filing again joins it, and any other is refused, whatever
+/// origin it names and whether or not the first is still open.
+async fn operator_adopt_lineage(
+    conn: &TrackedConnection,
+    input: &NormalizedRequest,
+    round: &cairn_domain::contribution_filing::ContributionFiling,
+) -> DbResult<()> {
+    let c = &input.contribution;
+    let issue = text(
+        conn,
+        "SELECT claim_issue_id FROM upstream_contributions \
+          WHERE id=?1 AND project_id=?2 AND claim_execution_id=?3 AND claim_issue_id IS NOT NULL",
+        params![
+            round.contribution.contribution_id.clone(),
+            round.project_id.clone(),
+            round.execution_id.clone()
+        ],
+    )
+    .await?
+    .ok_or_else(|| error("an operator's adopt names a round its PR is not reserved for"))?;
+    let issue_uri = crate::lineage::issue_uri_conn(conn, &issue).await?;
+    let owner = crate::lineage::issue_parent_thread_conn(conn, &issue)
+        .await?
+        .map_or_else(|| issue_uri.clone(), |(_, thread)| thread);
+    if c.origin_uri != issue_uri || c.owner_uri != owner {
+        return Err(error(
+            "an operator's adopt comes from the issue its round is reserved for, owned by that issue's thread or the issue",
+        ));
+    }
+    let mut rows = conn
+        .query(
+            "SELECT r.state, rr.origin_uri, rr.rationale FROM request_requesters rr \
+               JOIN requests r ON r.id = rr.request_id \
+              WHERE r.workspace_id=?1 AND r.coalescing_key=?2 AND rr.run_id=''",
+            params![input.workspace_id.clone(), input.coalescing_key.clone()],
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        if row.text(0)? != "open" || row.text(1)? != c.origin_uri || row.text(2)? != c.rationale {
+            return Err(error("this round already has its operator adopt"));
+        }
+    }
+    Ok(())
+}
 /// Files a `create_thread` request, holding its thread address (the
 /// request's `target_identity`) for as long as it is open, accepted or
 /// acting. The same caller filing the same act again gets its request back,
@@ -1270,6 +1377,7 @@ pub async fn file_thread_request(
         || !nonblank(&input.contribution.wake_destination)
         || !nonblank(&input.contribution.owner_uri)
         || !nonblank(&input.contribution.rationale)
+        || input.contribution.filer_appearance.is_some()
     {
         return Err(error(
             "filing requires normalized identity and verified run attribution",
@@ -1355,6 +1463,10 @@ async fn enqueue_withdrawal_notice(
     contribution: &RequestContribution,
     now: i64,
 ) -> DbResult<()> {
+    // No run asked, so no filer is waiting to hear.
+    if runless(contribution) {
+        return Ok(());
+    }
     let withdrawal = contribution
         .withdrawal
         .as_ref()
@@ -3088,7 +3200,7 @@ pub async fn reconcile_run_request_resolution(
                     let owners: std::collections::BTreeSet<_> = r
                         .requesters
                         .iter()
-                        .filter(|c| c.active && !system_filed(c))
+                        .filter(|c| c.active && !runless(c))
                         .map(|c| c.owner_uri.as_str())
                         .collect();
                     for owner in owners {
@@ -4854,6 +4966,7 @@ mod tests {
                 active: true,
                 satisfied_by_attempt: None,
                 withdrawal: None,
+                filer_appearance: None,
                 created_at: 0,
             },
         }
@@ -5025,6 +5138,345 @@ mod tests {
             .filter(|item| item.kind == "wake" || item.kind == "reference")
             .collect();
         assert!(told.is_empty(), "{told:?}");
+    }
+    /// This install's machine over the desktop transport, verified by
+    /// `credential`.
+    fn desktop(credential: &str) -> (PrincipalRef, AppearanceSnapshot) {
+        let principal = PrincipalRef::Machine {
+            device_id: "test-install".into(),
+        };
+        let verification = VerificationRecord::new(
+            VerificationMethod::DesktopCredential,
+            VerificationStatus::Verified,
+            None,
+            None,
+            None,
+            Some(cairn_common::identity::CredentialRef::new(credential).unwrap()),
+            VerificationStrength::new("local_shared_secret").unwrap(),
+            1,
+            vec![],
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::AuthenticatedDesktop,
+            Address::Desktop {
+                device_id: "test-install".into(),
+            },
+            verification,
+            1,
+            None,
+        )
+        .unwrap();
+        (
+            principal.clone(),
+            AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap(),
+        )
+    }
+    /// The `adopt` of round `execution`, filed by the desktop operator from
+    /// its issue.
+    fn operator_adopt(execution: &str) -> NormalizedRequest {
+        let target = cairn_domain::contribution_filing::encode(
+            &cairn_domain::contribution_filing::ContributionFiling {
+                act: ContributionAct::Adopt,
+                project_id: "p".into(),
+                execution_id: execution.into(),
+                contribution: cairn_domain::ContributionTarget {
+                    contribution_id: "c".into(),
+                    upstream_full_name: "jundot/omlx".into(),
+                    pr_number: 5780,
+                    head_repository: "bleugreen/omlx".into(),
+                    head_ref: "perf/x".into(),
+                    base_ref: "main".into(),
+                },
+                branch: None,
+            },
+        )
+        .unwrap();
+        let (principal, appearance) = desktop(DESKTOP_OPERATOR_CREDENTIAL_REF);
+        let origin = cairn_uri::build_issue_uri("omlx", 1);
+        let origin = origin.as_str();
+        NormalizedRequest {
+            workspace_id: "default".into(),
+            kind: RequestKind::UpstreamContribution,
+            target: Some(target.clone()),
+            target_identity: "c".into(),
+            coalescing_key: Some(format!("upstream_contribution:adopt:{execution}")),
+            contribution: RequestContribution {
+                id: String::new(),
+                request_id: String::new(),
+                origin_uri: origin.into(),
+                run_id: String::new(),
+                principal,
+                wake_destination: origin.into(),
+                // Issue 1 has no thread, so it owns its own filing.
+                owner_uri: origin.into(),
+                answered_by_call: false,
+                rationale: "Adopt the PR for this round".into(),
+                waiting: vec![],
+                requirements: RequestRequirements::default(),
+                minimum_target: None,
+                normalized_target: json!({
+                    "act": "adopt", "executionId": execution,
+                    "filing": {"target": target, "requirements": {"commits": []}},
+                }),
+                active: true,
+                satisfied_by_attempt: None,
+                withdrawal: None,
+                filer_appearance: Some(appearance),
+                created_at: 0,
+            },
+        }
+    }
+    /// PR `c` of project `omlx`, reserved by issue 1 for round `execution`
+    /// (and for no earlier round).
+    async fn reserve(db: &LocalDb, execution: &str) {
+        db.execute_script(
+            "INSERT OR IGNORE INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1);
+             INSERT OR IGNORE INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES ('p','w','omlx','omlx','/tmp/omlx',1,1);
+             INSERT OR IGNORE INTO issues (id,project_id,number,title,status,attention,created_at,updated_at) VALUES ('i1','p',1,'T','active','none',1,1);
+             INSERT OR IGNORE INTO issues (id,project_id,number,title,status,attention,created_at,updated_at) VALUES ('i2','p',2,'U','active','none',1,1);
+             UPDATE upstream_contributions SET claim_issue_id=NULL, claim_execution_id=NULL, claimed_at_ms=NULL;",
+        )
+        .await
+        .unwrap();
+        let pr = super::super::upstream_contributions::ImportedPr {
+            id: "c".into(),
+            project_id: "p".into(),
+            upstream_full_name: "jundot/omlx".into(),
+            pr_number: 5780,
+            head_repository: "bleugreen/omlx".into(),
+            head_ref: "perf/x".into(),
+            base_ref: "main".into(),
+            head_sha: "abc".into(),
+            state: super::super::upstream_contributions::ContributionState::Open,
+            filing_issue_id: "i1".into(),
+            observed_at_ms: 1,
+        };
+        let claim = super::super::upstream_contributions::claim(db, &pr, execution)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                claim,
+                super::super::upstream_contributions::Claim::Reserved { .. }
+            ),
+            "{claim:?}"
+        );
+    }
+    async fn told(db: &LocalDb) -> Vec<RequestOutbox> {
+        pending_outbox(db, 200)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.kind == "wake" || item.kind == "reference")
+            .collect()
+    }
+    /// An operator files exactly one shape with no run: a round's `adopt`,
+    /// under its own verified desktop or operator appearance, from its issue.
+    /// The appearance is stored, so the card tells it from Cairn's own
+    /// runless requests, whose principal is the same machine. The run and
+    /// Cairn paths refuse an appearance, and a run's filing still needs its
+    /// run. Nothing is told when it is filed, withdrawn or settled.
+    #[tokio::test]
+    async fn an_operator_files_only_a_runless_adopt_under_its_own_appearance() {
+        let db = db().await;
+        reserve(&db, "e1").await;
+        let mut refusals: Vec<(&str, NormalizedRequest)> = Vec::new();
+        let mut update = operator_adopt("e1");
+        update.target = Some(update.target.unwrap().replace("\"adopt\"", "\"update\""));
+        update.coalescing_key = Some("upstream_contribution:update:e1".into());
+        update.contribution.normalized_target["act"] = json!("update");
+        refusals.push(("an update", update));
+        let mut other_kind = operator_adopt("e1");
+        other_kind.kind = RequestKind::Rebuild;
+        refusals.push(("another kind", other_kind));
+        let mut runner = operator_adopt("e1");
+        runner.contribution.filer_appearance = Some(desktop(RUNNER_SESSION_CREDENTIAL_REF).1);
+        refusals.push(("the runner session", runner));
+        let mut missing = operator_adopt("e1");
+        missing.contribution.filer_appearance = None;
+        refusals.push(("no appearance", missing));
+        let mut run = operator_adopt("e1");
+        run.contribution.run_id = "run".into();
+        refusals.push(("a run", run));
+        let mut elsewhere = operator_adopt("e1");
+        elsewhere.contribution.wake_destination = "cairn://p/omlx/1/1/builder".into();
+        refusals.push(("another destination", elsewhere));
+        let mut waiting = operator_adopt("e1");
+        waiting.contribution.waiting = vec!["cairn://p/omlx/1".into()];
+        refusals.push(("waiting work", waiting));
+        let mut rekeyed = operator_adopt("e1");
+        rekeyed.coalescing_key = Some("upstream_contribution:adopt:e2".into());
+        refusals.push(("another round's key", rekeyed));
+        // Core could not read either of these to act on the request.
+        let mut incomplete = operator_adopt("e1");
+        incomplete.target = Some(
+            json!({"act": "adopt", "projectId": "p", "executionId": "e1",
+                   "contribution": {"contributionId": "c"}})
+            .to_string(),
+        );
+        refusals.push(("an incomplete filing", incomplete));
+        let mut noncanonical = operator_adopt("e1");
+        noncanonical.target = Some(format!(" {}", noncanonical.target.unwrap()));
+        refusals.push(("a noncanonical filing", noncanonical));
+        // Where it comes from is read from storage, not taken from the caller.
+        refusals.push(("a round its PR is not reserved for", operator_adopt("e9")));
+        let mut other_issue = operator_adopt("e1");
+        other_issue.contribution.origin_uri = cairn_uri::build_issue_uri("omlx", 2);
+        other_issue.contribution.wake_destination = other_issue.contribution.origin_uri.clone();
+        refusals.push(("an issue not holding the reservation", other_issue));
+        let mut not_a_uri = operator_adopt("e1");
+        not_a_uri.contribution.origin_uri = "anywhere".into();
+        not_a_uri.contribution.wake_destination = "anywhere".into();
+        refusals.push(("an origin that is no issue", not_a_uri));
+        let mut owned_elsewhere = operator_adopt("e1");
+        owned_elsewhere.contribution.owner_uri = "cairn://p/omlx/stewardship".into();
+        refusals.push(("an owner other than the issue's", owned_elsewhere));
+        for (why, filing) in &refusals {
+            assert!(file_operator_adopt(&db, filing, 1).await.is_err(), "{why}");
+        }
+        assert_eq!(count(&db, "requests").await, 0);
+
+        let filed = file_operator_adopt(&db, &operator_adopt("e1"), 2)
+            .await
+            .unwrap();
+        let stored = get_request(&db, &filed.request.id).await.unwrap().unwrap();
+        let [asker] = stored.requesters.as_slice() else {
+            panic!("one contribution");
+        };
+        assert!(asker.run_id.is_empty());
+        assert_eq!(
+            asker.filer_appearance,
+            operator_adopt("e1").contribution.filer_appearance
+        );
+        // One operator adopt per round: the same filing joins it, and a
+        // different one is refused rather than becoming a second contribution.
+        let again = file_operator_adopt(&db, &operator_adopt("e1"), 2)
+            .await
+            .unwrap();
+        assert_eq!(again.contribution_id, asker.id);
+        let mut reworded = operator_adopt("e1");
+        reworded.contribution.rationale = "Adopt it again".into();
+        assert!(file_operator_adopt(&db, &reworded, 2).await.is_err());
+        let stored = get_request(&db, &filed.request.id).await.unwrap().unwrap();
+        assert_eq!(stored.requesters.len(), 1);
+        // Cairn's own request names the same machine and stores no appearance.
+        let cairn = file_system_request(&db, &cairn_filed(), 3).await.unwrap();
+        let [own] = cairn.request.requesters.as_slice() else {
+            panic!("one contribution");
+        };
+        assert_eq!(own.principal, asker.principal);
+        assert_eq!(own.filer_appearance, None);
+
+        // The other paths refuse an appearance, and a run's filing its blank run.
+        let mut appeared = cairn_filed();
+        appeared.contribution.filer_appearance = asker.filer_appearance.clone();
+        assert!(file_system_request(&db, &appeared, 4).await.is_err());
+        let mut run_filing = operator_adopt("e3");
+        run_filing.contribution.run_id = "run".into();
+        assert!(file_request_from_issue(&db, &run_filing, None, 4)
+            .await
+            .is_err());
+        run_filing.contribution.filer_appearance = None;
+        run_filing.contribution.run_id = String::new();
+        assert!(file_request_from_issue(&db, &run_filing, None, 4)
+            .await
+            .is_err());
+
+        // Withdrawn by its issue, and a second round's declined: nobody told.
+        withdraw_selected_request(
+            &db,
+            &filed.request.id,
+            WithdrawalSelection {
+                origin: asker.origin_uri.clone(),
+                contribution_ids: vec![asker.id.clone()],
+                attribution: RequestWithdrawal {
+                    withdrawer_uri: asker.origin_uri.clone(),
+                    withdrawer_home: None,
+                    reason: None,
+                    at: 5,
+                },
+                parent: None,
+                interrupted: None,
+            },
+        )
+        .await
+        .unwrap();
+        // A withdrawn round is not filed again: a new round mints a new id.
+        assert!(file_operator_adopt(&db, &operator_adopt("e1"), 6)
+            .await
+            .is_err());
+        reserve(&db, "e2").await;
+        let second = file_operator_adopt(&db, &operator_adopt("e2"), 6)
+            .await
+            .unwrap();
+        let (p, s) = proof();
+        decline_request(
+            &db,
+            &second.request.id,
+            second.request.revision,
+            None,
+            "not this round",
+            &p,
+            &s,
+            7,
+        )
+        .await
+        .unwrap();
+        let told = told(&db).await;
+        assert!(told.is_empty(), "{told:?}");
+    }
+    /// A contribution's stored appearance is attribution, never authority. In
+    /// this store its field and column (both spelled `filer_appearance`, a
+    /// name nothing else carries) are touched only where contributions are
+    /// read and written and by the filing doors that admit or refuse it;
+    /// acceptance, claim, settlement, release and withdrawal never name it,
+    /// whatever their bindings are called. Outside the store the same holds
+    /// by `source_structure`'s scan.
+    #[test]
+    fn the_filers_appearance_decides_nothing_past_filing() {
+        fn word_at(source: &str, needle: &str) -> bool {
+            source.match_indices(needle).any(|(at, _)| {
+                source[..at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            })
+        }
+        let source = include_str!("requests.rs");
+        let body = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        // Split into top-level items, each named by its first line.
+        let mut items: Vec<(String, String)> = Vec::new();
+        for line in body.lines() {
+            let opens = ["fn ", "async fn ", "pub fn ", "pub async fn "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix));
+            if let Some(rest) = opens {
+                let name = rest.split(['(', '<']).next().unwrap().to_string();
+                items.push((name, String::new()));
+            } else if let Some((_, text)) = items.last_mut() {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        let reading = |needles: &[&str]| -> Vec<&str> {
+            items
+                .iter()
+                .filter(|(_, text)| needles.iter().any(|needle| word_at(text, needle)))
+                .map(|(name, _)| name.as_str())
+                .collect()
+        };
+        assert_eq!(
+            reading(&["filer_appearance"]),
+            [
+                "contributions",
+                "file_request_from_issue",
+                "file_conn",
+                "file_system_request",
+                "file_operator_adopt",
+                "file_thread_request",
+            ]
+        );
     }
     #[tokio::test]
     async fn filing_is_coalesced_idempotent_and_preserves_distinct_rationales() {
@@ -6907,6 +7359,7 @@ mod tests {
         let early = |m: &&crate::storage::Migration| {
             m.name().ends_with("authorization_events_slot_use")
                 || m.name().ends_with("request_contribution_withdrawal")
+                || m.name().ends_with("request_requester_appearance")
         };
         let prior = TURSO_MIGRATIONS
             .iter()
@@ -7845,6 +8298,7 @@ mod tests {
                     || m.name().ends_with("request_chains_publication")
                     || m.name().ends_with("authorization_events_slot_use")
                     || m.name().ends_with("request_contribution_withdrawal")
+                    || m.name().ends_with("request_requester_appearance")
             })
             .copied()
             .collect::<Vec<_>>();
