@@ -1228,6 +1228,51 @@ fn session_start_of(start: crate::storage::PreparedSessionStart) -> crate::backe
     }
 }
 
+/// Record a refused launch and its transcript error as one owning-database write.
+pub(super) async fn fail_launch_turn(
+    conn: &cairn_db::storage::TrackedConnection,
+    event: &crate::transcripts::stream_store::EventInsert,
+    reason: &str,
+    cold_start: bool,
+    now: i64,
+) -> crate::storage::DbResult<bool> {
+    let turn_id = event
+        .turn_id
+        .as_deref()
+        .expect("launch failure has an exact turn");
+    let changed = conn
+        .execute(
+            "UPDATE turns SET state='failed', failure_reason=?1, ended_at=?2, updated_at=?2
+         WHERE id=?3 AND run_id=?4 AND session_id=?5 AND
+           (state='running' OR (?6 AND
+             (state='pending' OR (state='cancelled' AND end_reason='launch_refused'))))",
+            cairn_db::turso::params![
+                reason,
+                now,
+                turn_id,
+                event.run_id.as_str(),
+                event.session_id.as_deref(),
+                cold_start,
+            ],
+        )
+        .await?;
+    if changed == 0 {
+        return Ok(false);
+    }
+
+    use cairn_db::stored_status::notifications as stored;
+    let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator).await?;
+    let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+        conn,
+        turn_id,
+        cairn_db::stored_status::jobs::HeadTurn::Idle,
+        now,
+    )
+    .await?;
+    crate::transcripts::stream_store::insert_event_conn(conn, event).await?;
+    Ok(true)
+}
+
 /// Fail a launch whose start failed after its source was told admission owns
 /// it. Enqueue (or deferral) already returned success to the launch source, so
 /// nothing upstream will see this error: return the turn's attention delivery
@@ -1255,6 +1300,12 @@ fn terminalize_failed_start(
     // Process cleanup already removed our registration. Any remaining handle
     // belongs to a replacement or a successor and owns the shared run row.
     let preserve_run = orch.process_state.has_process(run_id) != Some(false);
+    let event = crate::orchestrator::session::turn_error_event(
+        run_id,
+        Some(session_id),
+        Some(turn_id.to_string()),
+        error,
+    );
     let failed = run_db({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
@@ -1275,33 +1326,13 @@ fn terminalize_failed_start(
                     &owning, &turn_id, now, &error,
                 ).await?;
             let published_turn_id = turn_id.clone();
-            owning.write(move |conn| {
+            let recorded = owning.write(move |conn| {
                 let error = error.clone();
                 let turn_id = turn_id.clone();
                 let run_id = run_id.clone();
+                let event = event.clone();
                 Box::pin(async move {
-                    if !held {
-                        let failed = conn.execute(
-                            "UPDATE turns SET state='failed', failure_reason=?1, ended_at=?2, updated_at=?2
-                             WHERE id=?3 AND run_id=?4 AND
-                             (state IN ('pending','running') OR (state='cancelled' AND end_reason='launch_refused'))",
-                            cairn_db::turso::params![error.as_str(), now, turn_id.as_str(), run_id.as_str()],
-                        ).await?;
-                        if failed > 0 {
-                            // A refusal's cancel rewritten to a failure: its
-                            // questions wait again, and the failure is the
-                            // operator's, no hold having taken it.
-                            use cairn_db::stored_status::notifications as stored;
-                            let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator).await?;
-                        }
-                        let _ = cairn_db::stored_status::jobs::set_head_turn_at(
-                            conn,
-                            &turn_id,
-                            cairn_db::stored_status::jobs::HeadTurn::Idle,
-                            now,
-                        )
-                        .await?;
-                    }
+                    let recorded = !held && fail_launch_turn(conn, &event, &error, true, now).await?;
                     if !preserve_run {
                         conn.execute(
                             "UPDATE runs SET status='crashed',error_message=?1,exit_reason='session_start_failed',
@@ -1318,11 +1349,11 @@ fn terminalize_failed_start(
                             ],
                         ).await?;
                     }
-                    Ok(())
+                    Ok(recorded)
                 })
             }).await.map_err(|error| error.to_string())?;
             let change = crate::notify::turn_db_change_for_id(&owning, &published_turn_id, "update").await;
-            Ok::<_, String>(change)
+            Ok::<_, String>((change, recorded))
         })
     });
     // Keep the deferred launch protected from reaping until its attention and
@@ -1330,9 +1361,15 @@ fn terminalize_failed_start(
     // can acquire launch authority, and before callbacks can launch one.
     drop(launch_claim);
     drop(launch_guard);
-    crate::orchestrator::session::insert_error_event(orch, run_id, Some(session_id), error);
     match failed {
-        Ok(change) => {
+        Ok((change, recorded)) => {
+            if recorded {
+                crate::orchestrator::session::publish_turn_error_event(
+                    orch,
+                    run_id,
+                    Some(session_id),
+                );
+            }
             let _ = orch.services.emitter.emit("db-change", change);
             if let Err(error) = crate::execution::advancement::recompute_job(orch, job_id) {
                 log::error!("could not recompute job {job_id} after launch failure: {error}");
@@ -2577,7 +2614,10 @@ mod tests {
 
     /// Registers its process (moving the admission claim onto the live handle)
     /// and then fails, as a backend does when opening its first turn fails.
-    struct RegisterThenFailBackend;
+    struct RegisterThenFailBackend {
+        reason: &'static str,
+        receipt_reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
     impl AgentBackend for RegisterThenFailBackend {
         fn name(&self) -> &str {
@@ -2604,11 +2644,21 @@ mod tests {
         ) -> Result<(), String> {
             orch.process_state
                 .register_process(
-                    config.run_id,
+                    config.run_id.clone(),
                     crate::agent_process::process::RunHandle::test_handle(Some("s"), Some("j")),
                 )
                 .map_err(|error| error.to_string())?;
-            Err("open turn failed after registration".into())
+            orch.start_attempts.delivering_input(&config.run_id);
+            use cairn_models::interface::session::SessionControl as _;
+            let mut control = super::super::lifecycle::testing::RefusingControl {
+                open_error: self.reason,
+                next_send_error: None,
+                delivered: Arc::default(),
+                receipt_reads: self.receipt_reads.clone(),
+            };
+            control.open_turn(&config.message_content, config.opening_author)?;
+            let _ = control.delivery_receipt();
+            Ok(())
         }
         fn supports_resume(&self) -> bool {
             true
@@ -2660,13 +2710,21 @@ mod tests {
     async fn post_registration_start_failure_stops_the_process_and_releases_its_claim_once() {
         let (orch, request, snapshot) =
             lifecycle_fixture("ordinary-post-registration-failure.db").await;
+        let reason = "open turn failed after registration";
+        let receipt_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         crate::orchestrator::session::install_test_session_backend(Box::new(
-            RegisterThenFailBackend,
+            RegisterThenFailBackend {
+                reason,
+                receipt_reads: receipt_reads.clone(),
+            },
         ));
 
         let error = super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot)
             .unwrap_err();
-        assert!(error.contains("after registration"), "{error}");
+        assert_eq!(error, reason);
+        super::super::lifecycle::testing::assert_exact_delivery_refusal(&orch, "cold", "t", reason)
+            .await;
+        assert_eq!(started(&receipt_reads), 0);
 
         assert!(
             orch.process_state.find_process_by_session("s").is_none(),
@@ -2802,7 +2860,10 @@ mod tests {
             assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
             assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(delivery_returned(&orch, "j", "t").await);
-            assert!(diagnostics.load(std::sync::atomic::Ordering::SeqCst) > 0);
+            assert_eq!(
+                diagnostics.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(!provider_hold),
+            );
             assert_eq!(
                 text(&orch, "SELECT state FROM turns WHERE id='t'").await,
                 if provider_hold { "cancelled" } else { "failed" }
@@ -3522,16 +3583,25 @@ mod tests {
     /// otherwise delivers and keeps the stamp.
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_warm_race_handoff_returns_the_wake_and_a_sent_one_keeps_it() {
-        for sends in [false, true] {
-            let (orch, request, snapshot) =
-                lifecycle_fixture(&format!("ordinary-warm-race-wake-{sends}.db")).await;
+        use super::super::lifecycle::testing::{assert_exact_delivery_refusal, RefusingControl};
+
+        let reason = "queued warm handoff refused this prompt";
+        for (has_control, refused) in [(false, false), (true, true), (true, false)] {
+            let (orch, request, snapshot) = lifecycle_fixture(&format!(
+                "ordinary-warm-race-wake-{has_control}-{refused}.db"
+            ))
+            .await;
             orch.db.local.execute("INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,started_at,created_at,updated_at) VALUES('warm','p','i','j','s','live',1,1,1)", ()).await.unwrap();
             brief(&orch, "cold", "t", "j").await;
-            let bytes = Arc::new(Mutex::new(Vec::new()));
-            let stdin = Arc::new(Mutex::new(sends.then(|| {
-                cairn_models::session::claude::ClaudeControl::boxed(Box::new(CapturingWriter(
-                    bytes.clone(),
-                )))
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let receipt_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stdin = Arc::new(Mutex::new(has_control.then(|| {
+                Box::new(RefusingControl {
+                    open_error: "unexpected queued cold open",
+                    next_send_error: refused.then_some(reason),
+                    delivered: delivered.clone(),
+                    receipt_reads: receipt_reads.clone(),
+                }) as Box<dyn crate::agent_process::process::SessionControl>
             })));
             let handle = crate::agent_process::process::RunHandle::new(
                 Arc::new(Mutex::new(None)),
@@ -3548,8 +3618,12 @@ mod tests {
                 starts.clone(),
             )));
 
-            let result =
-                super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot);
+            let identity = orch.process_state.capture_process_identity("warm").unwrap();
+            let result = super::start_leased(
+                &orch,
+                super::OrdinaryLease::Private(request),
+                snapshot.clone(),
+            );
 
             assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert_eq!(
@@ -3557,28 +3631,70 @@ mod tests {
                 "warm",
                 "the turn was bound to the live warm run before the send"
             );
-            if sends {
+            if has_control && !refused {
                 assert!(result.is_ok(), "{result:?}");
-                assert!(String::from_utf8(bytes.lock().unwrap().clone())
-                    .unwrap()
-                    .contains("queued hello"));
+                assert!(delivered.lock().unwrap()[0].contains("queued hello"));
                 assert!(!delivery_returned(&orch, "j", "t").await);
-            } else {
-                assert!(
-                    result.is_err(),
-                    "a warm process with no stdin cannot take the prompt"
-                );
-                assert!(delivery_returned(&orch, "j", "t").await);
+                continue;
+            }
+            let error = result.expect_err("the warm process did not take the prompt");
+            assert!(delivery_returned(&orch, "j", "t").await);
+            assert_eq!(started(&receipt_reads), 0);
+            assert_eq!(
+                orch.process_state.get_occupancy("warm"),
+                Some(crate::agent_process::process::RunOccupancy::Idle),
+                "failed delivery must release the attached successor"
+            );
+            if !refused {
                 assert_eq!(
                     text(&orch, "SELECT state FROM turns WHERE id='t'").await,
-                    "cancelled"
+                    "cancelled",
+                    "missing control is withdrawal, not a provider refusal",
                 );
-                assert_eq!(
-                    orch.process_state.get_occupancy("warm"),
-                    Some(crate::agent_process::process::RunOccupancy::Idle),
-                    "failed delivery must release the attached successor"
-                );
+                continue;
             }
+            assert_eq!(error, reason);
+            assert_exact_delivery_refusal(&orch, "warm", "t", reason).await;
+            assert_eq!(
+                text(
+                    &orch,
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM events
+                    WHERE run_id='cold' AND event_type='system:error'"
+                )
+                .await,
+                "0",
+            );
+
+            // Hand a separately prepared turn to the same registration.
+            orch.db.local.execute_script(
+                "INSERT INTO turns(id,session_id,run_id,job_id,sequence,predecessor_id,state,start_reason,created_at,updated_at)
+                 VALUES('retry','s','warm','j',2,'t','pending','follow_up',2,2);
+                 UPDATE jobs SET current_turn_id='retry' WHERE id='j';",
+            ).await.unwrap();
+            let retry = crate::storage::PreparedOrdinaryLaunch {
+                turn_id: "retry".into(),
+                run_id: "warm".into(),
+                prompt: "queued retry".into(),
+                ..snapshot
+            };
+            {
+                let lock = orch.job_launch_lock("j");
+                let _guard = lock.lock().unwrap();
+                super::super::lifecycle::deliver_prepared_warm_continuation(
+                    &orch,
+                    &orch.db.local,
+                    "warm",
+                    &retry,
+                    "p",
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                orch.process_state.capture_process_identity("warm"),
+                Some(identity)
+            );
+            assert!(delivered.lock().unwrap()[0].contains("queued retry"));
+            assert_eq!(started(&receipt_reads), 1);
         }
     }
 
@@ -6584,6 +6700,32 @@ mod tests {
             Some(false),
             "no process is left registered"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_operator_delivery_refusal_is_recorded_on_the_cold_turn() {
+        let (orch, starts, backend) =
+            held_launch_fixture("stateless-deferred-open-refused.db", "openrouter").await;
+        drop(backend);
+        let reason = "deferred open refused this prompt";
+        let receipt_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let receipts = receipt_reads.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || {
+                Box::new(RegisterThenFailBackend {
+                    reason,
+                    receipt_reads: receipts.clone(),
+                })
+            },
+        );
+        defer_stateless_launch(&orch, &starts).await;
+        open_readiness_and_await_release(&orch).await;
+        super::super::lifecycle::testing::assert_exact_delivery_refusal(&orch, "cold", "t", reason)
+            .await;
+        assert_eq!(started(&receipt_reads), 0);
+        assert!(delivery_returned(&orch, "j", "t").await);
+        assert_eq!(orch.process_state.has_process("cold"), Some(false));
     }
 
     /// How a [`CutOffBackend`] start of one run fails.

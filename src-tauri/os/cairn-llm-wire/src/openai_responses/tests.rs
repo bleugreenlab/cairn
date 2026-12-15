@@ -541,6 +541,7 @@ fn a_user_turns_images_replay_without_an_empty_text_part() {
         images: vec![MessageImage {
             mime_type: "image/png".to_string(),
             bytes: vec![1, 2, 3],
+            stored_uri: None,
         }],
     };
     let ResponsesItem::Message { content, role, .. } = user_item(&content) else {

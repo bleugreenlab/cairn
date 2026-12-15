@@ -119,6 +119,7 @@ pub(crate) async fn resolve_stable_images(
             Ok(image) => images.push(MessageImage {
                 mime_type: image.media_type,
                 bytes: image.bytes,
+                stored_uri: Some(uri),
             }),
             Err(error) => {
                 log::warn!("failed to resolve durable image {uri}; leaving it unattached: {error}");
@@ -192,6 +193,17 @@ mod tests {
         .await
         .unwrap()
         .uri;
+        let local = crate::attachments::store_attachment_bytes(
+            &db,
+            &AttachmentScope::new("p", "proj"),
+            b"\x89PNG\r\n\x1a\nlocal".to_vec(),
+            "shot.png",
+            None,
+            &AttachmentProvenance::default(),
+        )
+        .await
+        .unwrap()
+        .uri;
         let index_dir = tempfile::tempdir().unwrap();
         let state = crate::db::DbState::new(
             Arc::new(db),
@@ -220,5 +232,22 @@ mod tests {
             resolved.content.text,
             format!("{text}\n\nNot attached by Cairn: {foreign} belongs to another project.")
         );
+
+        let missing = "cairn://p/proj/999999/images/999999";
+        let resolved = resolve_stable_images(
+            &state,
+            "p",
+            "proj",
+            format!("{text}\n![missing]({missing})\n![local]({local})"),
+        )
+        .await
+        .unwrap();
+        let rewritten = resolved.content.with_text("replacement text");
+        let [image] = rewritten.images.as_slice() else {
+            panic!("only the readable, authorized image should be attached");
+        };
+        assert_eq!(image.stored_uri.as_deref(), Some(local.as_str()));
+        assert_eq!(resolved.unattached.len(), 2);
+        assert_eq!(resolved.unattached[1].uri, missing);
     }
 }

@@ -604,6 +604,7 @@ mod tests {
             images: vec![crate::wire::MessageImage {
                 mime_type: "image/png".to_string(),
                 bytes: b"warm-image-payload".to_vec(),
+                stored_uri: None,
             }],
         };
         stdin.send_turn(&content).unwrap();

@@ -1537,6 +1537,7 @@ mod continuation_tests {
             images: vec![MessageImage {
                 mime_type: "image/png".to_string(),
                 bytes: vec![1, 2, 3],
+                stored_uri: None,
             }],
         };
         let HeldLaunch::Fallback(first) = launch(&start, "run-held", &composed) else {

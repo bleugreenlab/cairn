@@ -16,6 +16,8 @@ pub struct MessageContent {
 pub struct MessageImage {
     pub mime_type: String,
     pub bytes: Vec<u8>,
+    /// Address of the authorized stored attachment these bytes were read from.
+    pub stored_uri: Option<String>,
 }
 
 impl MessageContent {

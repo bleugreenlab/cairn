@@ -2635,7 +2635,7 @@ pub fn insert_error_event(
     publish_turn_error_event(orch, run_id, session_id);
 }
 
-pub(super) fn publish_turn_error_event(
+pub(crate) fn publish_turn_error_event(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,
@@ -2646,7 +2646,7 @@ pub(super) fn publish_turn_error_event(
     );
 }
 
-pub(super) fn turn_error_event(
+pub(crate) fn turn_error_event(
     run_id: &str,
     session_id: Option<&str>,
     turn_id: Option<String>,

@@ -198,6 +198,24 @@ pub(crate) fn provider_serves_turn(
     .flatten()
 }
 
+/// Separate an actual control send failure from failures before the send,
+/// such as a missing control or a failed goal inspection.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InputDeliveryError {
+    #[error("{0}")]
+    BeforeSend(String),
+    #[error("{0}")]
+    Refused(String),
+}
+
+impl From<InputDeliveryError> for String {
+    fn from(error: InputDeliveryError) -> Self {
+        match error {
+            InputDeliveryError::BeforeSend(reason) | InputDeliveryError::Refused(reason) => reason,
+        }
+    }
+}
+
 /// Send a user message to a running agent process, speaking for `author`.
 pub(crate) fn send_user_message(
     process_state: &AgentProcessState,
@@ -206,15 +224,18 @@ pub(crate) fn send_user_message(
     session_id: &str,
     parent_tool_use_id: Option<&str>,
     author: InputAuthor,
-) -> Result<(), String> {
+) -> Result<(), InputDeliveryError> {
     with_session_control(process_state, run_id, |control, _claim| {
-        control.send(&SessionInput {
-            content,
-            session_id,
-            parent_tool_use_id,
-            author,
-        })
+        Ok(control
+            .send(&SessionInput {
+                content,
+                session_id,
+                parent_tool_use_id,
+                author,
+            })
+            .map_err(InputDeliveryError::Refused))
     })
+    .map_err(InputDeliveryError::BeforeSend)?
 }
 
 /// Send a user message and, when the trigger, the job's runnability and the
@@ -231,9 +252,9 @@ pub(crate) fn send_user_message_reactivating_goal(
     trigger: Option<&GoalReactivation>,
     runnable: JobRunnable,
     intent: GoalIntent,
-) -> Result<GoalReactivationResult, String> {
+) -> Result<GoalReactivationResult, InputDeliveryError> {
     with_session_control(process_state, run_id, |control, claim| {
-        super::codex::deliver_and_reactivate_app_server_goal(
+        Ok(super::codex::deliver_and_reactivate_app_server_goal(
             control,
             claim,
             &SessionInput {
@@ -245,8 +266,9 @@ pub(crate) fn send_user_message_reactivating_goal(
             trigger,
             runnable,
             intent,
-        )
+        ))
     })
+    .map_err(InputDeliveryError::BeforeSend)?
 }
 
 /// What the run's live control reported about the message it delivered

@@ -438,6 +438,78 @@ fn acp_signed_out_maps_to_authentication_required() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn image_addresses_reach_cold_and_warm_prompts() {
+    use cairn_models::wire::{MessageContent, MessageImage};
+
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, false)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let requests = session.requests()?;
+        let initialize = requests
+            .iter()
+            .find(|frame| frame["method"] == "initialize")
+            .and_then(|frame| frame.get("id"))
+            .ok_or("missing initialize request ID")?;
+        let response = session
+            .frames()?
+            .into_iter()
+            .find(|frame| frame.get("id") == Some(initialize) && frame.get("result").is_some())
+            .ok_or("missing initialize response")?;
+        let image = response
+            .pointer("/result/agentCapabilities/promptCapabilities/image")
+            .and_then(serde_json::Value::as_bool);
+        eprintln!(
+            "agy {} agentCapabilities.promptCapabilities.image={}",
+            pinned_version(),
+            match image {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "absent",
+            }
+        );
+
+        for (uri, linked) in [
+            ("cairn://p/contract/1/images/2", true),
+            ("cairn://p/contract/1/images/20", false),
+        ] {
+            let marker = format!("IMAGE_ADDRESS_{}", nonce());
+            let mut text =
+                format!("Reply with exactly {marker}. Do not open the fixture link or use tools.");
+            if linked {
+                text.push_str(&format!("\n\n![Fixture]({uri})"));
+            }
+            session.send_content(&MessageContent {
+                text: text.clone(),
+                images: vec![MessageImage {
+                    mime_type: "image/png".to_string(),
+                    bytes: b"contract image bytes".to_vec(),
+                    stored_uri: Some(uri.to_string()),
+                }],
+            })?;
+            let turn = session.collect_turn(TURN, |_, _| Ok(()))?;
+            let reply = turn.response()?;
+            expect(reply.trim() == marker, || {
+                format!("did not receive response marker {marker}")
+            })?;
+            let expected = if linked {
+                text
+            } else {
+                format!("{text}\n\n{uri}")
+            };
+            expect(
+                session.requests()?.iter().any(|frame| {
+                    frame["method"] == "session/prompt"
+                        && frame["params"]["prompt"]
+                            == serde_json::json!([{"type": "text", "text": expected}])
+                }),
+                || format!("missing expected text-only ACP prompt for {marker}"),
+            )?;
+        }
+        Ok(())
+    });
+}
+
+#[test]
 fn installed_version_matches_the_pin() {
     run(|contract| {
         let installed = contract.installed_version()?;

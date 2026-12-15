@@ -518,6 +518,7 @@ fn png(bytes: &[u8]) -> MessageImage {
     MessageImage {
         mime_type: "image/png".to_string(),
         bytes: bytes.to_vec(),
+        stored_uri: None,
     }
 }
 

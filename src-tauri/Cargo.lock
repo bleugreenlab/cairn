@@ -1400,6 +1400,7 @@ dependencies = [
  "cairn-procmem",
  "cairn-speech-wire",
  "cairn-tls",
+ "cairn-uri",
  "chrono",
  "crossbeam-channel",
  "flate2",

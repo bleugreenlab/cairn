@@ -501,15 +501,37 @@ impl AgyControl {
     }
 
     fn format_prompt_text(content: &MessageContent, author: InputAuthor) -> Result<String, String> {
+        let mut text = content.text.clone();
         if !content.images.is_empty() {
-            return Err("Antigravity ACP sessions cannot carry an image".to_string());
+            let mut linked: std::collections::HashSet<_> = cairn_uri::scan_stored_images(&text)
+                .into_iter()
+                .map(|found| found.uri)
+                .collect();
+            for image in &content.images {
+                let uri = image
+                    .stored_uri
+                    .as_deref()
+                    .filter(|uri| {
+                        matches!(
+                            cairn_uri::parse_uri(uri),
+                            Some(cairn_uri::CairnResource::ProjectImage { .. })
+                        )
+                    })
+                    .ok_or("Antigravity ACP attachment has no readable Cairn image address")?;
+                if linked.insert(uri.to_owned()) {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(uri);
+                }
+            }
         }
-        if content.text.trim().is_empty() {
+        if text.trim().is_empty() {
             return Err("Antigravity ACP sessions cannot send an empty message".to_string());
         }
         Ok(match author {
-            InputAuthor::Operator => content.text.clone(),
-            InputAuthor::Cairn => format!("{RELAYED_LABEL}\n\n{}", content.text),
+            InputAuthor::Operator => text,
+            InputAuthor::Cairn => format!("{RELAYED_LABEL}\n\n{text}"),
         })
     }
 

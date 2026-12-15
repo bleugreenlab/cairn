@@ -386,6 +386,7 @@ mod tests {
             images: vec![MessageImage {
                 mime_type: "image/jpeg".to_string(),
                 bytes: vec![9, 9],
+                stored_uri: None,
             }],
         };
         let HeldLaunch::Adopt(_, first) = registry.launch(&start, "run", &composed) else {

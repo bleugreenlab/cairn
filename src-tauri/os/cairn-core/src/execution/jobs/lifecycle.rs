@@ -51,23 +51,14 @@ pub(super) fn deliver_prepared_warm_continuation(
         .process_state
         .capture_process_identity(run_id)
         .ok_or_else(|| format!("process {run_id} disappeared before prepared turn attachment"))?;
-    let mut pending_launch_turn = PendingLaunchTurnGuard {
-        orch,
-        db: owning_db.clone(),
-        turn_id: Some(turn_id.to_string()),
-        run_id: None,
-        inserted_run_id: None,
-        wrote_running_job_id: None,
-        unwind_preclaimed: None,
-        launch_guard: None,
-    };
+    let mut pending_launch_turn =
+        PendingLaunchTurnGuard::for_turn(orch, owning_db.clone(), turn_id);
     pending_launch_turn.run_id = Some(super::start_prepared_turn_and_publish(
         orch,
         turn_id,
         &launch.run_id,
         &identity,
     )?);
-
     let project_key = run_db({
         let db = owning_db.clone();
         let project_id = project_id.to_string();
@@ -90,13 +81,18 @@ pub(super) fn deliver_prepared_warm_continuation(
         .await
     })?;
     resolved.record_note(orch, run_id, Some(&launch.session_id), Some(turn_id));
-    crate::backends::stdin::send_user_message(
-        &orch.process_state,
-        run_id,
-        &resolved.content,
+    let author = prepared_launch_author(launch.origin, launch.resume_json.as_deref());
+    pending_launch_turn.check_delivery(
         &launch.session_id,
-        None,
-        prepared_launch_author(launch.origin, launch.resume_json.as_deref()),
+        author,
+        crate::backends::stdin::send_user_message(
+            &orch.process_state,
+            run_id,
+            &resolved.content,
+            &launch.session_id,
+            None,
+            author,
+        ),
     )?;
     crate::backends::rewind_checkpoint::bind_delivered_turn(
         owning_db,
@@ -394,7 +390,14 @@ pub struct PendingLaunchTurnGuard<'a> {
     /// fails before delivering it settles it `cancelled` here, while the job's
     /// launch lock is still held.
     unwind_preclaimed: Option<(String, String)>,
+    refusal: Option<CommittedRefusal>,
     launch_guard: Option<std::sync::MutexGuard<'a, ()>>,
+}
+
+struct CommittedRefusal {
+    run_id: String,
+    session_id: String,
+    turn_id: String,
 }
 
 impl<'a> PendingLaunchTurnGuard<'a> {
@@ -407,6 +410,7 @@ impl<'a> PendingLaunchTurnGuard<'a> {
             inserted_run_id: None,
             wrote_running_job_id: None,
             unwind_preclaimed: None,
+            refusal: None,
             launch_guard: None,
         }
     }
@@ -451,6 +455,78 @@ impl<'a> PendingLaunchTurnGuard<'a> {
         if let Ok(change) = change {
             let _ = self.orch.services.emitter.emit("db-change", change);
         }
+    }
+
+    fn check_delivery<T>(
+        &mut self,
+        session_id: &str,
+        author: cairn_models::interface::session::InputAuthor,
+        result: Result<T, crate::backends::stdin::InputDeliveryError>,
+    ) -> Result<T, String> {
+        use crate::backends::stdin::InputDeliveryError;
+        use cairn_models::interface::session::InputAuthor;
+
+        if let (InputAuthor::Operator, Err(InputDeliveryError::Refused(reason))) = (author, &result)
+        {
+            self.record_refusal(session_id, reason);
+        }
+        result.map_err(String::from)
+    }
+
+    fn record_refusal(&mut self, session_id: &str, reason: &str) {
+        // A preclaimed successor remains its caller's to settle. Only fail a
+        // turn this launch owns, on the process registration it attached.
+        let (Some(turn_id), Some(owner)) = (self.turn_id.as_deref(), self.run_id.as_ref()) else {
+            return;
+        };
+        if turn_id != owner.turn_id() || !self.orch.process_state.is_turn_owner_current(owner) {
+            return;
+        }
+        let run_id = owner.run_id().to_string();
+        let event = crate::orchestrator::session::turn_error_event(
+            &run_id,
+            Some(session_id),
+            Some(turn_id.to_string()),
+            reason,
+        );
+        let result = run_db({
+            let db = self.db.clone();
+            let reason = reason.to_string();
+            async move {
+                db.write(move |conn| {
+                    let event = event.clone();
+                    let reason = reason.clone();
+                    Box::pin(async move {
+                        super::ordinary_admission::fail_launch_turn(
+                            conn,
+                            &event,
+                            &reason,
+                            false,
+                            chrono::Utc::now().timestamp(),
+                        )
+                        .await
+                    })
+                })
+                .await
+                .map_err(|error| error.to_string())
+            }
+        });
+        match result {
+            Ok(true) => {
+                self.refusal = self.turn_id.take().map(|turn_id| CommittedRefusal {
+                    run_id,
+                    session_id: session_id.to_string(),
+                    turn_id,
+                });
+                self.unwind_preclaimed = None;
+                cairn_db::admission_hint::evidence_changed();
+            }
+            Ok(false) => {}
+            Err(error) => {
+                log::error!("could not record delivery refusal for turn {turn_id}: {error}")
+            }
+        }
+        // Leave the process owner armed so Drop restores its warm occupancy.
     }
 
     pub(super) fn adopted(&mut self) {
@@ -593,6 +669,14 @@ impl Drop for PendingLaunchTurnGuard<'_> {
         // Durable rollback precedes unlock; publication and finalization may
         // synchronously launch a successor or acquire launch authority themselves.
         drop(self.launch_guard.take());
+        if let Some(refusal) = self.refusal.take() {
+            crate::orchestrator::session::publish_turn_error_event(
+                self.orch,
+                &refusal.run_id,
+                Some(&refusal.session_id),
+            );
+            self.emit_turn_change(&refusal.turn_id);
+        }
         for turn_id in changed_turns {
             self.emit_turn_change(&turn_id);
         }
@@ -4062,6 +4146,7 @@ fn continue_job_launch_locked_inner(
         inserted_run_id: None,
         wrote_running_job_id: None,
         unwind_preclaimed: None,
+        refusal: None,
         launch_guard: launch_guard.take(),
     };
 
@@ -5499,19 +5584,20 @@ fn continue_job_launch_locked_inner(
             (!trigger.synthetic).then_some(trigger.message.as_str()),
         );
         if leave_goal_untouched {
-            crate::backends::stdin::send_user_message(
+            let delivered = crate::backends::stdin::send_user_message(
                 &orch.process_state,
                 &run_id,
                 &message_content,
                 &session_id,
                 None,
                 author,
-            )?;
+            );
+            pending_launch_turn.check_delivery(&session_id, author, delivered)?;
         } else {
             // The message is live in Codex once this returns, so recording
             // what happened to the goal must not fail the launch: unwinding
             // would cancel a turn the provider already accepted.
-            let recorded = match crate::backends::stdin::send_user_message_reactivating_goal(
+            let delivered = crate::backends::stdin::send_user_message_reactivating_goal(
                 &orch.process_state,
                 &run_id,
                 &message_content,
@@ -5520,35 +5606,37 @@ fn continue_job_launch_locked_inner(
                 reactivation.as_ref(),
                 job_runnable,
                 goal_intent,
-            )? {
-                crate::backends::stdin::GoalReactivationResult::Lifted { kind, id } => {
-                    crate::messages::transcript::insert_goal_reactivated_sync(
-                        orch,
-                        &run_id,
-                        &session_id,
-                        &turn_id,
-                        kind,
-                        id.as_deref().unwrap_or(resume_id),
-                    )
-                }
-                crate::backends::stdin::GoalReactivationResult::StillPaused { cause } => {
-                    match reactivation.as_ref() {
-                        Some(trigger) => {
-                            crate::messages::transcript::insert_goal_release_refused_sync(
-                                orch,
-                                &run_id,
-                                &session_id,
-                                &turn_id,
-                                trigger,
-                                &cause,
-                            )
-                        }
-                        None => Ok(()),
+            );
+            let recorded =
+                match pending_launch_turn.check_delivery(&session_id, author, delivered)? {
+                    crate::backends::stdin::GoalReactivationResult::Lifted { kind, id } => {
+                        crate::messages::transcript::insert_goal_reactivated_sync(
+                            orch,
+                            &run_id,
+                            &session_id,
+                            &turn_id,
+                            kind,
+                            id.as_deref().unwrap_or(resume_id),
+                        )
                     }
-                }
-                crate::backends::stdin::GoalReactivationResult::Active
-                | crate::backends::stdin::GoalReactivationResult::ActivationFailed => Ok(()),
-            };
+                    crate::backends::stdin::GoalReactivationResult::StillPaused { cause } => {
+                        match reactivation.as_ref() {
+                            Some(trigger) => {
+                                crate::messages::transcript::insert_goal_release_refused_sync(
+                                    orch,
+                                    &run_id,
+                                    &session_id,
+                                    &turn_id,
+                                    trigger,
+                                    &cause,
+                                )
+                            }
+                            None => Ok(()),
+                        }
+                    }
+                    crate::backends::stdin::GoalReactivationResult::Active
+                    | crate::backends::stdin::GoalReactivationResult::ActivationFailed => Ok(()),
+                };
             if let Err(error) = recorded {
                 tracing::warn!(
                     %error,
@@ -8152,6 +8240,118 @@ pub mod testing {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) struct RefusingControl {
+        pub open_error: &'static str,
+        pub next_send_error: Option<&'static str>,
+        pub delivered: Arc<Mutex<Vec<String>>>,
+        pub receipt_reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(test)]
+    impl cairn_models::interface::session::SessionControl for RefusingControl {
+        fn open_turn(
+            &mut self,
+            _: &crate::agent_process::stdin::MessageContent,
+            author: cairn_models::interface::session::InputAuthor,
+        ) -> Result<(), String> {
+            assert_eq!(
+                author,
+                cairn_models::interface::session::InputAuthor::Operator
+            );
+            Err(self.open_error.into())
+        }
+
+        fn send(
+            &mut self,
+            input: &cairn_models::interface::session::SessionInput<'_>,
+        ) -> Result<(), String> {
+            assert_eq!(
+                input.author,
+                cairn_models::interface::session::InputAuthor::Operator
+            );
+            if let Some(reason) = self.next_send_error.take() {
+                return Err(reason.into());
+            }
+            self.delivered
+                .lock()
+                .unwrap()
+                .push(input.content.text.clone());
+            Ok(())
+        }
+
+        fn interrupt(
+            &mut self,
+            _: cairn_models::interface::session::InterruptCause,
+        ) -> Result<cairn_models::interface::session::InterruptDisposition, String> {
+            panic!("refusal must not interrupt the control")
+        }
+
+        fn set_model(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_permission_mode(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn delivery_receipt(&self) -> Option<cairn_models::interface::rewind::DeliveryReceipt> {
+            self.receipt_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Assert the reason appears once on exactly the turn and run that refused
+    /// it, rather than on an unbound event or a successor.
+    #[cfg(test)]
+    pub(crate) async fn assert_exact_delivery_refusal(
+        orch: &Orchestrator,
+        run_id: &str,
+        turn_id: &str,
+        reason: &str,
+    ) {
+        let db = &orch.db.local;
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT failure_reason FROM turns WHERE id=?1 AND run_id=?2 AND state='failed'",
+                (turn_id.to_string(), run_id.to_string()),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(reason),
+        );
+        let events = db
+            .query_all(
+                "SELECT turn_id, json_extract(data, '$.raw.error') FROM events
+             WHERE run_id=?1 AND event_type='system:error'",
+                (run_id.to_string(),),
+                |row| {
+                    use crate::storage::RowExt as _;
+                    Ok((row.opt_text(0)?, row.text(1)?))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![(Some(turn_id.to_string()), reason.to_string())]
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE turn_id=?1 AND event_type='result:success'",
+                (turn_id.to_string(),),
+            )
+            .await
+            .unwrap(),
+            Some(0),
+        );
+    }
+
     /// A Claude job whose last turn completed and whose process is gone, so its
     /// next continuation launches cold through ordinary admission.
     pub async fn idle_cold_job(name: &str) -> Orchestrator {
@@ -8764,6 +8964,7 @@ mod tests {
                 inserted_run_id: None,
                 wrote_running_job_id: None,
                 unwind_preclaimed: None,
+                refusal: None,
                 launch_guard: None,
             };
             guard.started("r");
@@ -9175,6 +9376,102 @@ mod tests {
             .unwrap();
         assert_eq!(carrying_turn, Some(successor));
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn operator_delivery_refusal_leaves_the_warm_process_ready_for_the_next_message() {
+        use std::sync::atomic::Ordering;
+
+        for (leave_goal_untouched, reason) in [
+            (true, "ordinary warm send refused this prompt"),
+            (false, "goal-handled warm send refused this prompt"),
+        ] {
+            let orch =
+                idle_cold_job(&format!("warm-delivery-refusal-{leave_goal_untouched}")).await;
+            let db = &orch.db.local;
+            db.execute_script(
+                "UPDATE runs SET status='live' WHERE id='run-0';
+                 UPDATE sessions SET backend_id='native-0' WHERE id='sess-a';
+                 UPDATE jobs SET current_turn_id='turn-0' WHERE id='j';",
+            )
+            .await
+            .unwrap();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let receipt_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut handle = RunHandle::new(
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(Some(Box::new(RefusingControl {
+                    open_error: "unexpected cold open",
+                    next_send_error: Some(reason),
+                    delivered: delivered.clone(),
+                    receipt_reads: receipt_reads.clone(),
+                })))),
+                Some("sess-a".to_string()),
+                Some("j".to_string()),
+            );
+            handle.transition_to_warm();
+            handle.model = Some("opus".to_string());
+            handle.backend = Some("claude".to_string());
+            orch.process_state
+                .register_process("run-0".into(), handle)
+                .unwrap();
+            let identity = orch
+                .process_state
+                .capture_process_identity("run-0")
+                .unwrap();
+
+            let attempt = |message: &'static str| {
+                let orch = orch.clone();
+                tokio::task::spawn_blocking(move || {
+                    super::continue_job_impl(
+                        super::WakeCause::Addressed,
+                        &orch,
+                        "j",
+                        Some(ResumeMessage::authored(message)),
+                        None,
+                        Some(super::ResumeContext {
+                            leave_goal_untouched,
+                            goal_reactivation: Some(super::GoalReactivation::explicit_resume(None)),
+                            ..Default::default()
+                        }),
+                    )
+                })
+            };
+            assert_eq!(attempt("refuse this").await.unwrap().unwrap_err(), reason);
+            let refused = db
+                .query_opt_text(
+                    "SELECT turn_id FROM events WHERE run_id='run-0' AND event_type='user'
+                 AND json_extract(data, '$.content')='refuse this'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .expect("the operator prompt has an exact turn");
+            assert_exact_delivery_refusal(&orch, "run-0", &refused, reason).await;
+            assert_eq!(receipt_reads.load(Ordering::SeqCst), 0);
+            assert!(delivered.lock().unwrap().is_empty());
+            assert_eq!(
+                orch.process_state.get_occupancy("run-0"),
+                Some(RunOccupancy::Idle)
+            );
+            assert_eq!(
+                db.query_opt_text("SELECT head_turn FROM jobs WHERE id='j'", ())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("idle"),
+            );
+
+            let run = attempt("try again").await.unwrap().unwrap();
+            assert_eq!(run.id, "run-0");
+            assert_eq!(
+                orch.process_state.capture_process_identity("run-0"),
+                Some(identity)
+            );
+            assert_eq!(receipt_reads.load(Ordering::SeqCst), 1);
+            assert!(delivered.lock().unwrap()[0].contains("try again"));
+            assert_exact_delivery_refusal(&orch, "run-0", &refused, reason).await;
+        }
+    }
+
     /// A resume that cannot read its pending pushes fails before stamping
     /// anything, rather than opening on the contentless continuation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9328,6 +9625,7 @@ mod tests {
                 inserted_run_id: None,
                 wrote_running_job_id: None,
                 unwind_preclaimed: None,
+                refusal: None,
                 launch_guard: None,
             };
             if replacement {
@@ -9366,6 +9664,7 @@ mod tests {
                 inserted_run_id: None,
                 wrote_running_job_id: None,
                 unwind_preclaimed: None,
+                refusal: None,
                 launch_guard: None,
             };
             guard.started("r");
@@ -9462,6 +9761,7 @@ mod tests {
                 inserted_run_id: None,
                 wrote_running_job_id: None,
                 unwind_preclaimed: None,
+                refusal: None,
                 launch_guard: None,
             };
             guard.inserted_run("r");

@@ -683,6 +683,7 @@ fn a_user_turns_images_replay_as_image_blocks_without_an_empty_text_block() {
         images: vec![crate::replay::MessageImage {
             mime_type: "image/png".to_string(),
             bytes: vec![1, 2, 3],
+            stored_uri: None,
         }],
     };
     let message = MessagesMessage::user_content(&content);

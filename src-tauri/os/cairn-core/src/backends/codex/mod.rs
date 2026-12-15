@@ -180,15 +180,18 @@ pub(crate) fn deliver_and_reactivate_app_server_goal(
     trigger: Option<&GoalReactivation>,
     runnable: JobRunnable,
     intent: GoalIntent,
-) -> Result<GoalReactivationResult, String> {
+) -> Result<GoalReactivationResult, super::stdin::InputDeliveryError> {
+    use super::stdin::InputDeliveryError;
+
     let plan = match stdin
         .as_any_mut()
         .downcast_mut::<cairn_models::session::codex::CodexControl>()
     {
-        Some(app_stdin) => plan_goal_reactivation(app_stdin, claim, trigger, runnable, intent)?,
+        Some(app_stdin) => plan_goal_reactivation(app_stdin, claim, trigger, runnable, intent)
+            .map_err(InputDeliveryError::BeforeSend)?,
         None => GoalReactivationPlan::Settled(GoalReactivationResult::Active),
     };
-    stdin.send(input)?;
+    stdin.send(input).map_err(InputDeliveryError::Refused)?;
     let authority = match plan {
         GoalReactivationPlan::Settled(result) => return Ok(result),
         GoalReactivationPlan::Lift(authority) => authority,
@@ -199,14 +202,16 @@ pub(crate) fn deliver_and_reactivate_app_server_goal(
     else {
         unreachable!("a lift is planned only for a Codex control");
     };
-    apply_goal_lift(app_stdin, claim, authority).or_else(|error| {
-        tracing::warn!(
-            %error,
-            claim = ?claim.inspect(),
-            "native goal activation failed after its message was delivered; the pause stays"
-        );
-        Ok(GoalReactivationResult::ActivationFailed)
-    })
+    Ok(
+        apply_goal_lift(app_stdin, claim, authority).unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                claim = ?claim.inspect(),
+                "native goal activation failed after its message was delivered; the pause stays"
+            );
+            GoalReactivationResult::ActivationFailed
+        }),
+    )
 }
 
 /// What a reactivation decided before any activation is sent.

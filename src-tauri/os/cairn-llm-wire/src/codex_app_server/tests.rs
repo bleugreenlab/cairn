@@ -541,6 +541,7 @@ fn an_image_serializes_as_a_native_codex_image_without_base64_text() {
         images: vec![MessageImage {
             mime_type: "image/png".to_string(),
             bytes: b"native-image-payload".to_vec(),
+            stored_uri: None,
         }],
     };
     let serialized = build_codex_input(&content).unwrap();

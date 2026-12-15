@@ -733,6 +733,47 @@ fn warmup_times_out_cleanly_if_tools_are_never_listed() {
     assert!(err.contains("timed out"), "{err}");
 }
 
+const COLD_IMAGE: &str = "cairn://p/contract/1/images/2";
+const WARM_IMAGE: &str = "cairn://p/contract/1/images/20";
+
+fn stored_image(uri: &str) -> crate::wire::MessageImage {
+    crate::wire::MessageImage {
+        mime_type: "image/png".to_string(),
+        bytes: b"never send these bytes".to_vec(),
+        stored_uri: Some(uri.to_string()),
+    }
+}
+
+#[test]
+fn prompt_formats_missing_complete_image_addresses_in_attachment_order() {
+    let third = "cairn://p/contract/1/images/3";
+    let text = format!("Look at ![shot]({WARM_IMAGE}).");
+    let mut content = MessageContent {
+        text: text.clone(),
+        images: vec![
+            stored_image(COLD_IMAGE),
+            stored_image(WARM_IMAGE),
+            stored_image(COLD_IMAGE),
+            stored_image(third),
+        ],
+    };
+    assert_eq!(
+        AgyControl::format_prompt_text(&content, InputAuthor::Operator).unwrap(),
+        format!("{text}\n\n{COLD_IMAGE}\n\n{third}")
+    );
+    for invalid in [None, Some("cairn://p/contract/1".to_string())] {
+        content.images[0].stored_uri = invalid;
+        assert_eq!(
+            AgyControl::format_prompt_text(&content, InputAuthor::Operator).unwrap_err(),
+            "Antigravity ACP attachment has no readable Cairn image address"
+        );
+    }
+    assert_eq!(
+        AgyControl::format_prompt_text(&MessageContent::text(" "), InputAuthor::Cairn).unwrap_err(),
+        "Antigravity ACP sessions cannot send an empty message"
+    );
+}
+
 #[test]
 fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
     let host = MockAcpHost::new(move |mut r, mut w, _err| {
@@ -756,9 +797,19 @@ fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
                 }
                 "session/prompt" => {
                     let text = msg["params"]["prompt"][0]["text"].as_str().unwrap_or("");
-                    if text == "." || text == "turn-1" {
+                    if text == "." {
                         active_id = id;
-                    } else if text == "turn-2" {
+                    } else if text.starts_with("turn-1") {
+                        assert_eq!(
+                            msg["params"]["prompt"],
+                            json!([{"type": "text", "text": format!("turn-1\n\n![shot]({COLD_IMAGE})")}])
+                        );
+                        active_id = id;
+                    } else {
+                        assert_eq!(
+                            msg["params"]["prompt"],
+                            json!([{"type": "text", "text": format!("{RELAYED_LABEL}\n\n{WARM_IMAGE}")}])
+                        );
                         send_json(
                             &mut w,
                             &json!({
@@ -809,7 +860,13 @@ fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
 
     launched
         .control
-        .open_turn(&MessageContent::text("turn-1"), InputAuthor::Operator)
+        .open_turn(
+            &MessageContent {
+                text: format!("turn-1\n\n![shot]({COLD_IMAGE})"),
+                images: vec![stored_image(COLD_IMAGE)],
+            },
+            InputAuthor::Operator,
+        )
         .unwrap();
 
     let disp = launched
@@ -819,13 +876,16 @@ fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
     assert_eq!(disp, InterruptDisposition::SessionStays);
 
     // Immediately call send() before cancel settles; it must serialize cleanly.
-    let msg2 = MessageContent::text("turn-2");
+    let msg2 = MessageContent {
+        text: String::new(),
+        images: vec![stored_image(WARM_IMAGE)],
+    };
     launched
         .control
         .send(&SessionInput {
             content: &msg2,
             session_id: "s",
-            author: InputAuthor::Operator,
+            author: InputAuthor::Cairn,
             parent_tool_use_id: None,
         })
         .unwrap();

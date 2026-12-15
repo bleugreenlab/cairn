@@ -146,7 +146,11 @@ impl ChildProcess for LocalChild {
 
     fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
         *self.input.lock().unwrap() = self.child.stdin.take();
-        Some(Box::new(SharedInput(Arc::clone(&self.input))))
+        Some(Box::new(RecordingInput {
+            inner: SharedInput(Arc::clone(&self.input)),
+            file: std::fs::File::create(self.transcript.with_extension("input.jsonl"))
+                .expect("create private ACP request recording"),
+        }))
     }
 
     fn take_stdout(&mut self) -> Option<Box<dyn BufRead + Send>> {
@@ -192,6 +196,24 @@ impl Read for RecordingOutput {
         self.file.write_all(&buf[..n])?;
         self.file.flush()?;
         Ok(n)
+    }
+}
+
+struct RecordingInput {
+    inner: SharedInput,
+    file: std::fs::File,
+}
+
+impl Write for RecordingInput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.file.write_all(&buf[..n])?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        self.inner.flush()
     }
 }
 
@@ -608,7 +630,15 @@ impl AcpSession {
     }
 
     pub fn frames(&self) -> Result<Vec<Value>, String> {
-        let text = std::fs::read_to_string(&self.transcript).map_err(|e| e.to_string())?;
+        Self::read_frames(&self.transcript)
+    }
+
+    pub fn requests(&self) -> Result<Vec<Value>, String> {
+        Self::read_frames(&self.transcript.with_extension("input.jsonl"))
+    }
+
+    fn read_frames(path: &Path) -> Result<Vec<Value>, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         Ok(text
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -664,13 +694,17 @@ impl AcpSession {
     }
 
     pub fn send_turn(&mut self, text: &str) -> Result<(), String> {
-        let content = MessageContent::text(text);
+        self.send_content(&MessageContent::text(text))
+    }
+
+    pub fn send_content(&mut self, content: &MessageContent) -> Result<(), String> {
         if !self.opened_turn {
+            self.control.open_turn(content, InputAuthor::Operator)?;
             self.opened_turn = true;
-            self.control.open_turn(&content, InputAuthor::Operator)
+            Ok(())
         } else {
             self.control.send(&SessionInput {
-                content: &content,
+                content,
                 session_id: &self.conversation_id,
                 author: InputAuthor::Operator,
                 parent_tool_use_id: None,

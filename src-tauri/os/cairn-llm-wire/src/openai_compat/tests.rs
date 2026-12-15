@@ -122,6 +122,7 @@ fn user_message_serializes_native_openai_image_parts_without_base64_text() {
         images: vec![MessageImage {
             mime_type: "image/png".to_string(),
             bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+            stored_uri: None,
         }],
     });
 

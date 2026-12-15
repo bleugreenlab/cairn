@@ -445,6 +445,7 @@ impl Worker {
                 .map(|image| MessageImage {
                     mime_type: image.media_type.clone(),
                     bytes: image.bytes.clone(),
+                    stored_uri: None,
                 })
                 .collect(),
         };
