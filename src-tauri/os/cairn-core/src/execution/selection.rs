@@ -680,8 +680,10 @@ fn declarative_cargo_roots(command: &str, members: &BTreeSet<String>) -> Option<
     })
 }
 
-/// The changed paths a check's selection is planned from: every candidate path
-/// its inputs match, or every one for a check whose inputs do not narrow.
+/// The changed paths a check's branch selection is planned from: every
+/// candidate path that triggers it, or every one for a check whose inputs do
+/// not narrow. A path only its `mainImpact` matches is left out, so a change
+/// confined to those leaves a branch lane not applicable.
 pub(crate) fn matched_change_paths(
     selector: &InputSelector,
     changed_files: &[GraphFileChange],
@@ -690,11 +692,19 @@ pub(crate) fn matched_change_paths(
     if selector.narrows() {
         paths
             .into_iter()
-            .filter(|path| selector.matches(path))
+            .filter(|path| selector.triggers(path))
             .collect()
     } else {
         paths
     }
+}
+
+/// Whether a change moves a check's key, `mainImpact` included: what main's
+/// cadence answers to, where a branch lane answers to [`matched_change_paths`].
+pub(crate) fn keyed_by_change(selector: &InputSelector, changed_files: &[GraphFileChange]) -> bool {
+    all_candidate_paths(changed_files)
+        .iter()
+        .any(|path| selector.matches(path))
 }
 
 /// Every candidate path across the change set, deduped and sorted. A rename
@@ -717,8 +727,9 @@ fn all_candidate_paths(changed_files: &[GraphFileChange]) -> Vec<String> {
 /// iff a matching file's content changes or the matched path set changes. The
 /// predicate is the SAME [`InputSelector`] the application gate above consults,
 /// so there is exactly one answer in the codebase to "is this file an input of
-/// this check". An unresolvable selector conservatively includes every entry
-/// (over-invalidate, never a false reuse).
+/// this check"; the key reads all of it, `mainImpact` included, where a branch
+/// lane's gate reads only its trigger. An unresolvable selector conservatively
+/// includes every entry (over-invalidate, never a false reuse).
 pub(crate) fn check_input_hash(entries: &[(String, String)], selector: &InputSelector) -> String {
     cairn_common::check_slice::selection_hash(selected_entries(entries, selector))
 }
@@ -926,6 +937,7 @@ mod tests {
             full_command: None,
             impact: impact.map(|globs| globs.iter().map(|s| s.to_string()).collect()),
             scope: None,
+            main_impact: Vec::new(),
             policy: crate::config::project_settings::CheckPolicy::Advisory,
             when: crate::config::project_settings::CheckWhen::Write,
             resource_class: crate::config::project_settings::CheckResourceClass::Shared,
@@ -1324,6 +1336,61 @@ mod tests {
             check_input_hash(&base, &selector),
             check_input_hash(&src_changed, &selector)
         );
+    }
+
+    /// `mainImpact` keys the verdict and starts only main's cadence: a change
+    /// confined to it leaves a branch plan not applicable yet moves the input
+    /// hash, and is what main's lanes answer to.
+    #[test]
+    fn main_impact_keys_the_verdict_but_starts_no_branch_lane() {
+        let mut c = check("bun run test {changedFiles}", Some(&["src/**"]));
+        c.main_impact = vec!["docs/**".to_string()];
+        let map = HashMap::from([("check".to_string(), c)]);
+        let resolved = inputs(&map);
+        let selector = resolved.for_check("check");
+        let plan =
+            |changed: &[GraphFileChange]| plan_checks(&map, &resolved, changed, "").pop().unwrap();
+
+        let docs = [change("docs/x.md", "modified")];
+        assert!(
+            !plan(&docs).applies,
+            "a docs-only change owes no branch verdict"
+        );
+        assert!(
+            keyed_by_change(selector, &docs),
+            "main's lane answers to it"
+        );
+        assert!(!keyed_by_change(
+            selector,
+            &[change("web/x.ts", "modified")]
+        ));
+
+        // A mixed change applies, and hands the command only its trigger's files.
+        let mixed = plan(&[
+            change("src/a.ts", "modified"),
+            change("docs/x.md", "modified"),
+        ]);
+        assert!(mixed.applies);
+        assert!(
+            mixed.command.contains("src/a.ts") && !mixed.command.contains("docs"),
+            "{}",
+            mixed.command
+        );
+
+        let tree = |doc: &str| {
+            vec![
+                ("src/a.ts".to_string(), "a".to_string()),
+                ("docs/x.md".to_string(), doc.to_string()),
+            ]
+        };
+        assert_ne!(
+            check_input_hash(&tree("1"), selector),
+            check_input_hash(&tree("2"), selector),
+            "mainImpact is in the key"
+        );
+        assert!(selector
+            .definition()
+            .contains(&"mainImpact:docs/**".to_string()));
     }
 
     /// Byte-identical to the key the planner recorded before the selection

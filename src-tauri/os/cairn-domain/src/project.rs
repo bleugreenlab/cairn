@@ -326,6 +326,15 @@ pub struct CheckCommand {
     /// error rather than running under one of them. See docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<CheckScopeSelector>,
+    /// Globs that key this check's verdict and start its main cadence, but
+    /// start no branch lane. The key at every cadence is `impact` (or `scope`)
+    /// plus these, so a branch verdict and main's share one key; a branch
+    /// change confined to them owes no branch verdict. For files only a full
+    /// run reads (a source scan's inputs), which a branch's selection never
+    /// reaches. Needs `mainCadence`, and `impact` or `scope` to add to. See
+    /// docs/checks.md, "Inputs".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub main_impact: Vec<String>,
     #[serde(
         default = "default_check_policy",
         skip_serializing_if = "is_default_check_policy"
@@ -1051,5 +1060,26 @@ mod check_vocabulary_tests {
             read_declared_check(declared, &CheckVocabulary::this_build()),
             Ok(DeclaredCheck::Supported(_))
         ));
+    }
+
+    #[test]
+    fn a_build_before_main_impact_sets_a_check_that_declares_it_aside() {
+        // Why adopting `mainImpact` waits for the installed runner to read it:
+        // an older one would stop running the check altogether.
+        let mut older = CheckVocabulary::this_build();
+        older.keys.retain(|key| key != "mainImpact");
+        let declared = entry("command: cargo test\nimpact: [src/**]\nmainImpact: [docs/**]\n");
+        let DeclaredCheck::Unsupported(unsupported) =
+            read_declared_check(declared.clone(), &older).unwrap()
+        else {
+            panic!("a build without mainImpact must set the check aside");
+        };
+        assert_eq!(unsupported.field, "mainImpact");
+        let Ok(DeclaredCheck::Supported(check)) =
+            read_declared_check(declared, &CheckVocabulary::this_build())
+        else {
+            panic!("this build reads mainImpact");
+        };
+        assert_eq!(check.main_impact, vec!["docs/**"]);
     }
 }

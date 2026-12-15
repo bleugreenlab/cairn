@@ -1991,6 +1991,77 @@ fn manual_key_is_unchanged_for_placeholder_free_checks() {
     }
 }
 
+/// cairn/9519: main's lane resolves its contract under
+/// `RequestedSelection::Full` (no related change) and is answered by a complete
+/// row under the input key that resolution returns. A change confined to
+/// `mainImpact` must move that key, so a docs-only merge gets a new whole-suite
+/// run, while a change outside the key keeps the covering row. On the branch
+/// the same docs-only change is not applicable, and a related run of a tree
+/// keys on its expanded command, so it never stands in for main's full run.
+#[test]
+fn main_impact_moves_mains_full_key_and_a_partial_verdict_never_stands_in() {
+    let config = "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n    \
+                  fullCommand: bun run test:rust:full\n    when: review\n    impact: [src/**]\n    \
+                  mainImpact: [docs/**]\n    mainCadence:\n      platforms: [linux]\n      \
+                  notify: testing\n";
+    let (settings, _) = crate::config::project_settings::parse_project_settings(config)
+        .expect("a mainImpact check parses");
+    let checks = crate::config::project_settings::checks_contract_from(settings)
+        .expect("declares checks")
+        .checks;
+    let resolved = inputs(&checks);
+    let temp = TempDir::new().unwrap();
+    let tree = |src: &str, docs: &str, web: &str| {
+        vec![
+            ("docs/x.md".to_string(), docs.to_string()),
+            ("src/a.rs".to_string(), src.to_string()),
+            ("web/x.ts".to_string(), web.to_string()),
+        ]
+    };
+    let plan_at = |entries: &[(String, String)], related: Option<&[GraphFileChange]>| {
+        manual_check_plan(
+            &checks,
+            &resolved,
+            Some(entries),
+            "tree",
+            "rust-tests",
+            temp.path(),
+            ChangeBasis::Unknown,
+            related,
+        )
+    };
+    let main_key = |entries: &[(String, String)]| {
+        let (plan, key) = plan_at(entries, None).expect("main's whole-suite plan");
+        assert_eq!(plan.command, "bun run test:rust:full");
+        assert_eq!(plan.scope, CheckScope::Full);
+        key
+    };
+
+    let base = tree("1", "1", "1");
+    let covered = main_key(&base);
+    assert_ne!(
+        main_key(&tree("1", "2", "1")),
+        covered,
+        "a docs-only merge needs a new whole-suite run"
+    );
+    assert_eq!(
+        main_key(&tree("1", "1", "2")),
+        covered,
+        "an unrelated merge keeps main's covering row"
+    );
+
+    let refused = plan_at(&base, Some(&[change("docs/x.md")]))
+        .expect_err("a docs-only branch change owes no branch verdict");
+    assert_eq!(refused, not_applicable_to_change("rust-tests"));
+    let (related, related_key) =
+        plan_at(&base, Some(&[change("src/a.rs")])).expect("a source change plans a related run");
+    assert_eq!(related.scope, CheckScope::Partial);
+    assert_ne!(
+        related_key, covered,
+        "a related verdict never answers main's whole-suite question"
+    );
+}
+
 async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while !done() {
@@ -2744,6 +2815,47 @@ fn a_config_error_runs_nothing_and_caches_nothing() {
         .expect("an impact slice cannot carry a scope closure");
 }
 
+/// cairn/9519: rust-tests as the REAL config declares it, under the real
+/// globset. A script no Rust lane reads (cairn/9362's diff) starts no review
+/// lane, while the runner's own closure, a crate's declared script and a
+/// crate's source still do. The merge queue's pool decision (`scope.rs`) plans
+/// through the same `plan_checks`.
+#[test]
+fn rust_tests_starts_for_what_it_reads_and_not_for_an_unrelated_script() {
+    let config = include_str!("../../../../../../.cairn/config.yaml");
+    let (settings, _) = crate::config::project_settings::parse_project_settings(config)
+        .expect("repository project config must parse");
+    let contract = crate::config::project_settings::checks_contract_from(settings)
+        .expect("repository must declare checks");
+    let rust_tests = contract
+        .checks
+        .get("rust-tests")
+        .expect("rust-tests is configured")
+        .clone();
+    let map = HashMap::from([("rust-tests".to_string(), rust_tests)]);
+    let applies = |paths: &[&str]| {
+        let changed: Vec<_> = paths.iter().map(|path| change(path)).collect();
+        plan_checks(&map, &inputs(&map), &changed, "")
+            .pop()
+            .expect("one plan")
+            .applies
+    };
+    assert!(!applies(&[
+        "scripts/build-uri-wasm.ts",
+        "scripts/build-uri-wasm.test.ts",
+        "packages/ui/src/uri-wasm/build.json",
+    ]));
+    for path in [
+        "scripts/lib/rust-related.ts",
+        "scripts/test-rust-nextest.ts",
+        "scripts/lib/extra-inputs.ts",
+        "scripts/rebuild.ts",
+        "src-tauri/os/cairn-common/src/lib.rs",
+    ] {
+        assert!(applies(&[path]), "{path} starts rust-tests");
+    }
+}
+
 /// cairn/5268's pin: codex-pin as the REAL config declares it. Its key
 /// moves when anything the suite compiles moves (a file deep in the
 /// `rust:cairn-models` closure) or the script it runs, and stays put for
@@ -3136,6 +3248,7 @@ fn check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> CheckComman
         full_command: None,
         impact: impact.map(|globs| globs.iter().map(|s| s.to_string()).collect()),
         scope: None,
+        main_impact: Vec::new(),
         policy: CheckPolicy::Advisory,
         when,
         resource_class: CheckResourceClass::Shared,

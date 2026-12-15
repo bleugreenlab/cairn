@@ -256,8 +256,15 @@ enum SelectorKind {
 
 /// One check's resolved input set: a path predicate plus the definition text
 /// that enters its cache key.
+///
+/// The key is the trigger (`impact`, `scope`) plus `mainImpact`; a branch lane
+/// starts only for the trigger ([`Self::triggers`]), main's cadence for the key
+/// ([`Self::matches`]).
 pub(crate) struct InputSelector {
     kind: SelectorKind,
+    /// `mainImpact`, when the trigger narrows: inputs a branch change to which
+    /// starts no branch lane.
+    main_only: Option<globset::GlobSet>,
     definition: Vec<String>,
     config_error: Option<String>,
 }
@@ -267,6 +274,7 @@ impl InputSelector {
     pub(crate) fn everything() -> Self {
         Self {
             kind: SelectorKind::Everything,
+            main_only: None,
             definition: Vec::new(),
             config_error: None,
         }
@@ -279,27 +287,60 @@ impl InputSelector {
         match build_glob_set(globs) {
             Ok(set) => Self {
                 kind: SelectorKind::Globs(set),
+                main_only: None,
                 definition,
                 config_error: None,
             },
-            Err(_) => Self {
-                kind: SelectorKind::Unresolved,
-                definition,
-                config_error: None,
-            },
+            Err(_) => Self::unresolved(definition),
         }
     }
 
     fn unresolved(definition: Vec<String>) -> Self {
         Self {
             kind: SelectorKind::Unresolved,
+            main_only: None,
             definition,
             config_error: None,
         }
     }
 
-    /// Whether `path` is one of this check's inputs.
+    /// Add a check's `mainImpact` to its key. Each glob enters the definition
+    /// as `mainImpact:<glob>`. Over a selector that matches every path already
+    /// it adds only that definition; a glob that will not compile leaves the
+    /// selector unresolved, over-invalidating rather than under-keying.
+    fn with_main_impact(mut self, globs: &[String]) -> Self {
+        if globs.is_empty() || self.keys_on_whole_tree() {
+            return self;
+        }
+        self.definition
+            .extend(globs.iter().map(|glob| format!("mainImpact:{glob}")));
+        self.definition.sort();
+        if !self.narrows() {
+            return self;
+        }
+        match build_glob_set(globs) {
+            Ok(set) => self.main_only = Some(set),
+            Err(error) => {
+                log::warn!("check mainImpact {globs:?} would not compile: {error}");
+                self.kind = SelectorKind::Unresolved;
+            }
+        }
+        self
+    }
+
+    /// Whether `path` is one of this check's inputs: in its key, `mainImpact`
+    /// included. The cache key, the impact slice and main's cadence read this.
     pub(crate) fn matches(&self, path: &str) -> bool {
+        self.triggers(path)
+            || self
+                .main_only
+                .as_ref()
+                .is_some_and(|set| set.is_match(path))
+    }
+
+    /// Whether a change to `path` starts a branch lane of this check: an input
+    /// less its `mainImpact`, which keys the verdict but owes no branch one.
+    pub(crate) fn triggers(&self, path: &str) -> bool {
         match &self.kind {
             SelectorKind::Everything | SelectorKind::Unresolved => true,
             SelectorKind::Globs(set) => set.is_match(path),
@@ -355,6 +396,7 @@ impl std::fmt::Debug for InputSelector {
         };
         f.debug_struct("InputSelector")
             .field("kind", &kind)
+            .field("main_only", &self.main_only.is_some())
             .field("definition", &self.definition)
             .field("config_error", &self.config_error)
             .finish()
@@ -811,12 +853,11 @@ fn resolve_selector(
         definition.push("tree:impact".to_string());
         definition.sort();
         return InputSelector {
-            kind: SelectorKind::Unresolved,
-            definition,
             config_error: Some(error),
+            ..InputSelector::unresolved(definition)
         };
     }
-    match (check.impact.as_ref(), check.scope.as_ref()) {
+    let trigger = match (check.impact.as_ref(), check.scope.as_ref()) {
         (impact, Some(scope)) => resolve_scope(
             scope,
             impact.map_or(&[][..], Vec::as_slice),
@@ -825,7 +866,8 @@ fn resolve_selector(
         ),
         (Some(globs), None) => InputSelector::from_globs(globs),
         (None, None) => InputSelector::everything(),
-    }
+    };
+    trigger.with_main_impact(&check.main_impact)
 }
 
 /// A `scope` closure, unioned with the check's own `impact` globs when it
@@ -935,6 +977,7 @@ fn resolve_scope(
             closure,
             extra: extra_set,
         }),
+        main_only: None,
         definition,
         config_error: None,
     }
@@ -2494,6 +2537,7 @@ version = "0.1.0"
             scope: scope.map(|tokens| {
                 CheckScopeSelector::Many(tokens.iter().map(|t| t.to_string()).collect())
             }),
+            main_impact: Vec::new(),
             policy: CheckPolicy::Advisory,
             when: CheckWhen::Write,
             resource_class: CheckResourceClass::Shared,

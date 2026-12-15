@@ -289,6 +289,7 @@ mod tests {
             command: command.to_string(),
             full_command: None,
             impact: None,
+            main_impact: Vec::new(),
             policy: CheckPolicy::Advisory,
             when: CheckWhen::Write,
             resource_class: crate::config::project_settings::CheckResourceClass::Shared,

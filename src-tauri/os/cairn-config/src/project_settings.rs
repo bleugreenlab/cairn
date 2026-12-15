@@ -1857,11 +1857,27 @@ const HANDOFF_GATE: &str = "`policy: gate` cannot be `when: handoff`: a handoff 
      has no verdict at the branch tip until the PR artifact is written, so a gate would \
      bite on nothing before handoff";
 
+const MAIN_IMPACT_UNRUN: &str = "`mainImpact` needs a `mainCadence` block: its globs start \
+     only the main cadence, so without one nothing would ever run on them";
+const MAIN_IMPACT_UNKEYED: &str = "`mainImpact` needs `impact` or `scope`: a check that \
+     declares neither already keys on, and starts for, the whole tree";
+
 /// The cadence rules the deserializer cannot express, because each relates two
 /// fields of one check.
 fn validate_check_cadence(check: &CheckCommand) -> Result<(), String> {
     if check.when == CheckWhen::Handoff && check.policy == CheckPolicy::Gate {
         return Err(HANDOFF_GATE.to_string());
+    }
+    if !check.main_impact.is_empty() {
+        if check.main_cadence.is_none() {
+            return Err(MAIN_IMPACT_UNRUN.to_string());
+        }
+        if check.impact.is_none() && check.scope.is_none() {
+            return Err(MAIN_IMPACT_UNKEYED.to_string());
+        }
+        for glob in &check.main_impact {
+            validate_repo_glob(glob).map_err(|error| format!("mainImpact: {error}"))?;
+        }
     }
     if check.when != CheckWhen::Main {
         return Ok(());
@@ -4374,6 +4390,40 @@ checks:
 
         let gate = format!("{main_only}    policy: gate\n");
         parse_project_settings(&gate).expect_err("a gate needs a tip verdict");
+    }
+
+    #[test]
+    fn main_impact_needs_a_main_cadence_inputs_to_add_to_and_valid_globs() {
+        let check = "checks:\n  tests:\n    command: cargo test\n    impact: [src/**]\n    \
+                     mainImpact: [docs/**]\n";
+        let cadence = "    mainCadence:\n      platforms: [linux]\n      notify: testing\n";
+        let (settings, _) =
+            parse_project_settings(&format!("{check}{cadence}")).expect("mainImpact parses");
+        assert_eq!(
+            settings.checks.unwrap()["tests"].main_impact,
+            vec!["docs/**"]
+        );
+
+        let error = parse_project_settings(check).expect_err("nothing would run on mainImpact");
+        assert!(
+            error.contains("`mainImpact` needs a `mainCadence`"),
+            "{error}"
+        );
+
+        let unkeyed = format!(
+            "checks:\n  tests:\n    command: cargo test\n    mainImpact: [docs/**]\n{cadence}"
+        );
+        let error = parse_project_settings(&unkeyed).expect_err("no inputs to add to");
+        assert!(error.contains("needs `impact` or `scope`"), "{error}");
+
+        for glob in ["''", "'../x/**'", "'docs/{a'"] {
+            let bad = format!(
+                "checks:\n  tests:\n    command: cargo test\n    impact: [src/**]\n    \
+                 mainImpact: [{glob}]\n{cadence}"
+            );
+            let error = parse_project_settings(&bad).expect_err(glob);
+            assert!(error.contains("mainImpact:"), "{glob}: {error}");
+        }
     }
 
     #[test]

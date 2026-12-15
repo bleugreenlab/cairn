@@ -2432,12 +2432,16 @@ fn recorded_lanes(
 /// every configured check whatever its cadence. Under Workspace configuration
 /// every check is reconsidered, as the cadences reconsider it, because a
 /// published configuration change is an input no code diff shows.
+///
+/// A branch lane applies to its trigger; with `main`, a check also applies
+/// where the change moves its key (`mainImpact`), as main's cadence runs it.
 fn applicable_check_names(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     changed: &[crate::jj::GraphFileChange],
     project_root: &Path,
     workspace: bool,
+    main: bool,
 ) -> HashSet<String> {
     let expected_toolchain =
         crate::execution::check_identity::expected_planning_toolchain(checks, project_root);
@@ -2447,7 +2451,14 @@ fn applicable_check_names(
     }
     plans
         .into_iter()
-        .filter(|plan| plan.applies)
+        .filter(|plan| {
+            plan.applies
+                || main
+                    && crate::execution::selection::keyed_by_change(
+                        inputs.for_check(&plan.name),
+                        changed,
+                    )
+        })
         .map(|plan| plan.name)
         .collect()
 }
@@ -2544,6 +2555,7 @@ pub(crate) async fn applicable_names_at(
             &changed,
             &project_root,
             contract.workspace_policy.is_some(),
+            false,
         ))
     })
     .await
@@ -2689,7 +2701,8 @@ pub(crate) async fn platform_gaps_at(
                         deletions: 0,
                     })
                     .collect();
-                applicable_check_names(checks, &inputs, &changed, &project_root, workspace)
+                // A gap names the main lanes that answer a file.
+                applicable_check_names(checks, &inputs, &changed, &project_root, workspace, true)
             });
         log::debug!(
             "platform gaps of {base}..{head}: {} gap(s), {} file(s) read, in {:?}",
@@ -3310,7 +3323,7 @@ fn derive_range_keys(
     let earlier_builds_read = earlier_builds.is_some();
     let applicable_names = timed(phases, "blocking.applicable", || {
         changed.as_ref().map(|changed| {
-            applicable_check_names(checks, &inputs, changed, project_root, workspace)
+            applicable_check_names(checks, &inputs, changed, project_root, workspace, false)
         })
     });
     let complete = head_tree.is_some()
