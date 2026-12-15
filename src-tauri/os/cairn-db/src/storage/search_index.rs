@@ -6,7 +6,7 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 
-use crate::models::{SearchContentType, SearchFilters};
+use crate::models::{Excerpt, SearchContentType, SearchFilters};
 use crate::operator_deliveries::{self, OperatorDelivery, VISIBLE_ATTENTION_CARRIER};
 use serde_json::Value as JsonValue;
 use tantivy::collector::{Collector, Count, DocSetCollector, TopDocs};
@@ -101,6 +101,9 @@ const UNITS: &[&str] = &[
 /// document otherwise costs most of a search.
 const SNIPPET_SCAN_BYTES: usize = 32 * 1024;
 
+/// An excerpt's length before its cuts, in characters.
+const SNIPPET_CHARS: usize = 150;
+
 /// The window a long body is excerpted from.
 const SNIPPET_WINDOW_BYTES: usize = 4 * 1024;
 
@@ -146,7 +149,7 @@ pub struct SearchIndexHit {
     /// Author-role facet (see `SearchFilters::role`); empty when not applicable.
     role: String,
     pub title: String,
-    pub snippet: String,
+    pub snippet: Excerpt,
     pub rank: f64,
     /// The query words this document holds: bit `i` is word `i` of
     /// [`SearchIndex::query_terms`], and each identifier's bit
@@ -171,7 +174,7 @@ impl SearchIndexHit {
         issue_id: Option<String>,
         job_id: Option<String>,
         title: String,
-        snippet: String,
+        snippet: Excerpt,
         rank: f64,
         created_at: i64,
     ) -> Self {
@@ -420,8 +423,9 @@ pub struct SearchKeyHits {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredBody {
     pub body: String,
-    /// A 150-character `<mark>`-highlighted excerpt, when a query was given.
-    pub snippet: Option<String>,
+    /// An excerpt of about 150 characters around the query's words, when a
+    /// query was given.
+    pub snippet: Option<Excerpt>,
 }
 
 /// One row of a thread's database, as a search document's text.
@@ -2417,7 +2421,7 @@ impl SearchIndex {
         let snippet_field = self.snippet_field(filters.authored)?;
         let mut snippet_generator =
             SnippetGenerator::create(&searcher, prepared.snippet.as_ref(), snippet_field)?;
-        snippet_generator.set_max_num_chars(150);
+        snippet_generator.set_max_num_chars(SNIPPET_CHARS);
 
         // TopDocs needs a concrete size; an unlimited search sizes it by
         // counting the matches, so it collects exactly every one.
@@ -2585,7 +2589,7 @@ impl SearchIndex {
                 .map(|(text_query, _, _)| {
                     SnippetGenerator::create(&searcher, text_query.as_ref(), snippet_field).map(
                         |mut generator| {
-                            generator.set_max_num_chars(150);
+                            generator.set_max_num_chars(SNIPPET_CHARS);
                             generator
                         },
                     )
@@ -4625,27 +4629,24 @@ impl WordMatchers {
     }
 }
 
-/// A hit's highlighted excerpt, or the body's first 150 characters when the
-/// query matched no body text.
+/// A hit's excerpt around the query's words, or the body's start when the
+/// query matched no body text. Built from the snippet's raw fragment and
+/// ranges, never its HTML, so it holds no tags or entities.
 fn snippet_text(
     generator: &SnippetGenerator,
     doc: &TantivyDocument,
     body: &str,
     words: &[String],
-) -> String {
+) -> Excerpt {
     let snippet = if body.len() <= SNIPPET_SCAN_BYTES {
         generator.snippet_from_doc(doc)
     } else {
         generator.snippet(match_window(body, words))
     };
-    let snippet = snippet
-        .to_html()
-        .replace("<b>", "<mark>")
-        .replace("</b>", "</mark>");
-    if snippet.is_empty() {
-        body.chars().take(150).collect()
+    if snippet.fragment().is_empty() {
+        Excerpt::head(body, SNIPPET_CHARS)
     } else {
-        snippet
+        Excerpt::of_fragment(body, snippet.fragment(), snippet.highlighted())
     }
 }
 
@@ -5146,8 +5147,17 @@ mod tests {
                 let hits = index.search("amphibian", Some(authored.clone())).unwrap();
                 assert_eq!(hits.len(), 1);
                 assert_eq!(hits[0].id, events.plain);
-                assert!(hits[0].snippet.contains("<mark>amphibian</mark> été"));
-                assert!(!hits[0].snippet.contains("outsidevoice"));
+                let excerpt = &hits[0].snippet;
+                assert!(excerpt.text.contains("amphibian été"), "{excerpt:?}");
+                assert_eq!(
+                    excerpt
+                        .highlights
+                        .iter()
+                        .map(|range| &excerpt.text[range.clone()])
+                        .collect::<Vec<_>>(),
+                    ["amphibian"]
+                );
+                assert!(!excerpt.text.contains("outsidevoice"));
                 assert!(index
                     .search("outsidevoice", Some(authored.clone()))
                     .unwrap()
@@ -5337,10 +5347,9 @@ mod tests {
                 .stored_documents(std::slice::from_ref(&plain), Some("task"))
                 .unwrap();
             assert_eq!(stored[&plain].body, "the task");
-            assert!(stored[&plain]
-                .snippet
-                .as_deref()
-                .is_some_and(|snippet| snippet.contains("<mark>task</mark>")));
+            let excerpt = stored[&plain].snippet.as_ref().expect("a query excerpts");
+            assert_eq!(excerpt.text, "the task");
+            assert_eq!(&excerpt.text[excerpt.highlights[0].clone()], "task");
             let ranked = fixture
                 .index
                 .search_keys("task", &SearchFilters::default(), None, Some(2))

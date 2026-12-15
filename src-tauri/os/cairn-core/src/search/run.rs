@@ -126,14 +126,11 @@ pub async fn run(
                     let available = reply.results.len();
                     let id = record_web(orch, request, timing, reply.results);
                     if let Some(id) = id.filter(|_| reply.provider.is_some()) {
-                        let address = cairn_uri::build_stored_search_uri(id);
-                        let end = reply.page.body.find('\n').unwrap_or(reply.page.body.len());
-                        reply
-                            .page
-                            .body
-                            .insert_str(end, &format!(" · kept at {address}"));
                         if offset.saturating_add(reply.page.shown) < available {
-                            reply.page.continue_at = Some(format!("{address}?limit={limit}"));
+                            reply.page.continue_at = Some(format!(
+                                "{}?limit={limit}",
+                                cairn_uri::build_stored_search_uri(id)
+                            ));
                         }
                     }
                     Ok(reply.page)

@@ -201,7 +201,7 @@ A `file:` address cannot name another project, so a caller finds only its
 own run's project's files: the index holds other projects' files behind a
 must-not clause, and the `documents` view filters them out. A caller with no
 run project, and an enrolled API client, finds no files; a `kind=file` read
-says so in its header. At query time each file hit is re-checked against the
+says so in a note below its results. At query time each file hit is re-checked against the
 read refusals and the current deny list; a refused path is dropped and an
 idempotent delete of its document is queued.
 
@@ -290,9 +290,36 @@ views' scope predicate unions in.
 
 ### Two questions, two keys
 
-`?q=` answers *where should I look*: a ranked list of places, two lines each
-(address, kind, time, role and turn span, then an excerpt), with adjacent turns
-of one conversation merged into one place. It is lexical by default. The bare
+`?q=` answers *where should I look*: a ranked list of places, with adjacent
+turns of one conversation merged into one place. It is lexical by default.
+
+The body starts with the first place. Each place is two lines: the address,
+the thing's name, its time, then role, turn span and match count where they
+apply; then an excerpt. The name is the indexed title for the kinds whose
+title is a name (an issue's title, a tenet's statement, a post's title, a
+message's sender and recipients, a definition's `name: description`, a help
+page's label), capped at about 130 characters, and omitted when the address
+already says it (a file's path). A comment, artifact, chat turn or thread row
+has no name: its title only labels its kind. The kind itself is printed only
+when the address does not name it, which happens where the index falls back to
+an issue's or project's address (a comment without its number, a message
+without its own). The excerpt is left out when the name already says it, and
+loses the name from its start when it opens with it (a tenet's body begins with
+its statement).
+
+An excerpt is plain text: no markup, no entities, whitespace runs as one space.
+Where it starts or ends inside its document it is cut at whitespace and marked
+with `…`, so a word, identifier or address appears whole or not at all. The
+index hands each excerpt over with the byte ranges of the query's words; a text
+reply prints it unmarked, since the reader wrote the query and the excerpt is
+already centred on the match, and the app's palette highlights the ranges.
+
+The reply's header states the total (`[6 of 41 hits]`) when the text lane
+ranked every matching document; a ranking that stopped at its depth, and every
+`&semantic` read, whose meaning lane has no total, say `6 hits; more follow`.
+What the addresses do not carry follows the places as notes: the matching rule,
+why a `kind=file` read found no files, and why a blended read answered from
+text alone. A page with no places says `No hits.`, then its notes. The bare
 `&semantic` flag fuses in the meaning lane, which costs about a second for the
 query embedding, so it is opt-in rather than the default an agent pays on every
 lookup. Filters (`kind`, `since`, `until`, `issue`, `thread`, `role`, `in=title`)
@@ -370,8 +397,7 @@ whose project has been deleted reads as gone.
 ### Kept searches
 
 Every ranked read (`q=`) is kept as a dated, addressed record,
-`cairn://searches/<id>`, and its reply names it (`kept at
-cairn://searches/12`). A search ranks at least 100 places deep whatever page it
+`cairn://searches/<id>`, and the reply's continuation names it. A search ranks at least 100 places deep whatever page it
 shows, and keeps those top 100 as an ordered list of addresses with their kind,
 so the record answers "what did that search return" after the session that ran
 it is rebuilt, and can be handed to a sub-agent as is. The reply's next page
@@ -638,10 +664,12 @@ the owner.
 
 A word no document holds (a misspelling, a name never written down) takes no
 part in the query at all, so it can neither match nor keep a document from
-holding every word that can be held. The ranked read's header states the rule
-in force: `all of antigravity, yardstick first` when some place holds every
-distinctive word, `no document has all of …; most first` when none does, and
-`no document contains: autooptimization` for words that took no part.
+holding every word that can be held. A note below the ranked read's places
+states the rule in force when it says something a reader would not assume:
+`Ranked: all of antigravity, yardstick first.` when some place holds every
+distinctive word, `Ranked: no document has all of …; most first.` when none
+does, and `no document contains: autooptimization` for words that took no part.
+A query with fewer than two distinctive words and none missing has no note.
 
 Within a word, both the title and body fields contribute an exact term, and the
 trailing word (the one the user may still be typing) and any commit id (7 to 40
@@ -1059,10 +1087,13 @@ is abandoned: that is the relevance guard above, silence rather than a
 decline.
 
 When the lane gives nothing, the text lane's result is returned as a plain
-read gives it, and one line under the header says it is text only and why:
+read gives it, and a note after the places says it is text only and why:
 
 ```
-12 hits for "retention pass duration" in project cairn · all of retention, pass first · 210 ms · semantic
+12. cairn://p/cairn/8840  Retention pass duration regressed · 2026-11-30 09:12 PST
+   … the pass took 41 s on the large database …
+
+Ranked: all of retention, pass first.
 Lexical only: the query did not embed within 400 ms.
 ```
 

@@ -1120,7 +1120,7 @@ async fn hydrate(
             number,
             stored
                 .into_iter()
-                .filter_map(|(key, stored)| Some((key, stored.snippet?)))
+                .filter_map(|(key, stored)| Some((key, stored.snippet?.text)))
                 .collect(),
         );
     }

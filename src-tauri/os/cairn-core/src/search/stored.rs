@@ -24,7 +24,7 @@ use cairn_uri::{build_stored_search_uri, CairnResource};
 
 use super::grant::{self, SearchGrant};
 use super::reads;
-use super::resource::{format_time, parse_limit, parse_offset};
+use super::resource::{format_time, parse_limit, parse_offset, row_head};
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
@@ -363,24 +363,21 @@ fn render_row(row: &Row, document: Option<&SearchDocumentMeta>, grant: &SearchGr
     }
     let opened = if row.opened { " · opened" } else { "" };
     if row.kind == "web" {
-        return format!("{rank}. {}   web · external text{opened}", row.uri);
+        return format!("{rank}. {} · web · external text{opened}", row.uri);
     }
     match document {
-        Some(document) => {
-            let title = document
-                .title
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let mut facets = vec![row.kind.clone()];
-            if !title.is_empty() {
-                facets.push(title);
-            }
-            facets.push(format_time(document.created_at));
-            format!("{rank}. {}   {}{opened}", row.uri, facets.join(" · "))
-        }
+        Some(document) => format!(
+            "{rank}. {}{opened}",
+            row_head(
+                &row.uri,
+                &row.kind,
+                &document.title,
+                document.created_at,
+                &[]
+            )
+        ),
         None => format!(
-            "{rank}. {}   {} · (gone: no longer indexed){opened}",
+            "{rank}. {} · {} · (gone: no longer indexed){opened}",
             row.uri, row.kind
         ),
     }
@@ -738,12 +735,36 @@ mod tests {
         .await
         .unwrap();
         let id: i64 = live
-            .body
-            .split("kept at cairn://searches/")
-            .nth(1)
-            .and_then(|rest| rest.split_whitespace().next())
+            .continue_at
+            .as_deref()
+            .and_then(|at| at.strip_prefix("cairn://searches/"))
+            .and_then(|rest| rest.split('?').next())
             .and_then(|id| id.parse().ok())
             .unwrap_or_else(|| panic!("{}", live.body));
+        assert!(!live.body.contains("cairn://searches/"), "{}", live.body);
+        assert!(live.body.starts_with("1. "), "{}", live.body);
+        // A ranking stopped short of the matches has no total.
+        let names = super::super::resource::Names::load(&db).await.unwrap();
+        let projects = ["pa".to_string()];
+        let lane = |depth| {
+            super::super::resource::lexical(
+                &index,
+                &names,
+                "quill",
+                crate::models::SearchFilters {
+                    limit: Some(depth),
+                    ..Default::default()
+                },
+                &projects,
+            )
+        };
+        assert!(!lane(2).await.unwrap().complete());
+        assert!(lane(3).await.unwrap().complete());
+        assert_eq!(
+            live.total,
+            Some(3),
+            "a complete lexical read states its total"
+        );
         assert_eq!(
             live.continue_at.as_deref(),
             Some(format!("cairn://searches/{id}?limit=1").as_str()),
@@ -804,7 +825,7 @@ mod tests {
         assert_eq!(first.len(), 3, "{first:?}");
         for (line, (rank, uri)) in first.iter().zip(&kept) {
             assert!(
-                line.starts_with(&format!("{rank}. {uri}   issue · quill")),
+                line.starts_with(&format!("{rank}. {uri}  quill")) && !line.contains("issue ·"),
                 "{line}"
             );
         }
@@ -876,7 +897,7 @@ mod tests {
                     "{line}"
                 );
             } else {
-                assert!(line.starts_with(&first[index][..first[index].find("   ").unwrap()]));
+                assert!(line.starts_with(&first[index][..first[index].find(" · ").unwrap()]));
             }
         }
         let fresh = super::super::resource::page(
@@ -964,7 +985,7 @@ mod tests {
         assert!(page(&orch, &client, &web, &[]).await.is_err());
         let read = page(&orch, &operator, &web, &[]).await.unwrap().body;
         assert!(
-            read.contains("1. https://example.com/a   web · external text"),
+            read.contains("1. https://example.com/a · web · external text"),
             "{read}"
         );
     }

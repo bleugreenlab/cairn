@@ -205,7 +205,9 @@ async fn main() {
                 result.hit_count,
                 result
                     .snippet
-                    .replace('\n', " ")
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
                     .chars()
                     .take(90)
                     .collect::<String>()

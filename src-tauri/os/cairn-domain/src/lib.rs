@@ -183,7 +183,7 @@ pub use trigger_event::{JobEndedEvent, SkillCalledEvent, TriggerEvent};
 // Webhook types
 
 // Search types
-pub use search::{SearchContentType, SearchFilters, SearchResult};
+pub use search::{Excerpt, ExcerptSpan, SearchContentType, SearchFilters, SearchResult};
 
 // GitHub status types
 pub use github::{EventDeliveryStatus, GitHubAppAuthorizationStatus, GitHubStatus};

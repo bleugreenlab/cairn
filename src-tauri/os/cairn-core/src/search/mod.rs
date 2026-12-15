@@ -52,7 +52,7 @@ pub(crate) fn validate_sql(sql: &str) -> Result<(), String> {
 use crate::embeddings::turns::{
     elapsed_ms, turn_excerpts, Decline, LaneTiming, ScoredTurn, SemanticSearch, SEMANTIC_DEADLINE,
 };
-use crate::models::{SearchContentType, SearchFilters, SearchResult};
+use crate::models::{Excerpt, SearchContentType, SearchFilters, SearchResult};
 use crate::resource_support::paging::ReadLimits;
 use crate::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
 use cairn_db::sql::IN_LIST_CHUNK;
@@ -556,7 +556,10 @@ pub(crate) async fn resolve_turns(
                 coordinate.issue_id.clone(),
                 coordinate.job_id.clone(),
                 excerpt.event_type.clone(),
-                excerpt.text.clone(),
+                Excerpt {
+                    text: excerpt.text.clone(),
+                    highlights: Vec::new(),
+                },
                 turn.similarity as f64,
                 coordinate.created_at,
             ))
@@ -875,7 +878,7 @@ impl Enrichment {
             issue_id: hit.issue_id,
             job_id: hit.job_id,
             title: hit.title,
-            snippet: hit.snippet,
+            snippet: hit.snippet.spans(),
             rank: hit.rank,
             created_at: hit.created_at,
             uri,
@@ -1014,7 +1017,7 @@ impl Enrichment {
             project_id: hit.project_id,
             issue_id: hit.issue_id,
             job_id: hit.job_id,
-            snippet: hit.snippet,
+            snippet: hit.snippet.spans(),
             rank: hit.rank + SPAN_ACCRUAL * accrued,
             created_at: hit.created_at,
             uri,
@@ -1736,7 +1739,15 @@ mod tests {
         assert_eq!(result.content_type, SearchContentType::Comment);
         assert_eq!(result.hit_count, 1);
         assert_eq!(result.turn_start, None);
-        assert!(result.snippet.contains("<mark>tantivy</mark>"));
+        assert!(
+            result
+                .snippet
+                .iter()
+                .any(|span| span.matched && span.text == "tantivy"),
+            "{:?}",
+            result.snippet
+        );
+        assert!(result.snippet.iter().all(|span| !span.text.contains('<')));
     }
 
     // ===== fusion =====
@@ -1750,7 +1761,10 @@ mod tests {
             issue_id: Some("issue-1".to_string()),
             job_id: Some(job.to_string()),
             title: "builder".to_string(),
-            snippet: id.to_string(),
+            snippet: vec![crate::models::ExcerptSpan {
+                text: id.to_string(),
+                matched: false,
+            }],
             rank,
             created_at: 100,
             uri: format!("cairn://p/proj/12/1/{job}/chat"),
@@ -1827,7 +1841,7 @@ mod tests {
         assert_eq!(fused[0].id, "agreed");
         // The text row survives wholesale: its excerpt is the passage that
         // literally matched.
-        assert_eq!(fused[0].snippet, "agreed");
+        assert_eq!(fused[0].snippet[0].text, "agreed");
         assert!(fused[0].rank > fused[1].rank);
     }
 

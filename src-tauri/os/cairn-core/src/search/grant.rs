@@ -21,8 +21,8 @@ pub(crate) const FILE_KIND: &str = "file";
 
 /// Why a caller sees no file hits.
 pub(crate) const NO_FILES: &str =
-    "no file hits: a file: address names a file of the reading run's \
-     own project, and this caller has no run project";
+    "No file hits: a file: address names a file of the reading run's \
+     own project, and this caller has no run project.";
 
 /// The project whose files a caller may find, seen from its own branch.
 #[derive(Debug, Clone, Default)]

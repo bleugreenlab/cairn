@@ -1407,7 +1407,9 @@ async fn assert_the_note_ranks_first(index: &SearchIndex) {
     assert_eq!(ranked.terms().dead(), ["autooptimization"]);
     assert_eq!(
         ranked.rule().as_deref(),
-        Some("all of antigravity, yardstick first · no document contains: autooptimization")
+        Some(
+            "Ranked: all of antigravity, yardstick first; no document contains: autooptimization."
+        )
     );
 }
 

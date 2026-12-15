@@ -1496,7 +1496,7 @@ pub async fn turn_excerpts(
                 TurnExcerpt {
                     event_id: event.id.clone(),
                     event_type: event.event_type.clone(),
-                    text: text.chars().take(excerpt_chars).collect(),
+                    text: crate::models::Excerpt::head(text, excerpt_chars).text,
                 },
             );
         }

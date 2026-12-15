@@ -28,7 +28,7 @@ use super::{
 };
 use crate::embeddings::turns::{elapsed_ms, Decline, ScoredTurn, SEMANTIC_DEADLINE};
 use crate::mcp::types::McpCallbackRequest;
-use crate::models::{SearchContentType, SearchFilters};
+use crate::models::{Excerpt, SearchContentType, SearchFilters};
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use crate::storage::{LocalDb, RowExt};
@@ -682,7 +682,10 @@ pub(super) struct Place {
     /// numbers: what tells two stretches of one thread's chat apart.
     span_time: Option<(i64, i64)>,
     matches: usize,
-    snippet: String,
+    /// The document's indexed title: a name for some kinds, a kind label for
+    /// others (see [`hit_name`]).
+    title: String,
+    snippet: Excerpt,
     rank: f64,
     /// The query words the place holds (bit `i` is word `i` of the query's
     /// terms); a stretch holds every word any of its turns holds, an artifact
@@ -721,6 +724,7 @@ impl Place {
             turns: None,
             span_time: None,
             matches: 1,
+            title: member.row.title.clone(),
             snippet: member.hit.snippet.clone(),
             rank: member.hit.rank,
             matched: member.hit.matched,
@@ -817,6 +821,11 @@ fn stretches<'m, 'a>(members: &'m [Member<'a>]) -> Vec<Vec<&'m Member<'a>>> {
 pub(super) struct Lexical {
     places: Vec<Place>,
     terms: QueryTerms,
+    /// Every document the query matched, past the depth it ranked to too.
+    matched: usize,
+    /// Whether the places come from every matching document: the ranking
+    /// reached no depth cap, so their count is the read's whole total.
+    complete: bool,
 }
 
 #[cfg(test)]
@@ -864,7 +873,12 @@ impl Lexical {
         &self.terms
     }
 
-    /// The header's matching rule for these places.
+    /// Whether its places come from every matching document.
+    pub(super) fn complete(&self) -> bool {
+        self.complete
+    }
+
+    /// The note stating the matching rule for these places.
     pub(super) fn rule(&self) -> Option<String> {
         matching_rule(&self.terms, &self.places)
     }
@@ -884,11 +898,30 @@ pub(super) async fn lexical(
         .query_terms_for_filters(query, &filters)
         .map_err(|error| format!("Search failed: {error}"))?;
     let authored = filters.authored;
+    let depth = filters.limit;
+    let matched = match depth {
+        Some(_) => {
+            index
+                .search_keys(query, &filters, Some(project_ids), Some(1))
+                .map_err(|error| format!("Search failed: {error}"))?
+                .matched
+        }
+        None => 0,
+    };
     let hits = index
         .search_in_projects(query, Some(filters), project_ids)
         .map_err(|error| format!("Search failed: {error}"))?;
+    let (matched, complete) = match depth {
+        Some(depth) => (matched, matched <= depth),
+        None => (hits.len(), true),
+    };
     let places = lexical_places(index, names, hits, &terms, authored).await?;
-    Ok(Lexical { places, terms })
+    Ok(Lexical {
+        places,
+        terms,
+        matched,
+        complete,
+    })
 }
 
 async fn lexical_places(
@@ -947,10 +980,11 @@ impl Tiers {
     }
 }
 
-/// The matching rule a lexical read applied, in a few words for its header:
+/// The matching rule a lexical read applied, as one note below its results:
 /// with two or more distinctive words, whether some place holds all of them
 /// (they rank first) or none does (the places holding most rank first); and
-/// which words no document holds at all, which took no part.
+/// which words no document holds at all, which took no part. `None` when the
+/// rule says nothing a reader would not assume.
 fn matching_rule(terms: &QueryTerms, places: &[Place]) -> Option<String> {
     let counted = terms.counted_mask();
     let mut parts = Vec::new();
@@ -971,7 +1005,7 @@ fn matching_rule(terms: &QueryTerms, places: &[Place]) -> Option<String> {
     if !dead.is_empty() {
         parts.push(format!("no document contains: {}", dead.join(", ")));
     }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    (!parts.is_empty()).then(|| format!("Ranked: {}.", parts.join("; ")))
 }
 
 /// An artifact hit's time and provenance, the one rule both read paths use:
@@ -1200,7 +1234,7 @@ pub(super) async fn semantic_places(
         });
     }
     for hit in &mut hits {
-        hit.matched = matched_in(index, terms, &hit.snippet);
+        hit.matched = matched_in(index, terms, &hit.snippet.text);
     }
     let mut out = gathered(hits, &rows, names, &HashMap::new(), None, Tiers::of(terms));
     out.sort_by(|a, b| {
@@ -1388,27 +1422,14 @@ impl OutsideSection {
             outside_kind_names().join(",")
         );
         for (index, place) in self.places.iter().enumerate() {
-            let mut facets = vec![place.kind.clone()];
-            if place.changed_on_branch {
-                facets.push(
-                    "changed on your branch; read file:PATH for your branch's text"
-                        .replace("PATH", file_hit_path(&place.uri).unwrap_or_default()),
-                );
-            }
             out.push_str(&format!(
-                "\n  {}. {}   {}",
+                "\n  {}. {}",
                 index + 1,
-                place.uri,
-                facets.join(" · ")
+                scrubber.scrub(&place_head(place))
             ));
-            let snippet = place
-                .snippet
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !snippet.is_empty() {
+            if let Some(excerpt) = place_excerpt(place) {
                 out.push_str("\n     ");
-                out.push_str(&scrubber.scrub(&snippet));
+                out.push_str(&scrubber.scrub(&excerpt));
             }
         }
         out.push('\n');
@@ -1426,17 +1447,10 @@ async fn outside_section(
     project_ids: &[String],
 ) -> Result<Option<OutsideSection>, String> {
     let index = &orch.db.search_index();
-    let total = index
-        .search_keys(query, filters, Some(project_ids), Some(1))
-        .map_err(|error| format!("Search failed: {error}"))?
-        .matched;
-    if total == 0 {
-        return Ok(None);
-    }
     let names = Names::load(&orch.db.local).await?;
-    let mut places = lexical(index, &names, query, filters.clone(), project_ids)
-        .await?
-        .places;
+    let found = lexical(index, &names, query, filters.clone(), project_ids).await?;
+    let total = found.matched;
+    let mut places = found.places;
     check_file_places(orch, grant, &mut places).await;
     places.truncate(SECTION_LENGTH);
     Ok((!places.is_empty()).then_some(OutsideSection { places, total }))
@@ -1686,13 +1700,11 @@ async fn ranked(
     let section_types = split_outside_kinds(&mut filters, grant);
 
     // Asking for files and finding none because of who is asking says so.
-    let rule = args
+    let no_files = args
         .kinds
         .as_ref()
         .is_some_and(|kinds| kinds.iter().any(|kind| kind == grant::FILE_KIND))
-        .then(|| grant.excludes(grant::FILE_KIND))
-        .filter(|excluded| *excluded)
-        .map(|_| grant::NO_FILES.to_string());
+        && grant.excludes(grant::FILE_KIND);
 
     let mut timing = SearchTiming::starting_at(started);
     filters.limit = candidate_limit(&filters, wanted, limits);
@@ -1721,7 +1733,8 @@ async fn ranked(
     let names = Names::load(db).await?;
     let lexical = lexical(index, &names, query, filters.clone(), &scope.project_ids).await?;
     timing.lexical_ms = Some(elapsed_ms(lexical_started));
-    let rule = rule.or(matching_rule(&lexical.terms, &lexical.places));
+    let rule = matching_rule(&lexical.terms, &lexical.places);
+    let complete = lexical.complete;
     // Whether the text lane found little enough that the web is asked too:
     // judged on the words, in either mode.
     let thin = super::thin::thin(
@@ -1761,7 +1774,11 @@ async fn ranked(
     let owners = duplicate_owners(db, &places).await;
     owners_first(&mut places, &owners);
     let lexical_only = timing.decline.filter(|_| semantic);
+    let meaning_ranked = semantic && lexical_only.is_none();
     check_file_places(orch, grant, &mut places).await;
+    // A meaning lane has no total, and a text lane that stopped at its depth
+    // has not counted the places past it.
+    let total = (complete && !meaning_ranked).then_some(places.len());
     // The section shows on the first page only; later pages page the list.
     // Authored search reads delivery evidence in conversations, so it has
     // no outside section.
@@ -1785,18 +1802,27 @@ async fn ranked(
     let page = &places[offset.min(places.len())..end];
     let records = orch.search_records();
     let id = records.mint(&orch.db.local);
-    let (mut body, unit_ends) = render_places(
-        query,
-        scope,
-        page,
-        offset,
-        semantic,
-        args.authored,
-        rule.as_deref(),
-        lexical_only,
-        id,
-        started,
-    );
+    // What the addresses do not say, below the results.
+    let notes: Vec<String> = [
+        rule,
+        uncounted_note(total, more, !page.is_empty(), meaning_ranked).map(str::to_string),
+        no_files.then(|| grant::NO_FILES.to_string()),
+        lexical_only.map(Decline::line),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let empty_hint = match (semantic, args.authored) {
+        (_, Some(AuthoredSearch::Operator)) => Some(
+            "Only verified operator words match. For transcript context, remove \
+             authored=operator and use kind=chat_turn; those hits do not establish authorship.",
+        ),
+        (false, None) => {
+            Some("Matching is lexical. Add &semantic to also match by meaning (about 1 s slower).")
+        }
+        (true, None) => None,
+    };
+    let (mut body, unit_ends) = render_places(page, offset, &notes, empty_hint);
     if let Some(section) = section {
         body.push_str(&section.render());
     }
@@ -1810,16 +1836,8 @@ async fn ranked(
                             let mut web_timing = SearchTiming::starting_at(started);
                             web_timing.web = timing.web.clone();
                             web_timing.web.call = timing.web.call.take();
-                            let kept =
-                                super::run::record_web(orch, request, web_timing, reply.results)
-                                    .map(|id| {
-                                        format!(
-                                            " · kept at {}",
-                                            cairn_uri::build_stored_search_uri(id)
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                            body.push_str(&format!("\n\nNothing much here ({}). This query was sent to {provider}; from the web{kept}:\n{}\nAdd &local to keep a search local, or read cairn://search/web?q=… for more.", reason.description(), reply.page.body));
+                            super::run::record_web(orch, request, web_timing, reply.results);
+                            body.push_str(&format!("\n\nNothing much here ({}). This query was sent to {provider}.\n{}\nAdd &local to keep a search local, or read cairn://search/web?q=… for more.", reason.description(), reply.page.body));
                         }
                     }
                     Err(error) => {
@@ -1892,7 +1910,7 @@ async fn ranked(
         offset,
         limit,
         shown: page.len(),
-        total: None,
+        total,
         more,
         prelude_lines: None,
         unit_ends: Some(unit_ends),
@@ -1928,94 +1946,232 @@ pub(super) fn canonical_filters(params: &[QueryParam], semantic: bool) -> String
     out
 }
 
-/// The page's text, numbered from `offset + 1`, and the body line each hit
-/// ends on. `lexical_only` is why a blended read answered from text alone,
-/// which a line under the header says; `kept` is the search's id when it is
-/// kept.
-#[allow(clippy::too_many_arguments)]
+/// Said under a page that shows hits, has no further page and no total: the
+/// header then states no count, so this note says the list is not every
+/// match. With a further page, the header's `more follow` says it.
+fn uncounted_note(
+    total: Option<usize>,
+    more: bool,
+    shows_hits: bool,
+    meaning_ranked: bool,
+) -> Option<&'static str> {
+    if total.is_some() || more || !shows_hits {
+        return None;
+    }
+    Some(if meaning_ranked {
+        "Matching by meaning has no count: these are the closest documents, not every one."
+    } else {
+        "More documents match than this ranking reached; narrow the query (kind=, since=, issue=) to reach them."
+    })
+}
+
+/// The page's text and the body line each hit ends on. The body starts with
+/// the hits, numbered from `offset + 1`; `notes` (the matching rule, why a
+/// blended read answered from text alone) follow them. An empty page says
+/// so, then its notes and `empty_hint`.
 fn render_places(
-    query: &str,
-    scope: &Scope,
     places: &[Place],
     offset: usize,
-    semantic: bool,
-    authored: Option<AuthoredSearch>,
-    rule: Option<&str>,
-    lexical_only: Option<Decline>,
-    kept: Option<i64>,
-    started: Instant,
+    notes: &[String],
+    empty_hint: Option<&str>,
 ) -> (String, Vec<usize>) {
     let scrubber = Scrubber::new();
-    let mut out = format!(
-        "{} hit{} for \"{query}\" in {}{} · {} ms{}{}",
-        places.len(),
-        if places.len() == 1 { "" } else { "s" },
-        scope.label,
-        rule.map(|rule| format!(" · {rule}")).unwrap_or_default(),
-        started.elapsed().as_millis(),
-        match (semantic, authored) {
-            (_, Some(AuthoredSearch::Operator)) => " · authored=operator",
-            (true, None) => " · semantic",
-            (false, None) => "",
-        },
-        kept.map(|id| format!(" · kept at {}", cairn_uri::build_stored_search_uri(id)))
-            .unwrap_or_default()
-    );
-    if let Some(decline) = lexical_only {
-        out.push('\n');
-        out.push_str(&decline.line());
-    }
+    let mut out = String::new();
     let mut unit_ends = Vec::with_capacity(places.len());
     for (index, place) in places.iter().enumerate() {
-        let index = offset + index;
-        let mut facets = vec![place.kind.clone(), format_time(place.created_at)];
-        if let Some(matched) = place.earlier_version {
-            facets.push(format!(
-                "matched an earlier version, {}",
-                format_time(matched)
-            ));
+        if index > 0 {
+            out.push('\n');
         }
-        if !place.role.is_empty() {
-            facets.push(place.role.clone());
-        }
-        if place.changed_on_branch {
-            facets.push(
-                "changed on your branch; read file:PATH for your branch's text"
-                    .replace("PATH", file_hit_path(&place.uri).unwrap_or_default()),
-            );
-        }
-        match place.turns {
-            Some((start, end)) if start == end => facets.push(format!("turn {start}")),
-            Some((start, end)) => facets.push(format!("turns {start}\u{2013}{end}")),
-            None => {}
-        }
-        let mut header = format!("\n{}. {}   {}", index + 1, place.uri, facets.join(" · "));
-        if place.matches > 1 {
-            header.push_str(&format!(" ({} matches)", place.matches));
-        }
-        out.push_str(&header);
-        let snippet = place
-            .snippet
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !snippet.is_empty() {
+        out.push_str(&format!(
+            "{}. {}",
+            offset + index + 1,
+            scrubber.scrub(&place_head(place))
+        ));
+        if let Some(excerpt) = place_excerpt(place) {
             out.push_str("\n   ");
-            out.push_str(&scrubber.scrub(&snippet));
+            out.push_str(&scrubber.scrub(&excerpt));
         }
         unit_ends.push(record_end(&out));
     }
-    if places.is_empty() && !semantic {
-        out.push_str(match authored {
-            Some(AuthoredSearch::Operator) => {
-                "\n\nOnly verified operator words match. For transcript context, remove \
-                 authored=operator and use kind=chat_turn; those hits do not establish authorship."
-            }
-            None => "\n\nMatching is lexical. Add &semantic to also match by meaning (about 1 s slower).",
-        });
+    if places.is_empty() {
+        out.push_str("No hits.");
+    }
+    if !notes.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&notes.join("\n"));
+    }
+    if let Some(hint) = empty_hint.filter(|_| places.is_empty()) {
+        out.push_str("\n\n");
+        out.push_str(hint);
     }
     out.push('\n');
     (out, unit_ends)
+}
+
+/// A ranked place's first line after its number: [`row_head`] with the
+/// facets only a live ranking knows.
+fn place_head(place: &Place) -> String {
+    let mut facets = Vec::new();
+    if let Some(matched) = place.earlier_version {
+        facets.push(format!(
+            "matched an earlier version, {}",
+            format_time(matched)
+        ));
+    }
+    if !place.role.is_empty() {
+        facets.push(place.role.clone());
+    }
+    if place.changed_on_branch {
+        facets.push(
+            "changed on your branch; read file:PATH for your branch's text"
+                .replace("PATH", file_hit_path(&place.uri).unwrap_or_default()),
+        );
+    }
+    match place.turns {
+        Some((start, end)) if start == end => {
+            if !place.uri.ends_with(&format!("/turn/{start}")) {
+                facets.push(format!("turn {start}"));
+            }
+        }
+        Some((start, end)) => facets.push(format!("turns {start}\u{2013}{end}")),
+        None => {}
+    }
+    let mut head = row_head(
+        &place.uri,
+        &place.kind,
+        &place.title,
+        place.created_at,
+        &facets,
+    );
+    if place.matches > 1 {
+        head.push_str(&format!(" ({} matches)", place.matches));
+    }
+    head
+}
+
+/// A place's excerpt line, unless the row's name already says it: an excerpt
+/// within the name as shown is left out, and one that opens with the shown
+/// name followed by a word boundary (a tenet's body starts with its
+/// statement) loses that opening. A name cut short is compared as shown, so
+/// a match past the cut keeps its excerpt.
+fn place_excerpt(place: &Place) -> Option<String> {
+    let text = place.snippet.text.as_str();
+    if text.is_empty() {
+        return None;
+    }
+    let Some(name) = hit_name(&place.kind, &place.title, &place.uri) else {
+        return Some(text.to_string());
+    };
+    let shown = name.passage();
+    let passage = place.snippet.passage();
+    if passage.is_empty() || shown.contains(passage) {
+        return None;
+    }
+    let rest = text
+        .strip_prefix(shown)
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+        .unwrap_or(text);
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// The kinds whose indexed title is the thing's own name: an issue's title, a
+/// tenet's statement, a post's title, a message's sender and recipients, a
+/// file's path, a help page's label, a definition's `name: description`.
+/// Every other kind's title only labels the kind (`User Comment`, an
+/// artifact's type, a turn's event type).
+const NAMED_KINDS: &[&str] = &[
+    "issue", "tenet", "post", "message", "file", "help", "skill", "agent", "recipe", "workflow",
+    "response", "route",
+];
+
+/// The longest name a row shows, in characters, so the time after it stays
+/// on screen.
+const NAME_CHARS: usize = 130;
+
+fn collapsed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A hit's name for its row: its title, when its kind's title is a name and
+/// the address does not already say it (a file's path, a help page's id).
+fn hit_name(kind: &str, title: &str, uri: &str) -> Option<Excerpt> {
+    if !NAMED_KINDS.contains(&kind) {
+        return None;
+    }
+    let title = collapsed(title);
+    // An untitled post is indexed under the kind's own label.
+    if title.is_empty() || (kind == "post" && title == "Post") || uri.contains(&title) {
+        return None;
+    }
+    let name = Excerpt::head(&title, NAME_CHARS);
+    (!name.passage().is_empty()).then_some(name)
+}
+
+/// Whether `uri` addresses `kind`'s own resource, and so names the kind. The
+/// index falls back to an issue's or project's address for a comment without
+/// its number, a message without its own, and the like; such a row says its
+/// kind.
+pub(super) fn address_names_kind(kind: &str, uri: &str) -> bool {
+    use cairn_uri::ResourceKind as R;
+    if kind == grant::FILE_KIND {
+        return uri.starts_with("file:");
+    }
+    let Some(resource) =
+        parse_uri(uri).and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
+    else {
+        return false;
+    };
+    let at = resource.kind();
+    match kind {
+        "issue" => at == R::Issue,
+        "comment" => matches!(at, R::IssueComment | R::PostComment),
+        "artifact" => matches!(at, R::NodeArtifact | R::TaskArtifact),
+        "chat_turn" => matches!(
+            at,
+            R::NodeChatTurn | R::TaskChatTurn | R::NodeChat | R::TaskChat
+        ),
+        "message" => at == R::ProjectMessage,
+        "post" => at == R::Post,
+        "tenet" => at == R::ProjectTenet,
+        "thread_row" => matches!(at, R::ThreadDbRow | R::ThreadDbTable),
+        "help" => at == R::Help,
+        "skill" => matches!(at, R::Skill | R::ProjectSkill),
+        "agent" => matches!(at, R::Agent | R::ProjectAgent),
+        "recipe" => matches!(at, R::Recipe | R::ProjectRecipe),
+        "workflow" => matches!(at, R::Workflow | R::ProjectWorkflow),
+        "response" => matches!(at, R::Response | R::ProjectResponse),
+        "route" => matches!(at, R::Route | R::ProjectRoute),
+        _ => false,
+    }
+}
+
+/// A hit's first line after its number, the one shape every search listing
+/// shares: its address, its name when it has one the address does not say,
+/// its kind only when the address does not name it, its time, and `facets`.
+pub(super) fn row_head(
+    uri: &str,
+    kind: &str,
+    title: &str,
+    created_at: i64,
+    facets: &[String],
+) -> String {
+    let mut head = uri.to_string();
+    if let Some(name) = hit_name(kind, title, uri) {
+        head.push_str("  ");
+        head.push_str(&name.text);
+    }
+    if !address_names_kind(kind, uri) {
+        head.push_str(" · ");
+        head.push_str(kind);
+    }
+    head.push_str(" · ");
+    head.push_str(&format_time(created_at));
+    for facet in facets {
+        head.push_str(" · ");
+        head.push_str(facet);
+    }
+    head
 }
 
 /// Host-local, zone-labelled time for a document's `created_at`, which the
@@ -2081,7 +2237,10 @@ mod local_time_tests {
                     None,
                     None,
                     "plan".to_string(),
-                    format!("excerpt of {id}"),
+                    Excerpt {
+                        text: format!("excerpt of {id}"),
+                        highlights: Vec::new(),
+                    },
                     *rank,
                     *time,
                 )
@@ -2101,26 +2260,7 @@ mod local_time_tests {
             30,
         )]);
         let places = places(hits, &rows, &names, Tiers::default(), &newest, None);
-        let scope = Scope {
-            label: "project proj".to_string(),
-            project_ids: vec!["p".to_string()],
-            project: None,
-            thread_id: None,
-            issue: None,
-        };
-        render_places(
-            "plan",
-            &scope,
-            &places,
-            0,
-            false,
-            None,
-            None,
-            None,
-            None,
-            Instant::now(),
-        )
-        .0
+        render_places(&places, 0, &[], None).0
     }
 
     #[test]
@@ -2135,7 +2275,10 @@ mod local_time_tests {
         assert!(all.contains("matched an earlier version"), "{all}");
 
         let first_only = versions(&[("v1", 1.0, 10)]);
-        assert!(first_only.contains("1 hit "), "{first_only}");
+        assert!(
+            first_only.starts_with("1. cairn://p/proj/7/1/builder/artifact · "),
+            "{first_only}"
+        );
         assert!(
             first_only.contains(&format!("matched an earlier version, {}", format_time(10))),
             "{first_only}"
@@ -2301,15 +2444,15 @@ mod local_time_tests {
         assert_eq!(caller, &reads::caller_of(Some("run-bench")));
 
         // Blended, with no resident index (and, here, possibly no credential):
-        // the text answer comes back as plain search gives it, under one line
-        // saying it is text only and why.
+        // the text answer comes back as plain search gives it, with one note
+        // below it saying it is text only and why.
         let hits = |body: &str| -> Vec<String> {
             body.lines()
                 .filter(|line| {
                     line.split_once(". ")
                         .is_some_and(|(number, _)| number.parse::<usize>().is_ok())
                 })
-                .map(|line| line.split("   ").next().unwrap_or(line).to_string())
+                .filter_map(|line| line.split_whitespace().nth(1).map(str::to_string))
                 .collect()
         };
         let blended_params = [
@@ -2323,14 +2466,16 @@ mod local_time_tests {
             .await
             .unwrap();
         assert!(
-            blended
-                .body
-                .lines()
-                .nth(1)
-                .is_some_and(|line| line.starts_with("Lexical only: ")),
+            blended.body.starts_with("1. ")
+                && blended
+                    .body
+                    .lines()
+                    .any(|line| line.starts_with("Lexical only: ")),
             "{}",
             blended.body
         );
+        assert_eq!(blended.total, None, "a blended read has no total");
+        assert_eq!(read.total, Some(hits(&read.body).len()));
         assert_eq!(hits(&blended.body), hits(&read.body));
 
         db.execute_batch("DROP TABLE search_reads").await.unwrap();
@@ -2413,7 +2558,7 @@ mod local_time_tests {
                     None,
                     None,
                     String::new(),
-                    String::new(),
+                    Excerpt::default(),
                     *rank,
                     *created_at,
                 );
@@ -2609,7 +2754,8 @@ mod local_time_tests {
             turns: turn.map(|turn| (turn, turn)),
             span_time: None,
             matches: 1,
-            snippet: String::new(),
+            title: String::new(),
+            snippet: Excerpt::default(),
             rank: 1.0,
             matched,
             earlier_version: None,
@@ -2729,6 +2875,175 @@ mod local_time_tests {
             .line(),
             "Lexical only: the query did not embed within 400 ms."
         );
+    }
+
+    /// Every searchable kind's own address names it; the issue or project
+    /// address the index falls back to does not, except an issue's own.
+    #[test]
+    fn an_address_names_its_kind_only_when_it_is_that_kinds_own() {
+        for content_type in SearchContentType::ALL {
+            let own = match content_type {
+                SearchContentType::Issue => "cairn://p/c/40",
+                SearchContentType::Comment => "cairn://p/c/40/comments/2",
+                SearchContentType::PostComment => "cairn://posts/5/comments/2",
+                SearchContentType::Artifact => "cairn://p/c/7/1/builder/plan",
+                SearchContentType::Event => "cairn://p/c/7/1/builder/chat/turn/3",
+                SearchContentType::Message => "cairn://p/c/messages/12",
+                SearchContentType::Post => "cairn://posts/5",
+                SearchContentType::Tenet => "cairn://p/c/tenets/12",
+                SearchContentType::ThreadRow => "cairn://p/c/harness/db/notes/1",
+                SearchContentType::Help => "cairn://help?kind=issue",
+                SearchContentType::File => "file:src/foo.rs?branch=main",
+                SearchContentType::Skill => "cairn://skills/testing",
+                SearchContentType::Agent => "cairn://agents/build",
+                SearchContentType::Recipe => "cairn://recipes/build",
+                SearchContentType::Workflow => "cairn://workflows/review",
+                SearchContentType::Response => "cairn://responses/triage",
+                SearchContentType::Route => "cairn://routes/inbox",
+            };
+            let kind = content_type.public_kind();
+            assert!(address_names_kind(kind, own), "{kind} at {own}");
+            if content_type != SearchContentType::Issue {
+                assert!(!address_names_kind(kind, "cairn://p/c/40"), "{kind}");
+            }
+            assert!(!address_names_kind(kind, "cairn://p/c"), "{kind}");
+        }
+        assert!(address_names_kind(
+            "chat_turn",
+            "cairn://p/c/harness/chat/turn/317"
+        ));
+        assert!(address_names_kind("skill", "cairn://p/c/skills/testing"));
+    }
+
+    /// The rendered page: hits first, each led by its address and its name
+    /// when it has one; the kind only on an address that does not name it;
+    /// an excerpt the name already says left out; notes after the hits.
+    #[test]
+    fn a_page_leads_each_hit_with_its_address_and_name() {
+        let excerpt = |text: &str| Excerpt {
+            text: text.to_string(),
+            highlights: Vec::new(),
+        };
+        let hit = |uri: &str, kind: &str, title: &str, snippet: &str| Place {
+            kind: kind.to_string(),
+            title: title.to_string(),
+            snippet: excerpt(snippet),
+            ..place(uri, 0, None)
+        };
+        let mut turn = hit(
+            "cairn://p/c/harness/chat/turn/317",
+            "chat_turn",
+            "assistant",
+            "\u{2026} the quill was dry \u{2026}",
+        );
+        turn.turns = Some((317, 317));
+        let places = [
+            hit(
+                "cairn://p/c/tenets/12",
+                "tenet",
+                "Docs describe the present system.",
+                "Docs describe the present system. Why: a reader trusts what it reads \u{2026}",
+            ),
+            hit(
+                "cairn://p/c/40",
+                "issue",
+                "Quill pens  leak",
+                "Quill pens leak",
+            ),
+            turn,
+            hit(
+                "cairn://p/c/41",
+                "comment",
+                "User Comment",
+                "the quill again",
+            ),
+            hit(
+                "file:src/quill.rs?branch=main",
+                "file",
+                "src/quill.rs",
+                "fn quill() \u{2026}",
+            ),
+        ];
+        let time = format_time(100);
+        let (body, ends) = render_places(
+            &places,
+            0,
+            &["Ranked: all of quill, dry first.".to_string()],
+            Some("unused on a page with hits"),
+        );
+        assert_eq!(
+            body,
+            format!(
+                "1. cairn://p/c/tenets/12  Docs describe the present system. · {time}\n   \
+                 Why: a reader trusts what it reads \u{2026}\n\
+                 2. cairn://p/c/40  Quill pens leak · {time}\n\
+                 3. cairn://p/c/harness/chat/turn/317 · {time}\n   \
+                 \u{2026} the quill was dry \u{2026}\n\
+                 4. cairn://p/c/41 · comment · {time}\n   the quill again\n\
+                 5. file:src/quill.rs?branch=main · {time}\n   fn quill() \u{2026}\n\
+                 \n\
+                 Ranked: all of quill, dry first.\n"
+            )
+        );
+        assert_eq!(ends, [2, 3, 5, 7, 9]);
+
+        let long = "word ".repeat(60);
+        let named = hit("cairn://p/c/42", "issue", &long, "");
+        let head = place_head(&named);
+        let name = head
+            .strip_prefix("cairn://p/c/42  ")
+            .and_then(|rest| rest.split(" · ").next())
+            .unwrap();
+        assert!(name.ends_with(" \u{2026}"), "{head}");
+        assert!(name.chars().count() <= NAME_CHARS + 2, "{head}");
+
+        // A match past a long name's cut keeps its excerpt: the reader never
+        // saw that part of the name.
+        let statement = format!("{}the quill clause", "word ".repeat(40));
+        let past_cut = hit(
+            "cairn://p/c/tenets/13",
+            "tenet",
+            &statement,
+            "\u{2026} the quill clause",
+        );
+        assert_eq!(
+            place_excerpt(&past_cut).as_deref(),
+            Some("\u{2026} the quill clause")
+        );
+        // A leading name is stripped only at a word boundary.
+        let run = hit("cairn://p/c/43", "issue", "Run", "Runner startup failed");
+        assert_eq!(
+            place_excerpt(&run).as_deref(),
+            Some("Runner startup failed")
+        );
+        let run = hit("cairn://p/c/43", "issue", "Run", "Run startup failed");
+        assert_eq!(place_excerpt(&run).as_deref(), Some("startup failed"));
+
+        let (empty, _) = render_places(
+            &[],
+            0,
+            &["Lexical only: no embedding model is configured.".to_string()],
+            Some("Matching is lexical."),
+        );
+        assert_eq!(
+            empty,
+            "No hits.\n\nLexical only: no embedding model is configured.\n\nMatching is lexical.\n"
+        );
+    }
+
+    /// A last page with no total says the list is not every match: a text
+    /// ranking cut at its depth whose places fit on one page, and any page
+    /// ranked by meaning. A counted page, a page with a continuation, and an
+    /// empty page say nothing.
+    #[test]
+    fn an_uncounted_last_page_says_it_is_not_every_match() {
+        assert!(uncounted_note(None, false, true, false)
+            .is_some_and(|note| note.starts_with("More documents match")));
+        assert!(uncounted_note(None, false, true, true)
+            .is_some_and(|note| note.starts_with("Matching by meaning")));
+        assert_eq!(uncounted_note(Some(4), false, true, false), None);
+        assert_eq!(uncounted_note(None, true, true, false), None);
+        assert_eq!(uncounted_note(None, false, false, true), None);
     }
 
     #[test]
