@@ -102,6 +102,16 @@ async fn change_resource_as_run(orch: &Orchestrator, changes: Value, run_id: &st
     handle_write(orch, &request).await
 }
 
+/// The first refusal's message in a write report. The report is JSON, so
+/// matching quoted text against the raw string would see escaped quotes.
+fn first_refusal(out: &str) -> String {
+    let report: Value = serde_json::from_str(out).unwrap_or_else(|_| panic!("{out}"));
+    report["failures"][0]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no refusal in {out}"))
+        .to_string()
+}
+
 async fn terminal_count(db: &LocalDb, slug: &str) -> i64 {
     let slug = slug.to_string();
     db.read(|conn| {
@@ -321,7 +331,10 @@ async fn a_phrase_that_cannot_be_watched_is_refused_and_stores_nothing() {
         .await;
         assert!(!out.contains("Subscribed"), "{subscribe}: {out}");
         if subscribe["kind"] == "posts" {
-            assert!(out.contains("phrase does not apply"), "{out}");
+            assert!(
+                first_refusal(&out).contains("phrase does not apply"),
+                "{out}"
+            );
         }
         assert!(
             wakes::list_subscriptions_for_job(&db, "job-1")
@@ -351,7 +364,7 @@ async fn an_unusable_selector_is_refused_before_any_wake_is_touched() {
     )
     .await;
     assert!(
-        out.contains("phrase does not apply to kind:\"schedule\""),
+        first_refusal(&out).contains("phrase does not apply to kind:\"schedule\""),
         "{out}"
     );
     let out = change_resource(
@@ -367,7 +380,7 @@ async fn an_unusable_selector_is_refused_before_any_wake_is_touched() {
     )
     .await;
     assert!(
-        out.contains("payload.until does not take kind:\"rebuild\""),
+        first_refusal(&out).contains("payload.until does not take kind:\"rebuild\""),
         "{out}"
     );
     // A schedule mute has no until: it would otherwise become indefinite.
@@ -384,7 +397,7 @@ async fn an_unusable_selector_is_refused_before_any_wake_is_touched() {
     )
     .await;
     assert!(
-        out.contains("payload.until does not apply to a schedule mute"),
+        first_refusal(&out).contains("payload.until does not apply to a schedule mute"),
         "{out}"
     );
     assert!(wakes::list_subscriptions_for_job(&db, "job-1")
