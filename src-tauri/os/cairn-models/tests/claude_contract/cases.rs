@@ -1804,7 +1804,7 @@ pub fn interrupt_context_durable_markers() -> CaseResult {
             WAIT_MARKER,
         ),
         (
-            include_str!("../../../cairn-mcp/src/handlers/run/mod.rs"),
+            include_str!("../../../cairn-core/src/runs/batches/settlement.rs"),
             "RUN_BATCH_SUSPENDED_MARKER",
             BATCH_MARKER,
         ),

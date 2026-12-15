@@ -734,10 +734,14 @@ mod tests {
             .returning(|_| Ok(" M src/lib.rs".into()));
         git.expect_fetch_origin_branch()
             .returning(|_, _| Err("git fetch origin failed: offline".into()));
-        let (orch, db) = crate::routes::fixture::orchestrator_with(
+        let outside_reads = Arc::new(
+            crate::orchestrator::base_branch_sync::tests::OutsideResolutionReads::default(),
+        );
+        let (orch, db) = crate::routes::fixture::orchestrator_with_ports(
             temp.path(),
             &[],
             crate::services::testing::TestServicesBuilder::new().with_git(git),
+            outside_reads.surface_ports(),
         )
         .await;
         db.execute(
@@ -786,6 +790,7 @@ mod tests {
             state.remote_tip.as_deref(),
             Some("9e77a2750000000000000000000000000000000b")
         );
+        outside_reads.expect_read("p", "main").await;
     }
 
     #[tokio::test]

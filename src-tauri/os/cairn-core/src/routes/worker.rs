@@ -1910,6 +1910,24 @@ pub mod fixture {
         routes: &[(&str, &str)],
         services: TestServicesBuilder,
     ) -> (Orchestrator, Arc<LocalDb>) {
+        orchestrator_with_ports(
+            temp,
+            routes,
+            services,
+            crate::surface_testing::surface_ports(),
+        )
+        .await
+    }
+
+    /// [`orchestrator_with`] over the given surface hosts, for a test whose
+    /// flow reaches a surface (such as the pull-request host) in the
+    /// background.
+    pub async fn orchestrator_with_ports(
+        temp: &Path,
+        routes: &[(&str, &str)],
+        services: TestServicesBuilder,
+        ports: crate::surface_ports::SurfacePorts,
+    ) -> (Orchestrator, Arc<LocalDb>) {
         let config = temp.join("config");
         // A bare config dir: no pack sync runs here, so the only routes are
         // the ones each test declares.
@@ -1930,7 +1948,7 @@ pub mod fixture {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(services.build()),
             config,
-            crate::surface_testing::surface_ports(),
+            ports,
         )
         .boot_at(0)
         .build();
