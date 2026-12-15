@@ -973,10 +973,13 @@ pub async fn registry(db: &LocalDb, scope: &SecurityKeyScope) -> DbResult<Securi
             let journal = all(
                 conn,
                 &format!(
+                    // Newest inserted first, as `mac_keys::journal_of_conn`
+                    // explains; across keys this is insertion order, not a
+                    // claim about which concurrent act committed first.
                     "SELECT {EVENT_COLUMNS} FROM security_key_events e \
                      JOIN security_keys k ON k.id=e.key_id \
                      WHERE k.installation_id=?1 AND k.credential_scope=?2 \
-                     ORDER BY e.at_ms DESC, e.id DESC LIMIT ?3"
+                     ORDER BY e.rowid DESC LIMIT ?3"
                 ),
                 scoped(&scope, Vec::new())
                     .into_iter()
@@ -1222,7 +1225,7 @@ mod tests {
 
     async fn journal(db: &LocalDb, id: &SecurityKeyId) -> Vec<String> {
         db.query_all(
-            "SELECT act FROM security_key_events WHERE key_id=?1 ORDER BY at_ms",
+            "SELECT act FROM security_key_events WHERE key_id=?1 ORDER BY rowid",
             (id.0.clone(),),
             |row| row.text(0),
         )

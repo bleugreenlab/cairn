@@ -668,6 +668,16 @@ mod tests {
             "src-tauri/src/commands/security_keys/api.rs",
             "src-tauri/src/commands/security_keys/approval.rs",
             "src-tauri/src/commands/security_keys/enrollment.rs",
+            // This Mac's key workflows, run natively in the desktop process behind
+            // `require_operator_webview`: `api.rs` reads the runner's redacted key
+            // summary, forwards enrollment's prepare and a forced-removal request after
+            // Touch ID, and drives enrollment's finish; `approval.rs` prepares, signs in
+            // the Secure Enclave under the physical lease, and submits one act. Each
+            // names only `invoke_as_operator` with literal command names, so the
+            // credential stays in the request header; Enclave blobs and signatures
+            // never cross IPC, and only the runner's payload returns to the webview.
+            "src-tauri/src/commands/mac_key/api.rs",
+            "src-tauri/src/commands/mac_key/approval.rs",
             // The secret store's escrow and restore acts (Settings -> Secret
             // store): the same shape as `secret_slot.rs`. Each forwards through
             // `invoke_as_operator` after Touch ID, so the credential is only in

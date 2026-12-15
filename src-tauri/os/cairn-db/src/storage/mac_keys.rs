@@ -711,13 +711,19 @@ pub async fn journal_of_conn(
     scope: &SecurityKeyScope,
     id: &SecurityKeyId,
 ) -> DbResult<Vec<SecurityKeyEvent>> {
+    // The journal reads in insertion order (rowid). Event ids are random, and
+    // `at_ms` is the time a caller stamped, which can share a millisecond with
+    // another event or trail one inserted before it. One key's events are
+    // written by acts that each follow the last, so insertion order is the
+    // order they happened. The order stays stable because the table is
+    // append-only and reclaim's copy preserves rowids.
     all(
         conn,
         &format!(
             "SELECT {EVENT_COLUMNS} FROM security_key_events e \
              JOIN security_keys k ON k.id=e.key_id \
              WHERE e.key_id=?1 AND k.installation_id=?2 AND k.credential_scope=?3 \
-             ORDER BY e.at_ms, e.id"
+             ORDER BY e.rowid"
         ),
         scoped(scope, vec![Value::Text(id.as_str().to_string())]),
         event,
