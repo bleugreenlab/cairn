@@ -567,6 +567,7 @@ fn start_ordinary_session(
     execution_id: Option<&str>,
     identity_override: Option<crate::identity::UserIdentity>,
     opening_author: cairn_models::interface::session::InputAuthor,
+    launch_branch: Option<&crate::storage::PreparedLaunchBranch>,
 ) -> Result<(), String> {
     crate::orchestrator::session::start_agent_session(
         orch,
@@ -582,6 +583,7 @@ fn start_ordinary_session(
         execution_id,
         identity_override,
         opening_author,
+        launch_branch,
     )
 }
 
@@ -626,6 +628,7 @@ fn start_ordinary_session_now(
         prepared.execution_id.as_deref(),
         identity_override,
         lifecycle::prepared_launch_author(prepared.origin, prepared.resume_json.as_deref()),
+        prepared.launch_branch.as_ref(),
     )
 }
 
@@ -693,6 +696,7 @@ pub struct PreparedCallRun {
 /// Returned by [`prepare_job`] after branch preparation, DB work, run creation,
 /// and initial user-event storage are complete.
 pub struct PreparedJob {
+    pub(crate) launch_branch: Option<crate::storage::PreparedLaunchBranch>,
     /// Exact continuation input retained atomically if routing refuses supply.
     pub resume_json: Option<String>,
     pub job_id: String,

@@ -1542,6 +1542,18 @@ async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
     assert!(!judged.advanced && judged.declined_carry.is_none());
     let onto = h.advance_main("incoming.txt", "theirs\n");
 
+    // Launch orientation is read-only: it sees the original fork, not the
+    // newer default tip, and cannot carry the branch just to assemble a prompt.
+    let launch = crate::orchestrator::session::capture_launch_branch(
+        &h.orch, &h.db, "proj-1", &h.repo, JOB, BRANCH, None,
+    )
+    .await
+    .expect("a managed branch with a proven default-branch fork");
+    assert_eq!(launch.base_ref, "main");
+    assert_eq!(launch.base, judged.base_commit);
+    assert_eq!(launch.head, head);
+    assert_eq!(h.tip(BRANCH), head);
+
     let declined = prepare_branch(&h.orch, review_capture(CarryPolicy::WhenPatchChanges))
         .await
         .unwrap_or_else(|refusal| panic!("a disjoint base replays cleanly: {refusal}"));
@@ -1571,6 +1583,35 @@ async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
     assert!(carried.advanced && carried.declined_carry.is_none());
     assert_eq!(carried.base_commit, onto);
     assert_ne!(h.tip(BRANCH), head);
+    assert_eq!(
+        crate::orchestrator::session::capture_launch_branch(
+            &h.orch,
+            &h.db,
+            "proj-1",
+            &h.repo,
+            JOB,
+            BRANCH,
+            Some(&head),
+        )
+        .await,
+        Some(launch),
+        "the captured preparation head wins over a later bookmark"
+    );
+
+    h.db.execute(
+        "UPDATE jobs SET base_branch=?1 WHERE id=?2",
+        (MAIN_LINE, JOB),
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::orchestrator::session::capture_launch_branch(
+            &h.orch, &h.db, "proj-1", &h.repo, JOB, BRANCH, None,
+        )
+        .await
+        .is_none(),
+        "an unrelated integration branch is ineligible even when it points at the same tip"
+    );
 }
 
 /// A base change that reaches the branch's own patch (here a context line of

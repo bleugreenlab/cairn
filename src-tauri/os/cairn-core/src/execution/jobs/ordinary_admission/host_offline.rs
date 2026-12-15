@@ -455,6 +455,7 @@ impl Restored {
     ) -> PreparedJob {
         let launch = self.launch;
         PreparedJob {
+            launch_branch: launch.launch_branch,
             resume_json: launch.resume_json,
             job_id: launch.job_id,
             project_id,

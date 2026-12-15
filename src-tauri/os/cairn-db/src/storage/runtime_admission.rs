@@ -77,6 +77,11 @@ pub async fn enqueue_prepared_ordinary_launch(
         .map(|schema| encode_json(schema, "ordinary output schema"))
         .transpose()?;
     let capability = encode_json(&launch.runtime_capability, "ordinary runtime capability")?;
+    let launch_branch = launch
+        .launch_branch
+        .as_ref()
+        .map(|branch| encode_json(branch, "prepared launch branch"))
+        .transpose()?;
     let identity_override = launch
         .identity_override
         .as_ref()
@@ -94,6 +99,7 @@ pub async fn enqueue_prepared_ordinary_launch(
         let output_schema = output_schema.clone();
         let capability = capability.clone();
         let identity_override = identity_override.clone();
+        let launch_branch = launch_branch.clone();
         let network_wait = network_wait.clone();
         Box::pin(async move {
             let request_id = insert_admission_request(conn, &new, &claim_json).await?;
@@ -104,8 +110,8 @@ pub async fn enqueue_prepared_ordinary_launch(
                 ).await?;
             }
             conn.execute(
-                "INSERT OR IGNORE INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-                params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id.as_str(),launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json],
+                "INSERT OR IGNORE INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json,launch_branch_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id.as_str(),launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json,launch_branch],
             ).await?;
             let mut prepared = conn.query(
                 "SELECT 1 FROM prepared_ordinary_launches WHERE request_id=?1",
@@ -236,6 +242,8 @@ impl LaunchOrigin {
 /// request is promoted.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PreparedOrdinaryLaunch {
+    #[serde(default)]
+    pub launch_branch: Option<PreparedLaunchBranch>,
     pub resume_json: Option<String>,
     pub request_id: String,
     pub job_id: String,
@@ -260,6 +268,15 @@ pub struct PreparedOrdinaryLaunch {
     pub identity_override: Option<PreparedUserIdentity>,
     pub origin: LaunchOrigin,
     pub created_at: i64,
+}
+
+/// A managed job's immutable preparation-time head and its proven integration base.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreparedLaunchBranch {
+    pub branch: String,
+    pub base_ref: String,
+    pub base: String,
+    pub head: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -293,14 +310,19 @@ pub async fn persist_prepared_ordinary_launch(
         .map(|schema| encode_json(schema, "ordinary output schema"))
         .transpose()?;
     let capability = encode_json(&launch.runtime_capability, "ordinary runtime capability")?;
+    let launch_branch = launch
+        .launch_branch
+        .as_ref()
+        .map(|branch| encode_json(branch, "prepared launch branch"))
+        .transpose()?;
     let identity_override = launch
         .identity_override
         .as_ref()
         .map(|identity| encode_json(identity, "ordinary launch identity"))
         .transpose()?;
     db.execute(
-        "INSERT INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-        params![launch.request_id,launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id,launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json],
+        "INSERT INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json,launch_branch_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        params![launch.request_id,launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id,launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json,launch_branch],
     ).await?;
     db.provider_admission_changed();
     Ok(())
@@ -311,7 +333,7 @@ pub async fn get_prepared_ordinary_launch(
     request_id: &str,
 ) -> DbResult<Option<PreparedOrdinaryLaunch>> {
     db.query_opt(
-        "SELECT request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json FROM prepared_ordinary_launches WHERE request_id=?1",
+        "SELECT request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json,launch_branch_json FROM prepared_ordinary_launches WHERE request_id=?1",
         (request_id.to_string(),),
         |row| {
             let reason = format!("\"{}\"", row.text(7)?);
@@ -328,6 +350,7 @@ pub async fn get_prepared_ordinary_launch(
                 created_at: row.i64(15)?,
                 origin: LaunchOrigin::parse(&row.text(16)?)?,
                 resume_json: row.opt_text(17)?,
+                launch_branch: row.opt_text(18)?.and_then(|value| serde_json::from_str(&value).ok()),
             })
         },
     ).await
@@ -1780,6 +1803,12 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
              INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at) VALUES('e','r','s','t',1,1,'user','{\"role\":\"launch\",\"content\":\"durable prompt\"}',1);",
         ).await.unwrap();
     let launch = PreparedOrdinaryLaunch {
+        launch_branch: Some(PreparedLaunchBranch {
+            branch: "agent/builder".into(),
+            base_ref: "main".into(),
+            base: "a".repeat(40),
+            head: "b".repeat(40),
+        }),
         resume_json: Some(r#"{"cause":"addressed","message":"original inline input"}"#.into()),
         request_id: "ordinary".into(),
         job_id: "j".into(),

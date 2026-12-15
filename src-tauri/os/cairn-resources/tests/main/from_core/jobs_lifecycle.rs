@@ -1564,6 +1564,7 @@ async fn rotation_refuses_a_durable_queued_launch_and_promotion_uses_the_open_se
     cairn_db::storage::persist_prepared_ordinary_launch(
         &db,
         cairn_db::storage::PreparedOrdinaryLaunch {
+            launch_branch: None,
             resume_json: None,
             request_id: "req-queued".into(),
             job_id: "j".into(),

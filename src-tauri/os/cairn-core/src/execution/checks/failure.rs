@@ -2023,11 +2023,145 @@ fn compiler_wrapper_exit(line: &str) -> bool {
         })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CompileSite {
+    pub(crate) file: String,
+    pub(crate) line: u32,
+    pub(crate) column: Option<u32>,
+    pub(crate) end: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CompileErrorRecord {
+    pub(crate) code: String,
+    pub(crate) message: String,
+    pub(crate) primary: Vec<CompileSite>,
+    pub(crate) secondary: Vec<CompileSite>,
+}
+
+pub(crate) fn rust_error_code(code: &str) -> bool {
+    code.strip_prefix('E')
+        .is_some_and(|digits| digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Cargo's structured stream must include its unsuccessful build terminator.
+/// A lone diagnostic JSON object in a partial capture does not attest a run.
+pub(crate) fn cargo_json_compile_errors(output: &str) -> Option<Vec<CompileErrorRecord>> {
+    #[derive(serde::Deserialize)]
+    struct Span {
+        file_name: String,
+        line_start: u32,
+        column_start: u32,
+        line_end: u32,
+        column_end: u32,
+        is_primary: bool,
+    }
+    impl Span {
+        fn site(self) -> Option<CompileSite> {
+            let start = (self.line_start, self.column_start);
+            let end = (self.line_end, self.column_end);
+            (!self.file_name.is_empty() && start.0 > 0 && start.1 > 0 && end >= start).then_some(
+                CompileSite {
+                    file: self.file_name,
+                    line: start.0,
+                    column: Some(start.1),
+                    end: Some(end),
+                },
+            )
+        }
+    }
+    #[derive(serde::Deserialize)]
+    struct Code {
+        code: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Diagnostic {
+        level: String,
+        message: String,
+        code: Option<Code>,
+        #[serde(default)]
+        spans: Vec<Span>,
+        #[serde(default)]
+        children: Vec<Diagnostic>,
+    }
+
+    let mut records = Vec::new();
+    let mut failed_build = false;
+    for line in output.lines().map(str::trim) {
+        if incomplete_compile_line(line) {
+            return None;
+        }
+        if !line.starts_with('{') {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        match value.get("reason").and_then(serde_json::Value::as_str) {
+            Some("build-finished") => {
+                if value.get("success")?.as_bool()? {
+                    return None;
+                }
+                failed_build = true;
+            }
+            Some("compiler-message") => {
+                if failed_build {
+                    return None;
+                }
+                let mut error: Diagnostic =
+                    serde_json::from_value(value.get("message")?.clone()).ok()?;
+                let Some(code) = error.code.take().map(|code| code.code) else {
+                    continue;
+                };
+                if error.level != "error"
+                    || error.message.trim().is_empty()
+                    || !rust_error_code(&code)
+                {
+                    continue;
+                }
+                let mut record = CompileErrorRecord {
+                    code,
+                    message: error.message,
+                    primary: Vec::new(),
+                    secondary: Vec::new(),
+                };
+                for span in error.spans {
+                    let sites = if span.is_primary {
+                        &mut record.primary
+                    } else {
+                        &mut record.secondary
+                    };
+                    sites.extend(span.site());
+                }
+                for child in error
+                    .children
+                    .into_iter()
+                    .filter(|child| child.level == "note")
+                {
+                    record
+                        .secondary
+                        .extend(child.spans.into_iter().filter_map(Span::site));
+                }
+                if !record.primary.is_empty() {
+                    records.push(record);
+                }
+            }
+            _ => {}
+        }
+    }
+    (failed_build && !records.is_empty()).then_some(records)
+}
+
+fn incomplete_compile_line(line: &str) -> bool {
+    line.starts_with('…')
+        || line.starts_with("[cairn:") && line.contains("output elided")
+        || line.contains('\u{1b}')
+        || process_signal(line).is_some()
+        || output_write_denial(line).is_some()
+        || storage_error(line).is_some()
+}
+
 fn rustc_error_header(line: &str) -> Option<(&str, &str)> {
     let (code, message) = line.strip_prefix("error[")?.split_once("]: ")?;
-    let digits = code.strip_prefix('E')?;
-    (digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) && !message.is_empty())
-        .then_some((code, message))
+    (rust_error_code(code) && !message.is_empty()).then_some((code, message))
 }
 
 /// Extract a fingerprint only from complete compiler evidence. Ingestion must
@@ -2038,19 +2172,60 @@ pub(crate) fn compile_failure(
     output: &str,
     resolve: impl Fn(&str) -> Option<String>,
 ) -> Option<CompileFailure> {
+    parse_compile_failure(output, resolve, None)
+}
+
+pub(crate) fn human_compile_errors(
+    output: &str,
+) -> Option<(CompileFingerprint, Vec<CompileErrorRecord>)> {
+    let mut errors = Vec::new();
+    let parsed = parse_compile_failure(output, |path| Some(path.into()), Some(&mut errors))?;
+    Some((parsed.fingerprint, errors))
+}
+
+fn parse_compile_failure(
+    output: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+    mut records: Option<&mut Vec<CompileErrorRecord>>,
+) -> Option<CompileFailure> {
+    let records_enabled = records.is_some();
+    let mut primary_site = None;
+    let mut primary_allowed = false;
     let mut targets = CompileTargets::new();
     let mut diagnostics = std::collections::BTreeSet::new();
     let mut current: Option<CompilerDiagnostic> = None;
     let mut reported = 0usize;
     let mut seen = 0usize;
-    let finish = |diagnostics: &mut std::collections::BTreeSet<_>,
-                  current: &mut Option<CompilerDiagnostic>| {
+    let mut finish = |diagnostics: &mut std::collections::BTreeSet<_>,
+                      current: &mut Option<CompilerDiagnostic>,
+                      primary_site: &mut Option<(String, u32, u32)>| {
         if let Some(mut diagnostic) = current.take() {
             if diagnostic.sites.is_empty() {
                 return None;
             }
             diagnostic.sites.sort_unstable();
             diagnostic.sites.dedup();
+            if let Some(records) = &mut records {
+                if let Some(primary) = primary_site.take() {
+                    let site = |(file, line, column): &(String, u32, u32)| CompileSite {
+                        file: file.clone(),
+                        line: *line,
+                        column: Some(*column),
+                        end: None,
+                    };
+                    records.push(CompileErrorRecord {
+                        code: diagnostic.code.clone(),
+                        message: diagnostic.message.clone(),
+                        primary: vec![site(&primary)],
+                        secondary: diagnostic
+                            .sites
+                            .iter()
+                            .filter(|s| **s != primary)
+                            .map(site)
+                            .collect(),
+                    });
+                }
+            }
             diagnostics.insert(diagnostic);
         }
         Some(())
@@ -2058,18 +2233,13 @@ pub(crate) fn compile_failure(
 
     for raw in output.lines() {
         let line = raw.trim();
-        if line.starts_with('…')
-            || line.starts_with("[cairn:") && line.contains("output elided")
-            || line.contains('\u{1b}')
-            || process_signal(line).is_some()
-            || output_write_denial(line).is_some()
-            || storage_error(line).is_some()
-        {
+        if incomplete_compile_line(line) {
             return None;
         }
         if let Some((code, message)) = rustc_error_header(line) {
             seen += 1;
-            finish(&mut diagnostics, &mut current)?;
+            finish(&mut diagnostics, &mut current, &mut primary_site)?;
+            primary_allowed = true;
             current = Some(CompilerDiagnostic {
                 code: code.into(),
                 message: message.into(),
@@ -2077,7 +2247,7 @@ pub(crate) fn compile_failure(
                 labels: std::collections::BTreeSet::new(),
             });
         } else if let Some(subject) = line.strip_prefix("error: could not compile ") {
-            finish(&mut diagnostics, &mut current)?;
+            finish(&mut diagnostics, &mut current, &mut primary_site)?;
             let rest = subject.strip_prefix('\x60')?;
             let (krate, end) = rest.split_once('\x60')?;
             let (kind, count) = end.trim().split_once(" due to ")?;
@@ -2112,17 +2282,24 @@ pub(crate) fn compile_failure(
         } else if line.starts_with("warning: ")
             || line.starts_with("For more information about this error")
         {
-            finish(&mut diagnostics, &mut current)?;
+            finish(&mut diagnostics, &mut current, &mut primary_site)?;
         } else if let Some(diagnostic) = current.as_mut() {
+            if line.starts_with("note:") || line.starts_with("help:") || line.starts_with("= note:")
+            {
+                primary_allowed = false;
+            }
             if let Some(site) = line
                 .strip_prefix("--> ")
                 .or_else(|| line.strip_prefix("::: "))
             {
                 let (file_and_line, col) = site.rsplit_once(':')?;
                 let (path, row) = file_and_line.rsplit_once(':')?;
-                diagnostic
-                    .sites
-                    .push((resolve(path)?, row.parse().ok()?, col.parse().ok()?));
+                let site = (resolve(path)?, row.parse().ok()?, col.parse().ok()?);
+                if records_enabled && primary_allowed && line.starts_with("--> ") {
+                    primary_site = Some(site.clone());
+                    primary_allowed = false;
+                }
+                diagnostic.sites.push(site);
             } else if let Some(marked) = line.strip_prefix('|').map(str::trim_start) {
                 let label = marked.trim_start_matches(['^', '-', '|', ' ']);
                 if marked != label && !label.is_empty() {
@@ -2131,7 +2308,7 @@ pub(crate) fn compile_failure(
             }
         }
     }
-    finish(&mut diagnostics, &mut current)?;
+    finish(&mut diagnostics, &mut current, &mut primary_site)?;
     // Which lanes a break reaches depends on its target kinds, which ride
     // beside the fingerprint: one error reported by the library and by its
     // test target is the same break.

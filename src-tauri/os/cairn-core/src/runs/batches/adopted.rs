@@ -430,7 +430,7 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
     // so its result is reported and never published.
     let late = late_report_of(&detached::handle_for(orch, &request_id).await, &result);
     for db in orch.db.all_dbs().await {
-        match detached::report_late(orch, &db, &request_id, &late).await {
+        match detached::report_late(orch, &db, &request_id, &late, &result.outcome).await {
             Ok(true) => {
                 log::info!(
                     "result of request {request_id} attempt {attempt_id} from {machine} arrived after its batch was settled lost; reported to its job, not published"
@@ -470,6 +470,7 @@ fn late_report_of(handle: &str, result: &UnboundResult) -> detached::LateReport 
         machine: result.machine.clone(),
         received_ms: chrono::Utc::now().timestamp_millis(),
         commit,
+        compile_footer: String::new(),
     }
 }
 
@@ -714,12 +715,16 @@ async fn settle(
     };
     if settlement.commits() {
         if let Err(reason) = recover_delta(orch, settlement, row, &mut outcome).await? {
-            return Ok(super::settlement::compose_adopted_result(
+            let (mut text, verdict) = super::settlement::compose_adopted_result(
                 &handle,
                 &outcome,
                 &row.machine,
                 Some(&reason),
-            ));
+            );
+            text.push_str(
+                &super::settlement::adopted_compile_footer(orch, Some(settlement), &outcome).await,
+            );
+            return Ok((text, verdict));
         }
     }
     Ok(super::settlement::settle_adopted_result(

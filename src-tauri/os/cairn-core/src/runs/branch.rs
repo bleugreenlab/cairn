@@ -597,6 +597,67 @@ pub(crate) struct PreparedCapture {
         Option<crate::orchestrator::base_advance::preparation::DeclinedCarry>,
 }
 
+/// Immutable checkout and integration coordinates of a managed run.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RunCompileCoordinates {
+    pub(crate) project: String,
+    pub(crate) base_ref: String,
+    pub(crate) base: String,
+    pub(crate) head: String,
+}
+
+/// Own-branch runs do not prepare a carry here. Find the fork of the
+/// exact checkout without moving it.
+pub async fn own_run_compile_coordinates(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    resolution: &BranchResolution,
+) -> Option<RunCompileCoordinates> {
+    let (run, db) = run_context::lookup_run_routed(&orch.db, request)
+        .await
+        .ok()?;
+    if run.project_id != resolution.project_id {
+        return None;
+    }
+    let (branch, base_ref) = db
+        .read(move |conn| {
+            let job_id = run.job_id.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT branch, base_branch FROM jobs WHERE id = ?1",
+                        params![job_id],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => Ok((row.opt_text(0)?, row.opt_text(1)?)),
+                    None => Ok((None, None)),
+                }
+            })
+        })
+        .await
+        .ok()?;
+    if branch.as_deref() != Some(resolution.rev.as_str()) {
+        return None;
+    }
+    let base_ref = normalized_base(base_ref).unwrap_or_else(|| resolution.default_branch.clone());
+    if base_ref != resolution.default_branch || base_ref == resolution.rev {
+        return None;
+    }
+    let tip = cairn_vcs::resolve_coordinate(&resolution.repository_path, &base_ref)
+        .await
+        .ok()?;
+    let fork = cairn_vcs::merge_base(&resolution.repository_path, &resolution.commit_id, &tip)
+        .await
+        .ok()?;
+    Some(RunCompileCoordinates {
+        project: resolution.project_id.clone(),
+        base_ref,
+        base: fork.base,
+        head: resolution.commit_id.clone(),
+    })
+}
+
 /// One immutable capture of a requested revision. Every later stage (contract,
 /// changed files, cache, observation, checkout, result) reads `commit_id` from
 /// here, and none resolves the requested name again.
@@ -628,6 +689,16 @@ impl CapturedRevision {
             ),
             None => (self.revision.default_branch.clone(), None),
         }
+    }
+
+    pub fn run_compile_coordinates(&self) -> Option<RunCompileCoordinates> {
+        let prepared = self.prepared.as_ref()?;
+        Some(RunCompileCoordinates {
+            project: self.revision.project_id.clone(),
+            base_ref: prepared.base_branch.clone(),
+            base: prepared.base_commit.clone(),
+            head: self.commit_id.clone(),
+        })
     }
 
     /// How the judged commit was captured, for the result that reports it.

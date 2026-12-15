@@ -1076,6 +1076,7 @@ struct SessionDbContext {
     /// Effective base branch for this run's durable coordinate and PR target,
     /// falling back to the project default for project-level runs or legacy rows.
     effective_base_branch: Option<String>,
+    managed_branch: Option<String>,
     /// The run's job id, used to key the per-job scratch dir surfaced in the
     /// orientation block. `None` for runs with no owning job.
     job_id: Option<String>,
@@ -1130,7 +1131,7 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                                          AND jobs.uri_segment = 'thread'
                                     THEN 1 ELSE 0
                                 END AS clear_native_goal,
-                                jobs.parent_job_id
+                                jobs.parent_job_id, jobs.branch
                          FROM runs
                          LEFT JOIN issues ON runs.issue_id = issues.id
                          LEFT JOIN projects ON COALESCE(runs.project_id, issues.project_id) = projects.id
@@ -1208,6 +1209,7 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                     project_key,
                     project_path,
                     effective_base_branch,
+                    managed_branch: row.opt_text(10)?,
                     job_id,
                     recipe_node_id,
                     goal_objective,
@@ -1250,6 +1252,111 @@ fn resolve_ctx_self_targets(
         .map_err(|e| e.to_string())
     })
     .unwrap_or_default()
+}
+
+async fn managed_launch_base(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project: &str,
+    job_id: &str,
+    branch: &str,
+) -> Option<String> {
+    if branch.trim().is_empty() {
+        return None;
+    }
+    let relationship = super::base_advance::preparation::load_relationship(
+        db,
+        &orch.config_dir,
+        project,
+        branch,
+        Some(job_id),
+        None,
+    )
+    .await
+    .ok()?;
+    (relationship.base_branch == relationship.project_default && relationship.base_branch != branch)
+        .then_some(relationship.base_branch)
+}
+
+/// Capture only a named job's local managed bookmark and its actual fork point.
+pub(crate) async fn capture_launch_branch(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project: &str,
+    repo_path: &Path,
+    job_id: &str,
+    branch: &str,
+    prepared_head: Option<&str>,
+) -> Option<crate::storage::PreparedLaunchBranch> {
+    let base_ref = managed_launch_base(orch, db, project, job_id, branch).await?;
+
+    // A project checkout can also contain a branch of this name. It is not the
+    // authority for the job's launch, and a missing store must not fall back to it.
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
+    if !crate::jj::is_jj_dir(&store) {
+        return None;
+    }
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let head = match prepared_head {
+        Some(head) => head.to_string(),
+        None => crate::jj::bookmark_commit_checked(&jj, &store, branch).ok()??,
+    };
+    let tip = crate::jj::bookmark_commit_checked(&jj, &store, &base_ref).ok()??;
+    let fork = cairn_vcs::merge_base(&store, &head, &tip).await.ok()?;
+    Some(crate::storage::PreparedLaunchBranch {
+        branch: branch.to_string(),
+        base_ref,
+        base: fork.base,
+        head: fork.left,
+    })
+}
+
+fn resolve_compile_advisory_line(
+    orch: &Orchestrator,
+    run_id: &str,
+    context: &SessionDbContext,
+    prepared: Option<&crate::storage::PreparedLaunchBranch>,
+) -> Option<String> {
+    let project = context.project_id.as_deref()?;
+    let repo_path = context.project_path.as_deref()?;
+    let job_id = context.job_id.as_deref()?;
+    let branch = context.managed_branch.as_deref()?;
+    run_db_blocking(|| async {
+        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let snapshot = if let Some(prepared) = prepared {
+            if prepared.branch != branch
+                || managed_launch_base(orch, &db, project, job_id, branch)
+                    .await
+                    .as_deref()
+                    != Some(prepared.base_ref.as_str())
+            {
+                return Ok::<_, String>(None);
+            }
+            prepared.clone()
+        } else {
+            let Some(snapshot) =
+                capture_launch_branch(orch, &db, project, repo_path, job_id, branch, None).await
+            else {
+                return Ok(None);
+            };
+            snapshot
+        };
+
+        Ok(crate::execution::checks_base_compile::launch_advisory(
+            orch,
+            &db,
+            project,
+            &snapshot.base_ref,
+            &snapshot.base,
+            &snapshot.head,
+        )
+        .await
+        .map(|advisory| advisory.launch_line()))
+    })
+    .ok()
+    .flatten()
 }
 
 /// The orientation line for the job's placement default, when it has an active
@@ -1746,7 +1853,7 @@ fn build_ctx_self_section(
 // Each argument is one independent line of the block, absent or present on
 // its own; bundling them would only rename the parameter list.
 #[allow(clippy::too_many_arguments)]
-fn build_orientation_block(
+pub(crate) fn build_orientation_block(
     home_uri: &str,
     project_key: Option<&str>,
     repo_root: Option<&str>,
@@ -1754,6 +1861,7 @@ fn build_orientation_block(
     scratch_dir: Option<&str>,
     model: Option<&str>,
     placement_default: Option<&str>,
+    compile_advisory: Option<&str>,
 ) -> String {
     let mut out = String::from("## Orientation\n\nFor this run:\n\n");
     out.push_str("- Working directory: the checkout your commands, terminals, and REPLs share\n");
@@ -1772,6 +1880,9 @@ fn build_orientation_block(
     }
     if let Some(branch) = base_branch {
         out.push_str(&format!("- Base branch: `{}`\n", branch));
+    }
+    if let Some(line) = compile_advisory {
+        out.push_str(&format!("- {line}\n"));
     }
     // A declared default is the one placement fact that does hold across
     // batches, until it is changed or the fleet clears it.
@@ -3052,6 +3163,7 @@ pub fn start_agent_session(
     identity_override: Option<crate::identity::UserIdentity>,
     // Whose words `prompt` speaks for, decided by the caller's launch path.
     opening_author: cairn_models::interface::session::InputAuthor,
+    prepared_launch_branch: Option<&crate::storage::PreparedLaunchBranch>,
 ) -> Result<(), String> {
     log::debug!("start_agent_session: entered");
     let start_time = std::time::Instant::now();
@@ -3606,6 +3718,11 @@ pub fn start_agent_session(
                 .job_id
                 .as_deref()
                 .and_then(|job_id| resolve_placement_default_line(orch, run_id, job_id));
+            let compile_advisory = authoring
+                .then(|| {
+                    resolve_compile_advisory_line(orch, run_id, &db_context, prepared_launch_branch)
+                })
+                .flatten();
             content.push_str(&build_orientation_block(
                 &home_uri,
                 project_key.as_deref(),
@@ -3614,6 +3731,7 @@ pub fn start_agent_session(
                 scratch_dir.as_deref(),
                 resolved_model.as_ref().map(|m| m.as_str()),
                 placement_default.as_deref(),
+                compile_advisory.as_deref(),
             ));
 
             // The dynamic tail = everything appended from `dynamic_start` (the
@@ -4055,6 +4173,7 @@ mod tests {
             Some("/home/tester/.cairn/scratch/cairn.1288.1.builder"),
             Some("claude-opus-4"),
             None,
+            None,
         );
         // The resolved model is surfaced as part of the per-run dynamic tail.
         assert!(block.contains("Model: `claude-opus-4`"));
@@ -4080,6 +4199,7 @@ mod tests {
             Some("main"),
             Some("/tmp/job-residence"),
             Some("claude-opus-4"),
+            None,
             None,
         );
         // The project's checkout is named and fenced; the CLI's own directory is
@@ -4116,6 +4236,7 @@ mod tests {
             None,
             None,
             Some(&line),
+            None,
         );
         let base = block.find("- Base branch:").expect("base branch line");
         let default = block
@@ -4161,9 +4282,39 @@ mod tests {
     }
 
     #[test]
+    fn orientation_block_inserts_only_the_compile_advisory_line() {
+        let line = "Active main compile incident cairn://p/cairn/9542: `src/lib.rs:42` (E0308). Fix: cairn://p/cairn/9543.";
+        let orient = |advisory| {
+            build_orientation_block(
+                "cairn://p/cairn/1/1/builder",
+                Some("cairn"),
+                None,
+                Some("main"),
+                None,
+                None,
+                None,
+                advisory,
+            )
+        };
+        let annotated = orient(Some(line));
+        let unannotated = orient(None);
+        assert_eq!(annotated.matches(line).count(), 1);
+        assert_eq!(annotated.replace(&format!("- {line}\n"), ""), unannotated);
+        assert!(!unannotated.contains("9542"));
+    }
+
+    #[test]
     fn orientation_block_omits_missing_optionals() {
-        let block =
-            build_orientation_block("cairn://p/p/1/1/node", None, None, None, None, None, None);
+        let block = build_orientation_block(
+            "cairn://p/p/1/1/node",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         assert!(block.contains("Working directory:"));
         assert!(!block.contains("Project:"));
         assert!(!block.contains("Repository: "));
@@ -4434,6 +4585,7 @@ mod tests {
                 None,
                 None,
                 cairn_models::interface::session::InputAuthor::Operator,
+                None,
             )
             .expect("session reaches the capturing backend without contacting MCP");
         };
@@ -5183,6 +5335,7 @@ mod tests {
             None,
             None,
             cairn_models::interface::session::InputAuthor::Operator,
+            None,
         )
         .expect("session reaches the backend boundary");
 
@@ -5275,6 +5428,7 @@ mod tests {
             None,
             None,
             cairn_models::interface::session::InputAuthor::Operator,
+            None,
         )
         .expect("another project's image does not refuse the launch");
 
@@ -5389,6 +5543,7 @@ mod tests {
             None,
             None,
             cairn_models::interface::session::InputAuthor::Operator,
+            None,
         )
         .expect("session reaches the backend boundary");
 
@@ -5618,6 +5773,7 @@ mod tests {
                     None,
                     None,
                     cairn_models::interface::session::InputAuthor::Operator,
+                    None,
                 )
                 .unwrap_or_else(|error| panic!("{run_id} reaches the capturing backend: {error}"));
                 prompts.lock().unwrap().pop().unwrap()

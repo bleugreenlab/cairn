@@ -201,26 +201,12 @@ pub(super) async fn evaluate(
                 else {
                     continue;
                 };
-                let sites = fingerprint
-                    .diagnostics
-                    .iter()
-                    .flat_map(|d| d.sites.iter().map(|(path, _, _)| path.clone()))
-                    .collect::<BTreeSet<_>>();
-                let Some(mut roots) = inputs.diagnostic_crate_roots(
-                    fingerprint.crates.iter().map(String::as_str),
-                    sites.iter().map(String::as_str),
-                ) else {
-                    continue;
-                };
-                // A repair can live in anything the failing crates build
-                // against, named by the diagnostic or not.
-                let Some(dependencies) =
-                    inputs.rust_dependency_roots(fingerprint.crates.iter().map(String::as_str))
-                else {
-                    continue;
-                };
-                roots.extend(dependencies);
-                if !policy::touches_compile_inputs(&changes, &roots, &sites) {
+                if unchanged_compile_inputs(
+                    &inputs,
+                    &fingerprint.crates,
+                    &fingerprint_sites(&fingerprint),
+                    &changes,
+                ) {
                     failures.push(Witness {
                         row: idx,
                         fingerprint,
@@ -238,41 +224,7 @@ pub(super) async fn evaluate(
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
-        let mut pass_crates = HashMap::new();
-        for row in observations.iter().filter(|row| row.passed) {
-            let Some(super::StoredCompileEvidence::Passed {
-                command,
-                compiled_crates,
-            }) = &row.evidence
-            else {
-                continue;
-            };
-            if !relevant_commands.contains(command.as_str()) {
-                continue;
-            }
-            if !compiled_crates.is_empty() {
-                pass_crates.insert(row.id.clone(), compiled_crates.clone());
-            }
-            let Ok(entries) = jj::tree_entries(&jj, &repository, &row.commit) else {
-                continue;
-            };
-            let blobs = TreeBlobs {
-                jj: &jj,
-                repository: &repository,
-            };
-            let tree = TreeSnapshot::new(Some(&entries), &blobs);
-            let inputs = ResolvedInputs::rust_for_tree(&tree);
-            // The pass ran the failure's own command, so it built the same
-            // target kinds; any crate it compiled is covered.
-            if let Some(crates) =
-                crate::execution::selection::command_compiled_crates(command, &inputs, &tree)
-            {
-                pass_crates
-                    .entry(row.id.clone())
-                    .or_default()
-                    .extend(crates);
-            }
-        }
+        let pass_crates = compile_pass_crates(&jj, &repository, &observations, &relevant_commands);
         (observations, failures, pass_crates)
     })
     .await
@@ -325,20 +277,10 @@ pub(super) async fn evaluate(
             if group.is_empty() {
                 continue;
             }
-            let covered = policy::covered_platforms(
-                &group,
-                &passes,
-                &depth,
-                &viable,
-                |pass, failed| {
-                    pass_crates
-                        .get(&pass.id)
-                        .is_some_and(|crates| fingerprint.crates.is_subset(crates))
-                        && matches!((&pass.evidence, &failed.evidence),
-                    (Some(super::StoredCompileEvidence::Passed { command: pass, .. }),
-                     Some(super::StoredCompileEvidence::Failed { command: failed, .. })) if pass == failed)
-                },
-            );
+            let covered =
+                policy::covered_platforms(&group, &passes, &depth, &viable, |pass, failed| {
+                    pass_covers(pass, failed, &fingerprint.crates, &pass_crates)
+                });
             if covered.len() != viable.len() {
                 continue;
             }
@@ -380,6 +322,89 @@ pub(super) async fn evaluate(
     Ok(held)
 }
 
+pub(super) fn fingerprint_sites(fingerprint: &CompileFingerprint) -> BTreeSet<String> {
+    fingerprint
+        .diagnostics
+        .iter()
+        .flat_map(|d| d.sites.iter().map(|(path, _, _)| path.clone()))
+        .collect()
+}
+
+pub(super) fn unchanged_compile_inputs(
+    inputs: &ResolvedInputs,
+    crates: &BTreeSet<String>,
+    sites: &BTreeSet<String>,
+    changes: &[String],
+) -> bool {
+    let Some(mut roots) = inputs.diagnostic_crate_roots(
+        crates.iter().map(String::as_str),
+        sites.iter().map(String::as_str),
+    ) else {
+        return false;
+    };
+    // A repair can live in anything the failing crates build against.
+    let Some(dependencies) = inputs.rust_dependency_roots(crates.iter().map(String::as_str)) else {
+        return false;
+    };
+    roots.extend(dependencies);
+    !policy::touches_compile_inputs(changes, &roots, sites)
+}
+
+pub(super) fn compile_pass_crates(
+    jj: &JjEnv,
+    repository: &Path,
+    observations: &[Candidate],
+    relevant_commands: &BTreeSet<&str>,
+) -> HashMap<String, BTreeSet<String>> {
+    let mut pass_crates = HashMap::new();
+    for row in observations.iter().filter(|row| row.passed) {
+        let Some(super::StoredCompileEvidence::Passed {
+            command,
+            compiled_crates,
+        }) = &row.evidence
+        else {
+            continue;
+        };
+        if !relevant_commands.contains(command.as_str()) {
+            continue;
+        }
+        if !compiled_crates.is_empty() {
+            pass_crates.insert(row.id.clone(), compiled_crates.clone());
+        }
+        let Ok(entries) = jj::tree_entries(jj, repository, &row.commit) else {
+            continue;
+        };
+        let blobs = TreeBlobs { jj, repository };
+        let tree = TreeSnapshot::new(Some(&entries), &blobs);
+        let inputs = ResolvedInputs::rust_for_tree(&tree);
+        // The pass ran the failure's own command, so it built the same
+        // target kinds; any crate it compiled is covered.
+        if let Some(crates) =
+            crate::execution::selection::command_compiled_crates(command, &inputs, &tree)
+        {
+            pass_crates
+                .entry(row.id.clone())
+                .or_default()
+                .extend(crates);
+        }
+    }
+    pass_crates
+}
+
+pub(super) fn pass_covers(
+    pass: &Candidate,
+    failed: &Candidate,
+    crates: &BTreeSet<String>,
+    pass_crates: &HashMap<String, BTreeSet<String>>,
+) -> bool {
+    pass_crates
+        .get(&pass.id)
+        .is_some_and(|built| crates.is_subset(built))
+        && matches!((&pass.evidence, &failed.evidence),
+            (Some(super::StoredCompileEvidence::Passed { command: pass, .. }),
+             Some(super::StoredCompileEvidence::Failed { command: failed, .. })) if pass == failed)
+}
+
 fn raw_failure_for_row(row: &Candidate) -> Option<CompileFailure> {
     match &row.evidence {
         Some(evidence) => evidence.failure(),
@@ -398,26 +423,7 @@ pub(super) fn normalize_fingerprint(
     inputs: &ResolvedInputs,
     packages: &BTreeSet<(String, String)>,
 ) -> Option<CompileFingerprint> {
-    let measured_roots = packages
-        .iter()
-        .filter_map(|(name, absolute)| {
-            let root = inputs.rust_crate_root(name)?.trim_end_matches('/');
-            let prefix = absolute.strip_suffix(root)?;
-            prefix.ends_with('/').then_some(prefix)
-        })
-        .collect::<BTreeSet<_>>();
-    let resolve = |path: &str| {
-        if let Some(relative) = normalize_source_path(path, None, entries) {
-            return Some(relative);
-        }
-        let matches = measured_roots
-            .iter()
-            .filter_map(|root| normalize_source_path(path, Some(root), entries))
-            .collect::<BTreeSet<_>>();
-        (matches.len() == 1)
-            .then(|| matches.into_iter().next())
-            .flatten()
-    };
+    let resolve = source_resolver(entries, inputs, packages);
     fingerprint.diagnostics = fingerprint
         .diagnostics
         .into_iter()
@@ -433,6 +439,33 @@ pub(super) fn normalize_fingerprint(
         })
         .collect::<Option<BTreeSet<_>>>()?;
     Some(fingerprint)
+}
+
+pub(super) fn source_resolver<'a>(
+    entries: &'a [(String, String)],
+    inputs: &ResolvedInputs,
+    packages: &BTreeSet<(String, String)>,
+) -> impl Fn(&str) -> Option<String> + 'a {
+    let measured_roots = packages
+        .iter()
+        .filter_map(|(name, absolute)| {
+            let root = inputs.rust_crate_root(name)?.trim_end_matches('/');
+            let prefix = absolute.strip_suffix(root)?;
+            prefix.ends_with('/').then(|| prefix.to_owned())
+        })
+        .collect::<BTreeSet<_>>();
+    move |path: &str| {
+        if let Some(relative) = normalize_source_path(path, None, entries) {
+            return Some(relative);
+        }
+        let matches = measured_roots
+            .iter()
+            .filter_map(|root| normalize_source_path(path, Some(root), entries))
+            .collect::<BTreeSet<_>>();
+        (matches.len() == 1)
+            .then(|| matches.into_iter().next())
+            .flatten()
+    }
 }
 
 /// Rustc normally prints paths relative to Cargo's workspace root. Some

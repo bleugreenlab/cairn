@@ -1,5 +1,8 @@
-//! Compiler evidence for automatic review lanes.
+//! Compiler evidence for automatic review lanes and read-only incident advisories.
+mod advisory;
 mod evaluator;
+
+pub(crate) use advisory::{launch_advisory, run_advisory};
 mod policy;
 mod review;
 pub(crate) mod store;

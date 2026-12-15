@@ -591,6 +591,7 @@ pub(super) fn enqueue_or_start(
     // enqueue and therefore before any provider work.
     confirm_paced_launch(orch, prepared, provider_account_id.as_deref())?;
     let snapshot = crate::storage::PreparedOrdinaryLaunch {
+        launch_branch: prepared.launch_branch.clone(),
         resume_json: prepared.resume_json.clone(),
         request_id: request_id.clone(),
         job_id: prepared.job_id.clone(),
@@ -810,6 +811,7 @@ fn defer_stateless_start(
         .take()
         .unwrap_or_else(|| orch.claim_job_launch(&prepared.job_id, &prepared.run_id));
     let mut deferred = PreparedJob {
+        launch_branch: prepared.launch_branch.clone(),
         resume_json: prepared.resume_json.clone(),
         job_id: prepared.job_id.clone(),
         project_id: prepared.project_id.clone(),
@@ -1672,6 +1674,7 @@ fn start_leased_inner(
         Some(&snapshot.execution_id),
         identity_override,
         super::lifecycle::prepared_launch_author(snapshot.origin, snapshot.resume_json.as_deref()),
+        snapshot.launch_branch.as_ref(),
     );
     *registration = orch
         .process_state
@@ -3843,6 +3846,7 @@ mod tests {
         )
         .await;
         let prepared = |orch: &Orchestrator| super::PreparedJob {
+            launch_branch: None,
             resume_json: None,
             job_id: "j".into(),
             project_id: "p".into(),
@@ -3995,6 +3999,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let snapshot = crate::storage::PreparedOrdinaryLaunch {
+            launch_branch: None,
             resume_json: None,
             request_id: "req".into(), job_id: "j".into(), run_id: "cold".into(), session_id: "s".into(), turn_id: "t".into(), execution_id: "e".into(), prompt: "queued hello".into(), reason: crate::models::TurnStartReason::FollowUp,
             session_start: crate::storage::PreparedSessionStart::New { session_id: "s".into() }, model: String::new(), agent_config: serde_json::Value::Null, output_schema: None,
@@ -5980,6 +5985,7 @@ mod tests {
 
     fn stateless_prepared(orch: &Orchestrator) -> super::PreparedJob {
         super::PreparedJob {
+            launch_branch: None,
             resume_json: None,
             job_id: "j".into(),
             project_id: "p".into(),

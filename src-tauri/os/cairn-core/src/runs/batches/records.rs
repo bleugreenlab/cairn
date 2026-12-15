@@ -69,6 +69,11 @@ pub(crate) struct PersistedResolution {
 /// and its status before the batch), which no routed batch has.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PersistedSettlement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compile_coordinates: Option<super::super::branch::RunCompileCoordinates>,
+    /// Only the attempt bound to the recorded checkout may use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compile_attempt: Option<String>,
     /// Grant time, distinct from the durable row's filing time.
     #[serde(default)]
     pub granted_ms: Option<i64>,
@@ -168,6 +173,8 @@ impl PersistedSettlement {
                 ..Default::default()
             },
             granted_ms: None,
+            compile_coordinates: None,
+            compile_attempt: None,
             commit_msg: commit_msg.map(str::to_string),
             verdict_only: false,
             revision_label: None,
@@ -313,6 +320,8 @@ pub enum BatchResidence {
 /// function with the same context. That is what makes publication
 /// duration-invariant by construction rather than by two code paths agreeing.
 pub struct RunBatchSettlement {
+    pub compile_coordinates: Option<super::super::branch::RunCompileCoordinates>,
+    pub compile_attempt: Option<String>,
     /// The standing grants this batch cites, logged as uses once the
     /// executor reports the items it ran.
     pub cited: Option<crate::standing_grants::Cited>,
@@ -361,10 +370,20 @@ pub struct RunBatchSettlement {
 }
 
 impl RunBatchSettlement {
+    pub fn apply_compile_binding(&mut self, control: &super::BatchControl) {
+        let bound = control.persisted();
+        self.compile_attempt = bound
+            .as_ref()
+            .and_then(|record| record.compile_attempt.clone());
+        self.compile_coordinates = bound.and_then(|record| record.compile_coordinates);
+    }
+
     /// The settlement's data half, for the batch's durable row.
     pub fn persist(&self, residence: BatchResidence) -> PersistedSettlement {
         PersistedSettlement {
             granted_ms: None,
+            compile_coordinates: self.compile_coordinates.clone(),
+            compile_attempt: self.compile_attempt.clone(),
             request: self.request.clone(),
             commit_msg: self.commit_msg.clone(),
             verdict_only: self.verdict_only,
@@ -425,6 +444,8 @@ impl RunBatchSettlement {
             // A batch settled after a runner restart carries no citation in
             // its persisted record, so its uses are not logged.
             cited: None,
+            compile_coordinates: persisted.compile_coordinates.clone(),
+            compile_attempt: persisted.compile_attempt.clone(),
             request: persisted.request.clone(),
             run_context,
             commit_msg: persisted.commit_msg.clone(),

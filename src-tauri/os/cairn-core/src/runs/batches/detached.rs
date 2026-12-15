@@ -128,6 +128,8 @@ pub struct LateReport {
     pub(crate) verdict: String,
     pub(crate) machine: String,
     pub(crate) received_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) compile_footer: String,
     /// The commit its machine sealed, which was not published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) commit: Option<String>,
@@ -1458,7 +1460,7 @@ fn late_publication_sentence(batch: &DetachedBatch, late: &LateReport) -> String
 /// Cairn's second notice for a lost batch whose machine reported afterwards.
 pub fn late_notice_sentence(batch: &DetachedBatch, late: &LateReport) -> String {
     format!(
-        "Your run batch '{}' ({}), settled lost at {} ({}), reported afterwards from {}: {}. {}",
+        "Your run batch '{}' ({}), settled lost at {} ({}), reported afterwards from {}: {}. {}{}",
         label_of(batch),
         batch.handle(),
         batch
@@ -1471,7 +1473,8 @@ pub fn late_notice_sentence(batch: &DetachedBatch, late: &LateReport) -> String 
             .unwrap_or("no evidence was recorded"),
         late.machine,
         late.verdict,
-        late_publication_sentence(batch, late)
+        late_publication_sentence(batch, late),
+        late.compile_footer
     )
 }
 
@@ -2407,10 +2410,14 @@ pub(crate) async fn report_late(
     db: &LocalDb,
     request_id: &str,
     late: &LateReport,
+    outcome: &crate::fleet::CellOutcome,
 ) -> Result<bool, String> {
     let mut late = late.clone();
     if let Some(batch) = load(db, request_id).await? {
-        if batch.state == DetachedState::Lost {
+        if batch.state == DetachedState::Lost && batch.late_report.is_none() {
+            late.compile_footer =
+                super::settlement::adopted_compile_footer(orch, batch.settlement.as_ref(), outcome)
+                    .await;
             if let Some(evidence) = batch.lost_evidence.as_deref() {
                 log::info!(
                     "late result for run batch {request_id} discarded ({evidence}): {}",

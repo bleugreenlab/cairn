@@ -571,6 +571,132 @@ pub(super) async fn open_repair_for_observation(
     .await
 }
 
+pub(super) struct FiledCompileObservation {
+    pub(super) issue_id: String,
+    pub(super) id: String,
+    pub(super) commit: String,
+    pub(super) platform: String,
+    pub(super) ran_at: i64,
+    pub(super) evidence: super::checks::StoredCompileEvidence,
+}
+
+/// An incident's class describes how it was filed, not what its compiler saw.
+pub(super) async fn filed_compile_observations(
+    db: &LocalDb,
+    project: &str,
+    ancestry: &[String],
+) -> DbResult<Vec<FiledCompileObservation>> {
+    let ancestry = serde_json::to_string(ancestry).map_err(|e| DbError::Row(e.to_string()))?;
+    let rows = db.query_all(
+        format!(
+            "SELECT DISTINCT i.id,o.id,o.commit_sha,o.verdict_platform,o.ran_at,o.compile_diagnostic_json
+             FROM main_incident_evidence e
+             JOIN issues i ON i.id=e.issue_id AND i.project_id=e.project_id
+             JOIN projects p ON p.id=e.project_id
+             JOIN check_result_observations o ON o.project_id=e.project_id AND
+               (e.observation_id=o.id OR e.observation_id=
+                'cairn://p/' || lower(p.key) || '/check-observations/' ||
+                COALESCE(CASE WHEN o.number>0 THEN CAST(o.number AS TEXT) END,o.public_handle,o.id))
+             WHERE e.project_id=?1 AND e.filed_at IS NOT NULL AND {OPEN_INCIDENT_ISSUE_SQL}
+               AND o.commit_sha IN (SELECT value FROM json_each(?2))
+               AND o.verdict='failed' AND o.exit_code!=0 AND o.failure_kind IS NULL
+               AND o.verdict_platform IS NOT NULL AND o.compile_diagnostic_json IS NOT NULL
+             ORDER BY o.ran_at DESC,o.id,i.id LIMIT 257"
+        ),
+        params![project.to_string(), ancestry],
+        |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?, row.i64(4)?, row.text(5)?)),
+    ).await?;
+    if rows.len() > 256 {
+        return Err(DbError::Row(
+            "filed compile evidence exceeded the advisory bound".into(),
+        ));
+    }
+    Ok(rows
+        .into_iter()
+        .filter_map(|(issue_id, id, commit, platform, ran_at, json)| {
+            let evidence = serde_json::from_str(&json).ok()?;
+            if !matches!(
+                evidence,
+                super::checks::StoredCompileEvidence::Failed { .. }
+            ) {
+                return None;
+            }
+            Some(FiledCompileObservation {
+                issue_id,
+                id,
+                commit,
+                platform,
+                ran_at,
+                evidence,
+            })
+        })
+        .collect())
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct CompileIncidentLinks {
+    pub(super) uri: String,
+    pub(super) fixes: Vec<String>,
+    pub(super) landings: Vec<String>,
+}
+
+/// Read open state and owners together. Resolved owners are not shown, but
+/// their recorded landings can still prove that the branch has the repair.
+pub(super) async fn compile_incident_links(
+    db: &LocalDb,
+    project: &str,
+    issue: &str,
+) -> DbResult<Option<CompileIncidentLinks>> {
+    let (project, issue) = (project.to_string(), issue.to_string());
+    db.read(|conn| {
+        let (project, issue) = (project.clone(), issue.clone());
+        Box::pin(async move {
+            let mut rows = conn.query(format!(
+                "SELECT 0,i.id,{OPEN_INCIDENT_ISSUE_SQL} FROM issues i WHERE i.project_id=?1 AND i.id=?2
+                 UNION ALL
+                 SELECT 1,i.id,{OPEN_INCIDENT_ISSUE_SQL} FROM main_incident_fixes f
+                 JOIN issues i ON i.id=f.fix_issue_id
+                 WHERE f.project_id=?1 AND f.incident_issue_id=?2 AND f.cleared_at IS NULL
+                 ORDER BY 1,2"
+            ), params![project.as_str(),issue.as_str()]).await?;
+            let Some(incident) = rows.next().await? else { return Ok(None) };
+            if incident.i64(0)? != 0 || incident.i64(2)? == 0 {
+                return Ok(None);
+            }
+            let uri = relations::issue_uri_for_id(conn, &issue).await?;
+            let mut fixes = Vec::new();
+            let mut owners = vec![issue];
+            while let Some(fix) = rows.next().await? {
+                let id = fix.text(1)?;
+                if fix.i64(2)? != 0 {
+                    fixes.push(relations::issue_uri_for_id(conn,&id).await?);
+                }
+                owners.push(id);
+            }
+            fixes.sort_unstable();
+            let owners = serde_json::to_string(&owners).map_err(|e| DbError::Row(e.to_string()))?;
+            let mut rows = conn.query(
+                "SELECT DISTINCT m.merged_commit FROM merge_requests m
+                 LEFT JOIN jobs j ON j.project_id=m.project_id AND j.id=COALESCE(
+                     (SELECT a.parent_job_id FROM action_runs a WHERE a.id=m.job_id),m.job_id)
+                 WHERE m.project_id=?1 AND m.status='merged'
+                   AND m.merged_commit IS NOT NULL
+                   AND COALESCE(m.issue_id,j.issue_id) IN (SELECT value FROM json_each(?2))
+                 ORDER BY m.merged_commit LIMIT 129",
+                params![project.as_str(),owners.as_str()],
+            ).await?;
+            let mut landings = Vec::new();
+            while let Some(row) = rows.next().await? {
+                landings.push(row.text(0)?);
+                if landings.len() > 128 {
+                    return Err(DbError::Row("repair landings exceeded the advisory bound".into()));
+                }
+            }
+            Ok(Some(CompileIncidentLinks { uri,fixes,landings }))
+        })
+    }).await
+}
+
 fn signature_change_note(prior: &OpenIdentityIncident, draft: &IncidentDraft) -> String {
     fn excerpt(signature: &str) -> String {
         const LIMIT: usize = 2000;

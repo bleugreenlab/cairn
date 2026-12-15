@@ -2216,10 +2216,27 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     run_db(update_job_coordinate(
         owning_db.clone(),
         job_id.to_string(),
-        branch,
+        branch.clone(),
         base_commit,
         chrono::Utc::now().timestamp() as i32,
     ))?;
+    let launch_branch = match (branch.as_deref(), agent_start_commit.as_deref()) {
+        (Some(branch), Some(head)) => run_db_borrowed(async {
+            Ok(crate::orchestrator::session::capture_launch_branch(
+                orch,
+                &owning_db,
+                &job.project_id,
+                Path::new(&repo_path),
+                job_id,
+                branch,
+                Some(head),
+            )
+            .await)
+        })
+        .ok()
+        .flatten(),
+        _ => None,
+    };
 
     let _ = orch.services.emitter.emit(
         "job-activated",
@@ -2421,6 +2438,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     );
 
     Ok(JobPreparation::Prepared(Box::new(PreparedJob {
+        launch_branch,
         resume_json: None,
         job_id: job_id.to_string(),
         project_id: job.project_id,
@@ -5711,6 +5729,7 @@ fn continue_job_launch_locked_inner(
         let started = super::start_prepared_job_session(
             orch,
             PreparedJob {
+                launch_branch: None,
                 resume_json: {
                     let mut held = HeldContinuation::capture(
                         message,
@@ -12284,6 +12303,7 @@ mod tests {
             .unwrap()
             .unwrap_or_default();
         let overtaken = crate::storage::PreparedOrdinaryLaunch {
+            launch_branch: None,
             resume_json: None,
             request_id: "req-overtaken".into(),
             job_id: "j".into(),

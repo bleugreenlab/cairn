@@ -229,6 +229,7 @@ fn create_child_task_inner(
     super::start_prepared_job_session(
         orch,
         PreparedJob {
+            launch_branch: None,
             resume_json: None,
             job_id: job_id.clone(),
             project_id,

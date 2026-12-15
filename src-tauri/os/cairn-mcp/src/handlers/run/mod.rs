@@ -823,6 +823,11 @@ pub mod slot_publication_testing {
         let persisted: PersistedSettlement = serde_json::from_str(&recorded).unwrap();
         assert!(persisted.granted_ms.is_some());
         assert_eq!(persisted.bound_commit_for_test().unwrap(), sibling_head);
+        let attribution = serde_json::to_value(&persisted).unwrap();
+        assert_eq!(attribution["compile_coordinates"]["head"], sibling_head);
+        assert_eq!(attribution["compile_coordinates"]["base"], fx.base);
+        assert_eq!(attribution["compile_coordinates"]["base_ref"], "main");
+        assert_eq!(attribution["compile_attempt"], bound_request.attempt_id);
         assert_eq!(
             persisted.routed_request.as_ref().unwrap().base_commit,
             sibling_head
@@ -834,6 +839,8 @@ pub mod slot_publication_testing {
         .await
         .unwrap();
         let mut settlement = RunBatchSettlement {
+            compile_coordinates: None,
+            compile_attempt: None,
             cited: None,
             request: request.clone(),
             run_context: Some(context),
@@ -1050,6 +1057,13 @@ pub mod slot_publication_testing {
             .unwrap()
             .unwrap();
         let persisted: PersistedSettlement = serde_json::from_str(&stored).unwrap();
+        let attribution = serde_json::to_value(&persisted).unwrap();
+        assert_eq!(
+            attribution["compile_coordinates"]["head"],
+            restart_sibling.head
+        );
+        assert_eq!(attribution["compile_coordinates"]["base"], fx.base);
+        assert_eq!(attribution["compile_attempt"], restarted_request.attempt_id);
         fx.delta = sibling_delta;
         let (_, result_delta) = absorbing_delta(&fx, &[("restart-result.rs", "adopted\n")]);
         let tree = git_stdout(
@@ -2929,7 +2943,24 @@ async fn prepare_and_run_batch(
                 node_scratch: node_scratch.as_ref().map(|(grant, _)| grant.clone()),
                 grant_widening: cited.as_ref().map(|cited| cited.widening.clone()),
             };
+            let compile_coordinates = if let Some(target) = branch_target.as_ref() {
+                target.run_compile_coordinates()
+            } else if !commit_present {
+                match logical_resolution.as_ref() {
+                    Some(resolution) => {
+                        cairn_core::internal::runs::branch::own_run_compile_coordinates(
+                            orch, request, resolution,
+                        )
+                        .await
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             let settlement = RunBatchSettlement {
+                compile_coordinates,
+                compile_attempt: None,
                 cited: cited.clone(),
                 node_scratch: node_scratch.map(|(_, resolved)| resolved.scratch),
                 scratch_affinity,
@@ -2978,6 +3009,8 @@ async fn prepare_and_run_batch(
         stop_on_error,
     };
     let settlement = RunBatchSettlement {
+        compile_coordinates: None,
+        compile_attempt: None,
         cited: None,
         request: request.clone(),
         run_context,
@@ -3933,6 +3966,7 @@ async fn settle_bound_joined_batch(
     joined: Result<BatchAttempts, tokio::task::JoinError>,
     ceiling_detail: Option<String>,
 ) -> SettledRunBatch {
+    settlement.apply_compile_binding(control);
     if let Some(bound) = control.bound.get() {
         settlement.logical_resolution = Some(bound.clone());
         if let Some(request) = settlement.routed_request.as_mut() {
@@ -8044,6 +8078,8 @@ pub mod host_batch_testing {
         // a repository this fixture does not have. Verdict-only settles through
         // the same publication-free tail a host batch's result reaches anyway.
         let settlement = RunBatchSettlement {
+            compile_coordinates: None,
+            compile_attempt: None,
             cited: None,
             request: request.clone(),
             run_context: Some(context.clone()),

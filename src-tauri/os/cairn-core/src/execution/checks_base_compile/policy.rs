@@ -62,15 +62,27 @@ pub(super) fn covered_platforms<'a>(
     viable: &BTreeSet<&'a str>,
     pass_covers: impl Fn(&Candidate, &Candidate) -> bool,
 ) -> BTreeMap<&'a str, &'a Candidate> {
+    covered_platforms_with_recovery(failures, passes, depth, viable, pass_covers, |_, _| false)
+}
+
+pub(super) fn covered_platforms_with_recovery<'a>(
+    failures: &[&'a Candidate],
+    passes: &[&Candidate],
+    depth: &BTreeMap<&str, usize>,
+    viable: &BTreeSet<&'a str>,
+    pass_covers: impl Fn(&Candidate, &Candidate) -> bool,
+    additional_recovery: impl Fn(&Candidate, &Candidate) -> bool,
+) -> BTreeMap<&'a str, &'a Candidate> {
     let newer_pass = |platform: &str, failure: &Candidate| {
         let Some(failure_depth) = depth.get(failure.commit.as_str()) else {
             return false;
         };
         passes.iter().any(|pass| {
             pass.platform == platform
-                && depth
+                && (depth
                     .get(pass.commit.as_str())
                     .is_some_and(|d| d < failure_depth)
+                    || additional_recovery(pass, failure))
                 && pass_covers(pass, failure)
         })
     };

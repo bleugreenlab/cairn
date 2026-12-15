@@ -731,6 +731,7 @@ fn start_call_run_now(orch: &Orchestrator, prepared: &PreparedCallRun) -> Result
         prepared.execution_id.as_deref(),
         None,
         cairn_models::interface::session::InputAuthor::Operator,
+        None,
     )?;
 
     // Mark the call's process ACTIVE (CAIRN-2526). A call establishes no DB turn

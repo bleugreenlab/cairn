@@ -640,107 +640,117 @@ pub async fn settle_routed_run_batch(
     };
     let mut publication_request = settlement.routed_request.clone();
     if let Some(request) = publication_request.as_mut() {
-        request.attempt_id = attempt_id;
+        request.attempt_id = attempt_id.clone();
     }
-    let (outcomes, routed_delta, routed_tracked_modifications) = match serde_json::from_str::<
-        Vec<cairn_common::executor_protocol::ProcessBatchItemOutcome>,
-    >(&output)
-    {
-        Ok(mut items) => {
-            if let Some(run_context) = settlement.run_context.as_ref() {
-                crate::execution::cache::record_missed_cache_checkpoints(
+    let (outcomes, routed_delta, routed_tracked_modifications, attribution) =
+        match serde_json::from_str::<Vec<cairn_common::executor_protocol::ProcessBatchItemOutcome>>(
+            &output,
+        ) {
+            Ok(mut items) => {
+                let attribution = compile_footer(
                     orch,
-                    &run_context.job_id,
+                    settlement.compile_coordinates.as_ref(),
+                    settlement.compile_attempt.as_deref(),
+                    &attempt_id,
                     &items,
                 )
                 .await;
-            }
-            let typed: Vec<Option<String>> = parse_payload::<RunPayload>(&settlement.request)
-                .map(|payload| {
-                    payload
-                        .commands
-                        .into_iter()
-                        .map(|item| item.command)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let refused = profile_refused_commands(&items, &typed);
-            let grant_hint = match items
-                .iter()
-                .find_map(|item| item.withheld_login_provider.as_deref())
-            {
-                Some(provider) => Some(
-                    crate::standing_grants::withheld_login_sentence(
+                if let Some(run_context) = settlement.run_context.as_ref() {
+                    crate::execution::cache::record_missed_cache_checkpoints(
                         orch,
-                        settlement
-                            .run_context
-                            .as_ref()
-                            .map(|ctx| ctx.run_id.as_str()),
-                        provider,
+                        &run_context.job_id,
+                        &items,
                     )
-                    .await,
-                ),
-                None => None,
-            };
-            append_executor_withheld_logins(
-                orch,
-                &metadata.executor_id,
-                &typed,
-                grant_hint.as_ref(),
-                &mut items,
-            );
-            if let (Some(cited), Some(ctx)) =
-                (settlement.cited.as_ref(), settlement.run_context.as_ref())
-            {
-                let used: Vec<crate::standing_grants::UsedCommand> = items
-                    .iter()
-                    .map(|item| crate::standing_grants::UsedCommand {
-                        command: item.header.clone(),
-                        exit_code: item.exit_code.map(i64::from),
-                    })
-                    .collect();
-                crate::standing_grants::record_uses(orch, cited, &ctx.run_id, "batch", &used).await;
-            }
-            let (mut outcomes, took) = pace::time_batch(
-                items,
-                notes.pace.as_ref(),
-                metadata.duration_ms,
-                metadata.load_context.as_ref(),
-            );
-            // A tool its sandbox profile refused: the ready run request with
-            // no sandbox, on the machine that ran it, follows the note.
-            for (index, command) in refused {
-                if let Some(outcome) = outcomes.get_mut(index) {
-                    outcome.body.push_str("\n\n");
-                    outcome
-                        .body
-                        .push_str(&crate::authorization::fence::profile_refusal_offer(
-                            orch,
-                            &metadata.executor_id,
-                            &command,
-                        ));
+                    .await;
                 }
+                let typed: Vec<Option<String>> = parse_payload::<RunPayload>(&settlement.request)
+                    .map(|payload| {
+                        payload
+                            .commands
+                            .into_iter()
+                            .map(|item| item.command)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let refused = profile_refused_commands(&items, &typed);
+                let grant_hint = match items
+                    .iter()
+                    .find_map(|item| item.withheld_login_provider.as_deref())
+                {
+                    Some(provider) => Some(
+                        crate::standing_grants::withheld_login_sentence(
+                            orch,
+                            settlement
+                                .run_context
+                                .as_ref()
+                                .map(|ctx| ctx.run_id.as_str()),
+                            provider,
+                        )
+                        .await,
+                    ),
+                    None => None,
+                };
+                append_executor_withheld_logins(
+                    orch,
+                    &metadata.executor_id,
+                    &typed,
+                    grant_hint.as_ref(),
+                    &mut items,
+                );
+                if let (Some(cited), Some(ctx)) =
+                    (settlement.cited.as_ref(), settlement.run_context.as_ref())
+                {
+                    let used: Vec<crate::standing_grants::UsedCommand> = items
+                        .iter()
+                        .map(|item| crate::standing_grants::UsedCommand {
+                            command: item.header.clone(),
+                            exit_code: item.exit_code.map(i64::from),
+                        })
+                        .collect();
+                    crate::standing_grants::record_uses(orch, cited, &ctx.run_id, "batch", &used)
+                        .await;
+                }
+                let (mut outcomes, took) = pace::time_batch(
+                    items,
+                    notes.pace.as_ref(),
+                    metadata.duration_ms,
+                    metadata.load_context.as_ref(),
+                );
+                // A tool its sandbox profile refused: the ready run request with
+                // no sandbox, on the machine that ran it, follows the note.
+                for (index, command) in refused {
+                    if let Some(outcome) = outcomes.get_mut(index) {
+                        outcome.body.push_str("\n\n");
+                        outcome
+                            .body
+                            .push_str(&crate::authorization::fence::profile_refusal_offer(
+                                orch,
+                                &metadata.executor_id,
+                                &command,
+                            ));
+                    }
+                }
+                // Beside the machine's name, which every executed batch opens with.
+                if let Some(line) = notes.ran_on.as_mut() {
+                    line.push(' ');
+                    line.push_str(&took);
+                }
+                (outcomes, mutation_delta, tracked_modifications, attribution)
             }
-            // Beside the machine's name, which every executed batch opens with.
-            if let Some(line) = notes.ran_on.as_mut() {
-                line.push(' ');
-                line.push_str(&took);
+            Err(error) => {
+                // The commands ran; only their result is unreadable, so this is a
+                // publication failure and must classify as one.
+                let failure = RunFailure::NotPublished(format!(
+                    "their result could not be read back ({error})."
+                ));
+                return SettledRunBatch::failure(failure.text(), failure.status());
             }
-            (outcomes, mutation_delta, tracked_modifications)
-        }
-        Err(error) => {
-            // The commands ran; only their result is unreadable, so this is a
-            // publication failure and must classify as one.
-            let failure =
-                RunFailure::NotPublished(format!("their result could not be read back ({error})."));
-            return SettledRunBatch::failure(failure.text(), failure.status());
-        }
-    };
+        };
     let notes = PlacementNotes {
         scratch: scratch_note,
         ..notes
     };
-    off_frame(|| {
+    let mut settled = off_frame(|| {
         settle_run_batch(
             orch,
             settlement,
@@ -753,6 +763,97 @@ pub async fn settle_routed_run_batch(
             metadata.cell_origin.as_ref(),
         )
     })
+    .await;
+    if !settled.suspended {
+        settled.text.push_str(&attribution);
+    }
+    settled
+}
+
+/// Match executor-captured output, not the rendered item or the placement selector.
+async fn compile_footer(
+    orch: &Orchestrator,
+    coordinates: Option<&super::super::branch::RunCompileCoordinates>,
+    bound_attempt: Option<&str>,
+    attempt: &str,
+    items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
+) -> String {
+    let Some(coordinates) = coordinates.filter(|_| bound_attempt == Some(attempt)) else {
+        return String::new();
+    };
+    let Ok(db) = crate::execution::routing::routing_db_for_id(&orch.db, &coordinates.project).await
+    else {
+        return String::new();
+    };
+    let mut footer = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let Some(platform) = failed_compile_platform(item) else {
+            continue;
+        };
+        let advisory = crate::execution::checks_base_compile::run_advisory(
+            orch,
+            &db,
+            &coordinates.project,
+            &coordinates.base_ref,
+            &coordinates.base,
+            &coordinates.head,
+            platform,
+            &item.body,
+        )
+        .await;
+        if let Some(advisory) = advisory {
+            let line = advisory.run_line();
+            if seen.insert(advisory.incident_uri) {
+                footer.push_str("\n\n");
+                footer.push_str(&line);
+            }
+        }
+    }
+    footer
+}
+
+fn failed_compile_platform(
+    item: &cairn_common::executor_protocol::ProcessBatchItemOutcome,
+) -> Option<&str> {
+    (!item.succeeded
+        && !item.suspended
+        && !item.timed_out
+        && item.stop.is_none()
+        && item.teardown.is_none()
+        && item.profile_refusal.is_none()
+        && item.sandbox_denials.is_empty()
+        && item.exit_code.is_some_and(|code| (1..128).contains(&code)))
+    .then_some(item.verdict_platform.as_deref())
+    .flatten()
+}
+
+pub(super) async fn adopted_compile_footer(
+    orch: &Orchestrator,
+    persisted: Option<&PersistedSettlement>,
+    outcome: &CellOutcome,
+) -> String {
+    let (
+        Some(persisted),
+        CellOutcome::Completed {
+            attempt_id, output, ..
+        },
+    ) = (persisted, outcome)
+    else {
+        return String::new();
+    };
+    let Ok(items) = serde_json::from_str::<
+        Vec<cairn_common::executor_protocol::ProcessBatchItemOutcome>,
+    >(output) else {
+        return String::new();
+    };
+    compile_footer(
+        orch,
+        persisted.compile_coordinates.as_ref(),
+        persisted.compile_attempt.as_deref(),
+        attempt_id,
+        &items,
+    )
     .await
 }
 
@@ -1867,6 +1968,349 @@ pub(crate) fn run_batch_lost_with_process_text(opening: &str, commits: bool) -> 
         opening: opening.to_string(),
     }
     .text()
+}
+
+#[cfg(test)]
+mod compile_footer_tests {
+    use super::*;
+    use crate::execution::checks::{compile_failure, StoredCompileEvidence};
+    use crate::runs::branch::RunCompileCoordinates;
+    use cairn_common::executor_protocol::ProcessBatchItemOutcome;
+    use serde_json::json;
+
+    const DIAGNOSTIC: &str = concat!(
+        "error[E0308]: mismatched types\n",
+        "  --> os/cairn-core/src/lib.rs:1:1\n",
+        "   |\n",
+        "error: could not compile `cairn-core` (lib) due to 1 previous error\n",
+    );
+
+    fn failed_item(body: &str) -> ProcessBatchItemOutcome {
+        serde_json::from_value(json!({
+            "header": "cargo check", "body": body, "succeeded": false,
+            "suspended": false, "exitCode": 101, "startedAtUnixMs": 1,
+            "finishedAtUnixMs": 2, "durationMs": 1, "verdictPlatform": "linux",
+        }))
+        .unwrap()
+    }
+
+    fn completed(items: &[ProcessBatchItemOutcome]) -> CellOutcome {
+        CellOutcome::Completed {
+            request_id: "compile-run".into(),
+            attempt_id: "compile-attempt".into(),
+            exit_code: if items.iter().all(|item| item.succeeded) {
+                Some(0)
+            } else {
+                Some(101)
+            },
+            output: serde_json::to_string(items).unwrap(),
+            timed_out: false,
+            metadata: serde_json::from_value(json!({
+                "slotId": "cell", "cellEpoch": 1, "startedAtUnixMs": 1, "finishedAtUnixMs": 2,
+            }))
+            .unwrap(),
+            mutation_delta: None,
+            sandbox_denials: Vec::new(),
+            tracked_modifications: None,
+            node_scratch: None,
+        }
+    }
+
+    #[test]
+    fn only_a_failed_process_with_executor_platform_supplies_compile_evidence() {
+        let baseline = failed_item(DIAGNOSTIC);
+        assert_eq!(failed_compile_platform(&baseline), Some("linux"));
+        for item in [
+            ProcessBatchItemOutcome {
+                succeeded: true,
+                ..baseline.clone()
+            },
+            ProcessBatchItemOutcome {
+                timed_out: true,
+                ..baseline.clone()
+            },
+            ProcessBatchItemOutcome {
+                suspended: true,
+                ..baseline.clone()
+            },
+            ProcessBatchItemOutcome {
+                exit_code: None,
+                ..baseline.clone()
+            },
+            ProcessBatchItemOutcome {
+                exit_code: Some(137),
+                ..baseline.clone()
+            },
+            ProcessBatchItemOutcome {
+                verdict_platform: None,
+                ..baseline.clone()
+            },
+        ] {
+            assert_eq!(failed_compile_platform(&item), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_compile_footer_survives_adoption_without_changing_the_result() {
+        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let root = tempfile::tempdir().unwrap();
+        const SOURCE: &str = "src-tauri/os/cairn-core/src/lib.rs";
+        const OTHER_SOURCE: &str = "src-tauri/os/cairn-core/src/check_in_risk.rs";
+        const HEALTHY: &str = "mod check_in_risk;\npub fn answer() -> i32 { 42 }\n";
+        const BROKEN: &str = "mod check_in_risk;\npub fn answer() -> i32 { \"broken\" }\n";
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::jj::tests::init_project(&repo);
+        let git = |args: &[&str]| crate::jj::tests::git_stdout(&repo, args);
+        for (name, content) in [
+            (
+                "src-tauri/Cargo.toml",
+                "[workspace]\nmembers=['os/cairn-core']\n",
+            ),
+            (
+                "src-tauri/os/cairn-core/Cargo.toml",
+                "[package]\nname='cairn-core'\nversion='0.1.0'\n",
+            ),
+            (SOURCE, BROKEN),
+            (OTHER_SOURCE, "pub fn other() -> i32 { 42 }\n"),
+        ] {
+            let path = repo.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let cargo = |format: &str, expected: i32| {
+            let output = std::process::Command::new("cargo")
+                .current_dir(&repo)
+                .env("CARGO_TERM_COLOR", "never")
+                .args([
+                    "check",
+                    "--offline",
+                    "--manifest-path",
+                    "src-tauri/Cargo.toml",
+                    "--target-dir",
+                    root.path().join("target").to_str().unwrap(),
+                    "--message-format",
+                    format,
+                ])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{stdout}{stderr}");
+            format!("{stdout}{stderr}")
+        };
+        let human = cargo("human", 101);
+        let json_output = cargo("json", 101);
+        assert!(human.contains("error[E0308]"));
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "compiler regression"]);
+        let base = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let before_break = git(&["rev-parse", "HEAD^"]).trim().to_owned();
+        let (orch, db) = super::super::adopted::parked_cancel_testing::fixture(root.path()).await;
+        let jj = crate::jj::environment(&bin, &orch.config_dir);
+        let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+        db.execute(
+            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='p'",
+            (repo.to_string_lossy().into_owned(),),
+        )
+        .await
+        .unwrap();
+        let failure = compile_failure(&human, |path| Some(path.into())).unwrap();
+        let evidence = serde_json::to_string(&StoredCompileEvidence::Failed {
+            fingerprint: Some(failure.fingerprint),
+            command: "cargo check --manifest-path src-tauri/Cargo.toml -p cairn-core".into(),
+            cargo_packages: Default::default(),
+            targets: failure.targets,
+            diagnostics: Vec::new(),
+            diagnostics_omitted: 0,
+        })
+        .unwrap();
+        db.execute(
+            "INSERT INTO check_result_observations
+                (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+                duration_ms,cadence,output_tail,verdict_platform,compile_diagnostic_json)
+             VALUES('compile-observation','p',?1,'tree','rust-tests','input','env',101,'failed',
+                1,1,1,1,?2,5,'main','','linux',?3)",
+            cairn_db::turso::params![
+                base.as_str(),
+                chrono::Utc::now().timestamp_millis(),
+                evidence
+            ],
+        )
+        .await
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+             VALUES('compile-incident','p',19,'Compiler regression','active','active','none',1,1),
+                   ('compile-fix','p',20,'Fix the regression','active','active','none',1,1);
+             INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+             VALUES('p','e0308',1,'rust-tests','E0308','lane','compile-incident',1);
+             INSERT INTO main_incident_evidence
+                (project_id,fingerprint,event_key,draft_json,body,observation_id,author_principal_json,
+                 appearance_snapshot_json,created_at,issue_id,issue_uri,generation,comment_id,filed_at)
+             VALUES('p','e0308','observation:compile-observation','{}','regression','compile-observation',
+                 '{}','{}',1,'compile-incident','cairn://p/prj/19',1,'comment',1);
+             INSERT INTO main_incident_fixes(id,project_id,incident_issue_id,fix_issue_id,stamped_by_json,stamped_at)
+             VALUES('compile-link','p','compile-incident','compile-fix','{}',1);",
+        )
+        .await
+        .unwrap();
+
+        let orientation = |line: Option<&str>| {
+            crate::orchestrator::session::build_orientation_block(
+                "cairn://p/prj/1/1/builder",
+                Some("prj"),
+                None,
+                Some("main"),
+                None,
+                None,
+                None,
+                line,
+            )
+        };
+        let launch = crate::execution::checks_base_compile::launch_advisory(
+            &orch, &db, "p", "main", &base, &base,
+        )
+        .await
+        .unwrap()
+        .launch_line();
+        assert_eq!(
+            orientation(Some(&launch)),
+            orientation(None).replace(
+                "- Base branch: `main`\n",
+                &format!("- Base branch: `main`\n- {launch}\n")
+            ),
+        );
+        assert_eq!(launch, format!("Active main compile incident cairn://p/prj/19: `{SOURCE}:2` (E0308, observed on linux). Fix: cairn://p/prj/20."));
+        assert!(crate::execution::checks_base_compile::launch_advisory(
+            &orch,
+            &db,
+            "p",
+            "unrelated",
+            &base,
+            &base
+        )
+        .await
+        .is_none());
+
+        // A second real E0308 on a different file is not evidence of the incident.
+        std::fs::write(repo.join(SOURCE), HEALTHY).unwrap();
+        std::fs::write(
+            repo.join(OTHER_SOURCE),
+            "pub fn other() -> i32 { \"unrelated\" }\n",
+        )
+        .unwrap();
+        let unrelated = cargo("human", 101);
+        assert!(unrelated.contains("check_in_risk.rs"));
+        std::fs::write(repo.join(OTHER_SOURCE), "pub fn other() -> i32 { 42 }\n").unwrap();
+        let healthy = cargo("human", 0);
+        let outcome = completed(&[
+            failed_item(&human),
+            failed_item(&json_output),
+            failed_item(&unrelated),
+        ]);
+        let mut record = PersistedSettlement::for_test(None, None, None);
+        // A managed branch selector runs verdict-only, without a physical VCS.
+        record.verdict_only = true;
+        let roundtrip = |record: &PersistedSettlement| {
+            serde_json::from_str::<PersistedSettlement>(&serde_json::to_string(record).unwrap())
+                .unwrap()
+        };
+        let old = roundtrip(&record);
+        let settle = |record: PersistedSettlement, outcome: CellOutcome| {
+            let orch = &orch;
+            async move { testing::settle_routed_result(orch, "compile-run", &record, 3, outcome).await }
+        };
+        let baseline = settle(old.clone(), outcome.clone()).await;
+        assert!(!baseline.text.contains("cairn://p/prj/19"));
+        record.compile_coordinates = Some(RunCompileCoordinates {
+            project: "p".into(),
+            base_ref: "main".into(),
+            base: base.clone(),
+            head: base.clone(),
+        });
+        assert_eq!(
+            settle(record.clone(), outcome.clone()).await.text,
+            baseline.text,
+            "provisional coordinates do not authorize an advisory"
+        );
+        record.compile_attempt = Some("other-attempt".into());
+        assert_eq!(
+            settle(record.clone(), outcome.clone()).await.text,
+            baseline.text
+        );
+        record.compile_attempt = Some("compile-attempt".into());
+        let attributed = settle(record.clone(), outcome.clone()).await;
+        let footer = "\n\nMatches active main compile incident cairn://p/prj/19: `src-tauri/os/cairn-core/src/lib.rs:2` (E0308). Fix: cairn://p/prj/20.";
+        assert_eq!(attributed.text, format!("{}{footer}", baseline.text));
+        assert_eq!(attributed.items, baseline.items);
+        assert_eq!(attributed.verdict, baseline.verdict);
+        assert!(attributed.text.contains("check_in_risk.rs"));
+
+        record.detached = true;
+        let detached = settle(roundtrip(&record), outcome.clone()).await;
+        assert_eq!(detached.text, attributed.text);
+        let adopt = |record: PersistedSettlement, outcome: CellOutcome| {
+            let orch = &orch;
+            async move {
+                settle_adopted_result(orch, "compile-run", &record, 0, outcome, "remote").await
+            }
+        };
+        let (prior_text, prior_verdict) = adopt(old.clone(), outcome.clone()).await;
+        let (adopted_text, adopted_verdict) = adopt(roundtrip(&record), outcome.clone()).await;
+        assert_eq!(adopted_text, format!("{prior_text}{footer}"));
+        assert_eq!(adopted_verdict, prior_verdict);
+
+        let json_only = completed(&[failed_item(&json_output)]);
+        let without_advisory = settle(old.clone(), json_only.clone()).await;
+        let with_advisory = settle(record.clone(), json_only).await;
+        assert_eq!(
+            with_advisory.text,
+            format!("{}{footer}", without_advisory.text)
+        );
+        assert_eq!(with_advisory.items, without_advisory.items);
+
+        let unrelated_only = completed(&[failed_item(&unrelated)]);
+        assert_eq!(
+            settle(record.clone(), unrelated_only.clone()).await.text,
+            settle(old.clone(), unrelated_only).await.text,
+        );
+        let success = completed(&[ProcessBatchItemOutcome {
+            succeeded: true,
+            exit_code: Some(0),
+            ..failed_item(&healthy)
+        }]);
+        assert_eq!(
+            settle(record.clone(), success.clone()).await.text,
+            settle(old.clone(), success).await.text,
+        );
+        let repaired = record.clone();
+        // The live default is broken, but this execution pinned its predecessor.
+        let coordinates = record.compile_coordinates.as_mut().unwrap();
+        coordinates.base = before_break.clone();
+        coordinates.head = before_break;
+        assert_eq!(settle(record, outcome.clone()).await.text, baseline.text);
+
+        // Keep the incident and its owning fix open; the repaired default tree
+        // itself must invalidate the witness, even for an old bound result.
+        git(&["add", SOURCE]);
+        git(&["commit", "-m", "Repair the default branch"]);
+        let repair = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+        for (base, head) in [(&base, &base), (&repair, &repair)] {
+            let advisory = crate::execution::checks_base_compile::launch_advisory(
+                &orch, &db, "p", "main", base, head,
+            )
+            .await
+            .map(|notice| notice.launch_line());
+            assert_eq!(orientation(advisory.as_deref()), orientation(None));
+        }
+        let settled = settle(repaired, outcome).await;
+        assert_eq!(settled.text, baseline.text);
+        assert_eq!(settled.items, baseline.items);
+    }
 }
 
 #[cfg(test)]

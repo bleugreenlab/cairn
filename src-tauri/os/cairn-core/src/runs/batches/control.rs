@@ -1040,6 +1040,27 @@ impl BatchControl {
             }
             None => None,
         };
+        // A grant can replace the placement hint. In that case use the
+        // bound checkout, not the integration context of the provisional head.
+        let checkout = if let Some(bound) = bound.as_ref() {
+            persisted.compile_coordinates = tokio::time::timeout(
+                remaining().min(std::time::Duration::from_millis(500)),
+                branch::own_run_compile_coordinates(orch, &persisted.request, bound),
+            )
+            .await
+            .ok()
+            .flatten();
+            &bound.commit_id
+        } else {
+            &request.base_commit
+        };
+        persisted.compile_coordinates = persisted
+            .compile_coordinates
+            .filter(|coordinates| &coordinates.head == checkout);
+        persisted.compile_attempt = persisted
+            .compile_coordinates
+            .as_ref()
+            .map(|_| request.attempt_id.clone());
         persisted
             .granted_ms
             .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
@@ -1282,7 +1303,7 @@ impl BatchControl {
     }
 
     /// The settlement's data half as it stands now, placement included.
-    fn persisted(&self) -> Option<PersistedSettlement> {
+    pub(super) fn persisted(&self) -> Option<PersistedSettlement> {
         self.persisted
             .lock()
             .unwrap_or_else(|p| p.into_inner())
