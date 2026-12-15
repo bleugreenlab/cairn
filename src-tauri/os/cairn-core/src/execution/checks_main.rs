@@ -76,7 +76,10 @@ pub(crate) mod config_publication;
 mod corroboration;
 mod incident_sources;
 mod incidents;
+pub(crate) mod promotion;
 mod restart_streaks;
+
+use promotion::MERGE_QUEUE_CADENCE;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2989,6 +2992,35 @@ async fn attempt_lane(
             }
         }
     };
+    // The merge queue's filtered batch run checked this landing: the merge's
+    // whole-suite run waits for a later trigger. A receipt is never coverage,
+    // and an unreadable one runs the lane.
+    if context.trigger == Trigger::Merge {
+        match cairn_db::storage::check_promotions::filtered_receipt_on(
+            &db,
+            context.project_id,
+            context.commit,
+            &lane.check,
+            &lane.platform,
+        )
+        .await
+        {
+            Ok(receipt) => {
+                if promotion::merge_deferred_by_receipt(
+                    context.trigger,
+                    receipt.as_ref(),
+                    context.governing_revision,
+                ) {
+                    return LaneAttempt::Deferred;
+                }
+            }
+            Err(error) => log::warn!(
+                "main cadence {} on {}: merge-queue receipt unreadable, running: {error}",
+                lane.check,
+                lane.platform
+            ),
+        }
+    }
     if contract.cadence_deferred(&orch.fleet) {
         return LaneAttempt::Deferred;
     }
@@ -3970,6 +4002,18 @@ async fn tell_quiet_lane(
         .flatten()
         .flatten()
         .unwrap_or(covered.ran_at_ms);
+    // A promoted landing is main's row too: the lane was heard then.
+    let promoted = cairn_db::storage::check_promotions::newest_promoted_run(
+        db,
+        context.project_id,
+        &lane.check,
+        &lane.platform,
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|(_, ran_at)| ran_at);
+    let latest = latest.max(promoted.unwrap_or(i64::MIN));
     let now = now_ms();
     if let Some(row) = quiet_lane_row(lane, covered, latest, now) {
         record_heartbeat_row(orch, context.project_id, lane, row, now);
@@ -5039,6 +5083,27 @@ fn revision_label(revision: Option<&ConfigRevision>) -> String {
     }
 }
 
+/// A promotion's source observation read as main's row at `landed`: the
+/// source's own verdict, tests, audit and witness id, with the commit and
+/// governing revision main held. Chain depth, the configuration comparison and
+/// every rendering then read the landed commit.
+async fn load_promoted_row(
+    db: &LocalDb,
+    project_key: &str,
+    observation_id: &str,
+    landed: &str,
+    names: ExecutorNames<'_>,
+) -> Result<CadenceRow, String> {
+    let promotion = cairn_db::storage::check_promotions::promotion(db, observation_id, landed)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("observation {observation_id} is not promoted onto {landed}"))?;
+    let mut row = load_row(db, project_key, observation_id, names).await?;
+    row.commit = promotion.landed_commit_sha;
+    row.governing_revision = Some(promotion::landed_revision(&promotion.landed_revision)?);
+    Ok(row)
+}
+
 async fn load_row(
     db: &LocalDb,
     project_key: &str,
@@ -5281,7 +5346,7 @@ fn tree_order(chain: Option<&MainChain>, row: &CadenceRow) -> (usize, std::cmp::
 }
 
 /// Narrows [`latest_complete_row`]'s candidates; every field is optional.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct RowFilter<'a> {
     /// Only rows recorded for this input key.
     input_hash: Option<&'a str>,
@@ -5310,6 +5375,31 @@ struct RowFilter<'a> {
     /// chain was read from a base rather than main's tip: a cadence row off it
     /// observed a tree main held after the base.
     chain_only: bool,
+    /// Promotions count (the default): a landed batch observation promoted to
+    /// main's ledger ([`promotion`]) is read as main's row at its landed
+    /// commit. A `merge_queue` row is never a candidate as itself, so `false`
+    /// reads only runs armed on main itself, for a backstop that must observe
+    /// main rather than what the queue saw.
+    include_promoted: bool,
+}
+
+impl Default for RowFilter<'_> {
+    fn default() -> Self {
+        Self {
+            input_hash: None,
+            workspace_project: None,
+            workspace_target: None,
+            workspace_completion: false,
+            executor_id: None,
+            excluding: None,
+            commit: None,
+            other_than_executor: None,
+            main_chain: None,
+            adopted_observations: None,
+            chain_only: false,
+            include_promoted: true,
+        }
+    }
 }
 
 /// How many rows each of [`latest_complete_row`]'s reads returns, newest
@@ -5416,7 +5506,13 @@ async fn candidate_row(
         let sql = query.sql(predicate);
         async move {
             db.query_all(sql, bound, |row| {
-                Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)?))
+                Ok(Found {
+                    id: row.text(0)?,
+                    commit: row.text(1)?,
+                    cadence: row.text(2)?,
+                    ran_at: row.i64(3)?,
+                    promoted: false,
+                })
             })
             .await
             .map_err(|error| error.to_string())
@@ -5449,7 +5545,13 @@ async fn candidate_row(
                         let mut rows = conn.query(&sql, bound).await?;
                         let mut read = 0;
                         while let Some(row) = rows.next().await? {
-                            found.push((row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)?));
+                            found.push(Found {
+                                id: row.text(0)?,
+                                commit: row.text(1)?,
+                                cadence: row.text(2)?,
+                                ran_at: row.i64(3)?,
+                                promoted: false,
+                            });
                             read += 1;
                         }
                         full |= read >= scan;
@@ -5467,25 +5569,40 @@ async fn candidate_row(
         bound.extend(adopted.iter().cloned().map(SqlValue::Text));
         found.extend(read(&format!("id IN ({})", placeholders(adopted.len())), bound).await?);
     }
+    if filter.include_promoted {
+        let (rows, full) = promoted_candidates(db, project_id, lane, &filter, scan).await?;
+        saturated |= full;
+        found.extend(rows);
+    }
     let mut seen = HashSet::new();
-    let mut candidates: Vec<(String, (usize, std::cmp::Reverse<i64>))> = found
+    // (id, the landed commit a promotion answers for, order)
+    type Ranked = (String, Option<String>, (usize, std::cmp::Reverse<i64>));
+    let mut candidates: Vec<Ranked> = found
         .into_iter()
-        .filter(|(id, ..)| seen.insert(id.clone()))
-        .filter_map(|(id, commit, cadence, ran_at)| {
-            let depth = filter.main_chain.and_then(|chain| chain.depth(&commit));
-            let accepted_workspace = filter.workspace_project.is_some() && adopted.contains(&id);
-            if depth.is_none() && (filter.chain_only || (cadence != "main" && !accepted_workspace))
+        .filter(|row| seen.insert((row.id.clone(), row.commit.clone(), row.promoted)))
+        .filter_map(|row| {
+            let depth = filter.main_chain.and_then(|chain| chain.depth(&row.commit));
+            let accepted_workspace =
+                filter.workspace_project.is_some() && adopted.contains(&row.id);
+            if depth.is_none()
+                && (filter.chain_only || (row.cadence != "main" && !accepted_workspace))
             {
                 return None;
             }
-            Some((id, (depth.unwrap_or(usize::MAX), std::cmp::Reverse(ran_at))))
+            Some((
+                row.id,
+                row.promoted.then_some(row.commit),
+                (depth.unwrap_or(usize::MAX), std::cmp::Reverse(row.ran_at)),
+            ))
         })
         .collect();
-    candidates.sort_by_key(|(_, order)| *order);
-    for (id, _) in candidates {
-        let row = load_row(db, project_key, &id, names)
-            .await
-            .map_err(|error| format!("candidate {id} could not be read: {error}"))?;
+    candidates.sort_by_key(|(_, _, order)| *order);
+    for (id, landed, _) in candidates {
+        let row = match &landed {
+            Some(landed) => load_promoted_row(db, project_key, &id, landed, names).await,
+            None => load_row(db, project_key, &id, names).await,
+        }
+        .map_err(|error| format!("candidate {id} could not be read: {error}"))?;
         if let CadenceVerdict::Complete(row) = lane.verdict.classify(row) {
             return Ok(Candidate::Found(Box::new(row)));
         }
@@ -5494,6 +5611,126 @@ async fn candidate_row(
         true => Candidate::Saturated { scan },
         false => Candidate::Exhausted,
     })
+}
+
+/// One candidate row [`latest_complete_row`] read: `commit` is the commit it
+/// answers for, which for a promotion is the landed commit, not the one the
+/// source observation ran on.
+struct Found {
+    id: String,
+    commit: String,
+    cadence: String,
+    ran_at: i64,
+    promoted: bool,
+}
+
+/// The lane's promotions that `filter` admits, each as its source observation
+/// answering for its landed commit with main's authority: onto `filter.commit`
+/// or the Workspace target's commit when one is named, else the newest ones
+/// and those onto each chain commit. The source must pass the same narrowing
+/// as any candidate (input key, executor, Workspace provenance), except that
+/// the promotion, not the cadence, is an exit lane's whole-command authority.
+/// The flag is whether a read came back full.
+async fn promoted_candidates(
+    db: &LocalDb,
+    project_id: &str,
+    lane: &CadenceLane,
+    filter: &RowFilter<'_>,
+    scan: i64,
+) -> Result<(Vec<Found>, bool), String> {
+    use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
+    use cairn_db::storage::check_promotions;
+    use cairn_db::turso::Value as SqlValue;
+
+    let exact = filter
+        .commit
+        .or(filter.workspace_target.map(|(code, _)| code));
+    let mut commits: Vec<String> = Vec::new();
+    let mut entries = Vec::new();
+    let mut full = false;
+    match exact {
+        Some(commit) => commits.push(commit.to_string()),
+        None => {
+            if !filter.chain_only {
+                let newest = check_promotions::promotions(
+                    db,
+                    project_id,
+                    &lane.check,
+                    &lane.platform,
+                    None,
+                    scan,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                full |= newest.len() as i64 >= scan;
+                entries.extend(newest);
+            }
+            if let Some(chain) = filter.main_chain {
+                commits.extend(chain.commits().map(str::to_string));
+            }
+        }
+    }
+    if !commits.is_empty() {
+        let (onto, saturated) = check_promotions::promotions_on_commits(
+            db,
+            project_id,
+            &lane.check,
+            &lane.platform,
+            commits,
+            scan,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        full |= saturated;
+        entries.extend(onto);
+    }
+    if let Some(commit) = filter.commit {
+        entries.retain(|entry| entry.landed_commit_sha == commit);
+    }
+    if let Some((code, sha)) = filter.workspace_target {
+        entries.retain(|entry| {
+            entry.landed_commit_sha == code
+                && entry.landed_revision.config_store_sha.as_deref() == Some(sha)
+        });
+    }
+    if entries.is_empty() {
+        return Ok((Vec::new(), full));
+    }
+    let query = CandidateRead::promoted(project_id, lane, filter);
+    let sources: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.source_observation_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut admitted: HashMap<String, i64> = HashMap::new();
+    for chunk in sources.chunks(IN_LIST_CHUNK - query.params.len()) {
+        let mut bound = query.params.clone();
+        bound.extend(chunk.iter().cloned().map(SqlValue::Text));
+        let rows = db
+            .query_all(
+                query.by_ids_sql(&format!("id IN ({})", placeholders(chunk.len()))),
+                bound,
+                |row| Ok((row.text(0)?, row.i64(1)?)),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        admitted.extend(rows);
+    }
+    let found = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let ran_at = *admitted.get(&entry.source_observation_id)?;
+            Some(Found {
+                id: entry.source_observation_id,
+                commit: entry.landed_commit_sha,
+                cadence: "main".to_string(),
+                ran_at,
+                promoted: true,
+            })
+        })
+        .collect();
+    Ok((found, full))
 }
 
 /// The statement [`latest_complete_row`] reads its candidates with: the lane's
@@ -5510,12 +5747,27 @@ struct CandidateRead {
 
 impl CandidateRead {
     fn new(project_id: &str, lane: &CadenceLane, filter: &RowFilter<'_>) -> Self {
+        Self::build(project_id, lane, filter, false)
+    }
+
+    /// The narrowing a promotion's source observation must pass. The promotion
+    /// is main's authority and names the commit, so neither the exit lane's
+    /// cadence clause nor a commit or Workspace-target clause applies to the
+    /// source, which ran on the batch's commit.
+    fn promoted(project_id: &str, lane: &CadenceLane, filter: &RowFilter<'_>) -> Self {
+        Self::build(project_id, lane, filter, true)
+    }
+
+    fn build(project_id: &str, lane: &CadenceLane, filter: &RowFilter<'_>, promoted: bool) -> Self {
         use cairn_db::sql::placeholders;
         use cairn_db::turso::Value as SqlValue;
 
         let adopted = filter.adopted_observations.unwrap_or_default();
         let whole_suite = match lane.verdict {
             LaneVerdict::PerTest => PER_TEST_WHOLE_SUITE.to_string(),
+            LaneVerdict::Exit if promoted => {
+                "COALESCE(selection, '') NOT IN ('empty', 'partial', 'filtered') AND COALESCE(deferred_count, 0) = 0".to_string()
+            }
             LaneVerdict::Exit => {
                 let authority = if adopted.is_empty() {
                     "cadence IN ('main', 'manual')".to_string()
@@ -5539,14 +5791,19 @@ impl CandidateRead {
             SqlValue::Text(lane.check.clone()),
             SqlValue::Text(lane.platform.clone()),
         ];
-        if lane.verdict == LaneVerdict::Exit {
+        if lane.verdict == LaneVerdict::Exit && !promoted {
             params.extend(adopted.iter().cloned().map(SqlValue::Text));
+        }
+        // A merge-queue row speaks for main only through its promotion, which
+        // carries the seal and the landed revision; never as itself.
+        if !promoted {
+            narrowing.push_str(&format!(" AND cadence != '{MERGE_QUEUE_CADENCE}'"));
         }
         for (clause, value) in [
             (" AND id != ?", filter.excluding),
             (" AND input_hash = ?", filter.input_hash),
             (" AND executor_id = ?", filter.executor_id),
-            (" AND commit_sha = ?", filter.commit),
+            (" AND commit_sha = ?", filter.commit.filter(|_| !promoted)),
             (
                 " AND executor_id IS NOT NULL AND executor_id != ?",
                 filter.other_than_executor,
@@ -5567,7 +5824,7 @@ impl CandidateRead {
         if filter.workspace_project.is_some() {
             if let Some((code, sha)) = filter
                 .workspace_target
-                .filter(|_| filter.workspace_completion)
+                .filter(|_| filter.workspace_completion && !promoted)
             {
                 narrowing.push_str(" AND (reusable=1 OR (commit_sha=? AND config_store_sha=?))");
                 params.extend(
@@ -5579,7 +5836,7 @@ impl CandidateRead {
                 narrowing.push_str(" AND reusable=1");
             }
         }
-        if let Some((code, sha)) = filter.workspace_target {
+        if let Some((code, sha)) = filter.workspace_target.filter(|_| !promoted) {
             narrowing.push_str(
             " AND ((commit_sha=? AND config_store_sha=?) OR EXISTS (
             SELECT 1 FROM check_result_workspace_aliases a
@@ -5611,6 +5868,15 @@ impl CandidateRead {
 
     fn sql(&self, predicate: &str) -> String {
         self.select("check_result_observations", predicate)
+    }
+
+    /// `id` and `ran_at` of the listed rows that pass the narrowing, unbounded:
+    /// the caller bounded the list.
+    fn by_ids_sql(&self, predicate: &str) -> String {
+        format!(
+            "SELECT id, ran_at FROM check_result_observations WHERE {} AND {predicate}",
+            self.narrowing
+        )
     }
 
     /// One chain commit's rows, bound after [`Self::params`]. The index is
@@ -5731,6 +5997,7 @@ pub(crate) async fn row_at_base(
                       WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
                         AND tree_hash = ?4 AND complete = 1 AND failure_kind IS NULL
                         AND {PER_TEST_WHOLE_SUITE} AND COALESCE(job_id, '') != ?5
+                        AND cadence != '{MERGE_QUEUE_CADENCE}'
                       ORDER BY ran_at DESC LIMIT {TREE_CANDIDATE_SCAN}"
                 ),
                 (
@@ -5814,6 +6081,7 @@ pub(crate) async fn rates_on_chain(
                 "SELECT o.id, o.commit_sha FROM check_result_observations o
                   WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
                     AND o.complete = 1 AND o.failure_kind IS NULL AND {PER_TEST_WHOLE_SUITE}
+                    AND o.cadence != '{MERGE_QUEUE_CADENCE}'
                     AND (EXISTS (
                         SELECT 1 FROM check_test_results t
                          WHERE t.observation_id = o.id
@@ -5834,10 +6102,37 @@ pub(crate) async fn rates_on_chain(
         )
         .await
         .map_err(|error| error.to_string())?;
+    // A promoted row is main's at its landed commit, wherever its source ran.
+    let promoted = db
+        .query_all(
+            format!(
+                "SELECT o.id, pm.landed_commit_sha
+                   FROM check_main_promotions pm INDEXED BY idx_check_main_promotions_recent
+                   JOIN check_result_observations o ON o.id = pm.source_observation_id
+                  WHERE pm.project_id = ?1 AND pm.check_name = ?2 AND pm.verdict_platform = ?3
+                    AND o.complete = 1 AND o.failure_kind IS NULL AND {PER_TEST_WHOLE_SUITE}
+                  ORDER BY pm.promoted_at DESC LIMIT ?4"
+            ),
+            (
+                project_id.to_string(),
+                check.to_string(),
+                platform.to_string(),
+                BASE_CANDIDATE_SCAN,
+            ),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut seen = HashSet::new();
     let mut window: Vec<(String, usize)> = candidates
         .into_iter()
+        .chain(promoted)
         .filter_map(|(id, commit)| chain.depth(&commit).map(|depth| (id, depth)))
         .collect();
+    // Nearest first, so a source both on the chain and promoted counts once,
+    // at its nearer place.
+    window.sort_by_key(|(_, depth)| *depth);
+    window.retain(|(id, _)| seen.insert(id.clone()));
     // Stable, so rows on one tree keep the query's newest-finish-first order.
     window.sort_by_key(|(_, depth)| *depth);
     let window: Vec<String> = window

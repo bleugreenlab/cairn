@@ -2007,25 +2007,38 @@ async fn latest_main_checks(orch: &Orchestrator, project_id: &str) -> Vec<CheckR
         return vec![];
     };
     let since_ms = (now() - 14 * 86_400) * 1000;
+    let map = |row: &cairn_db::turso::Row| {
+        Ok(CheckResult {
+            check: row.text(0)?,
+            platform: row.opt_text(1)?,
+            verdict: row.text(2)?,
+            commit: row.text(3)?,
+            ran_at_ms: row.i64(4)?,
+            complete: row.i64(5)? != 0,
+            failure_kind: row.opt_text(6)?,
+            tests_ran: row.i64(7)? != 0,
+        })
+    };
+    // A merge-queue landing promoted to main's ledger is main's verdict at
+    // the landed commit.
+    let promoted = db
+        .query_all(
+            "SELECT pm.check_name,pm.verdict_platform,o.verdict,pm.landed_commit_sha,o.ran_at,o.complete,o.failure_kind,EXISTS(SELECT 1 FROM check_test_results t WHERE t.observation_id=o.id AND t.status IN ('passed','failed')) FROM check_main_promotions pm INDEXED BY idx_check_main_promotions_recent JOIN check_result_observations o ON o.id=pm.source_observation_id WHERE pm.project_id=?1 AND pm.promoted_at>?2 ORDER BY pm.promoted_at DESC LIMIT 2000".to_string(),
+            (project_id.to_string(), since_ms),
+            map,
+        )
+        .await
+        .unwrap_or_default();
     let rows = db
         .query_all(
             "SELECT check_name,verdict_platform,verdict,commit_sha,ran_at,complete,failure_kind,EXISTS(SELECT 1 FROM check_test_results t WHERE t.observation_id=check_result_observations.id AND t.status IN ('passed','failed')) FROM check_result_observations WHERE project_id=?1 AND cadence='main' AND ran_at>?2 ORDER BY ran_at DESC LIMIT 2000".to_string(),
             (project_id.to_string(), since_ms),
-            |row| {
-                Ok(CheckResult {
-                    check: row.text(0)?,
-                    platform: row.opt_text(1)?,
-                    verdict: row.text(2)?,
-                    commit: row.text(3)?,
-                    ran_at_ms: row.i64(4)?,
-                    complete: row.i64(5)? != 0,
-                    failure_kind: row.opt_text(6)?,
-                    tests_ran: row.i64(7)? != 0,
-                })
-            },
+            map,
         )
         .await
         .unwrap_or_default();
+    let mut rows: Vec<CheckResult> = rows.into_iter().chain(promoted).collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.ran_at_ms));
     let mut seen = std::collections::BTreeSet::new();
     let mut latest: Vec<CheckResult> = rows
         .into_iter()

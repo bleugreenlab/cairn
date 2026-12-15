@@ -580,6 +580,10 @@ pub(crate) async fn latest_lint_tree_findings_conn(
         let Ok(parsed) = serde_json::from_str::<ParsedCheckResult>(&document) else {
             continue;
         };
+        // A scoped run's findings are a slice of the tree, never its baseline.
+        if matches!(parsed.selection.as_str(), "filtered" | "partial" | "empty") {
+            continue;
+        }
         if let Some(tree) = (parsed.parser == parser && parsed.complete)
             .then(|| parsed.lint_tree_findings())
             .flatten()

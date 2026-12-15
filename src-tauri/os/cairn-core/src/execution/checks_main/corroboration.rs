@@ -143,6 +143,23 @@ pub(super) fn decide(
     }
 }
 
+/// Which rows are sightings, over `o` with `row`'s commit at `?5` and finish at
+/// `?6`: any row at the commit, and main's rows that ran after it. A
+/// merge-queue row promoted to main's ledger is main's row, at its landed
+/// commit.
+const SIGHTED: &str = "(o.commit_sha = ?5
+      OR EXISTS (SELECT 1 FROM check_main_promotions pm
+                  WHERE pm.source_observation_id = o.id AND pm.landed_commit_sha = ?5)
+      OR (o.ran_at > ?6 AND (o.cadence = 'main' OR EXISTS (
+            SELECT 1 FROM check_main_promotions pm WHERE pm.source_observation_id = o.id))))";
+
+/// The commit a sighting answers for: `row`'s commit when the row is promoted
+/// onto it, else the commit it ran on.
+const AT_COMMIT: &str = "CASE WHEN o.commit_sha != ?5 AND EXISTS (
+      SELECT 1 FROM check_main_promotions pm
+       WHERE pm.source_observation_id = o.id AND pm.landed_commit_sha = ?5)
+    THEN ?5 ELSE o.commit_sha END";
+
 /// Every other whole-suite row of the lane that observed one of `tests`: any
 /// cadence's row at `row`'s commit, and the cadence's own rows that ran after
 /// it. Keyed by test.
@@ -184,7 +201,7 @@ pub(super) async fn sightings(
         let rows = db
             .query_all(
                 format!(
-                    "SELECT r.test_id, CAST(o.number AS TEXT), o.executor_id, o.commit_sha,
+                    "SELECT r.test_id, CAST(o.number AS TEXT), o.executor_id, {AT_COMMIT},
                             o.ran_at, r.status
                        FROM check_result_observations o
                        JOIN check_test_results r ON r.observation_id = o.id
@@ -192,7 +209,7 @@ pub(super) async fn sightings(
                         AND o.id != ?4 AND o.complete = 1 AND o.failure_kind IS NULL
                         AND {configuration_filter}
                         AND {PER_TEST_WHOLE_SUITE}
-                        AND (o.commit_sha = ?5 OR (o.cadence = 'main' AND o.ran_at > ?6))
+                        AND {SIGHTED}
                         AND r.status IN ('passed', 'failed')
                         AND r.test_id IN ({})",
                     placeholders(chunk.len())
@@ -229,13 +246,13 @@ pub(super) async fn sightings(
     let candidates = db
         .query_all(
             format!(
-                "SELECT o.id, CAST(o.number AS TEXT), o.executor_id, o.commit_sha, o.ran_at
+                "SELECT o.id, CAST(o.number AS TEXT), o.executor_id, {AT_COMMIT}, o.ran_at
                    FROM check_result_observations o
                   WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
                     AND o.id != ?4 AND o.complete = 1 AND o.failure_kind IS NULL
                         AND {configuration_filter}
                     AND {PER_TEST_WHOLE_SUITE}
-                    AND (o.commit_sha = ?5 OR (o.cadence = 'main' AND o.ran_at > ?6))
+                    AND {SIGHTED}
                     AND EXISTS (SELECT 1 FROM check_observation_passes p
                                  WHERE p.observation_id = o.id)"
             ),

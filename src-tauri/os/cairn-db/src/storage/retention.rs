@@ -549,6 +549,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("check_audit_findings", "check_result_observations"),
     owned("check_result_commit_aliases", "check_result_observations"),
     owned("check_result_workspace_aliases", "check_result_observations"),
+    owned("check_main_promotions", "check_result_observations"),
+    owned("check_main_filtered_receipts", "check_result_observations"),
     owned("check_observation_relabels", "check_result_observations"),
     undecided(
         "runtime_admission_requests",
@@ -1610,6 +1612,8 @@ impl Eviction {
                 "check_observation_relabels",
                 "check_result_commit_aliases",
                 "check_result_workspace_aliases",
+                "check_main_promotions",
+                "check_main_filtered_receipts",
             ],
             Eviction::PackedHistory => &["events", "event_vibes", "event_read_tokens"],
             Eviction::QueueEvidence => &[
@@ -2088,6 +2092,8 @@ pub(crate) const OBSERVATIONS: UncheckedParent = UncheckedParent {
         deleted_with("check_observation_relabels", "observation_id"),
         deleted_with("check_result_commit_aliases", "source_observation_id"),
         deleted_with("check_result_workspace_aliases", "source_observation_id"),
+        deleted_with("check_main_promotions", "source_observation_id"),
+        deleted_with("check_main_filtered_receipts", "source_observation_id"),
     ],
 };
 
@@ -2124,10 +2130,20 @@ pub(crate) fn child_rows_sql(child: &Child) -> String {
     )
 }
 
-/// The observation `rowid` if it is still past its cadence window and no
-/// unprocessed main-incident source or open incident cites it: the same
-/// condition as the `main_incident_source_retention_guard` trigger, checked
-/// before any of its children go.
+/// The `ran_at` before which an observation promoted to main's ledger
+/// (`check_main_promotions`) may go: main's own window, measured from the same
+/// instant as `cutoff`, the cutoff for `cadence`. A promoted row is main's
+/// verdict, so it is kept as long as main's own rows are.
+fn promoted_cutoff(cutoff: i64, cadence: &str) -> i64 {
+    let longer = observation_window_days("main") - observation_window_days(cadence);
+    cutoff.saturating_sub(longer.max(0) * DAY_S * 1_000)
+}
+
+/// The observation `rowid` if it is still past its cadence window (main's,
+/// when it is promoted to main's ledger) and no unprocessed main-incident
+/// source or open incident cites it: the same condition as the
+/// `main_incident_source_retention_guard` trigger, checked before any of its
+/// children go.
 async fn evictable_observation(
     conn: &TrackedConnection,
     rowid: i64,
@@ -2138,6 +2154,8 @@ async fn evictable_observation(
         .query(
             concat!(
                 "SELECT id FROM check_result_observations o WHERE rowid = ?1 AND ran_at < ?2 AND cadence = ?3
+                 AND NOT (o.ran_at >= ?4 AND EXISTS (SELECT 1 FROM check_main_promotions pm
+                     WHERE pm.source_observation_id = o.id))
                  AND NOT EXISTS (SELECT 1 FROM main_incident_sources s
                      WHERE s.observation_id = o.id AND s.observation_id IS NOT NULL AND s.processed_at IS NULL)
                  AND NOT EXISTS (SELECT 1 FROM main_incident_evidence e JOIN issues i ON i.id = e.issue_id
@@ -2146,7 +2164,12 @@ async fn evictable_observation(
                 crate::resolved_issue_statuses_sql!(),
                 "))"
             ),
-            (rowid, cutoff, cadence.to_string()),
+            (
+                rowid,
+                cutoff,
+                cadence.to_string(),
+                promoted_cutoff(cutoff, cadence),
+            ),
         )
         .await?;
     let id = match found.next().await? {

@@ -61,6 +61,22 @@ fn query(index: &str, condition: &str) -> String {
     )
 }
 
+/// A complete row promoted from the merge queue onto an ancestry commit: main's
+/// row there, admitted as a `cadence = 'main'` row is, and read at the landed
+/// commit. Its compile evidence is the source observation's own.
+fn promoted_query() -> String {
+    "SELECT o.id, o.public_handle, o.verdict, o.output_tail, o.ran_at, o.compile_diagnostic_json, pm.landed_commit_sha, COALESCE(o.number, 0)
+        FROM json_each(?4) AS ancestry
+        CROSS JOIN check_main_promotions pm INDEXED BY idx_check_main_promotions_landed
+        CROSS JOIN check_result_observations o
+        WHERE pm.project_id=?1 AND pm.landed_commit_sha=ancestry.value AND pm.check_name=?2
+          AND pm.verdict_platform=?3 AND o.id=pm.source_observation_id
+          AND o.ran_at>=?5 AND o.failure_kind IS NULL AND o.complete = 1
+          AND ((o.verdict='failed' AND o.exit_code!=0) OR (o.verdict='passed' AND o.exit_code=0))
+        LIMIT 1025"
+        .to_string()
+}
+
 async fn candidates(
     db: &LocalDb,
     project: &str,
@@ -81,13 +97,26 @@ async fn candidates(
             let queries = [
                 query(COMPLETE, "complete = 1"),
                 query(PARTIAL, PARTIAL_CONDITION),
+                promoted_query(),
             ];
             let mut found = Vec::new();
             for &lane in MAIN_COMPILE_LANES {
                 for &platform in PLATFORMS {
-                    for sql in &queries {
-                        let mut rows = conn
-                            .query(
+                    for (index, sql) in queries.iter().enumerate() {
+                        let mut rows = if index + 1 == queries.len() {
+                            conn.query(
+                                sql,
+                                params![
+                                    project.as_str(),
+                                    lane,
+                                    platform,
+                                    ancestry.as_str(),
+                                    cutoff
+                                ],
+                            )
+                            .await?
+                        } else {
+                            conn.query(
                                 sql,
                                 params![
                                     project.as_str(),
@@ -98,7 +127,8 @@ async fn candidates(
                                     adopted_cutoff
                                 ],
                             )
-                            .await?;
+                            .await?
+                        };
                         let mut count = 0;
                         while let Some(row) = rows.next().await? {
                             count += 1;

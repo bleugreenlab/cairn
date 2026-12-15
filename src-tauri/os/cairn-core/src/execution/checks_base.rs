@@ -1385,39 +1385,64 @@ fn observation_uri(project_key: &str, handle: &str) -> String {
 }
 
 /// The newest complete whole-suite row at exactly `base` on each platform
-/// other than the lane's, and which of `tests` each failed. Seeks the
-/// `(project_id, commit_sha, check_name)` index; a platform whose row failed
-/// none of them is not cited, and its greens are never read.
+/// other than the lane's, and which of `tests` each failed. A row promoted
+/// onto `base` from the merge queue is a row at `base`. Seeks the
+/// `(project_id, commit_sha, check_name)` index and the promotions' landed
+/// index; a platform whose row failed none of them is not cited, and its
+/// greens are never read.
 async fn red_at_base_elsewhere(
     db: &LocalDb,
     ledger: Ledger<'_>,
     base: &str,
     tests: &[String],
 ) -> Result<Vec<ElsewhereAtBase>, String> {
-    let rows = db
+    let params = (
+        ledger.project_id.to_string(),
+        base.to_string(),
+        ledger.check.to_string(),
+        ledger.platform.to_string(),
+    );
+    let read =
+        |row: &cairn_db::turso::Row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)?));
+    let mut rows = db
         .query_all(
             format!(
-                "SELECT id, CAST(number AS TEXT), LOWER(TRIM(verdict_platform))
+                "SELECT id, CAST(number AS TEXT), LOWER(TRIM(verdict_platform)), ran_at
                    FROM check_result_observations
                   WHERE project_id = ?1 AND commit_sha = ?2 AND check_name = ?3
                     AND complete = 1 AND failure_kind IS NULL AND {PER_TEST_WHOLE_SUITE}
+                    AND cadence != 'merge_queue'
                     AND COALESCE(verdict_platform, '') != ''
                     AND LOWER(TRIM(verdict_platform)) != ?4
                   ORDER BY ran_at DESC LIMIT {ELSEWHERE_SCAN}"
             ),
-            (
-                ledger.project_id.to_string(),
-                base.to_string(),
-                ledger.check.to_string(),
-                ledger.platform.to_string(),
-            ),
-            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            params.clone(),
+            read,
         )
         .await
         .map_err(|error| error.to_string())?;
+    rows.extend(
+        db.query_all(
+            format!(
+                "SELECT o.id, CAST(o.number AS TEXT), LOWER(TRIM(o.verdict_platform)), o.ran_at
+                   FROM check_main_promotions pm INDEXED BY idx_check_main_promotions_landed
+                   JOIN check_result_observations o ON o.id = pm.source_observation_id
+                  WHERE pm.project_id = ?1 AND pm.landed_commit_sha = ?2 AND pm.check_name = ?3
+                    AND o.complete = 1 AND o.failure_kind IS NULL AND {PER_TEST_WHOLE_SUITE}
+                    AND COALESCE(o.verdict_platform, '') != ''
+                    AND LOWER(TRIM(o.verdict_platform)) != ?4
+                  ORDER BY o.ran_at DESC LIMIT {ELSEWHERE_SCAN}"
+            ),
+            params,
+            read,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    );
+    rows.sort_by_key(|(.., ran_at)| std::cmp::Reverse(*ran_at));
     let mut platforms = HashSet::new();
     let mut elsewhere = Vec::new();
-    for (id, handle, platform) in rows {
+    for (id, handle, platform, _) in rows {
         if !platforms.insert(platform.clone()) {
             continue;
         }

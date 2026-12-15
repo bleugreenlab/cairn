@@ -321,14 +321,20 @@ pub(super) async fn restore(orch: &Orchestrator, streak: RestartStreak) {
     orch.main_cadence.lock().unwrap().set_restart_streak(streak);
 }
 
-/// The lane's newest complete cadence row: its commit and when it ran.
+/// The lane's newest complete cadence row, a promoted merge-queue landing
+/// included: its commit and when it ran.
 async fn last_complete(
     project_db: &LocalDb,
     project_id: &str,
     check: &str,
     platform: &str,
 ) -> Result<Option<(String, i64)>, String> {
-    project_db
+    let promoted = cairn_db::storage::check_promotions::newest_promoted_run(
+        project_db, project_id, check, platform,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let own = project_db
         .query_opt(
             "SELECT commit_sha, ran_at FROM check_result_observations
               WHERE project_id = ?1 AND cadence = 'main' AND complete = 1
@@ -342,7 +348,11 @@ async fn last_complete(
             |row| Ok((row.text(0)?, row.i64(1)?)),
         )
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(own
+        .into_iter()
+        .chain(promoted)
+        .max_by_key(|(_, ran_at)| *ran_at))
 }
 
 /// Add one cancelled pass to its lane's streak, starting the streak when the

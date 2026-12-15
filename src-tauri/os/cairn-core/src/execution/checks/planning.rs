@@ -4426,6 +4426,16 @@ impl CheckContractSnapshot {
         self.placement.clone()
     }
 
+    /// The verdict environment this lane's plan reuses a verdict under, and
+    /// the platforms it trusts a verdict from: what another run must have been
+    /// recorded under to stand as this lane's verdict.
+    pub(crate) fn reuse_seal(&self) -> (String, Vec<String>) {
+        (
+            effective_verdict_environment_hash(&self.plan, &[]),
+            self.placement.verdict_platforms.clone(),
+        )
+    }
+
     /// Deliberately unavailable capacity is not a failed main detector.
     pub(crate) fn cadence_deferred(&self, fleet: &crate::fleet::Fleet) -> bool {
         fleet.check_candidates_operator_drained(

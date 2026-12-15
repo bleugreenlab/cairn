@@ -254,6 +254,8 @@ const OPERATIONAL: &[&str] = &[
     "check_in_risk_outcomes",
     "check_lane_adoption_waiters",
     "check_lane_adoptions",
+    "check_main_filtered_receipts",
+    "check_main_promotions",
     "check_observation_passes",
     "check_observation_relabels",
     "check_pass_backlog_state",
