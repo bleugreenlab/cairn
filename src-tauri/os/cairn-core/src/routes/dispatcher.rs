@@ -1970,6 +1970,7 @@ mod tests {
                     provider: "fixture".into(),
                     model: "jev".into(),
                     answers: vec![answer.clone()],
+                    prompt_tokens: None,
                     usage: Default::default(),
                 }),
             };
@@ -2912,6 +2913,7 @@ mod tests {
                 provider: "custom:x".into(),
                 model: "jev".into(),
                 answers: vec![answer],
+                prompt_tokens: None,
                 usage: Default::default(),
             })
         };

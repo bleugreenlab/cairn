@@ -38,6 +38,7 @@ use cairn_models::interface::{
     Catalog, ModelScope, Models, NoOffer, OfferQuery, SelectedOffer, Unable,
 };
 use cairn_models::types::catalog::{VerbKind, Wire};
+use cairn_models::types::usage::{BillingUnit, Charge};
 
 use crate::backends::launch::{admit_probe, admit_route};
 use crate::backends::Admitted;
@@ -1002,6 +1003,8 @@ pub mod testing {
         pub sent: Mutex<Vec<SentRequest>>,
         /// Answer without `usage.cost`, as a provider that reports no cost.
         pub omit_cost: std::sync::atomic::AtomicBool,
+        /// Report this many of the input tokens as read from cache.
+        pub cached_tokens: Mutex<Option<i64>>,
     }
 
     impl Complete for OpenRouterDecisions {
@@ -1014,11 +1017,14 @@ pub mod testing {
                 endpoint.headers.clone(),
                 call.body,
             ));
-            let usage = if self.omit_cost.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut usage = if self.omit_cost.load(std::sync::atomic::Ordering::SeqCst) {
                 json!({"input_tokens": 476, "output_tokens": 70})
             } else {
                 json!({"cost": 0.000019992, "input_tokens": 476, "output_tokens": 70})
             };
+            if let Some(cached) = *self.cached_tokens.lock().unwrap() {
+                usage["cached_tokens"] = json!(cached);
+            }
             Ok(CompletionReply::SystemOne(
                 serde_json::from_value(json!({
                     "answers": {
@@ -1391,6 +1397,56 @@ pub(crate) mod tests {
         let cost = body["cost"].as_f64().expect("priced");
         assert!((cost - 476.0 * 0.042e-6).abs() < 1e-12, "{cost}");
         assert_eq!(body["costSource"], "catalog");
+        assert_eq!(body["cachedInputTokens"], json!(null));
+    }
+
+    /// Cached input reaches the reply and each request's record, and is
+    /// priced at the catalog's cache-read rate. An offer that lists no
+    /// cache-read price leaves the decision unpriced rather than charging
+    /// cached tokens as input: the catalog never estimates.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cached_input_is_priced_at_the_cache_read_rate_or_left_unpriced() {
+        let (orch, recorder) = openrouter_decisions().await;
+        recorder
+            .omit_cost
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *recorder.cached_tokens.lock().unwrap() = Some(400);
+        let orch = &orch;
+        let decide = |model: &'static str| async move {
+            let accounting = super::DecisionAccounting::default();
+            let outcome = orch
+                .decide_named_bounded(
+                    None,
+                    named_request(Some(model), triage()),
+                    super::DecisionBudget::new(
+                        std::time::Instant::now() + Duration::from_secs(5),
+                        "fixture",
+                        accounting.clone(),
+                    ),
+                )
+                .await
+                .unwrap();
+            let records = accounting.snapshot();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].input_tokens, Some(476));
+            assert_eq!(records[0].cached_input_tokens, Some(400));
+            assert_eq!(records[0].cost_usd, outcome.decision.cost_usd());
+            serde_json::to_value(&outcome).unwrap()
+        };
+
+        // Luna lists $0.10 per million input and nothing for a cache read.
+        let luna = decide("openrouter/openai/gpt-6-luna-decisions").await;
+        assert_eq!(luna["inputTokens"], 476);
+        assert_eq!(luna["cachedInputTokens"], 400);
+        let cost = luna["cost"].as_f64().expect("priced");
+        assert!((cost - 76.0 * 0.1e-6).abs() < 1e-12, "{cost}");
+        assert_eq!(luna["costSource"], "catalog");
+
+        // Jev lists no cache-read price.
+        let jev = decide("openrouter/typesafe/jev-1.14").await;
+        assert_eq!(jev["cachedInputTokens"], 400);
+        assert!(jev.get("cost").is_none(), "{jev}");
+        assert!(jev.get("costSource").is_none(), "{jev}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1834,7 +1890,11 @@ pub(crate) struct DecisionCallRecord {
     pub category: String,
     pub provider: String,
     pub model: String,
+    /// The whole prompt, cached or not.
     pub input_tokens: Option<i64>,
+    /// The part of `input_tokens` read from the provider's prompt cache.
+    #[serde(default)]
+    pub cached_input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
     pub latency_ms: u64,
@@ -2003,6 +2063,7 @@ impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
                 provider: provider.clone(),
                 model: model.clone(),
                 input_tokens: None,
+                cached_input_tokens: None,
                 output_tokens: None,
                 total_tokens: None,
                 latency_ms: 0,
@@ -2017,13 +2078,12 @@ impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
             index
         };
         let result = self.inner.complete(call);
-        let (input_tokens, output_tokens, total_tokens) = match &result {
+        let (output_tokens, total_tokens) = match &result {
             Ok(CompletionReply::Chat(r)) => r
                 .usage
                 .as_ref()
                 .map(|u| {
                     (
-                        u.prompt_tokens.map(i64::from),
                         u.completion_tokens.map(i64::from),
                         u.total_tokens.map(i64::from),
                     )
@@ -2032,29 +2092,33 @@ impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
             Ok(CompletionReply::Decisions(r)) => r
                 .usage
                 .as_ref()
-                .map(|u| (u.input_tokens, u.output_tokens, u.total_tokens))
+                .map(|u| (u.output_tokens, u.total_tokens))
                 .unwrap_or_default(),
             Ok(CompletionReply::SystemOne(r)) => r
                 .usage
                 .as_ref()
                 .map(|u| {
                     (
-                        u.input_tokens,
                         u.output_tokens,
                         u.input_tokens.zip(u.output_tokens).map(|(a, b)| a + b),
                     )
                 })
                 .unwrap_or_default(),
-            _ => (None, None, None),
+            _ => (None, None),
         };
         // Price the request even when answer parsing later refuses it or the
-        // async caller has already returned. Use decide_named's canonical
-        // input-meter contract and pricing function, never a second formula.
-        let provider_cost = match &result {
-            Ok(CompletionReply::Chat(r)) => r.usage.as_ref().and_then(|u| u.cost),
-            Ok(CompletionReply::SystemOne(r)) => r.usage.as_ref().and_then(|u| u.cost),
-            _ => None,
-        };
+        // async caller has already returned, reading its usage the one way
+        // the facet does and pricing it with the door's function.
+        let usage = result
+            .as_ref()
+            .map(cairn_models::decide::reply_usage)
+            .unwrap_or_default();
+        let input_tokens = usage.prompt_tokens;
+        let cached_input_tokens = usage
+            .metered
+            .quantity(Charge::CacheRead, BillingUnit::Tokens)
+            .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX));
+        let usage = usage.metered;
         // The caller prices the selected offer, not a dated model alias in
         // the reply or a backend-specific sent id.
         let (priced_provider, priced_model) = self
@@ -2063,7 +2127,6 @@ impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
             .as_ref()
             .map(|(p, m)| (p.as_str(), m.as_str()))
             .unwrap_or((&provider, &model));
-        let usage = crate::models::decision::input_usage(input_tokens, provider_cost);
         let (cost_usd, cost_source) = self
             .budget
             .pricing
@@ -2086,6 +2149,7 @@ impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
             provider,
             model,
             input_tokens,
+            cached_input_tokens,
             output_tokens,
             total_tokens,
             latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -2210,6 +2274,10 @@ mod bounded_tests {
         let records = accounting.snapshot();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].input_tokens, Some(17));
+        assert_eq!(
+            records[0].cached_input_tokens, None,
+            "the fixture reports none"
+        );
         assert_eq!(records[0].output_tokens, Some(0));
         assert!(records[0].late);
         assert!(records[0].response.is_some());

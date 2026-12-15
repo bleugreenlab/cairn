@@ -352,7 +352,8 @@ fn decided(answer: DecisionAnswer) -> Decision {
         provider: "decisions".into(),
         model: "typesafe-ai/jev".into(),
         answers: vec![answer],
-        usage: cairn_domain::decision::input_usage(Some(12), None),
+        prompt_tokens: Some(12),
+        usage: cairn_domain::decision::decision_usage(Some(12), None, None),
     }
 }
 

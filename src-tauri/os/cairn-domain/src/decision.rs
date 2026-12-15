@@ -25,7 +25,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use cairn_models_types::usage::{BillingUnit, Charge, Measure, Meter, MeteredUsage};
+use cairn_models_types::usage::{BillingUnit, Charge, MeteredUsage};
 use serde::{Deserialize, Serialize};
 
 /// The most options a `choice` question may offer (the industry cap).
@@ -562,8 +562,9 @@ pub fn predicate_confidence(probability_yes: f64) -> f64 {
 /// that gave them, and what the call consumed. This is the record a consumer
 /// keeps.
 ///
-/// It serializes as `inputTokens` and `cost` beside the answers, the shape
-/// consumers already read, rather than as the usage it holds.
+/// It serializes as `inputTokens`, `cachedInputTokens` and `cost` beside the
+/// answers, the shape consumers already read, rather than as the usage it
+/// holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(into = "DecisionRecord", from = "DecisionRecord")]
 pub struct Decision {
@@ -572,9 +573,13 @@ pub struct Decision {
     /// The model that answered, as the provider reported it.
     pub model: String,
     pub answers: Vec<DecisionAnswer>,
-    /// The input it was billed for (decisions generate no output), and what
-    /// the provider said the call cost when it said (OpenRouter's
-    /// `usage.cost`); never estimated.
+    /// The whole prompt exactly as the provider reported it, cached or not.
+    /// Kept apart from `usage`, whose meters split it for pricing and cannot
+    /// give back a total that was never sent, or one below its cache reads.
+    pub prompt_tokens: Option<i64>,
+    /// The input it was billed for (decisions generate no output), split into
+    /// the uncached part and the cache reads, and what the provider said the
+    /// call cost when it said (OpenRouter's `usage.cost`); never estimated.
     pub usage: MeteredUsage,
 }
 
@@ -583,10 +588,16 @@ impl Decision {
         self.answers.iter().find(|answer| answer.name() == name)
     }
 
-    /// The input tokens the call was billed for, when reported.
+    /// The whole prompt the call was billed for, cached or not, when reported.
     pub fn input_tokens(&self) -> Option<i64> {
+        self.prompt_tokens
+    }
+
+    /// The part of [`Self::input_tokens`] the provider read from its prompt
+    /// cache, when it reported one.
+    pub fn cached_input_tokens(&self) -> Option<i64> {
         self.usage
-            .quantity(Charge::Input, BillingUnit::Tokens)
+            .quantity(Charge::CacheRead, BillingUnit::Tokens)
             .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX))
     }
 
@@ -596,39 +607,64 @@ impl Decision {
     }
 }
 
-/// A decision's usage: input tokens on the input meter, when reported, and
-/// the provider's stated cost.
-pub fn input_usage(input_tokens: Option<i64>, cost_usd: Option<f64>) -> MeteredUsage {
-    MeteredUsage {
-        measures: input_tokens
-            .and_then(|tokens| u64::try_from(tokens).ok())
-            .map(|quantity| Measure {
-                meter: Meter::tokens(Charge::Input),
-                quantity,
-            })
-            .into_iter()
-            .collect(),
+/// A decision's usage: the whole prompt with its cache reads inside it, each
+/// measured only when reported, and the provider's stated cost. Decisions
+/// generate no output worth billing, so none is measured.
+pub fn decision_usage(
+    prompt_tokens: Option<i64>,
+    cached_input_tokens: Option<i64>,
+    cost_usd: Option<f64>,
+) -> MeteredUsage {
+    let count = |tokens: Option<i64>| tokens.and_then(|tokens| u64::try_from(tokens).ok());
+    MeteredUsage::from_prompt(
+        count(prompt_tokens),
+        count(cached_input_tokens),
+        None,
         cost_usd,
-    }
+    )
 }
 
-/// [`Decision`] as it is serialized.
+/// [`Decision`] as it is serialized. `inputTokens` is the whole prompt and
+/// `cachedInputTokens` the part of it read from cache; both serialize as null
+/// when unreported, as complete's usage does.
+///
+/// The uncached input is ordinarily the one less the other, and is not
+/// written. A decision answered over several requests that reported unevenly
+/// (one its prompt, another only its cache reads) was priced per request,
+/// which the totals cannot rebuild, so `uncachedInputTokens` carries the
+/// input it was priced on.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DecisionRecord {
     provider: String,
     model: String,
     answers: Vec<DecisionAnswer>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     input_tokens: Option<i64>,
+    #[serde(default)]
+    cached_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uncached_input_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cost: Option<f64>,
 }
 
+fn input_meter(usage: &MeteredUsage) -> Option<u64> {
+    usage.quantity(Charge::Input, BillingUnit::Tokens)
+}
+
 impl From<Decision> for DecisionRecord {
     fn from(decision: Decision) -> Self {
+        let input_tokens = decision.input_tokens();
+        let cached_input_tokens = decision.cached_input_tokens();
+        let priced = input_meter(&decision.usage);
+        let rebuilt = input_meter(&decision_usage(input_tokens, cached_input_tokens, None));
         Self {
-            input_tokens: decision.input_tokens(),
+            input_tokens,
+            cached_input_tokens,
+            uncached_input_tokens: (priced != rebuilt)
+                .then(|| priced.map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)))
+                .flatten(),
             cost: decision.cost_usd(),
             provider: decision.provider,
             model: decision.model,
@@ -643,7 +679,17 @@ impl From<DecisionRecord> for Decision {
             provider: record.provider,
             model: record.model,
             answers: record.answers,
-            usage: input_usage(record.input_tokens, record.cost),
+            prompt_tokens: record.input_tokens,
+            usage: match record.uncached_input_tokens {
+                Some(uncached) => decision_usage(
+                    Some(uncached.saturating_add(record.cached_input_tokens.unwrap_or(0))),
+                    record.cached_input_tokens,
+                    record.cost,
+                ),
+                None => {
+                    decision_usage(record.input_tokens, record.cached_input_tokens, record.cost)
+                }
+            },
         }
     }
 }
@@ -1222,12 +1268,15 @@ mod tests {
             provider: "custom:acc_1".into(),
             model: "jev".into(),
             answers: vec![choice("yes", Some(0.9), MeasuredBy::Native)],
-            usage: input_usage(Some(96), Some(0.000004)),
+            prompt_tokens: Some(96),
+            usage: decision_usage(Some(96), None, Some(0.000004)),
         };
         assert_eq!(decision.input_tokens(), Some(96));
+        assert_eq!(decision.cached_input_tokens(), None);
         assert_eq!(decision.cost_usd(), Some(0.000004));
         let value = serde_json::to_value(&decision).unwrap();
         assert_eq!(value["inputTokens"], json!(96));
+        assert_eq!(value["cachedInputTokens"], json!(null));
         assert_eq!(value["cost"], json!(0.000004));
         assert!(value.get("usage").is_none(), "{value}");
         // A record kept before cost was reported reads back with none.
@@ -1236,6 +1285,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(older.input_tokens(), Some(40));
+        assert_eq!(older.cached_input_tokens(), None);
         assert_eq!(older.cost_usd(), None);
         assert_eq!(value["answers"][0]["measuredBy"], json!("native"));
         let back: Decision = serde_json::from_value(value).unwrap();
@@ -1243,5 +1293,103 @@ mod tests {
             back.answer("route").and_then(DecisionAnswer::pick),
             Some("yes")
         );
+    }
+
+    #[test]
+    fn a_decision_record_reports_the_cached_part_of_its_whole_prompt() {
+        let decision = |cached| Decision {
+            provider: "omlx".into(),
+            model: "jev".into(),
+            answers: vec![],
+            prompt_tokens: Some(1000),
+            usage: decision_usage(Some(1000), cached, None),
+        };
+        let cached = decision(Some(300));
+        assert_eq!(cached.input_tokens(), Some(1000));
+        assert_eq!(cached.cached_input_tokens(), Some(300));
+        assert_eq!(
+            cached.usage.quantity(Charge::Input, BillingUnit::Tokens),
+            Some(700)
+        );
+        let value = serde_json::to_value(&cached).unwrap();
+        assert_eq!(value["inputTokens"], json!(1000));
+        assert_eq!(value["cachedInputTokens"], json!(300));
+        assert!(value.get("uncachedInputTokens").is_none(), "{value}");
+        assert_eq!(serde_json::from_value::<Decision>(value).unwrap(), cached);
+
+        let zero = serde_json::to_value(decision(Some(0))).unwrap();
+        assert_eq!(zero["cachedInputTokens"], json!(0));
+        assert_eq!(
+            serde_json::from_value::<Decision>(zero)
+                .unwrap()
+                .cached_input_tokens(),
+            Some(0)
+        );
+
+        let unreported = Decision {
+            prompt_tokens: None,
+            usage: MeteredUsage::default(),
+            ..decision(None)
+        };
+        let value = serde_json::to_value(&unreported).unwrap();
+        assert_eq!(value["inputTokens"], json!(null));
+        assert_eq!(value["cachedInputTokens"], json!(null));
+    }
+
+    /// The whole prompt is the provider's figure, never one rebuilt from the
+    /// billing split: a cached count without a prompt total leaves the total
+    /// unreported, and a cached count above the total leaves both as sent.
+    /// Either way the record reads back to the same decision.
+    #[test]
+    fn partial_usage_round_trips_as_the_provider_reported_it() {
+        let decision = |prompt, cached| Decision {
+            provider: "omlx".into(),
+            model: "jev".into(),
+            answers: vec![],
+            prompt_tokens: prompt,
+            usage: decision_usage(prompt, cached, None),
+        };
+        for (prompt, cached) in [(None, Some(300)), (Some(100), Some(120))] {
+            let fresh = decision(prompt, cached);
+            let value = serde_json::to_value(&fresh).unwrap();
+            assert_eq!(value["inputTokens"], json!(prompt), "{value}");
+            assert_eq!(value["cachedInputTokens"], json!(cached), "{value}");
+            assert_eq!(serde_json::from_value::<Decision>(value).unwrap(), fresh);
+        }
+        assert_eq!(
+            decision(None, Some(300))
+                .usage
+                .quantity(Charge::Input, BillingUnit::Tokens),
+            None,
+            "no input is invented"
+        );
+    }
+
+    /// Requests that reported unevenly were priced on a split the totals
+    /// cannot rebuild: one reported a 100-token prompt, another only 60
+    /// cache reads. The record carries the input it was priced on.
+    #[test]
+    fn a_split_the_totals_cannot_rebuild_is_kept_in_the_record() {
+        let uneven = Decision {
+            provider: "openrouter".into(),
+            model: "reflex".into(),
+            answers: vec![],
+            prompt_tokens: Some(100),
+            usage: decision_usage(Some(100), None, None).combine(decision_usage(
+                None,
+                Some(60),
+                None,
+            )),
+        };
+        let value = serde_json::to_value(&uneven).unwrap();
+        assert_eq!(value["inputTokens"], json!(100));
+        assert_eq!(value["cachedInputTokens"], json!(60));
+        assert_eq!(value["uncachedInputTokens"], json!(100));
+        let back = serde_json::from_value::<Decision>(value).unwrap();
+        assert_eq!(
+            back.usage.quantity(Charge::Input, BillingUnit::Tokens),
+            Some(100)
+        );
+        assert_eq!(back, uneven);
     }
 }

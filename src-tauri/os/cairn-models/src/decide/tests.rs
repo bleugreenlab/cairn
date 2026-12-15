@@ -344,6 +344,41 @@ fn systemone_without_cost_or_confidence_reports_none_and_computes_confidence() {
     assert!(decision.answers[1].confidence().is_some());
 }
 
+/// oMLX reports the part of the prompt its cache served; the decision keeps
+/// it inside the whole prompt rather than beside it.
+#[test]
+fn systemone_reports_the_cached_part_of_its_prompt() {
+    let cached_of = |usage: Value| {
+        let complete = Scripted::answering(vec![systemone_reply(json!({
+            "model": "jev",
+            "answers": {"urgent": {"type": "noul", "noul": 0.9}},
+            "usage": usage
+        }))]);
+        let route = systemone_route();
+        let questions = [predicate("urgent")];
+        let decision = decide(&complete, call(&route, &questions)).unwrap();
+        assert_eq!(decision.input_tokens(), Some(76411));
+        decision
+    };
+    let cached = cached_of(json!({"input_tokens": 76411, "cached_tokens": 75403}));
+    assert_eq!(cached.cached_input_tokens(), Some(75403));
+    assert_eq!(
+        cached.usage.quantity(
+            cairn_models_types::usage::Charge::Input,
+            cairn_models_types::usage::BillingUnit::Tokens
+        ),
+        Some(1008)
+    );
+    assert_eq!(
+        cached_of(json!({"input_tokens": 76411})).cached_input_tokens(),
+        None
+    );
+    assert_eq!(
+        cached_of(json!({"input_tokens": 76411, "cached_tokens": 0})).cached_input_tokens(),
+        Some(0)
+    );
+}
+
 /// System One shows no refusal. A question left unanswered, or answered in a
 /// shape the wire does not recognise, is a refusal with its reason: never a
 /// pick, never a probability of 0. Its siblings answer normally.
@@ -622,6 +657,10 @@ fn logprobs_answers_renormalize_the_label_mass_of_a_vllm_reply() {
 }
 
 fn vllm_reply_with_top(tokens: &[(&str, f64)]) -> CompletionReply {
+    vllm_reply_with_usage(tokens, json!({"prompt_tokens": 10, "completion_tokens": 1}))
+}
+
+fn vllm_reply_with_usage(tokens: &[(&str, f64)], usage: Value) -> CompletionReply {
     let top: Vec<Value> = tokens
         .iter()
         .map(|(token, logprob)| json!({"token": token, "logprob": logprob}))
@@ -634,10 +673,113 @@ fn vllm_reply_with_top(tokens: &[(&str, f64)]) -> CompletionReply {
                 "logprobs": {"content": [{"token": tokens[0].0, "logprob": tokens[0].1,
                                             "top_logprobs": top}]}
             }],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 1}
+            "usage": usage
         })
         .to_string(),
     )
+}
+
+/// OpenRouter reports a prompt's cache reads inside it; over a call of one
+/// request per question they add up as the prompts do. A request that does
+/// not report them leaves them unreported, and a reported zero stays zero.
+#[test]
+fn logprobs_report_the_cached_part_of_every_prompt() {
+    let yes = [("Yes", -0.2), ("No", -2.0)];
+    let cached_of = |usages: [Value; 2]| {
+        let [first, second] = usages;
+        let complete = Scripted::answering(vec![
+            vllm_reply_with_usage(&yes, first),
+            vllm_reply_with_usage(&yes, second),
+        ]);
+        let route = logprobs_route();
+        let questions = [predicate("urgent"), predicate("bug")];
+        let decision = decide(&complete, call(&route, &questions)).unwrap();
+        assert_eq!(decision.input_tokens(), Some(3000));
+        assert_eq!(
+            decision.cost_usd(),
+            None,
+            "the door prices from the catalog"
+        );
+        decision.cached_input_tokens()
+    };
+    let usage = |cached: Option<i64>| match cached {
+        Some(cached) => json!({"prompt_tokens": 1500, "completion_tokens": 1,
+                               "prompt_tokens_details": {"cached_tokens": cached},
+                               "cost": 0.001}),
+        None => json!({"prompt_tokens": 1500, "completion_tokens": 1, "cost": 0.001}),
+    };
+    assert_eq!(cached_of([usage(Some(0)), usage(Some(1024))]), Some(1024));
+    assert_eq!(cached_of([usage(None), usage(None)]), None);
+    assert_eq!(cached_of([usage(Some(0)), usage(Some(0))]), Some(0));
+}
+
+/// Requests that report unevenly are each priced on what they measured: a
+/// cache read one request reported stays a cache read, the totals sum what
+/// was reported, and the decision reads back from its record unchanged.
+#[test]
+fn logprobs_requests_reporting_unevenly_keep_their_own_split() {
+    let yes = [("Yes", -0.2), ("No", -2.0)];
+    let decide_with = |first: Value, second: Value| {
+        let complete = Scripted::answering(vec![
+            vllm_reply_with_usage(&yes, first),
+            vllm_reply_with_usage(&yes, second),
+        ]);
+        let route = logprobs_route();
+        let questions = [predicate("urgent"), predicate("bug")];
+        let decision = decide(&complete, call(&route, &questions)).unwrap();
+        let back: cairn_domain::decision::Decision =
+            serde_json::from_value(serde_json::to_value(&decision).unwrap()).unwrap();
+        assert_eq!(back, decision);
+        decision
+    };
+    let partial = decide_with(
+        json!({"prompt_tokens": 100, "completion_tokens": 1}),
+        json!({"completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 60}}),
+    );
+    use cairn_models_types::usage::{BillingUnit, Charge};
+    let input = |decision: &cairn_domain::decision::Decision| {
+        decision.usage.quantity(Charge::Input, BillingUnit::Tokens)
+    };
+    assert_eq!(partial.input_tokens(), Some(100));
+    assert_eq!(partial.cached_input_tokens(), Some(60));
+    assert_eq!(input(&partial), Some(100));
+
+    let mixed_cache = decide_with(
+        json!({"prompt_tokens": 100, "completion_tokens": 1,
+               "prompt_tokens_details": {"cached_tokens": 40}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 1}),
+    );
+    assert_eq!(mixed_cache.input_tokens(), Some(200));
+    assert_eq!(mixed_cache.cached_input_tokens(), Some(40));
+    assert_eq!(input(&mixed_cache), Some(160));
+}
+
+/// A chat reply's cache writes stay on the input meter, as every decision's
+/// are, so the decision reads back from its record with the meters it was
+/// priced on.
+#[test]
+fn logprobs_cache_writes_are_priced_as_input_and_survive_the_record() {
+    let complete = Scripted::answering(vec![vllm_reply_with_usage(
+        &[("Yes", -0.2), ("No", -2.0)],
+        json!({"prompt_tokens": 194, "completion_tokens": 1,
+               "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 100}}),
+    )]);
+    let route = logprobs_route();
+    let questions = [predicate("urgent")];
+    let decision = decide(&complete, call(&route, &questions)).unwrap();
+    let tokens = |charge| {
+        decision
+            .usage
+            .quantity(charge, cairn_models_types::usage::BillingUnit::Tokens)
+    };
+    use cairn_models_types::usage::Charge;
+    assert_eq!(decision.input_tokens(), Some(194));
+    assert_eq!(decision.cached_input_tokens(), Some(60));
+    assert_eq!(tokens(Charge::Input), Some(134));
+    assert_eq!(tokens(Charge::CacheWrite), None);
+    let back: cairn_domain::decision::Decision =
+        serde_json::from_value(serde_json::to_value(&decision).unwrap()).unwrap();
+    assert_eq!(back, decision);
 }
 
 #[test]

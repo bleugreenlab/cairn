@@ -500,6 +500,58 @@ pub struct MeteredUsage {
 }
 
 impl MeteredUsage {
+    /// Usage reported as the whole prompt with its cache reads inside it, as
+    /// providers report it: the uncached remainder on the input meter, the
+    /// cache reads on their own, and the output. A meter is measured only when
+    /// its source was reported, so an unreported cached count is no cache-read
+    /// measure while a reported zero is a measured zero.
+    pub fn from_prompt(
+        prompt_tokens: Option<u64>,
+        cached_input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_usd: Option<f64>,
+    ) -> Self {
+        let input =
+            prompt_tokens.map(|prompt| prompt.saturating_sub(cached_input_tokens.unwrap_or(0)));
+        Self {
+            measures: [
+                (Charge::Input, input),
+                (Charge::CacheRead, cached_input_tokens),
+                (Charge::Output, output_tokens),
+            ]
+            .into_iter()
+            .filter_map(|(charge, quantity)| {
+                Some(Measure {
+                    meter: Meter::tokens(charge),
+                    quantity: quantity?,
+                })
+            })
+            .collect(),
+            cost_usd,
+        }
+    }
+
+    /// The usage of two requests that together made one call: each meter's
+    /// quantities summed, a meter neither measured left unmeasured, and the
+    /// costs summed when both were stated (else whichever was).
+    pub fn combine(mut self, other: Self) -> Self {
+        for measure in other.measures {
+            match self
+                .measures
+                .iter_mut()
+                .find(|mine| mine.meter == measure.meter)
+            {
+                Some(mine) => mine.quantity = mine.quantity.saturating_add(measure.quantity),
+                None => self.measures.push(measure),
+            }
+        }
+        self.cost_usd = match (self.cost_usd, other.cost_usd) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
+        self
+    }
+
     /// The total counted as `charge` in `unit`, across every modality, or `None`
     /// when nothing was measured on it.
     pub fn quantity(&self, charge: Charge, unit: BillingUnit) -> Option<u64> {
@@ -618,6 +670,44 @@ mod tests {
         };
         assert_eq!(usage.prompt_tokens(), Some(1012));
         assert_eq!(MeteredUsage::default().prompt_tokens(), None);
+    }
+
+    #[test]
+    fn a_reported_prompt_splits_its_cache_reads_out_of_input() {
+        let tokens = |usage: &MeteredUsage, charge| usage.quantity(charge, BillingUnit::Tokens);
+        let cached = MeteredUsage::from_prompt(Some(1000), Some(300), None, None);
+        assert_eq!(tokens(&cached, Charge::Input), Some(700));
+        assert_eq!(tokens(&cached, Charge::CacheRead), Some(300));
+        assert_eq!(tokens(&cached, Charge::Output), None);
+        assert_eq!(cached.prompt_tokens(), Some(1000));
+
+        let unreported = MeteredUsage::from_prompt(Some(1000), None, None, None);
+        assert_eq!(tokens(&unreported, Charge::Input), Some(1000));
+        assert_eq!(tokens(&unreported, Charge::CacheRead), None);
+
+        let zero = MeteredUsage::from_prompt(Some(1000), Some(0), None, None);
+        assert_eq!(tokens(&zero, Charge::CacheRead), Some(0));
+    }
+
+    #[test]
+    fn combined_usage_sums_what_was_measured_and_leaves_the_rest_absent() {
+        let tokens = |usage: &MeteredUsage, charge| usage.quantity(charge, BillingUnit::Tokens);
+        let combined = MeteredUsage::from_prompt(Some(100), Some(0), None, Some(0.25))
+            .combine(MeteredUsage::from_prompt(Some(50), Some(0), None, None));
+        assert_eq!(tokens(&combined, Charge::Input), Some(150));
+        assert_eq!(tokens(&combined, Charge::CacheRead), Some(0));
+        assert_eq!(tokens(&combined, Charge::Output), None);
+        assert_eq!(combined.measures.len(), 2);
+        assert_eq!(combined.cost_usd, Some(0.25));
+
+        let summed = MeteredUsage::from_prompt(Some(100), Some(40), None, Some(0.25))
+            .combine(MeteredUsage::from_prompt(Some(100), None, None, Some(0.5)));
+        assert_eq!(tokens(&summed, Charge::CacheRead), Some(40));
+        assert_eq!(summed.prompt_tokens(), Some(200));
+        assert_eq!(summed.cost_usd, Some(0.75));
+
+        let nothing = MeteredUsage::default().combine(MeteredUsage::default());
+        assert_eq!(nothing, MeteredUsage::default());
     }
 
     #[test]

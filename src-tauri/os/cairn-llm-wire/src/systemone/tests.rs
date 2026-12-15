@@ -228,6 +228,7 @@ fn typesafes_documented_reply_decodes() {
         reply.usage,
         Some(SystemOneUsage {
             input_tokens: Some(120),
+            cached_tokens: None,
             output_tokens: Some(12),
             cost: None,
         })
@@ -269,9 +270,41 @@ fn openrouters_documented_reply_decodes_answer_for_answer() {
         reply.usage,
         Some(SystemOneUsage {
             input_tokens: Some(476),
+            cached_tokens: None,
             output_tokens: Some(70),
             cost: Some(0.000019992),
         })
+    );
+}
+
+/// oMLX reports the part of the input its prefix cache served at the top of
+/// `usage`, OpenRouter under `input_tokens_details`; a reply that does not
+/// say leaves it unreported, and a reported zero stays zero.
+#[test]
+fn a_reply_reports_its_cached_input_only_when_it_says() {
+    let cached = |usage: &str| {
+        read(&format!(
+            r#"{{"model":"jev","answers":{{}},"usage":{usage}}}"#
+        ))
+        .unwrap()
+        .usage
+        .unwrap()
+        .cached_tokens
+    };
+    assert_eq!(
+        cached(r#"{"input_tokens":76411,"cached_tokens":75403,"output_tokens":3}"#),
+        Some(75403)
+    );
+    assert_eq!(
+        cached(
+            r#"{"input_tokens":5000,"input_tokens_details":{"cached_tokens":4493},"cost":0.000035}"#
+        ),
+        Some(4493)
+    );
+    assert_eq!(cached(r#"{"input_tokens":76411}"#), None);
+    assert_eq!(
+        cached(r#"{"input_tokens":76411,"cached_tokens":0}"#),
+        Some(0)
     );
 }
 
@@ -587,10 +620,45 @@ fn a_refused_question_is_dropped_and_the_rest_asked_again() {
         reply.usage,
         Some(SystemOneUsage {
             input_tokens: Some(140),
+            cached_tokens: None,
             output_tokens: Some(0),
             cost: Some(0.75),
         })
     );
+}
+
+/// A split call's cached count is summed where both requests report one,
+/// kept where only one does, and unreported where neither does.
+#[test]
+fn a_split_calls_cached_input_combines_across_its_requests() {
+    let with_usage = |(status, body): (&'static str, String), usage: Value| {
+        let mut parsed: Value = serde_json::from_str(&body).unwrap();
+        parsed["usage"] = usage;
+        (status, parsed.to_string())
+    };
+    let usage = |input: i64, cached: Option<i64>| match cached {
+        Some(cached) => json!({"input_tokens": input, "cached_tokens": cached}),
+        None => json!({"input_tokens": input}),
+    };
+    for (refused_cached, answered_cached, combined) in [
+        (Some(60), Some(30), Some(90)),
+        (Some(60), None, Some(60)),
+        (None, None, None),
+    ] {
+        let (url, _requests) = serve_script(vec![
+            with_usage(refusing("b"), usage(100, refused_cached)),
+            with_usage(answering(&["a"], 0, 0.0), usage(40, answered_cached)),
+        ]);
+        let reply = post_systemone(
+            &endpoint(url),
+            predicates(&["a", "b"]),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let usage = reply.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(140));
+        assert_eq!(usage.cached_tokens, combined);
+    }
 }
 
 /// The match starts at `refused to answer question`, so an upstream other

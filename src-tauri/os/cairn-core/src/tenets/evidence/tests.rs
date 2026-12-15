@@ -330,6 +330,7 @@ impl EvidenceDeps for Fake {
             provider: "custom:fake".into(),
             model: "fake-decider".into(),
             answers: fake_answers(&decision.questions, &verdicts),
+            prompt_tokens: None,
             usage: Default::default(),
         })
     }
@@ -1784,6 +1785,7 @@ async fn the_decision_asks_valid_questions_and_parses_by_name() {
             choice("tenet-3", "maybe"),
             choice("tenet-4", "supports"),
         ],
+        prompt_tokens: None,
         usage: Default::default(),
     };
     let verdicts = judge::parse(&answered, &candidates);

@@ -48,13 +48,63 @@ pub struct DecisionsResponse {
 
 /// Decisions bill input only; `output_tokens` is reported as 0.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(from = "DecisionsUsageWire")]
 pub struct DecisionsUsage {
-    #[serde(default)]
     pub input_tokens: Option<i64>,
-    #[serde(default)]
+    /// The part of `input_tokens` served from the provider's prompt cache,
+    /// when it says (oMLX does).
+    pub cached_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
-    #[serde(default)]
     pub total_tokens: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct DecisionsUsageWire {
+    #[serde(default)]
+    input_tokens: Option<i64>,
+    #[serde(default)]
+    output_tokens: Option<i64>,
+    #[serde(default)]
+    total_tokens: Option<i64>,
+    #[serde(flatten)]
+    cached: CachedInputWire,
+}
+
+impl From<DecisionsUsageWire> for DecisionsUsage {
+    fn from(wire: DecisionsUsageWire) -> Self {
+        Self {
+            input_tokens: wire.input_tokens,
+            cached_tokens: wire.cached.count(),
+            output_tokens: wire.output_tokens,
+            total_tokens: wire.total_tokens,
+        }
+    }
+}
+
+/// Where a decision reply's `usage` reports the part of `input_tokens` the
+/// provider's prompt cache served. oMLX puts it at the top as
+/// `cached_tokens`; OpenRouter (and OpenAI) nest it under
+/// `input_tokens_details`. Both are read as the one count.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct CachedInputWire {
+    #[serde(default)]
+    cached_tokens: Option<i64>,
+    #[serde(default)]
+    input_tokens_details: Option<CachedInputDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CachedInputDetails {
+    #[serde(default)]
+    cached_tokens: Option<i64>,
+}
+
+impl CachedInputWire {
+    pub(crate) fn count(self) -> Option<i64> {
+        self.cached_tokens.or(self
+            .input_tokens_details
+            .and_then(|details| details.cached_tokens))
+    }
 }
 
 /// One answer as the provider reports it.

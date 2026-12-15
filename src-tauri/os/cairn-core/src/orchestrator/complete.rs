@@ -15,7 +15,7 @@ use std::time::Duration;
 use cairn_models::interface::retention::{CostSource, Requirements, ZeroDataRetention};
 use cairn_models::interface::{Catalog, ModelScope, Models, NoOffer, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
-use cairn_models::types::usage::{Charge, Measure, Meter, MeteredUsage};
+use cairn_models::types::usage::MeteredUsage;
 use serde_json::Value;
 
 use super::Orchestrator;
@@ -133,34 +133,6 @@ fn complete_offers_named(catalog: &Catalog) -> String {
         named.push_str(&format!(" and {} more", all.len() - ALTERNATIVES_NAMED));
     }
     named
-}
-
-/// A journaled completion's tokens back on the meters a price is read from:
-/// the whole prompt less its cache reads as input, the cache reads, and the
-/// output (which counts reasoning). Only reported counts are measured.
-fn metered(
-    prompt_tokens: Option<u64>,
-    cached_input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cost_usd: Option<f64>,
-) -> MeteredUsage {
-    let input = prompt_tokens.map(|prompt| prompt.saturating_sub(cached_input_tokens.unwrap_or(0)));
-    MeteredUsage {
-        measures: [
-            (Charge::Input, input),
-            (Charge::CacheRead, cached_input_tokens),
-            (Charge::Output, output_tokens),
-        ]
-        .into_iter()
-        .filter_map(|(charge, quantity)| {
-            Some(Measure {
-                meter: Meter::tokens(charge),
-                quantity: quantity?,
-            })
-        })
-        .collect(),
-        cost_usd,
-    }
 }
 
 /// The conversation `request` asks for, or why it cannot be sent.
@@ -372,7 +344,7 @@ impl Orchestrator {
             project_id,
             &offer.provider,
             &offer.model,
-            &metered(
+            &MeteredUsage::from_prompt(
                 outcome.input_tokens,
                 outcome.cached_input_tokens,
                 outcome.output_tokens,

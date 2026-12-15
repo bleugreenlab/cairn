@@ -215,6 +215,7 @@ fn add_usage(a: Option<SystemOneUsage>, b: Option<SystemOneUsage>) -> Option<Sys
     match (a, b) {
         (Some(a), Some(b)) => Some(SystemOneUsage {
             input_tokens: sum(a.input_tokens, b.input_tokens),
+            cached_tokens: sum(a.cached_tokens, b.cached_tokens),
             output_tokens: sum(a.output_tokens, b.output_tokens),
             cost: sum(a.cost, b.cost),
         }),

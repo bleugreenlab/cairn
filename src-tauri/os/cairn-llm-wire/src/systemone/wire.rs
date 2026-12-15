@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::decisions::wire::CachedInputWire;
+
 /// The reply: one answer per question, keyed by the name the request gave it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct SystemOneResponse {
@@ -20,13 +22,38 @@ pub struct SystemOneResponse {
 /// System One bills input only. TypeSafe reports `output_tokens` but does
 /// not charge them; OpenRouter adds what it charged as `cost`, in USD.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(from = "SystemOneUsageWire")]
 pub struct SystemOneUsage {
-    #[serde(default)]
     pub input_tokens: Option<i64>,
-    #[serde(default)]
+    /// The part of `input_tokens` served from the provider's prefix or
+    /// segment cache, when it says: oMLX as `cached_tokens`, OpenRouter as
+    /// `input_tokens_details.cached_tokens`.
+    pub cached_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
-    #[serde(default)]
     pub cost: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct SystemOneUsageWire {
+    #[serde(default)]
+    input_tokens: Option<i64>,
+    #[serde(default)]
+    output_tokens: Option<i64>,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(flatten)]
+    cached: CachedInputWire,
+}
+
+impl From<SystemOneUsageWire> for SystemOneUsage {
+    fn from(wire: SystemOneUsageWire) -> Self {
+        Self {
+            input_tokens: wire.input_tokens,
+            cached_tokens: wire.cached.count(),
+            output_tokens: wire.output_tokens,
+            cost: wire.cost,
+        }
+    }
 }
 
 /// One answer as the provider reports it.

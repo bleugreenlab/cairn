@@ -122,6 +122,36 @@ const DOCUMENTED_REPLY: &str = r#"{
   }
 }"#;
 
+/// oMLX reports cached input at the top of `usage`; OpenAI nests it under
+/// `input_tokens_details`. Either is the one count, and a zero stays zero.
+#[test]
+fn cached_input_is_read_in_either_spelling() {
+    let cached = |usage: &str| {
+        read(&format!(r#"{{"answers":[],"usage":{usage}}}"#))
+            .unwrap()
+            .usage
+            .unwrap()
+            .cached_tokens
+    };
+    assert_eq!(
+        cached(r#"{"input_tokens":5647,"cached_tokens":3072}"#),
+        Some(3072)
+    );
+    assert_eq!(
+        cached(r#"{"input_tokens":5647,"input_tokens_details":{"cached_tokens":3072}}"#),
+        Some(3072)
+    );
+    assert_eq!(
+        cached(r#"{"input_tokens":5647,"input_tokens_details":{"cached_tokens":0}}"#),
+        Some(0)
+    );
+    assert_eq!(
+        cached(r#"{"input_tokens":5647,"input_tokens_details":null}"#),
+        None
+    );
+    assert_eq!(cached(r#"{"input_tokens":5647}"#), None);
+}
+
 #[test]
 fn the_documented_reply_decodes_answer_for_answer() {
     let reply = read(DOCUMENTED_REPLY).unwrap();
@@ -130,6 +160,7 @@ fn the_documented_reply_decodes_answer_for_answer() {
         reply.usage,
         Some(DecisionsUsage {
             input_tokens: Some(96),
+            cached_tokens: None,
             output_tokens: Some(0),
             total_tokens: Some(96),
         })

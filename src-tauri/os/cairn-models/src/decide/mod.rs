@@ -11,11 +11,12 @@ mod tests;
 use std::time::Duration;
 
 use cairn_domain::decision::{
-    input_usage, question_problems, Decision, DecisionQuestion, QuestionKind,
+    decision_usage, question_problems, Decision, DecisionQuestion, QuestionKind,
 };
 use cairn_models_types::catalog::Wire;
+use cairn_models_types::usage::{BillingUnit, Charge, MeteredUsage};
 
-use crate::interface::complete::{Complete, CompletionCall};
+use crate::interface::complete::{Complete, CompletionCall, CompletionReply};
 use crate::interface::decide::{read_from_chat, DecideError, DecisionCall, DecisionRoute};
 use crate::wire::decisions::http::build_body;
 use crate::wire::merge_extras;
@@ -42,6 +43,71 @@ pub fn unmeasurable(questions: &[DecisionQuestion], wire: Wire) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// What decision requests consumed, as their replies report it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReplyUsage {
+    /// The whole prompt exactly as reported, cached or not. Kept apart from
+    /// `metered`, whose meters split it for pricing and cannot give back a
+    /// total the provider did not send, or one smaller than its cache reads.
+    pub prompt_tokens: Option<i64>,
+    /// The prompt less its cache reads on the input meter, the cache reads on
+    /// their own, and the provider's stated cost.
+    pub metered: MeteredUsage,
+}
+
+impl ReplyUsage {
+    fn reported(prompt_tokens: Option<i64>, cached: Option<i64>, cost: Option<f64>) -> Self {
+        Self {
+            prompt_tokens,
+            metered: decision_usage(prompt_tokens, cached, cost),
+        }
+    }
+
+    /// The usage of two requests that together answered one decision: the
+    /// reported totals summed (a total neither reported stays unreported), and
+    /// each request's own split kept, so a cache read one request measured is
+    /// priced as a cache read whatever the other reported.
+    pub fn combine(self, other: Self) -> Self {
+        Self {
+            prompt_tokens: match (self.prompt_tokens, other.prompt_tokens) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (a, b) => a.or(b),
+            },
+            metered: self.metered.combine(other.metered),
+        }
+    }
+}
+
+/// What one decision request consumed, as its reply reports it. Decisions are
+/// billed on their input, so a chat reply's single answer token is not
+/// metered, and its cache writes stay on the input meter as they are priced
+/// for every decision. A native Decisions reply states no cost.
+pub fn reply_usage(reply: &CompletionReply) -> ReplyUsage {
+    match reply {
+        CompletionReply::Chat(reply) => reply
+            .usage
+            .as_ref()
+            .map(|usage| {
+                let cached = crate::usage::metered(usage)
+                    .quantity(Charge::CacheRead, BillingUnit::Tokens)
+                    .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX));
+                ReplyUsage::reported(usage.prompt_tokens.map(i64::from), cached, usage.cost)
+            })
+            .unwrap_or_default(),
+        CompletionReply::SystemOne(reply) => reply
+            .usage
+            .as_ref()
+            .map(|usage| ReplyUsage::reported(usage.input_tokens, usage.cached_tokens, usage.cost))
+            .unwrap_or_default(),
+        CompletionReply::Decisions(reply) => reply
+            .usage
+            .as_ref()
+            .map(|usage| ReplyUsage::reported(usage.input_tokens, usage.cached_tokens, None))
+            .unwrap_or_default(),
+        _ => ReplyUsage::default(),
+    }
 }
 
 /// Ask `model` one fixed yes-or-no question to learn whether it can answer
@@ -90,14 +156,13 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 &native::wire_questions(call.questions),
             );
             merge_extras(&mut body, &endpoint.extras);
-            let reply = complete
-                .complete(CompletionCall::whole(
-                    call.route.completion_wire(),
-                    body,
-                    call.timeout,
-                ))?
-                .into_decisions()?;
-            let input_tokens = reply.usage.as_ref().and_then(|usage| usage.input_tokens);
+            let reply = complete.complete(CompletionCall::whole(
+                call.route.completion_wire(),
+                body,
+                call.timeout,
+            ))?;
+            let usage = reply_usage(&reply);
+            let reply = reply.into_decisions()?;
             let model = reply
                 .model
                 .clone()
@@ -107,7 +172,8 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 provider: endpoint.backend_key.clone(),
                 model,
                 answers: native::answers(call.questions, reply)?,
-                usage: input_usage(input_tokens, None),
+                prompt_tokens: usage.prompt_tokens,
+                usage: usage.metered,
             })
         }
         DecisionRoute::SystemOne {
@@ -120,14 +186,13 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 &native::wire_questions(call.questions),
             );
             merge_extras(&mut body, &endpoint.extras);
-            let reply = complete
-                .complete(CompletionCall::whole(
-                    call.route.completion_wire(),
-                    body,
-                    call.timeout,
-                ))?
-                .into_systemone()?;
-            let usage = reply.usage.clone();
+            let reply = complete.complete(CompletionCall::whole(
+                call.route.completion_wire(),
+                body,
+                call.timeout,
+            ))?;
+            let usage = reply_usage(&reply);
+            let reply = reply.into_systemone()?;
             let model = reply
                 .model
                 .clone()
@@ -137,30 +202,25 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 provider: endpoint.backend_key.clone(),
                 model,
                 answers: systemone::answers(call.questions, reply, *measured_by)?,
-                usage: input_usage(
-                    usage.as_ref().and_then(|usage| usage.input_tokens),
-                    usage.and_then(|usage| usage.cost),
-                ),
+                prompt_tokens: usage.prompt_tokens,
+                usage: usage.metered,
             })
         }
         DecisionRoute::Logprobs(endpoint) => {
             // One closed-vocabulary question per request: a single next token
             // can only measure one question.
             let mut answers = Vec::with_capacity(call.questions.len());
-            let mut input_tokens: Option<i64> = None;
+            let mut usage = ReplyUsage::default();
             let mut model = None;
             for question in call.questions {
                 let ask = logprobs::Ask::new(call.model, call.input, question)?;
-                let reply = complete
-                    .complete(CompletionCall::whole(
-                        call.route.completion_wire(),
-                        ask.body(),
-                        call.timeout,
-                    ))?
-                    .into_chat()?;
-                if let Some(prompt) = reply.usage.as_ref().and_then(|usage| usage.prompt_tokens) {
-                    *input_tokens.get_or_insert(0) += i64::from(prompt);
-                }
+                let reply = complete.complete(CompletionCall::whole(
+                    call.route.completion_wire(),
+                    ask.body(),
+                    call.timeout,
+                ))?;
+                usage = usage.combine(reply_usage(&reply));
+                let reply = reply.into_chat()?;
                 if model.is_none() {
                     model = reply.model.clone().filter(|model| !model.is_empty());
                 }
@@ -182,7 +242,10 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 provider: endpoint.backend_key.clone(),
                 model: model.unwrap_or_else(|| call.model.to_string()),
                 answers,
-                usage: input_usage(input_tokens, None),
+                prompt_tokens: usage.prompt_tokens,
+                // The door prices a logprobs decision from the catalog, so
+                // the provider's stated cost is not carried.
+                usage: usage.metered.with_cost(None),
             })
         }
     }
