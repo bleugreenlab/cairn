@@ -1731,15 +1731,20 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             let act = &f.act;
             let encoded = serde_json::to_string(act)
                 .map_err(|e| error(format!("unencodable fenced command act: {e}")))?;
+            let valid_command = if act.declaration.as_ref().is_some_and(|d| d.action.is_some()) {
+                act.command.is_empty()
+            } else {
+                nonblank(&act.command)
+            };
             if a.target.as_deref() != Some(encoded.as_str())
                 || a.target_identity != act.executor_id
+                || !valid_command
                 || [
                     &act.executor_id,
                     &act.device_id,
                     &act.project_id,
                     &act.branch,
                     &act.commit,
-                    &act.command,
                     &act.node,
                     &f.witness.executor_build_id,
                     &f.witness.boot_generation,
@@ -7154,6 +7159,40 @@ mod tests {
                     then,
                     action: None,
                 }),
+            }
+        }
+
+        #[tokio::test]
+        async fn fenced_acceptance_requires_either_a_command_or_a_commandless_action() {
+            let db = db().await;
+            let mut act = declared(None);
+            let command = std::mem::take(&mut act.command);
+            let declaration = act.declaration.as_mut().unwrap();
+            declaration.lands = None;
+            declaration.action = Some(DeclaredPublish {
+                kind: "desktopRelease".into(),
+                version: "main".into(),
+                rehearsal: true,
+                channel: None,
+                release_version: None,
+            });
+            let mut acceptance = act_parent(&db, "thread-1", act.clone()).await;
+            for (command, declaration, valid) in [
+                ("", act.declaration.clone(), true),
+                (command.as_str(), act.declaration.clone(), false),
+                (" ", act.declaration, false),
+                ("", None, false),
+                (" ", None, false),
+            ] {
+                let act = &mut acceptance.fenced_command.as_mut().unwrap().act;
+                act.command = command.into();
+                act.declaration = declaration;
+                acceptance.target = Some(serde_json::to_string(act).unwrap());
+                assert_eq!(
+                    validate_acceptance(&acceptance).is_ok(),
+                    valid,
+                    "{command:?}"
+                );
             }
         }
 

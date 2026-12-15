@@ -5050,6 +5050,7 @@ mod restart_carry {
     async fn a_claimed_declared_action_is_never_carried() {
         let orch = fixture().await;
         let mut release = act();
+        release.command.clear();
         release.declaration = Some(cairn_common::requests::DeclaredAct {
             name: "release".into(),
             label: "Publish the release".into(),
@@ -5635,6 +5636,7 @@ mod chain_processor {
 
     fn action_act(rehearsal: bool) -> FencedCommandAcceptance {
         let mut act = bump();
+        act.command.clear();
         if let Some(declared) = act.declaration.as_mut() {
             declared.lands = None;
             declared.then = None;
