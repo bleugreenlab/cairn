@@ -456,7 +456,7 @@ async fn compare_tips(
 /// Base carry accepts origin's tip or an ahead tip produced by a recorded
 /// landing. Foreign, diverged, and unknown tips are refused. The caller holds
 /// the store lock when admitting a replay and again before installation.
-pub(crate) async fn refuse_base_carry(
+pub async fn refuse_base_carry(
     db: &LocalDb,
     project_id: &str,
     repo: &Path,
@@ -676,7 +676,7 @@ mod tests {
             state,
             services,
             config_dir.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         db.execute_script(

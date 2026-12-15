@@ -190,7 +190,7 @@ impl Default for RevisionDeliveries {
 /// After an artifact write lands, schedule delivery of the revision to any job
 /// that was launched with an earlier version of it. A no-op when no job has
 /// consumed this artifact, which is nearly every write.
-pub(crate) async fn schedule_after_write(
+pub async fn schedule_after_write(
     orch: &Orchestrator,
     db: &LocalDb,
     producer_job_id: &str,

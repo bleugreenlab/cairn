@@ -69,8 +69,8 @@ use crate::execution::checks::{
 };
 use crate::execution::wire::CheckResourceIdentityInput;
 use crate::fleet::{CellPriority, KnownMachinePlatform};
-use crate::mcp::handlers::run::CheckExecResult;
 use crate::orchestrator::Orchestrator;
+use crate::runs::batches::checks::CheckExecResult;
 use crate::security::RedactionPolicy;
 use crate::storage::{LocalDb, RowExt};
 use plan::{LegVerdict, TargetSpec, ALL_TARGETS};

@@ -3985,7 +3985,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             root.join("config"),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .boot_at(0)
         .warm_gc(warm_gc)
@@ -4042,7 +4042,7 @@ mod tests {
             db,
             services,
             config.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .credential_store(credentials)
         .boot_at(0)

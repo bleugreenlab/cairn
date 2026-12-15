@@ -967,11 +967,11 @@ pub(crate) fn config(
             "standard",
         ),
         mcp_bearer: Some(
-            crate::mcp::run_bearer::RunBearerBook::default()
+            crate::callback::run_bearer::RunBearerBook::default()
                 .mint(
                     run_id,
                     "cairn://p/COVERAGE/1/1/builder",
-                    crate::mcp::run_bearer::audience_for_host("127.0.0.1"),
+                    crate::callback::run_bearer::audience_for_host("127.0.0.1"),
                 )
                 .unwrap(),
         ),

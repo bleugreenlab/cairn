@@ -48,7 +48,8 @@ async fn subject(orch: &Orchestrator, job_id: &str) -> Result<Subject, String> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
-    let context = crate::pr_data::actions::resolve_merge_mr_context_for_job(&db, job_id).await?;
+    let context =
+        crate::merge_requests::context::resolve_merge_mr_context_for_job(&db, job_id).await?;
     let issue_number = match &context.issue_id {
         Some(issue_id) => db
             .query_opt(

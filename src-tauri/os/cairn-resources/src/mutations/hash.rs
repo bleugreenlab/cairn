@@ -1,9 +1,9 @@
-use cairn_core::internal::mcp::handlers::skills_resources;
-use cairn_core::internal::mcp::types::{ChangeItem, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceTargetHash;
 use cairn_core::internal::storage::RowExt;
 use cairn_db::turso::params;
+use cairn_mcp::handlers::skills_resources;
 use cairn_uri::{classify_uri, CairnResource};
 use sha2::{Digest, Sha256};
 
@@ -76,7 +76,7 @@ pub(crate) async fn hash_resource_target(
     )
     .await?;
     let resource = classify_uri(&target).map_err(|refusal| {
-        cairn_core::internal::mcp::handlers::resources::unparsed_uri_refusal(&target, &refusal)
+        cairn_mcp::handlers::resources::unparsed_uri_refusal(&target, &refusal)
     })?;
     if let Some(hash) = hash_skill_target(orch, request, item, &resource).await? {
         return Ok(hash);

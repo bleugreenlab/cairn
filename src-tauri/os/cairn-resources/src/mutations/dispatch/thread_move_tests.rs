@@ -465,7 +465,7 @@ async fn a_move_hands_over_cursor_questions_and_forwards_in_every_direction() {
         .unwrap();
     ask(orch, "run-latency", CHILD, question("Old one?", None)).await;
     let answered = prompt_of(orch, &tree.child_session, "q-1").await;
-    cairn_core::internal::mcp::handlers::planning::answer_prompt_payload(
+    cairn_core::internal::authorization::prompts::answer_prompt_payload(
         orch,
         &answered,
         &json!({"answer": "Done."}),

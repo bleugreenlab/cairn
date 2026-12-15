@@ -1606,7 +1606,7 @@ mod tests {
             db_state,
             services,
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -1757,7 +1757,7 @@ mod tests {
             db_state,
             services,
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -1888,7 +1888,7 @@ mod tests {
                     db,
                     services,
                     config_dir.clone(),
-                    crate::resource_support::testing::port(),
+                    crate::surface_testing::surface_ports(),
                 )
                 .build();
                 Self {

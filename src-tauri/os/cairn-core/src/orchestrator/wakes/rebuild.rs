@@ -71,9 +71,9 @@ use serde_json::Value;
 
 use cairn_common::adjustment::Adjustment;
 
-use crate::mcp::handlers::branch::{commit_revision, not_reachable_on_main, CommitRefusal};
 use crate::orchestrator::build_change::BuildChange;
 use crate::orchestrator::Orchestrator;
+use crate::runs::branch::{commit_revision, not_reachable_on_main, CommitRefusal};
 use crate::storage::{RowExt, WakeMatch, WakeWindow};
 
 use super::store::{fact_clause_ref, list_subscriptions_for_job, subscribe_one_shot};
@@ -299,15 +299,11 @@ impl Containment for StoreContainment<'_> {
     ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
             let db = self.orch.db.for_project(project).await;
-            let project_id =
-                crate::mcp::handlers::run_context::project_id_by_key(&db, project).await?;
-            let store = crate::mcp::handlers::branch::resolve_for_project_read(
-                self.orch,
-                &project_id,
-                "main",
-            )
-            .await?
-            .repository_path;
+            let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
+            let store =
+                crate::runs::branch::resolve_for_project_read(self.orch, &project_id, "main")
+                    .await?
+                    .repository_path;
             cairn_vcs::history::contains(&store, target_commit, boot_commit)
                 .await
                 .map_err(|error| error.to_string())
@@ -321,11 +317,10 @@ impl Containment for StoreContainment<'_> {
     ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
         Box::pin(async move {
             let db = self.orch.db.for_project(project).await;
-            let project_id = crate::mcp::handlers::run_context::project_id_by_key(&db, project)
+            let project_id = crate::callback::run_context::project_id_by_key(&db, project)
                 .await
                 .map_err(CommitRefusal::Unresolvable)?;
-            crate::mcp::handlers::branch::resolve_project_commit(self.orch, &project_id, revision)
-                .await
+            crate::runs::branch::resolve_project_commit(self.orch, &project_id, revision).await
         })
     }
 }

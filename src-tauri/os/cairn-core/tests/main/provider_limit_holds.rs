@@ -199,11 +199,16 @@ fn build_orchestrator(
         })
     });
 
-    let mut builder = Orchestrator::builder(db_state, services, config_dir, crate::resource_port())
-        .boot_at(0)
-        .process_state(process_state)
-        .managed_tools(managed)
-        .credential_store(credential_store);
+    let mut builder = Orchestrator::builder(
+        db_state,
+        services,
+        config_dir,
+        cairn_core::surface_testing::surface_ports(),
+    )
+    .boot_at(0)
+    .process_state(process_state)
+    .managed_tools(managed)
+    .credential_store(credential_store);
     if let Some(homes) = homes {
         builder = builder.subscriptions(Arc::new(homes));
     }

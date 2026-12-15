@@ -34,7 +34,7 @@ use crate::backends::run_state::{
     resolve_run_db, run_backend_db, run_job_id, set_session_backend_id, transition_run_to_live,
 };
 use crate::backends::{SessionConfig, SessionStart};
-use crate::dispatch::DispatchOutput;
+use crate::callback::dispatch_types::DispatchOutput;
 use crate::models::{ContextTokenEventSnapshot, ContextTokenState};
 use crate::orchestrator::lifecycle::apply_owned_turn_outcome;
 use crate::orchestrator::session::{

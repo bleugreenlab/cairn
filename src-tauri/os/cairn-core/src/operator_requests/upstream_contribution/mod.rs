@@ -177,7 +177,7 @@ pub(crate) async fn freeze_update(
             return Err("upstream_contribution requires act:\"update\"; nothing was filed".into())
         }
     }
-    let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let job = crate::jobs::queries::get_job(&orch.db.local, &agent.job_id)
         .await
         .map_err(|error| error.to_string())?;

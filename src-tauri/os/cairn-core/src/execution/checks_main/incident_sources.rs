@@ -465,7 +465,7 @@ mod tests {
             state,
             services,
             temp.path().join("config"),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         if suppress_notices {

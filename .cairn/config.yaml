@@ -1197,7 +1197,7 @@ checks:
   # three crates' closures, dev-dependencies included (cairn/5268).
   # `cairn check run macos-compile --branch <ref>` answers a branch.
   macos-compile:
-    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core --features cairn-core/test-utils
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-mcp/test-utils,cairn-pr/test-utils
     executor:
       requiredToolchains:
       - rust
@@ -1210,6 +1210,8 @@ checks:
     - rust:cairn-exec-bin
     - rust:cairn-common
     - rust:cairn-core
+    - rust:cairn-mcp
+    - rust:cairn-pr
     mainCadence:
       platforms:
       - macos
@@ -1253,8 +1255,9 @@ checks:
   #
   # macOS: the lib tests of cairn-procmem (the Darwin census), cairn-sandbox
   # (the Seatbelt profile) and cairn-common (launchd, process identity), and
-  # cairn-core's macOS-gated lib tests (rebuilds::consumer, the operator's
-  # self-rebuild path, among them). `--os-gated macos:cairn-core` selects those
+  # the macOS-gated lib tests of cairn-core (including the operator's
+  # self-rebuild path) and cairn-mcp (the write sandbox classifier).
+  # The --os-gated arguments select those
   # mechanically each run: every module and #[test] fn whose cfg requires
   # target_os = "macos" (the cairn-cfg-gates walk, held by its tests). No
   # branch lane compiles them, so a branch's Linux verdict does not speak for
@@ -1263,7 +1266,7 @@ checks:
   # 54 s for the three crates alone; about 11 minutes of either is compiling
   # cairn-core's lib test binary, which no other main lane builds on macOS.
   macos-tests:
-    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core
+    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core --os-gated macos:cairn-mcp
     executor:
       requiredToolchains:
       - bun
@@ -1278,6 +1281,7 @@ checks:
     - rust:cairn-sandbox
     - rust:cairn-common
     - rust:cairn-core
+    - rust:cairn-mcp
     impact:
     - scripts/test-rust-nextest.ts
     - scripts/rust-cache-env.ts
@@ -1764,7 +1768,20 @@ extraInputs:
   rust:cairn-config:
   # project_settings.rs parses the live config.
   - .cairn/config.yaml
+  rust:cairn-mcp:
+  # Watch integration tests share the engine's fixture builders.
+  - src-tauri/os/cairn-core/tests/main/common/repo.rs
+  - src-tauri/os/cairn-core/tests/main/common/runner.rs
+  - src-tauri/os/cairn-core/tests/main/watch_attention_fixtures.rs
+  # Gateway instruction census checks all production callback consumers.
+  - src-tauri/os/cairn-core/src/**
+  - src-tauri/os/cairn-pr/src/**
+  - src-tauri/os/cairn-resources/src/**
+  - src-tauri/cairn-transport/src/**
   rust:cairn-core:
+  # Permission reply census inspects the callback dispatcher's handler call sites.
+  - src-tauri/os/cairn-mcp/src/**
+  - src-tauri/os/cairn-pr/src/action_node.rs
   - bench/execution-placement/preregistration.json
   - scripts/executor-wire-paths.json
   # ingress/seal.rs opens the shared relay sealed-v3 interop vectors.
@@ -1807,12 +1824,18 @@ extraInputs:
   # fleet/tests/workspace_source.rs runs the shared runner helper against a
   # sealed Workspace payload and a planted checkout declaration.
   - scripts/lib/extra-inputs.ts
+  rust:cairn-pr:
+  # The PR integration binary shares the repository fixtures and forge key.
+  - src-tauri/os/cairn-core/tests/main/common/repo.rs
+  - src-tauri/os/cairn-core/tests/fixtures/test_rsa_key.pem
   rust:cairn-resources:
+  # Composition tests share the PR action fixtures.
+  - src-tauri/os/cairn-pr/tests/main/pr_actions_fixtures.rs
   # The reader failure guard inspects these sibling crate renderers.
   - src-tauri/os/cairn-core/src/messages/client_inbox.rs
   - src-tauri/os/cairn-core/src/resource_notices.rs
-  - src-tauri/os/cairn-core/src/mcp/handlers/mcp_resources.rs
-  - src-tauri/os/cairn-core/src/mcp/handlers/skills_resources.rs
+  - src-tauri/os/cairn-mcp/src/handlers/mcp_resources.rs
+  - src-tauri/os/cairn-mcp/src/handlers/skills_resources.rs
   - src-tauri/os/cairn-core/src/pages/render.rs
   rust:cairn-build-id:
   # build.rs compiles the identity's walk and hash from cairn-checkenv by #[path].
@@ -1837,7 +1860,7 @@ extraInputs:
   - src-tauri/os/cairn-core/src/fleet/runner_events.rs
   - src-tauri/os/cairn-core/src/fleet/absence.rs
   # render.rs pins its output to the read batch renderer's.
-  - src-tauri/os/cairn-core/src/mcp/handlers/read/batch.rs
+  - src-tauri/os/cairn-mcp/src/handlers/read/batch.rs
   rust:cairn-exec:
   # build_prerequisites.rs include_str!s the runner setup scripts, and
   # publish_isolation.rs the isolation script; build.rs embeds the libraries
@@ -1852,8 +1875,8 @@ extraInputs:
   - src-tauri/os/cairn-models/tests/fixtures/claude_init_*.json
   rust:cairn-models:
   # The real-CLI interrupt-context cases pin the host suspension markers.
-  - src-tauri/os/cairn-core/src/mcp/handlers/owned_wait.rs
-  - src-tauri/os/cairn-core/src/mcp/handlers/run/mod.rs
+  - src-tauri/os/cairn-mcp/src/handlers/owned_wait.rs
+  - src-tauri/os/cairn-mcp/src/handlers/run/mod.rs
   rust:cairn-orch:
   - scripts/install-orch.sh
   # The preview-confinement tests run the Vite bun.lock pins (cairn/8457).

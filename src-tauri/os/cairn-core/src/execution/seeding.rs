@@ -143,7 +143,7 @@ async fn check_seeds(
             ));
         }
         let mut data = seed.output.clone();
-        crate::mcp::handlers::comments_artifacts::enforce_artifact_schema(
+        crate::artifacts::writes::enforce_artifact_schema(
             orch,
             Some(&contract.schema),
             &seed.output,
@@ -301,7 +301,7 @@ async fn apply_seed_conn(
 
     let data_json = serde_json::to_string(&seed.data)
         .map_err(|e| DbError::internal(format!("Failed to serialize seeded output: {e}")))?;
-    let stored = crate::mcp::handlers::comments_artifacts::insert_next_artifact_version(
+    let stored = crate::artifacts::writes::insert_next_artifact_version(
         conn,
         &job_id,
         &seed.artifact_name,
@@ -439,7 +439,7 @@ mod tests {
             Arc::new(DbState::new(local.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let snapshot_json = snapshot.to_json().unwrap();
@@ -547,7 +547,7 @@ mod tests {
                         params![session.as_str(), job_id.as_str()],
                     )
                     .await?;
-                    crate::mcp::handlers::comments_artifacts::insert_next_artifact_version(
+                    crate::artifacts::writes::insert_next_artifact_version(
                         conn, &job_id, "plan", "plan", &data, true, Some(WRITTEN), None,
                     )
                     .await?;

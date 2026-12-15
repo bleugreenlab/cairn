@@ -308,7 +308,7 @@ pub(super) struct Placement {
 /// reading the result must be able to see the work was oversized for the
 /// fleet rather than conclude the machine is flaky or stuck.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AboveMemoryCeiling {
+pub struct AboveMemoryCeiling {
     pub(crate) executor_name: String,
     pub(crate) ceiling: cairn_common::executor_protocol::MemoryCeiling,
     /// The largest ceiling among the machines placement evaluated, by name.
@@ -323,7 +323,7 @@ pub(crate) struct AboveMemoryCeiling {
 
 impl AboveMemoryCeiling {
     /// The sentence a run result carries.
-    pub(crate) fn note(&self) -> String {
+    pub fn note(&self) -> String {
         use cairn_common::executor_protocol::describe_gib;
         let demand = describe_gib(self.ceiling.estimate_bytes);
         let ceiling = describe_gib(self.ceiling.ceiling_bytes);
@@ -2018,7 +2018,7 @@ pub(crate) fn fenced_resident_peer_refusal(
 /// loaded. The surface that renders a refusal leads with this sentence, not
 /// with its environment framing, because the fault is a file in the
 /// repository rather than any machine.
-pub(crate) const PROJECT_CONFIG_REFUSAL: &str =
+pub const PROJECT_CONFIG_REFUSAL: &str =
     "this project's .cairn/config.yaml refuses every execution in the project";
 
 /// The refusal for a project whose canonical execution policy cannot be

@@ -20,9 +20,9 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
         )
         .await
         .unwrap();
-    let report = cairn_core::internal::mcp::handlers::write::handle_write(
+    let report = cairn_mcp::handlers::write::handle_write(
         &env.orch,
-        &cairn_core::internal::mcp::types::McpCallbackRequest {
+        &cairn_core::internal::callback::types::McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
             cwd: std::env::temp_dir().to_string_lossy().to_string(),
@@ -124,9 +124,9 @@ mod issue_filing_reply {
     }
 
     async fn file(env: &Env, payload: Value) -> Value {
-        let report = cairn_core::internal::mcp::handlers::write::handle_write(
+        let report = cairn_mcp::handlers::write::handle_write(
             &env.orch,
-            &cairn_core::internal::mcp::types::McpCallbackRequest {
+            &cairn_core::internal::callback::types::McpCallbackRequest {
                 answer_bound_ms: None,
                 thread_id: None,
                 cwd: "/".to_string(),
@@ -282,9 +282,9 @@ async fn remembered_execution_append_refuses_invalid_or_live_rounds_without_writ
         (json!({"recipe": "build"}), "already has a live round"),
     ] {
         for preview in [true, false] {
-            let report = cairn_core::internal::mcp::handlers::write::handle_write(
+            let report = cairn_mcp::handlers::write::handle_write(
                 &env.orch,
-                &cairn_core::internal::mcp::types::McpCallbackRequest {
+                &cairn_core::internal::callback::types::McpCallbackRequest {
                     answer_bound_ms: None,
                     thread_id: None,
                     cwd: "/".to_string(),

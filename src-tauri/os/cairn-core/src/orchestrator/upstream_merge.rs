@@ -44,16 +44,16 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::notifications::{ExpectedRelease, Hold, HoldSource, HOLDS_TABLE, RECENT_WINDOW_SECS};
+use crate::orchestrator::landing::transaction::{RequestLandingError, SyncShape};
 use crate::orchestrator::upstream_sync::{UpstreamSyncRegistry, UPSTREAM_REMOTE};
 use crate::orchestrator::Orchestrator;
-use crate::pr_data::actions::{RequestLandingError, SyncShape};
 use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 const HOLD_SOURCE: &str = "upstream-sync";
 
 /// The label every Sync with upstream issue carries.
-pub(crate) const SYNC_ISSUE_LABEL: &str = "upstream-sync";
+pub const SYNC_ISSUE_LABEL: &str = "upstream-sync";
 
 /// Why an episode's last attempt stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,9 +106,9 @@ pub(crate) type SyncAdmission = tokio::sync::OwnedMutexGuard<()>;
 pub(crate) async fn admit_publication(
     orch: &Orchestrator,
     project_id: &str,
-    sync: &crate::pr_data::actions::UpstreamSyncLanding,
+    sync: &crate::merge_requests::context::UpstreamSyncLanding,
 ) -> Result<SyncAdmission, String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     admission_barrier::reached(project_id);
     let guard = orch.upstream_sync.gate(project_id).lock_owned().await;
     let refused = |why: &str| {
@@ -134,8 +134,8 @@ pub(crate) async fn admit_publication(
 
 /// A test's hook at the start of [`admit_publication`], by project: where a
 /// switch or policy change lands after every earlier check of the attempt.
-#[cfg(test)]
-pub(crate) mod admission_barrier {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod admission_barrier {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
@@ -146,14 +146,14 @@ pub(crate) mod admission_barrier {
         HOOKS.get_or_init(Default::default)
     }
 
-    pub(crate) fn set(project_id: &str, hook: impl FnMut() + Send + 'static) {
+    pub fn set(project_id: &str, hook: impl FnMut() + Send + 'static) {
         hooks()
             .lock()
             .unwrap()
             .insert(project_id.to_string(), Box::new(hook));
     }
 
-    pub(crate) fn clear(project_id: &str) {
+    pub fn clear(project_id: &str) {
         hooks().lock().unwrap().remove(project_id);
     }
 
@@ -251,15 +251,15 @@ impl SyncRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl UpstreamSyncRegistry {
     /// Forget what this process attempted, as a restart does.
-    pub(crate) fn sync_forget_for_test(&self, project_id: &str) {
+    pub fn sync_forget_for_test(&self, project_id: &str) {
         self.sync.forget_pair(project_id);
     }
 
     /// Whether a spawned attempt (a switch turned on) is still running.
-    pub(crate) fn sync_in_flight_for_test(&self, project_id: &str) -> bool {
+    pub fn sync_in_flight_for_test(&self, project_id: &str) -> bool {
         self.sync.syncing(project_id)
     }
 }
@@ -352,11 +352,7 @@ enum Attempted {
 
 /// One attempt for the project's current pair, and at most one more when the
 /// fork's default branch moved before the sealed head could land.
-pub(crate) async fn attempt(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    project_id: &str,
-) -> Result<(), String> {
+pub async fn attempt(orch: &Orchestrator, db: &LocalDb, project_id: &str) -> Result<(), String> {
     for _ in 0..2 {
         if let Attempted::Done = attempt_once(orch, db, project_id).await? {
             break;
@@ -595,7 +591,7 @@ async fn attempt_once(
         "{title}\n\nCairn-Upstream-Sync: {upstream}\n{}",
         crate::jj::request_attempt_trailer(&attempt_id)
     );
-    let sealed = crate::pr_data::actions::seal_request_head(
+    let sealed = crate::orchestrator::landing::request_branch::seal_request_head(
         orch,
         project_id,
         &branch,
@@ -696,7 +692,7 @@ async fn attempt_once(
         _ => SyncShape::Merge,
     };
     let landed = cairn_platform::stack::off_frame(|| {
-        crate::pr_data::actions::land_upstream_sync(
+        crate::orchestrator::landing::transaction::land_upstream_sync(
             orch,
             project_id,
             &attempt_id,
@@ -711,7 +707,7 @@ async fn attempt_once(
     .await;
     match landed {
         Ok(landed) => {
-            if let Err(error) = crate::pr_data::actions::retire_request_branch(
+            if let Err(error) = crate::orchestrator::landing::request_branch::retire_request_branch(
                 orch,
                 project_id,
                 &branch,
@@ -826,7 +822,7 @@ async fn discard(
     head: &str,
     upstream_branch: &str,
 ) {
-    match crate::pr_data::actions::sync_publication_pending(db, attempt_id).await {
+    match crate::merge_requests::landing_journal::sync_publication_pending(db, attempt_id).await {
         Ok(false) => {}
         Ok(true) => return,
         Err(error) => {
@@ -834,7 +830,7 @@ async fn discard(
             return;
         }
     }
-    if let Err(error) = crate::pr_data::actions::discard_sync_branch(
+    if let Err(error) = crate::orchestrator::landing::request_branch::discard_sync_branch(
         orch,
         project_id,
         branch,
@@ -849,7 +845,7 @@ async fn discard(
 
 /// [`discard`] for landing recovery, which has proven the publication did not
 /// land.
-pub(crate) async fn discard_sync_branch(
+pub async fn discard_sync_branch(
     orch: &Orchestrator,
     project_id: &str,
     branch: &str,
@@ -862,7 +858,7 @@ pub(crate) async fn discard_sync_branch(
         .await
         .map_err(|error| error.to_string())?
         .and_then(|project| project.upstream_default_branch);
-    crate::pr_data::actions::discard_sync_branch(
+    crate::orchestrator::landing::request_branch::discard_sync_branch(
         orch,
         project_id,
         branch,
@@ -874,7 +870,7 @@ pub(crate) async fn discard_sync_branch(
 
 /// A sync's landing that recovery proved, as `landed`: close the episode it
 /// ends, and no other.
-pub(crate) async fn after_recovered_landing(
+pub async fn after_recovered_landing(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -979,7 +975,7 @@ async fn sweep_orphans(
             continue;
         };
         if !matches!(
-            crate::pr_data::actions::sync_publication_pending(db, attempt).await,
+            crate::merge_requests::landing_journal::sync_publication_pending(db, attempt).await,
             Ok(false)
         ) {
             continue;
@@ -988,10 +984,12 @@ async fn sweep_orphans(
             continue;
         };
         let ended = if crate::jj::bookmark_landed_in(jj, store, name, default) {
-            crate::pr_data::actions::retire_request_branch(orch, project_id, name, default, &head)
-                .await
+            crate::orchestrator::landing::request_branch::retire_request_branch(
+                orch, project_id, name, default, &head,
+            )
+            .await
         } else {
-            crate::pr_data::actions::discard_sync_branch(
+            crate::orchestrator::landing::request_branch::discard_sync_branch(
                 orch,
                 project_id,
                 name,
@@ -1074,11 +1072,7 @@ async fn issue_open(db: &LocalDb, issue_id: &str) -> bool {
 /// Whether `issue_id` is the issue linked to the project's open sync episode,
 /// whose pull request lands as a merge with upstream. A closed episode's issue
 /// is an ordinary issue again.
-pub(crate) async fn is_sync_issue(
-    db: &LocalDb,
-    project_id: &str,
-    issue_id: &str,
-) -> Result<bool, String> {
+pub async fn is_sync_issue(db: &LocalDb, project_id: &str, issue_id: &str) -> Result<bool, String> {
     db.query_opt_i64(
         "SELECT 1 FROM upstream_sync_episodes
           WHERE project_id = ?1 AND issue_id = ?2 AND closed_at IS NULL LIMIT 1",
@@ -1167,7 +1161,7 @@ async fn retire_episode(orch: &Orchestrator, db: &LocalDb, project_id: &str, why
     if let Ok(Some(open)) = open_episode(db, project_id).await {
         if let Some(issue) = open.issue_id.as_deref() {
             if issue_open(db, issue).await {
-                crate::pr_data::actions::comment_on_issue(
+                crate::orchestrator::landing::record::comment_on_issue(
                     orch,
                     db,
                     issue,
@@ -1434,7 +1428,7 @@ async fn sync_issue(
                 path_list(paths),
                 pair.upstream
             );
-            crate::pr_data::actions::comment_on_issue(orch, db, issue, &comment).await;
+            crate::orchestrator::landing::record::comment_on_issue(orch, db, issue, &comment).await;
         }
         return Ok(Some(issue.to_string()));
     }
@@ -1452,7 +1446,7 @@ async fn sync_issue(
     .await
     .map_err(|error| format!("the Sync with upstream issue request was not recorded: {error}"))?;
     let created = cairn_platform::stack::off_frame(|| {
-        crate::mcp::handlers::issues::create_issue_in_project(
+        crate::issues::mutations::create_issue_in_project(
             orch,
             &consent.key,
             title.clone(),
@@ -1460,7 +1454,7 @@ async fn sync_issue(
             Some(vec![SYNC_ISSUE_LABEL.to_string()]),
             // Merging upstream is mechanical work whose method the issue already
             // gives, so it runs unplanned (tenet 1526).
-            Some(crate::mcp::handlers::issues::CreateExecutionSpec {
+            Some(crate::issues::mutations::CreateExecutionSpec {
                 recipe: Some("chore".to_string()),
                 ..Default::default()
             }),

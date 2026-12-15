@@ -19,7 +19,7 @@ use cairn_exec::node_scratch::{self as replica, Replicas, ScratchTransport};
 
 use super::owner;
 use crate as engine;
-use crate::resource_support::testing::port as resource_port;
+use crate::surface_testing::surface_ports as resource_port;
 
 #[path = "test_sync_fixture.rs"]
 mod sync_fixture;

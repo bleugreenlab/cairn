@@ -3163,7 +3163,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         orch.fleet.await_restart_adoptions_loaded().await;

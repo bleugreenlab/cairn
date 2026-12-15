@@ -1,7 +1,15 @@
+pub mod batches;
+pub mod branch;
+pub mod durable_suspend;
+pub mod host_wait_successor;
+pub mod mcp_continuation;
 pub(crate) mod outage;
+pub mod owned_wait;
 pub mod ownership;
+pub mod publication;
 pub mod queries;
 pub mod read_tokens;
 pub mod reap;
+pub mod tool_use_correlation;
 pub mod watchdog_ledger;
 pub mod watchdog_reconciler;

@@ -27,13 +27,13 @@ use crate::models::DelegatedOutputContract;
 pub(crate) const WORKFLOW_AGENT_CONFIG_ID: &str = "workflow";
 
 /// Whether a job's `agent_config_id` marks it as a workflow node.
-pub(crate) fn is_workflow_agent_config(agent_config_id: Option<&str>) -> bool {
+pub fn is_workflow_agent_config(agent_config_id: Option<&str>) -> bool {
     agent_config_id == Some(WORKFLOW_AGENT_CONFIG_ID)
 }
 
 /// Whether `job_id` is a workflow node in `db`. A job that is not there reads
 /// as not one.
-pub(crate) async fn is_workflow_job(db: &LocalDb, job_id: &str) -> Result<bool, String> {
+pub async fn is_workflow_job(db: &LocalDb, job_id: &str) -> Result<bool, String> {
     let agent_config_id = db
         .query_opt_text(
             "SELECT agent_config_id FROM jobs WHERE id = ?1",
@@ -1005,7 +1005,7 @@ pub async fn launch_standalone_workflow(
         return Err("Workflow args must be a JSON object.".to_string());
     }
     if let Some(schema) = workflow.args_schema.as_ref() {
-        crate::mcp::handlers::comments_artifacts::validate_against_schema(schema, &args_json)
+        crate::artifacts::writes::validate_against_schema(schema, &args_json)
             .map_err(|e| format!("Workflow `{workflow_id}` args validation failed.\n\n{e}"))?;
     }
     let args_str = args_json.to_string();
@@ -1291,7 +1291,7 @@ mod redispatch_tests {
                     .build(),
             ),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         (orch, local)

@@ -39,7 +39,7 @@ async fn parameterized_batches_are_atomic_and_single_statement_params_still_work
     let (_temp, _db, orch, run) = fixture().await;
     let uri = format!("cairn://p/{PROJECT}/{THREAD}/db");
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch_with_params(
             "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes(body) VALUES (?); INSERT INTO notes(body) VALUES (?)",
@@ -49,14 +49,14 @@ async fn parameterized_batches_are_atomic_and_single_statement_params_still_work
     )
     .await;
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch_with_params("INSERT INTO notes(body) VALUES (?)", json!(["third"])),
         Some(&run),
     )
     .await;
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch_with_params(
             "INSERT INTO notes(body) VALUES (?); INSERT INTO missing(body) VALUES (?)",
@@ -66,7 +66,7 @@ async fn parameterized_batches_are_atomic_and_single_statement_params_still_work
     )
     .await;
 
-    let rows = common::read_resource(
+    let rows = crate::callback_fixtures::read_resource(
         &orch,
         format!("{uri}?sql=SELECT body FROM notes ORDER BY id"),
     )
@@ -86,7 +86,7 @@ async fn placeholder_and_value_counts_must_match() {
     let (_temp, _db, orch, run) = fixture().await;
     let uri = format!("cairn://p/{PROJECT}/{THREAD}/db");
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch_with_params(
             "CREATE TABLE posts(post INTEGER PRIMARY KEY, why TEXT); INSERT INTO posts(post, why) VALUES (206, 'start')",
@@ -101,8 +101,13 @@ async fn placeholder_and_value_counts_must_match() {
         (json!(["int", 206]), "int"),
         (json!(["text", "206"]), "text"),
     ] {
-        common::change_resource_as_run(&orch, patch_with_params(update, params), Some(&run)).await;
-        let rows = common::read_resource(
+        crate::callback_fixtures::change_resource_as_run(
+            &orch,
+            patch_with_params(update, params),
+            Some(&run),
+        )
+        .await;
+        let rows = crate::callback_fixtures::read_resource(
             &orch,
             format!("{uri}?sql=SELECT why FROM posts WHERE post = 206"),
         )
@@ -110,13 +115,13 @@ async fn placeholder_and_value_counts_must_match() {
         assert!(rows.contains(why), "{rows}");
     }
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch_with_params(update, json!(["lost"])),
         Some(&run),
     )
     .await;
-    let rows = common::read_resource(
+    let rows = crate::callback_fixtures::read_resource(
         &orch,
         format!("{uri}?sql=SELECT why FROM posts WHERE post = 206"),
     )
@@ -225,7 +230,7 @@ async fn first_write_creates_thread_database_and_preserves_transaction_policy() 
     let (_temp, _db, orch, run) = fixture().await;
     let uri = format!("cairn://p/{PROJECT}/{THREAD}/db");
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes(body) VALUES ('first');"),
         Some(&run),
@@ -242,24 +247,28 @@ async fn first_write_creates_thread_database_and_preserves_transaction_policy() 
         "schema batches use the exclusive transaction primitive"
     );
 
-    let schema = common::read_resource(&orch, &uri).await;
+    let schema = crate::callback_fixtures::read_resource(&orch, &uri).await;
     assert!(schema.contains("notes"), "{schema}");
-    let rows = common::read_resource(&orch, format!("{uri}?sql=SELECT id, body FROM notes")).await;
+    let rows = crate::callback_fixtures::read_resource(
+        &orch,
+        format!("{uri}?sql=SELECT id, body FROM notes"),
+    )
+    .await;
     assert!(rows.contains("first"), "{rows}");
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch("CREATE TABLE doomed(id INTEGER); INSERT INTO missing_table VALUES (1);"),
         Some(&run),
     )
     .await;
-    let schema_after_failure = common::read_resource(&orch, &uri).await;
+    let schema_after_failure = crate::callback_fixtures::read_resource(&orch, &uri).await;
     assert!(
         !schema_after_failure.contains("doomed"),
         "the first statement of a failed schema batch was not rolled back: {schema_after_failure}"
     );
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch("INSERT INTO notes(body) VALUES ('second')"),
         Some(&run),
@@ -271,13 +280,13 @@ async fn first_write_creates_thread_database_and_preserves_transaction_policy() 
         "ordinary DML retains the concurrent write path"
     );
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch("BEGIN; INSERT INTO notes(body) VALUES ('forbidden'); COMMIT;"),
         Some(&run),
     )
     .await;
-    let count = common::read_resource(
+    let count = crate::callback_fixtures::read_resource(
         &orch,
         format!("{uri}?sql=SELECT COUNT(*) AS count FROM notes"),
     )
@@ -314,7 +323,7 @@ async fn a_write_through_the_resource_fires_an_armed_db_condition() {
     // Two writes, so the schema path and the plain write path are each covered:
     // the DDL batch must reach the exclusive transaction primitive, and the DML
     // batch that actually satisfies the condition must reach the evaluator.
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         orch,
         patch_thread(
             CONDITION_THREAD,
@@ -324,7 +333,7 @@ async fn a_write_through_the_resource_fires_an_armed_db_condition() {
     )
     .await;
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         orch,
         patch_thread(
             CONDITION_THREAD,
@@ -352,7 +361,7 @@ async fn a_fired_condition_names_the_row_a_structured_write_touched() {
     use cairn_db::storage::RowExt;
 
     let ConditionFixture { db, orch, .. } = condition_fixture().await;
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         orch,
         patch_thread(
             ROWS_THREAD,
@@ -372,7 +381,7 @@ async fn a_fired_condition_names_the_row_a_structured_write_touched() {
     .await
     .unwrap();
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         orch,
         json!([{
             "target": format!("cairn://p/{PROJECT}/{ROWS_THREAD}/db/hits"),
@@ -430,9 +439,12 @@ async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
         "mode": "patch",
         "payload": { "sql": "CREATE TABLE ledger(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO ledger(note) VALUES ('owned')" }
     }]);
-    common::change_resource_as_run(&orch, home, Some(&run)).await;
-    let rows =
-        common::read_resource(&orch, format!("{canonical}?sql=SELECT note FROM ledger")).await;
+    crate::callback_fixtures::change_resource_as_run(&orch, home, Some(&run)).await;
+    let rows = crate::callback_fixtures::read_resource(
+        &orch,
+        format!("{canonical}?sql=SELECT note FROM ledger"),
+    )
+    .await;
     assert!(rows.contains("owned"), "{rows}");
 
     let intrusion = json!([{
@@ -442,8 +454,12 @@ async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
     }]);
 
     // A run that belongs to a DIFFERENT thread: the gate's owner comparison.
-    let refused =
-        common::change_resource_as_run(&orch, intrusion.clone(), Some(INTRUDER_RUN)).await;
+    let refused = crate::callback_fixtures::change_resource_as_run(
+        &orch,
+        intrusion.clone(),
+        Some(INTRUDER_RUN),
+    )
+    .await;
     assert!(
         refused.contains(&format!("is thread '{THREAD}'s own store")),
         "another thread's run must be refused in the resource's own words: {refused}"
@@ -451,13 +467,13 @@ async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
 
     // No authenticated run at all: the gate's lookup arm, which must refuse with
     // the same sentence rather than leaking a resolution error.
-    let anonymous = common::change_resource_as_run(&orch, intrusion, None).await;
+    let anonymous = crate::callback_fixtures::change_resource_as_run(&orch, intrusion, None).await;
     assert!(
         anonymous.contains(&format!("is thread '{THREAD}'s own store")),
         "an unauthenticated write must be refused the same way: {anonymous}"
     );
 
-    let after = common::read_resource(
+    let after = crate::callback_fixtures::read_resource(
         &orch,
         format!("{canonical}?sql=SELECT COUNT(*) AS count FROM ledger"),
     )

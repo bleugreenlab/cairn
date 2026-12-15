@@ -48,7 +48,7 @@ async fn an_openrouter_decision_model_is_selected_by_id_and_answers_over_system_
     assert_eq!(sent_body["model"], "typesafe/jev-1.14");
     assert_eq!(sent_body["questions"]["is_bug"]["type"], "noul");
 
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

@@ -147,7 +147,10 @@ impl WorkflowHost for CoreWorkflowHost {
             let action =
                 crate::execution::actions::get_action_run_for_orchestrator(&self.0, action_run_id)
                     .await?;
-            crate::execution::actions::pr_publish_input_revision(&self.0, &action).await
+            self.0
+                .pr()
+                .pr_publish_input_revision(&self.0, &action)
+                .await
         })
     }
     fn decide<'a>(
@@ -585,7 +588,7 @@ mod failed_resolution_integration_tests {
             state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

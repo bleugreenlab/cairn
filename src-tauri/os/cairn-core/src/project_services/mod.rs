@@ -320,13 +320,13 @@ mod tests {
             .unwrap();
         let run = rows::mint_run(&db, "p", &job).await.unwrap();
         assert_eq!(
-            crate::mcp::handlers::permission::resolve_fence_policy(&orch, Some(&run)).await,
+            crate::authorization::fence::resolve_fence_policy(&orch, Some(&run)).await,
             Some(Fence::Deny)
         );
 
         // A service run the supervisor does not hold is refused at the gate,
         // never served as an ordinary agent run; an ordinary run passes.
-        let request = |run_id: &str| crate::mcp::types::McpCallbackRequest {
+        let request = |run_id: &str| crate::callback::types::McpCallbackRequest {
             tool: "read_batch".into(),
             payload: serde_json::json!({"paths": ["cairn://help"]}),
             run_id: Some(run_id.to_string()),
@@ -355,7 +355,7 @@ mod tests {
             .is_none());
 
         // And the run authenticates as the service's own Agent principal.
-        let agent = crate::mcp::handlers::run_context::authenticated_agent_for_run(&orch.db, &run)
+        let agent = crate::callback::run_context::authenticated_agent_for_run(&orch.db, &run)
             .await
             .unwrap();
         assert_eq!(agent.home, "cairn://p/cairn/services/echo");

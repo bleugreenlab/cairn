@@ -10,14 +10,14 @@ use std::process::Command;
 use std::sync::Arc;
 
 use crate::common::orchestrator;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::LocalDb;
 use cairn_core::models::{
     ExecutionSnapshot, RecipeNode, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
 };
 use cairn_db::turso::params;
+use cairn_mcp::handlers::write::handle_write;
 use cairn_workflow::effects::{dag::reduce_dag, types::WorkflowEffect};
 use serde_json::json;
 
@@ -456,7 +456,7 @@ async fn close_whose_assessment_fails_still_closes_and_says_so() {
     insert_local_merge_request(&fixture.db, &fixture.project_id, &fixture.issue_id).await;
     assert!(feature_head(&fixture).is_some());
 
-    let reply = cairn_core::pr_data::actions::close_pr_with_assessment(
+    let reply = cairn_pr::close::close_pr_with_assessment(
         &fixture.orch,
         "job-builder",
         None,
@@ -501,7 +501,7 @@ async fn reduce_pr(orch: &Orchestrator) -> Vec<String> {
 }
 
 async fn write_handoff(orch: &Orchestrator, mode: &str, version: i64) {
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         orch,
         json!([{
             "target": "cairn://p/pra/1/1/builder/create-pr",
@@ -954,12 +954,13 @@ async fn terminal_artifact_write_enqueues_advance_dag_when_builder_already_compl
 async fn failed_pr_action_renders_attempt_cause_and_revision_eligibility() {
     let fixture = RetryFixture::new().await;
     fixture.fail().await;
-    let before = common::read_resource(&fixture.orch, "cairn://p/pra/1/1/pr").await;
+    let before =
+        crate::callback_fixtures::read_resource(&fixture.orch, "cairn://p/pra/1/1/pr").await;
     for expected in ["push lease rejected"] {
         assert!(before.contains(expected), "missing {expected:?}: {before}");
     }
     write_handoff(&fixture.orch, "patch", 2).await;
-    common::read_resource(&fixture.orch, "cairn://p/pra/1/1/pr").await;
+    crate::callback_fixtures::read_resource(&fixture.orch, "cairn://p/pra/1/1/pr").await;
     // Reading the explanation is not a retry and must not mutate the journal.
     fixture.assert_identity_and_status("failed").await;
     assert_eq!(attempt_count(&fixture.db).await, 1);
@@ -1060,7 +1061,7 @@ async fn legacy_failed_pr_action_requires_one_explicit_retry_to_establish_baseli
         fixture.assert_identity_and_status("failed").await;
         assert_eq!(attempt_count(&fixture.db).await, 0);
     }
-    common::read_resource(&fixture.orch, "cairn://p/pra/1/1/pr").await;
+    crate::callback_fixtures::read_resource(&fixture.orch, "cairn://p/pra/1/1/pr").await;
     change_target(
         &fixture.orch,
         "cairn://p/pra/1/1/pr",

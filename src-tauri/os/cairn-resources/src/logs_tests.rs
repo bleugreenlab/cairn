@@ -1,6 +1,6 @@
 use super::*;
 use cairn_common::security::{SecretCategory, SecretId, SecretMaterial, SecretRegistry};
-use cairn_core::internal::mcp::handlers::search::grep_materialized_body;
+use cairn_mcp::handlers::search::grep_materialized_body;
 
 fn params(query: &str) -> Vec<QueryParam> {
     query

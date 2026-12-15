@@ -13,7 +13,7 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
         db,
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build()
 }

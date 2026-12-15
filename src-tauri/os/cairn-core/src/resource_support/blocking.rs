@@ -1,8 +1,8 @@
 //! Blocking appends: the change items whose call waits on what they start.
 
-use crate::mcp::handlers::planning::QuestionsOutcome;
-use crate::mcp::types::{ChangeItem, ChangeMode};
+use crate::callback::types::{ChangeItem, ChangeMode};
 use crate::models::question::QuestionAnswer;
+use crate::resource_support::values::QuestionsOutcome;
 use cairn_common::protocol::CallbackResponse;
 use serde::{Deserialize, Serialize};
 

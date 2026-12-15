@@ -56,7 +56,7 @@ pub(crate) const OWED_RESULT_SOURCE_KINDS: [&str; 4] = [
 /// it again (a repeated settlement, a drain, a restart) inserts nothing, and
 /// the row's `delivered_at`, stamped with its carrying event, is the receipt
 /// that makes delivery once-only at the sink.
-pub(crate) async fn queue_owed_notice(
+pub async fn queue_owed_notice(
     c: &cairn_db::storage::TrackedConnection,
     notice_id: &str,
     job_id: &str,
@@ -106,7 +106,7 @@ impl SideChannelOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SideChannelNotice {
-    pub(crate) id: String,
+    pub id: String,
     pub(crate) parent_job_id: String,
     pub(crate) child_uri: String,
     pub(crate) content: String,
@@ -452,7 +452,7 @@ pub(crate) fn claim_pending_side_channel_for_job(
     )
 }
 
-pub(crate) async fn claim_pending_side_channel_for_job_async(
+pub async fn claim_pending_side_channel_for_job_async(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Vec<SideChannelNotice>, String> {
@@ -597,7 +597,7 @@ mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -889,7 +889,7 @@ mod tests {
         let queue = move || {
             db_ref.write(move |c| {
                 Box::pin(async move {
-                    crate::mcp::handlers::run::detached::queue_notice(
+                    crate::runs::batches::detached::queue_notice(
                         c,
                         "job-a",
                         "req-1",

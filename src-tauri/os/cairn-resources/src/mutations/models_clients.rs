@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use super::build_failure;
 use cairn_core::authorization::revoke::{check_holder, Revoker};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::served_api::clients::{self, remote_account, ImportedKey};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;

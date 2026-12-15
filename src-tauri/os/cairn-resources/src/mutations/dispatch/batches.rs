@@ -1,5 +1,5 @@
 //! `patch {action:"cancel"}` on a node's or task's `batches/<n>`: cancel that
-//! one run batch ([`cairn_core::internal::mcp::handlers::run::cancel`]).
+//! one run batch ([`cairn_core::internal::runs::batches::cancel`]).
 //!
 //! The address is the batch's own handle, by the number it took within its
 //! job; a legacy address naming its request id still reaches it. A cancel
@@ -12,10 +12,10 @@
 
 use super::super::{build_failure, payload_non_empty_str};
 use super::Writer;
-use cairn_core::internal::mcp::handlers::run::{cancel, detached};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core::internal::runs::batches::{cancel, detached};
 use cairn_core::internal::storage::LocalDb;
 use cairn_uri::CairnResource;
 
@@ -171,8 +171,7 @@ pub(super) async fn dispatch(
     if !report.reached() {
         return Err(fail(report.sentence(&shown)));
     }
-    let progress =
-        cairn_core::internal::mcp::handlers::run::detached::live_progress(orch, request_id);
+    let progress = cairn_core::internal::runs::batches::detached::live_progress(orch, request_id);
     Ok(Some(cairn_common::adjustment::with_summary(
         report.sentence_with_progress(
             &shown,

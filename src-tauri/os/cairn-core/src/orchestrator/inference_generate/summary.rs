@@ -592,7 +592,7 @@ requirements:
             state,
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let db = &orch.db.local;

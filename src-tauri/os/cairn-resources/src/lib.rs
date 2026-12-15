@@ -29,12 +29,12 @@ ctor::declarative::ctor! {
 }
 
 // The cairn-core fixtures these tests share build their orchestrators with
-// `resource_support::testing::port()`; in this binary that is the real surface.
+// `surface_testing::surface_ports()`; in this binary that is the real surface.
 #[cfg(test)]
 ctor::declarative::ctor! {
     #[ctor(unsafe)]
     fn install_resource_port() {
-        cairn_core::internal::resource_support::testing::install(std::sync::Arc::new(ResourcesHost));
+        cairn_core::surface_testing::install_surface_ports(test_support::test_surface_ports());
     }
 }
 #[cfg(any(test, feature = "test-utils"))]

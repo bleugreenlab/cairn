@@ -12,7 +12,7 @@ async fn patch_task(
     task_uri: &str,
     payload: serde_json::Value,
 ) -> serde_json::Value {
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),
@@ -25,7 +25,7 @@ async fn patch_task(
         origin: None,
         callback_id: None,
     };
-    let result = cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await;
+    let result = cairn_mcp::handlers::write::handle_write(orch, &request).await;
     serde_json::Deserializer::from_str(&result)
         .into_iter::<serde_json::Value>()
         .next()
@@ -217,7 +217,7 @@ async fn a_stop_interrupts_and_ends_the_live_processes_of_a_task_and_its_sub_tas
         );
     }
 
-    let late = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let late = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),
@@ -228,7 +228,11 @@ async fn a_stop_interrupts_and_ends_the_live_processes_of_a_task_and_its_sub_tas
         origin: None,
         callback_id: None,
     };
-    let answer = cairn_core::dispatch::dispatch_tool(&orch, &late).await;
+    let answer = orch
+        .callbacks()
+        .dispatch_tool(&orch, &late)
+        .await
+        .into_inner();
     assert!(
         answer.refusal.is_some(),
         "a call from the stopped task's process is refused: {}",

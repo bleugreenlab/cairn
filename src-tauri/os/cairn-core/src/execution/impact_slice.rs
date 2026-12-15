@@ -31,7 +31,7 @@ use super::inputs::{impact_tree_config_error, InputSelector};
 use super::selection::selected_entries;
 use super::wire::CheckResourceIdentityInput;
 use crate::config::project_settings::CheckTree;
-use crate::mcp::handlers::run::CheckExecResult;
+use crate::runs::batches::checks::CheckExecResult;
 
 /// A slice larger than this is a configuration mistake, not a slice.
 pub(crate) const MAX_SLICE_FILES: usize = 5_000;

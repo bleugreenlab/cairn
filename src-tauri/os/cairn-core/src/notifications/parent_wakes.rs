@@ -300,7 +300,7 @@ async fn operator_message_address(db: &LocalDb, message_id: &str) -> Option<Stri
         .await
         .ok()
         .flatten()?;
-    crate::mcp::handlers::write::build_current_event_uri(db, &run_id, i32::try_from(sequence).ok()?)
+    crate::messages::transcript::build_current_event_uri(db, &run_id, i32::try_from(sequence).ok()?)
         .await
 }
 
@@ -387,7 +387,7 @@ async fn question_message(
     let question_uri = home
         .zip(segment)
         .and_then(|(home, segment)| {
-            crate::mcp::handlers::planning::question_uri_under_home(&home, &segment)
+            crate::authorization::prompts::question_uri_under_home(&home, &segment)
         })
         .ok_or_else(|| format!("question {} has no address", wake.source_id))?;
     let content = format!(

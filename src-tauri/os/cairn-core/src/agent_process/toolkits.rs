@@ -8,7 +8,7 @@ mod tests {
     /// on the tool-surface target, every time it is seen.
     #[test]
     fn a_declared_built_in_trips_the_tool_surface_log_every_time() {
-        crate::test_support::capture_log(TOOL_SURFACE_LOG_TARGET);
+        crate::log_capture::capture_log(TOOL_SURFACE_LOG_TARGET);
         let mut declared = cairn_models::wire::claude_stream::Init::from_data(
             &serde_json::from_str(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -20,7 +20,7 @@ mod tests {
 
         let run = "run-tool-surface-tripwire";
         let logged = || {
-            crate::test_support::captured_log(TOOL_SURFACE_LOG_TARGET)
+            crate::log_capture::captured_log(TOOL_SURFACE_LOG_TARGET)
                 .into_iter()
                 .filter(|line| line.contains(run))
                 .collect::<Vec<_>>()

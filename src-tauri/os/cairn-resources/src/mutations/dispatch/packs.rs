@@ -2,7 +2,7 @@
 
 use super::super::build_failure;
 use super::super::packs::{apply_pack_delete, dispatch_pack_action, import_agent_plugin};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::PackMutationResult;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;

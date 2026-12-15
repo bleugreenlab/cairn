@@ -37,11 +37,11 @@ pub struct SkillMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) created_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) updated_at: Option<String>,
+    pub updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) updated_by: Option<String>,
+    pub updated_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) source_issue: Option<String>,
+    pub source_issue: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source_run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1534,10 +1534,10 @@ async fn repoint_superseded_base(
             store,
             crate::orchestrator::StoreLockClass::Foreground,
             format!("explicit replay base resolution for {branch}"),
-            Some(lock_wait.min(crate::mcp::vcs::STORE_LOCK_TIMEOUT)),
+            Some(lock_wait.min(crate::orchestrator::STORE_LOCK_TIMEOUT)),
         )
         .await
-        .map_err(|()| {
+        .map_err(|crate::orchestrator::StoreLockTimedOut| {
             format!(
                 "The project's version-control store stayed busy for the {:.1}s this explicit \
                  replay had to resolve `{branch}`'s base, so no replay was accepted and `{branch}` \

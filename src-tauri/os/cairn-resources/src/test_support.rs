@@ -77,6 +77,16 @@ pub fn shipping_execution_snapshot_json(issue_id: &str, project_id: &str) -> Str
     .unwrap()
 }
 
+/// All real surfaces used by resource tests, including fixtures called from
+/// other test binaries.
+pub fn test_surface_ports() -> cairn_core::internal::SurfacePorts {
+    cairn_core::internal::SurfacePorts {
+        resources: std::sync::Arc::new(crate::ResourcesHost),
+        callbacks: std::sync::Arc::new(cairn_mcp::CallbackHost),
+        pr: std::sync::Arc::new(cairn_pr::PrHost),
+    }
+}
+
 /// An orchestrator over one migrated test database, for tests of readers that
 /// append a references block.
 pub fn test_orchestrator(
@@ -94,13 +104,7 @@ pub fn test_orchestrator(
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
-    OrchestratorBuilder::new(
-        db_state,
-        services,
-        config_dir,
-        Arc::new(crate::ResourcesHost),
-    )
-    .build()
+    OrchestratorBuilder::new(db_state, services, config_dir, test_surface_ports()).build()
 }
 
 /// The models fixtures' orchestrators, answering resources through this crate's
@@ -108,7 +112,7 @@ pub fn test_orchestrator(
 pub async fn bare_orchestrator() -> cairn_core::internal::orchestrator::Orchestrator {
     cairn_core::internal::orchestrator::models::testing::bare_orchestrator_on(
         std::sync::Arc::new(cairn_models::subscription::Unsubscribed),
-        std::sync::Arc::new(crate::ResourcesHost),
+        test_surface_ports(),
     )
     .await
 }
@@ -125,7 +129,7 @@ pub async fn seeded_orchestrator_with(
 ) -> cairn_core::internal::orchestrator::Orchestrator {
     cairn_core::internal::orchestrator::models::testing::seeded_orchestrator_on(
         subscriptions,
-        std::sync::Arc::new(crate::ResourcesHost),
+        test_surface_ports(),
     )
     .await
 }

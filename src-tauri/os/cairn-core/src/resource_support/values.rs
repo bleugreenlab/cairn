@@ -1,14 +1,126 @@
 //! Values that cross the resource surface: what a read produces, what a
 //! write reports, and the seed and question shapes the engine passes through it.
 
-use cairn_common::read::{Affordance, BodyFormat, ImageBlock, NaturalUnit};
+use cairn_common::read::{
+    Affordance, BodyFormat, ImageBlock, NaturalUnit, SegmentKind, SegmentMeta,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::config::pack::{self, PackItem};
+use crate::models::question::{PromptResolution, QuestionAnswer};
 use crate::resource_support::paging::RecordPage;
 use crate::threads::compaction::{RecordSections, TocEntry};
 use cairn_tokenize::{count, Family};
+
+/// A rendered grep body together with the counts of the COMPLETE result.
+///
+/// The counts are taken before the `offset`/`head_limit` window is applied.
+/// Counting the printed body instead answers "how many did I print", while
+/// every caller of an enumeration is asking "how many are there" — and a
+/// truncated enumeration that reports its own size is indistinguishable from a
+/// complete one, which is how a windowed grep talked a planner into a signature
+/// change that missed three call sites.
+///
+/// [`Self::shown`] is the window's confession: `Some(n)` means the body carries
+/// only `n` of [`Self::total_units`] results, and no reader may treat it as the
+/// whole set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrepWindow {
+    pub body: String,
+    /// Matches in the complete result. `None` under `files_with_matches`, whose
+    /// body carries no match dimension at all.
+    pub match_count: Option<usize>,
+    /// Files in the complete result.
+    pub file_count: usize,
+    /// Results rendered when the window elided some, counted in
+    /// [`Self::unit_noun`]'s unit. `None` when the body is the whole result.
+    pub shown: Option<usize>,
+    /// The unit `head_limit` counts in this output mode.
+    pub unit_noun: &'static str,
+    /// Results in the complete set, in the window's own unit.
+    pub total_units: usize,
+    /// Where each result the body carries ends, in body lines (see
+    /// `render_grep_rows`), so a budget cut can be recounted in results.
+    pub unit_ends: Vec<usize>,
+}
+
+impl GrepWindow {
+    /// Write these counts onto a grep segment's metadata, so the header suffix
+    /// and the continue footer describe the complete result and say plainly how
+    /// much of it the body carries.
+    ///
+    /// `file_dimension` is whether this target has a file count worth reporting:
+    /// a grep over one named file (or one materialized body) does not — the
+    /// caller already named it.
+    pub const BODY_FORMAT: BodyFormat = BodyFormat::Matches;
+
+    pub fn segment_meta(&self, uri: impl Into<String>, file_dimension: bool) -> SegmentMeta {
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::Grep,
+            NaturalUnit::Match,
+            Self::BODY_FORMAT,
+        );
+        meta.match_count = self.match_count;
+        meta.file_count = file_dimension.then_some(self.file_count);
+        meta.total_units = Some(self.total_units);
+        meta.unit_noun = Some(self.unit_noun.to_string());
+        meta.grep_shown = self.shown;
+        meta.unit_ends = Some(self.unit_ends.clone());
+        meta
+    }
+}
+
+/// What asking returns to the asking call: the text the agent reads and, when
+/// the answer arrived inline, the answers keyed by question index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionsOutcome {
+    pub text: String,
+    pub answers: Option<Vec<QuestionAnswer>>,
+    /// The question's own URI, for a non-blocking ask.
+    pub uri: Option<String>,
+    /// The stored prompt's id, for a non-blocking ask: its exact identity,
+    /// for a caller that binds the question it raised.
+    pub prompt_id: Option<String>,
+}
+
+impl From<String> for QuestionsOutcome {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            answers: None,
+            uri: None,
+            prompt_id: None,
+        }
+    }
+}
+
+/// A recorded resolution as broadcast to an inline waiter: how the question
+/// was resolved, its plain rendering, and the framed text the asker reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnsweredPrompt {
+    pub resolution: PromptResolution,
+    pub rendered: String,
+    /// The resolution as the asker reads it, naming the question's URI and
+    /// text so it still says which question after compaction.
+    pub framed: String,
+    pub uri: Option<String>,
+}
+
+impl From<AnsweredPrompt> for QuestionsOutcome {
+    fn from(answered: AnsweredPrompt) -> Self {
+        Self {
+            text: answered.framed,
+            answers: answered
+                .resolution
+                .answers()
+                .map(|answers| answers.clone().into_answers()),
+            uri: answered.uri,
+            prompt_id: None,
+        }
+    }
+}
 
 /// The structured result of resolving a `cairn://` resource: separated content
 /// and affordance, plus the natural-unit metadata the batch view layer needs to
@@ -121,12 +233,9 @@ impl RenderedResource {
     /// `head_limit`, so the view never re-windows it. The counts describe the
     /// COMPLETE result and `grep_shown` says how much of it the body carries,
     /// so a capped grep is never mistaken for an exhaustive one.
-    pub fn grep(
-        window: crate::mcp::handlers::search::GrepWindow,
-        affordance: Option<Affordance>,
-    ) -> Self {
+    pub fn grep(window: GrepWindow, affordance: Option<Affordance>) -> Self {
         Self {
-            body_format: crate::mcp::handlers::search::GrepWindow::BODY_FORMAT,
+            body_format: GrepWindow::BODY_FORMAT,
             content: window.body,
             natural_unit: NaturalUnit::Match,
             unit_noun: Some(window.unit_noun),
@@ -253,7 +362,7 @@ pub struct ResourceAppliedChange {
     pub data: Option<serde_json::Value>,
     /// A create-pr artifact stored under the caller's held store lock, whose
     /// pull-request sync the caller runs once it releases the lock.
-    pub deferred_pr_sync: Option<crate::pr_data::actions::DeferredPrSync>,
+    pub deferred_pr_sync: Option<crate::merge_requests::artifact_sync::DeferredPrSync>,
     /// A resume-gate version this item stored, which the calling `write`
     /// parks on once the batch has applied.
     pub resume_gate: Option<crate::execution::gates::resume_gate::ResumeGateWrite>,
@@ -444,7 +553,7 @@ pub struct ProjectCrossing {
 pub struct ResourceFilePlan {
     /// One file carrier per original caller item. Carriers enumerate the paths
     /// for authorization and hashing; mutations below carry the prepared bytes.
-    pub changes: Vec<crate::mcp::types::ChangeItem>,
+    pub changes: Vec<crate::callback::types::ChangeItem>,
     /// The checkout head the in-tree effects were planned against; empty when
     /// the plan carries only store effects.
     pub commit_id: String,

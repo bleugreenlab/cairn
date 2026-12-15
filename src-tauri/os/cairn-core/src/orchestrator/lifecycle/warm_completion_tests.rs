@@ -336,7 +336,7 @@ async fn user_stop_cancels_a_yielded_durable_wait_and_settles_its_turn() {
     );
 }
 impl SharedCaptureEmitter {
-    fn events_named(&self, name: &str) -> Vec<Value> {
+    pub fn events_named(&self, name: &str) -> Vec<Value> {
         self.events
             .lock()
             .unwrap()
@@ -399,7 +399,7 @@ pub fn test_orchestrator_with_emitter(
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build(),
         emitter,
@@ -448,7 +448,7 @@ pub async fn turn_state(orch: &Orchestrator, id: &str) -> String {
         .await
         .unwrap()
 }
-pub(super) async fn seed_top_level_run(
+pub async fn seed_top_level_run(
     db: &LocalDb,
     run_id: &str,
     job_id: &str,
@@ -765,7 +765,7 @@ async fn job_complete_then_reopen_preserves_authored_todo_statuses() {
 }
 #[tokio::test]
 async fn completed_turn_waits_for_detached_batch_results() {
-    use crate::mcp::handlers::run::detached;
+    use crate::runs::batches::detached;
 
     let db = test_db().await;
     seed_suspended_parent_with_running_child(&db, running_child_snapshot()).await;
@@ -981,14 +981,14 @@ async fn finalize_ends_the_run_s_pooled_thread_bindings() {
     let _ended = server.register_call("thread-ended", "run-pooled");
     let _other = server.register_call("thread-other", "run-other");
     let bind = |thread: &str| {
-        let mut request = crate::mcp::types::McpCallbackRequest {
+        let mut request = crate::callback::types::McpCallbackRequest {
             thread_id: Some(thread.into()),
             ..Default::default()
         };
-        crate::mcp::run_bearer::bind_request(
+        crate::callback::run_bearer::bind_request(
             &orch,
             &mut request,
-            &crate::mcp::run_bearer::BearerScope::CodexPool(server.id().to_string()),
+            &crate::callback::run_bearer::BearerScope::CodexPool(server.id().to_string()),
         )
         .map(|()| request.run_id)
     };
@@ -1727,7 +1727,7 @@ async fn stop_job_idles_runless_suspended_job_and_stops_children() {
         "a withdrawn question no longer counts as needing input"
     );
     // A late answer is refused with the stop named, not recorded.
-    let late = crate::mcp::handlers::planning::answer_prompt_id(
+    let late = crate::authorization::prompts::answer_prompt_id(
         &orch,
         "sj-prompt",
         crate::models::question::PromptAnswers::new(
@@ -3733,7 +3733,7 @@ async fn owned_failure_drains_write_without_launch_lock_and_blocks_retry() {
         .process_state
         .capture_turn_owner_for_identity(&identity)
         .unwrap();
-    let delivery = crate::dispatch::Delivery::new();
+    let delivery = crate::callback::delivery::Delivery::new();
     let registration = orch.write_stops.enter("run-drain", "owned-write", delivery);
     let writer_orch = orch.clone();
     let writer = std::thread::spawn(move || {
@@ -3922,207 +3922,10 @@ async fn owned_failure_guard_keeps_no_process_operator_stop_cancellation() {
 /// transcript, and when the duration elapses its result reaches the job as
 /// a notice and a turn starts to carry it. Before the fix none of that
 /// happened: no row, no answer, no wake.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn codex_completing_a_turn_over_an_inline_wait_keeps_the_wait_and_wakes_the_job() {
-    use crate::mcp::handlers::run::{WaitDuration, WaitFor};
-    use crate::mcp::types::McpCallbackRequest;
-    use std::time::Duration;
-
-    let db = test_db().await;
-    seed_top_level_run(&db, "r", "j", "t", "none").await;
-    db.execute_script(
-        "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
-           VALUES('s','j','codex','native-thread','open',1,1,1);
-         UPDATE jobs SET current_session_id='s',model='gpt-5.5' WHERE id='j';
-         UPDATE runs SET session_id='s',project_id='p-attn',issue_id='i-attn' WHERE id='r';
-         UPDATE turns SET session_id='s' WHERE id='t';",
-    )
-    .await
-    .unwrap();
-    let (orch, emitter) = test_orchestrator_with_emitter(db, None);
-    let client = Arc::new(
-        cairn_models::codex::app_server::AppServerClient::for_test_scripted(
-            vec![Ok(serde_json::json!({"result":{"goal":null}})); 32],
-            Arc::new(Mutex::new(Vec::new())),
-        ),
-    );
-    let provider_turn = Arc::new(Mutex::new(None));
-    let stdin = cairn_models::session::codex::CodexControl::new(
-        client.clone(),
-        "native-thread".into(),
-        "/tmp/prj".into(),
-        None,
-        None,
-        None,
-        provider_turn.clone(),
-    );
-    let mut handle = RunHandle::new(
-        Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(Some(Box::new(stdin)))),
-        Some("s".into()),
-        Some("j".into()),
-    );
-    handle.backend = Some("codex".into());
-    handle.model = Some("gpt-5.5".into());
-    handle.begin_turn("t");
-    orch.process_state
-        .processes
-        .lock()
-        .unwrap()
-        .register("r".into(), handle);
-
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let reader_orch = orch.clone();
-    let reader_turn = provider_turn.clone();
-    let _reader = tokio::task::spawn_blocking(move || {
-        crate::backends::codex::CodexBackend::reader_thread_app_server(
-            &reader_orch,
-            &reader_orch.services.emitter,
-            "r",
-            Some("s".into()),
-            rx,
-            client,
-            reader_turn,
-            None,
-            "gpt-5.5".into(),
-            reader_orch.db.local.clone(),
-            None,
-        );
-    });
-    tx.send(serde_json::json!({"method":"turn/started","params":{"turn":{"id":"P"}}}))
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while provider_turn.lock().unwrap().as_deref() != Some("P") {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the reader starts P under t");
-
-    // The model's call, as Codex reports it: started, never completed.
-    let arguments = serde_json::json!({"commands": [{"waitFor": {"duration": "2s"}}]});
-    tx.send(
-        serde_json::json!({"method":"item/started","params":{"turnId":"P","item":{
-            "id":"exec-wait","type":"mcpToolCall","server":"cairn","tool":"run",
-            "arguments": arguments.clone()
-        }}}),
-    )
-    .unwrap();
-    let call_count = |sql: &'static str| {
-        let orch = orch.clone();
-        async move {
-            orch.db
-                .local
-                .query_opt_i64(sql, ())
-                .await
-                .unwrap()
-                .unwrap_or(0)
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while call_count(
-            "SELECT COUNT(*) FROM events WHERE event_type='assistant' AND data LIKE '%exec-wait%'",
-        )
-        .await
-            == 0
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the call is in the transcript");
-
-    // Its callback reaches the real handler and waits inline.
-    let request: McpCallbackRequest = serde_json::from_value(serde_json::json!({
-        "cwd":"/tmp/prj","run_id":"r","tool":"run","payload": arguments,
-        "tool_use_id":"exec-wait"
-    }))
-    .unwrap();
-    let call = cairn_common::task::spawn({
-        let orch = orch.clone();
-        async move {
-            let wait = WaitFor::Duration {
-                duration: WaitDuration::Human("2s".into()),
-            };
-            crate::mcp::handlers::owned_wait::handle_owned_wait(&orch, &request, &wait, &[]).await
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!call.is_finished(), "the wait is inside its inline budget");
-
-    // Codex completes the turn without completing the call.
-    tx.send(serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"P","status":"completed"}}}))
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while emitter.events_named("run-turn-completed").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the turn completes");
-    assert_eq!(turn_state(&orch, "t").await, "complete");
-
-    assert_eq!(
-        call_count("SELECT COUNT(*) FROM agent_waits WHERE tool_use_id='exec-wait'").await,
-        1,
-        "the accepted wait is kept past its turn"
-    );
-    assert_eq!(
-        call_count(
-            "SELECT COUNT(*) FROM events WHERE event_type='tool_result' AND json_extract(data,'$.toolUseId')='exec-wait'",
-        )
-        .await,
-        1,
-        "the ended call is answered once"
-    );
-    tokio::time::timeout(Duration::from_secs(5), call)
-        .await
-        .expect("the handler returns once the wait is kept")
-        .unwrap();
-
-    // The duration elapses: the result reaches the job as one notice, and a
-    // turn starts to carry it.
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while call_count(
-            "SELECT COUNT(*) FROM suppressed_wakes WHERE job_id='j' AND source_kind='durable_wait' AND content LIKE '%elapsed%'",
-        )
-        .await
-            == 0
-        {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the wait's result reaches the job");
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while call_count("SELECT COUNT(*) FROM turns WHERE job_id='j' AND sequence>1").await == 0 {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("a turn starts to carry the wait's result");
-    assert_eq!(
-        call_count(
-            "SELECT COUNT(*) FROM suppressed_wakes WHERE job_id='j' AND source_kind='durable_wait'"
-        )
-        .await,
-        1,
-        "exactly one notice"
-    );
-    assert_eq!(
-        call_count("SELECT COUNT(*) FROM turns WHERE job_id='j' AND sequence>1").await,
-        1,
-        "exactly one turn carries it"
-    );
-}
-
-/// A foreground answer rotates the host turn inside a still-running provider
-/// turn. Its terminal must follow that authorized rotation, but not a later
-/// provider's ordinary turn attachment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_inline_question_rotation_preserves_completion_and_distinct_provider() {
-    use crate::mcp::handlers::planning::{answer_prompt_payload, ask_questions};
-    use crate::mcp::types::{AskUserPayload, McpCallbackRequest};
+    use crate::authorization::prompts::{answer_prompt_payload, ask_questions};
+    use crate::callback::types::{AskUserPayload, McpCallbackRequest};
     use std::time::Duration;
 
     let db = test_db().await;

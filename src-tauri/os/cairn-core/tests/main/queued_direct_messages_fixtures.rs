@@ -4,11 +4,8 @@
 #![allow(dead_code, unused_imports)]
 
 use crate::common;
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::handlers::issue_resources::handle_read_issue_resource;
-use cairn_core::internal::mcp::handlers::messages::append_direct_message;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::messages::send::append_direct_message;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::messages::db as msg_db;

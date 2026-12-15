@@ -57,7 +57,7 @@ impl PackServiceSource {
     }
 
     /// A pack whose source is the directory `root`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn at_root(pack: &str, root: PathBuf) -> Self {
         Self {
             pack: pack.to_string(),

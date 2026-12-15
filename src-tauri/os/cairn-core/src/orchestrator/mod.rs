@@ -20,26 +20,29 @@ mod claude_credentials;
 pub mod config_resource;
 mod config_store_write;
 pub mod conflict_session;
-pub(crate) mod conflict_wake;
+pub mod conflict_wake;
 pub mod custom_providers;
 pub mod decide;
 mod subscription_periods;
 #[cfg(any(test, feature = "test-utils"))]
 pub use decide::testing as decide_fixtures;
+pub use decide::DecideRequest;
 pub(crate) use decide::{
-    DecideOutcome, DecideRequest, DecisionAccounting, DecisionBudget, DecisionFailure,
-    NamedDecision,
+    DecideOutcome, DecisionAccounting, DecisionBudget, DecisionFailure, NamedDecision,
 };
 pub mod base_branch_sync;
 pub mod complete;
 pub mod embed;
 pub(crate) mod stranded_checkout;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod unlanded_default;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod unlanded_default;
 pub mod upstream_merge;
 pub mod upstream_sync;
 pub use decide::DecisionDiagnostic;
 pub mod docs;
-pub(crate) mod generation_cache;
+pub mod generation_cache;
 pub mod identity;
 pub mod image;
 pub mod inference;
@@ -87,20 +90,21 @@ pub mod startup_readiness;
 pub use startup_readiness::StartupReadiness;
 mod store_lock;
 pub(crate) mod stored_status_announcements;
+pub(crate) use store_lock::branch_preparation_operation;
 pub use store_lock::describe_preparation_wait;
 use store_lock::summarize_bounded;
-pub(crate) use store_lock::BatchAdmission;
+pub use store_lock::BatchAdmission;
 #[cfg(test)]
 pub(crate) use store_lock::BranchAdmissionRefusal;
+pub use store_lock::BranchReservation;
 pub(crate) use store_lock::BranchWritePermit;
 #[cfg(test)]
 use store_lock::JJ_STORE_LOCK_SAMPLE_CAPACITY;
-pub(crate) use store_lock::{branch_preparation_operation, StoreLockStatus};
-pub(crate) use store_lock::{BranchReservation, BranchReservations, ReservedElsewhere};
 pub use store_lock::{
-    EdgeHold, JjStoreGuard, JjStoreLockMetrics, JjStoreOperationTrace, JjStorePhaseTimer,
-    StoreLockClass,
+    acquire_store_lock, EdgeHold, JjStoreGuard, JjStoreLockMetrics, JjStoreOperationTrace,
+    JjStorePhaseTimer, StoreLockClass, StoreLockTimedOut, STORE_LOCK_TIMEOUT,
 };
+pub(crate) use store_lock::{BranchReservations, ReservedElsewhere};
 mod usage_readings;
 pub mod usage_refresh;
 pub mod wakes;
@@ -116,6 +120,7 @@ use tokio::sync::Mutex as TokioMutex;
 use crate::agent_process::process::AgentProcessState;
 use crate::api::ApiConfig;
 use crate::backends::backend_for_name;
+use crate::callback::auth::McpAuthState;
 use crate::credentials::{CredentialStore, CredentialStoreHandle};
 use crate::db::DbState;
 use crate::effects::executor::EffectExecutor;
@@ -124,8 +129,7 @@ use crate::embeddings::{
     spawn_embed_worker, turns::SemanticSearch, EmbedGate, EmbedJob, PositionConfig, PositionKind,
     PositionMeta, SpaceKeeper, SpaceState, Trigger, VibeState,
 };
-use crate::mcp::gateway::McpGateway;
-use crate::mcp::McpAuthState;
+use crate::gateway::McpGateway;
 use crate::models::{get_latest_context_token_event, ContextTokenState, TriggerEvent};
 use crate::notify::Notifier;
 use crate::services::{ChildProcess, PtyState, Services};
@@ -162,21 +166,20 @@ pub(crate) type ProviderUsageCaptures = Arc<Mutex<HashSet<(String, String)>>>;
 pub struct OrchestratorBuilder {
     db: Arc<DbState>,
     services: Arc<Services>,
-    resources: Arc<dyn crate::resource_support::port::ResourcePort>,
+    surfaces: crate::surface_ports::SurfacePorts,
     process_state: Arc<AgentProcessState>,
     mcp_auth: Arc<McpAuthState>,
     warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
     pty_state: Arc<PtyState>,
-    repl_state: Arc<crate::mcp::handlers::repl::ReplState>,
+    repl_state: Arc<crate::execution::repl::state::ReplState>,
     permission_responses: broadcast::Sender<(String, String)>,
     run_completions: broadcast::Sender<String>,
-    prompt_responses: broadcast::Sender<(String, crate::mcp::handlers::planning::AnsweredPrompt)>,
+    prompt_responses: broadcast::Sender<(String, crate::resource_support::values::AnsweredPrompt)>,
     browser_bridge_responses: broadcast::Sender<(String, String)>,
     browser_nav_events: broadcast::Sender<crate::browsers::BrowserNavEvent>,
     trigger_events: broadcast::Sender<TriggerEvent>,
     attention_changed: broadcast::Sender<AttentionEvent>,
-    containment_grants:
-        Arc<crate::mcp::handlers::permission::containment_grants::ContainmentGrants>,
+    containment_grants: Arc<crate::authorization::containment_grants::ContainmentGrants>,
     credential_store: Option<CredentialStore>,
     subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
     models_runtime: Option<models::ModelRuntime>,
@@ -272,7 +275,7 @@ fn runner_gone() -> String {
 /// The automatic compute budget of a fixture that drives real jj, set by
 /// [`OrchestratorBuilder::fixture_compute_budgets`].
 #[cfg(any(test, feature = "test-utils"))]
-pub(crate) const FIXTURE_COMPUTE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+pub const FIXTURE_COMPUTE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn default_jj_binary_path() -> String {
     #[cfg(any(test, feature = "test-utils"))]
@@ -282,17 +285,27 @@ fn default_jj_binary_path() -> String {
     "jj".to_string()
 }
 
+#[cfg(not(any(test, feature = "test-utils")))]
+fn default_managed_tools() -> cairn_models::managed::ManagedTools {
+    cairn_models::managed::ManagedTools::for_host()
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn default_managed_tools() -> cairn_models::managed::ManagedTools {
+    cairn_models::managed::testing::installed_tools()
+}
+
 impl OrchestratorBuilder {
     pub fn new(
         db: Arc<DbState>,
         services: Arc<Services>,
         config_dir: PathBuf,
-        resources: Arc<dyn crate::resource_support::port::ResourcePort>,
+        surfaces: crate::surface_ports::SurfacePorts,
     ) -> Self {
         let process_state = Arc::new(AgentProcessState::default());
         let mcp_auth = Arc::new(McpAuthState::new(config_dir.clone()));
         let pty_state = Arc::new(PtyState::default());
-        let repl_state = Arc::new(crate::mcp::handlers::repl::ReplState::default());
+        let repl_state = Arc::new(crate::execution::repl::state::ReplState::default());
         let permission_responses = broadcast::channel(16).0;
         let run_completions = broadcast::channel(64).0;
         let prompt_responses = broadcast::channel(16).0;
@@ -400,7 +413,7 @@ impl OrchestratorBuilder {
         Self {
             db,
             services,
-            resources,
+            surfaces,
             process_state,
             mcp_auth,
             warm_gc: None,
@@ -490,7 +503,7 @@ impl OrchestratorBuilder {
     /// relying on the bound, and an orchestrator that never calls this keeps
     /// production's.
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn fixture_compute_budgets(mut self) -> Self {
+    pub fn fixture_compute_budgets(mut self) -> Self {
         self.automatic_compute_budget = FIXTURE_COMPUTE_BUDGET;
         self
     }
@@ -538,7 +551,7 @@ impl OrchestratorBuilder {
         self
     }
 
-    pub fn repl_state(mut self, repl_state: Arc<crate::mcp::handlers::repl::ReplState>) -> Self {
+    pub fn repl_state(mut self, repl_state: Arc<crate::execution::repl::state::ReplState>) -> Self {
         self.repl_state = repl_state;
         self
     }
@@ -560,7 +573,7 @@ impl OrchestratorBuilder {
         mut self,
         prompt_responses: broadcast::Sender<(
             String,
-            crate::mcp::handlers::planning::AnsweredPrompt,
+            crate::resource_support::values::AnsweredPrompt,
         )>,
     ) -> Self {
         self.prompt_responses = prompt_responses;
@@ -605,27 +618,13 @@ impl OrchestratorBuilder {
     }
 
     /// The managed CLIs the default runtime's sessions launch. Defaults to
-    /// this host's ([`cairn_models::managed::ManagedTools::for_host`]); in a
-    /// test build, to releases planted as if the operator had installed them
-    /// ([`cairn_models::managed::testing::installed_tools`]). A test that
-    /// needs another state names its own here.
+    /// this host's ([`cairn_models::managed::ManagedTools::for_host`]); test
+    /// builds use planted installations unless the caller supplies another state.
     pub fn managed_tools(mut self, tools: cairn_models::managed::ManagedTools) -> Self {
         self.managed_tools = Some(tools);
         self
     }
-}
 
-#[cfg(not(any(test, feature = "test-utils")))]
-fn default_managed_tools() -> cairn_models::managed::ManagedTools {
-    cairn_models::managed::ManagedTools::for_host()
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-fn default_managed_tools() -> cairn_models::managed::ManagedTools {
-    cairn_models::managed::testing::installed_tools()
-}
-
-impl OrchestratorBuilder {
     pub fn mcp_binary_path(mut self, mcp_binary_path: impl Into<String>) -> Self {
         self.mcp_binary_path = mcp_binary_path.into();
         self
@@ -727,15 +726,6 @@ impl OrchestratorBuilder {
         // and the start for every other host.
         cairn_tls::preload();
 
-        // Register the archived-file renderer so archival reconstruction (in
-        // `storage`, below the mcp read layer) can reproduce archived reads
-        // byte-for-byte. One of two idempotent registration sites: this covers
-        // orchestrator-owning construction (including tests that build an
-        // orchestrator directly), while `cairn_transport::state::init_database`
-        // registers earlier to cover the startup search-index refresh, which
-        // reconstructs archived events before the orchestrator is built.
-        crate::mcp::handlers::read::register_archived_file_renderer();
-
         let private_lanes = Arc::new(crate::execution::jobs::PrivateLaneLedger::default());
         let admission_renewal = crate::execution::jobs::AdmissionRenewal::new(
             self.db.local.clone(),
@@ -818,17 +808,15 @@ impl OrchestratorBuilder {
             services: self.services,
             #[cfg(any(test, feature = "test-utils"))]
             replacement_lifecycle_hook: None,
-            resources: self.resources,
+            surfaces: self.surfaces,
             process_state: self.process_state,
             mcp_auth: self.mcp_auth,
-            run_bearers: Arc::new(crate::mcp::run_bearer::RunBearerBook::default()),
+            run_bearers: Arc::new(crate::callback::run_bearer::RunBearerBook::default()),
             project_services: Arc::new(crate::project_services::ProjectServices::default()),
             warm_gc: self.warm_gc,
             pty_state: self.pty_state,
             repl_state: self.repl_state,
-            project_overlays: Arc::new(
-                crate::mcp::handlers::read::overlay::ProjectOverlayRegistry::default(),
-            ),
+            project_overlays: Arc::new(crate::git::overlay::ProjectOverlayRegistry::default()),
             park_slots: Arc::new(crate::orchestrator::lifecycle::ParkSlots::default()),
             turn_end_tails: Arc::default(),
             batch_permission_waiters: Arc::default(),
@@ -1009,8 +997,7 @@ impl OrchestratorBuilder {
         if let Err(error) = crate::operator_requests::create_thread::register(&orchestrator) {
             tracing::error!(%error, "create_thread consumer registration failed");
         }
-        // In process on every platform, and registered before the rebuilt
-        // notice is minted, so the notice can link the request it files.
+        // Register before the rebuilt notice so it can link the request it files.
         if let Err(error) = crate::operator_requests::search_upgrade::register(&orchestrator) {
             tracing::error!(%error, "search_upgrade consumer registration failed");
         }
@@ -1200,7 +1187,7 @@ struct TurnEndCancelInner {
 /// the node's head can move past `plan.head` while the wave still runs; the
 /// status poll names that head on the lanes the wave answers.
 #[derive(Clone)]
-pub(crate) struct TurnEndCheckRuntimeStatus {
+pub struct TurnEndCheckRuntimeStatus {
     pub plan: Arc<crate::execution::checks_turn_end::WavePlan>,
     pub request_ids: HashMap<String, String>,
     /// The attempt row this wave answers for.
@@ -1555,24 +1542,24 @@ pub struct Orchestrator {
         Option<Arc<crate::messages::replacement_lifecycle_tests::LifecycleHook>>,
     /// The resource surface, which sits above the engine; see
     /// [`crate::resource_support::port`].
-    resources: Arc<dyn crate::resource_support::port::ResourcePort>,
+    surfaces: crate::surface_ports::SurfacePorts,
     /// Active Claude CLI process tracking
     pub process_state: Arc<AgentProcessState>,
     /// MCP authentication (shared secret for TOTP passcodes)
     pub mcp_auth: Arc<McpAuthState>,
     /// Per-run bearers for the streamable-HTTP MCP endpoint. Process-local, so
-    /// a restart drops them all (see `mcp::run_bearer`).
-    pub run_bearers: Arc<crate::mcp::run_bearer::RunBearerBook>,
+    /// a restart drops them all (see `callback::run_bearer`).
+    pub run_bearers: Arc<crate::callback::run_bearer::RunBearerBook>,
     /// Project services: the supervisor's registry and its live runs.
     pub project_services: Arc<crate::project_services::ProjectServices>,
     /// Warm process GC (optional — hosts may not enable warm processes)
     pub warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
     /// Active PTY sessions (terminals)
     pub pty_state: Arc<PtyState>,
-    pub repl_state: Arc<crate::mcp::handlers::repl::ReplState>,
+    pub repl_state: Arc<crate::execution::repl::state::ReplState>,
     /// Runner-owned immutable base tables and SHA-keyed corrections for
     /// store-native branch tree projections.
-    pub project_overlays: Arc<crate::mcp::handlers::read::overlay::ProjectOverlayRegistry>,
+    project_overlays: Arc<crate::git::overlay::ProjectOverlayRegistry>,
 
     /// Per-run debounce for the deferred durable-wait park, so a turn suspending
     /// several of its calls at once is interrupted once, after the last of them
@@ -1581,10 +1568,10 @@ pub struct Orchestrator {
     /// The per-job lanes that run turn-end tails off the provider readers.
     pub(crate) turn_end_tails: Arc<crate::orchestrator::lifecycle::TurnEndTails>,
     pub(crate) batch_permission_waiters:
-        Arc<crate::mcp::handlers::permission::BatchPermissionWaiters>,
+        Arc<crate::authorization::permission::BatchPermissionWaiters>,
     /// The `run` calls still waiting on their batches that an escalated
     /// message may answer early. Shared across clones behind the `Arc`.
-    pub(crate) steerable_calls: Arc<crate::mcp::handlers::run::SteerableCalls>,
+    pub(crate) steerable_calls: Arc<crate::runs::batches::open_calls::SteerableCalls>,
     /// Physical response transports retained until the provider acknowledges their result.
     pub(crate) resolution_responses:
         Arc<Mutex<HashMap<String, Option<crate::transitions::Resolution>>>>,
@@ -1649,7 +1636,7 @@ pub struct Orchestrator {
     /// rendering). Sent when a user answers an ask_user prompt; an inline
     /// waiter returns both to the asking call.
     pub prompt_responses:
-        broadcast::Sender<(String, crate::mcp::handlers::planning::AnsweredPrompt)>,
+        broadcast::Sender<(String, crate::resource_support::values::AnsweredPrompt)>,
 
     /// Inline-browser bridge response broadcast: (request_id, payload_json).
     /// The app-side `browser_bridge_message` command sends on this channel when
@@ -1695,9 +1682,8 @@ pub struct Orchestrator {
     /// Fence crossings and tools an `allow` + `scope: session` answer let one
     /// agent session reuse, and the call a `once` answer is re-dispatching.
     /// Each grant answers its own session or call only; see
-    /// [`crate::mcp::handlers::permission::containment_grants`].
-    pub containment_grants:
-        Arc<crate::mcp::handlers::permission::containment_grants::ContainmentGrants>,
+    /// [`crate::authorization::containment_grants`].
+    pub containment_grants: Arc<crate::authorization::containment_grants::ContainmentGrants>,
 
     /// Multi-account identity store. None = anonymous/legacy mode.
     /// Populated from local identity store (desktop) or JWT claims (server).
@@ -1786,9 +1772,9 @@ pub struct Orchestrator {
     /// The PR-owner job, not the action run that happens to be asking: several
     /// action runs render the same pull request, and keying by the asker would
     /// give each its own copy of one remote fact and its own `jj` fan-out.
-    pub(crate) pr_refresh_cache: Arc<
+    pr_refresh_cache: Arc<
         crate::orchestrator::generation_cache::GenerationCache<
-            Arc<crate::pr_data::actions::refresh::PrSnapshot>,
+            Arc<crate::merge_requests::snapshot::PrSnapshot>,
         >,
     >,
     /// Per-job pending-delivery list (the composer's system chips), keyed by job
@@ -1864,8 +1850,7 @@ pub struct Orchestrator {
     /// The embedding health gate every consumer shares, so one outage pauses
     /// all of them and is logged once. See `embeddings::embedder`.
     embed_gate: Arc<EmbedGate>,
-    /// The selected embedding offer and a search query's route, kept between
-    /// calls (see `orchestrator::embed`).
+    /// The selected embedding offer and search query route, kept between calls.
     embed_caches: Arc<embed::EmbedCaches>,
     /// What keeps the stored vectors in the selected model's space: one
     /// reconcile at a time, the switch counter, the resource sweep's count.
@@ -1993,7 +1978,7 @@ pub struct Orchestrator {
     pub sweep_pulse: Arc<crate::execution::gates::pulse::SweepPulse>,
     /// The stop flags of the resource writes now applying items; an operator
     /// Stop raises its run's, and each write stops before its next item.
-    pub write_stops: Arc<crate::mcp::handlers::write::replay::WriteStops>,
+    pub write_stops: Arc<crate::callback::write_replay::WriteStops>,
     /// Latest normalized context-token snapshots keyed by durable session id.
     context_token_snapshots: Arc<RwLock<HashMap<String, ContextTokenState>>>,
 
@@ -2129,8 +2114,8 @@ pub struct Orchestrator {
     /// sweep never re-drives a row its own resolver is still working.
     pub(crate) suspension_resolvers: Arc<Mutex<HashSet<String>>>,
     /// What this runner process adopts of results its predecessors' batches
-    /// left on their machines (`mcp::handlers::run::adopted`).
-    pub(crate) adoption: Arc<crate::mcp::handlers::run::adopted::AdoptionState>,
+    /// left on their machines (`runs::batches::adopted`).
+    pub(crate) adoption: Arc<crate::runs::batches::adopted::AdoptionState>,
 }
 
 /// Resolve the `/embed` gateway token: account JWT preferred, anonymous device
@@ -2573,14 +2558,53 @@ impl Orchestrator {
         db: Arc<DbState>,
         services: Arc<Services>,
         config_dir: PathBuf,
-        resources: Arc<dyn crate::resource_support::port::ResourcePort>,
+        surfaces: crate::surface_ports::SurfacePorts,
     ) -> OrchestratorBuilder {
-        OrchestratorBuilder::new(db, services, config_dir, resources)
+        OrchestratorBuilder::new(db, services, config_dir, surfaces)
+    }
+
+    /// The runner's immutable Git tree and blob cache.
+    pub fn project_overlays(&self) -> &crate::git::overlay::ProjectOverlayRegistry {
+        &self.project_overlays
     }
 
     /// The resource surface this orchestrator reaches through its port.
     pub fn resources(&self) -> &Arc<dyn crate::resource_support::port::ResourcePort> {
-        &self.resources
+        &self.surfaces.resources
+    }
+
+    pub fn callbacks(&self) -> &dyn crate::callback::port::CallbackPort {
+        self.surfaces.callbacks.as_ref()
+    }
+
+    /// The pooled Codex app servers, whose thread bindings attribute a pooled
+    /// call to its run.
+    pub fn codex_pool(&self) -> &Arc<crate::backends::codex::pool::CodexAppServerPool> {
+        &self.codex_pool
+    }
+
+    /// The `run` calls still waiting on their batches that an escalated message
+    /// may answer early.
+    pub fn steerable_calls(&self) -> &Arc<crate::runs::batches::open_calls::SteerableCalls> {
+        &self.steerable_calls
+    }
+
+    /// The generations of the inputs the channel router's gates read, which
+    /// it sweeps on when one of them moves.
+    pub fn gate_inputs(&self) -> &Arc<generation_cache::GateInputGenerations> {
+        &self.gate_inputs
+    }
+
+    /// Physical response transports retained until the provider acknowledges
+    /// their result, keyed by request.
+    pub fn resolution_responses(
+        &self,
+    ) -> &Arc<Mutex<HashMap<String, Option<crate::transitions::Resolution>>>> {
+        &self.resolution_responses
+    }
+
+    pub fn pr(&self) -> &dyn crate::merge_requests::port::PrPort {
+        self.surfaces.pr.as_ref()
     }
 
     /// The config directory, so a test can read what a workspace-scope write
@@ -2719,14 +2743,14 @@ impl Orchestrator {
     /// Set the external MCP gateway after construction (mirrors `set_executor`).
     ///
     /// The gateway is wrapped in
-    /// [`crate::mcp::untrusted::UntrustedGateway`] on the way in, so everything
+    /// [`crate::gateway::untrusted::UntrustedGateway`] on the way in, so everything
     /// an external MCP server returns is sanitized before any Cairn code sees
     /// it. Wrapping here rather than at each host's wiring is what makes that a
     /// property of the system instead of a convention: this is the only way a
     /// gateway is installed, so an unwrapped one is unreachable.
     pub fn set_mcp_gateway(&self, gateway: Arc<dyn McpGateway>) -> Result<(), Arc<dyn McpGateway>> {
         self.mcp_gateway
-            .set(crate::mcp::untrusted::UntrustedGateway::wrap(gateway))
+            .set(crate::gateway::untrusted::UntrustedGateway::wrap(gateway))
     }
 
     /// The configured MCP gateway, if a host has set one.
@@ -3119,8 +3143,7 @@ impl Orchestrator {
                 Arc::new(move || orch.history_consented())
             };
             crate::embeddings::turns::spawn_turn_embedding_sweep(keeper.clone(), consented.clone());
-            // Search's resident turn vectors load now, in the background, so
-            // no query waits on them.
+            // Load resident turn vectors in the background so queries need not wait.
             orch.semantic_search().spawn_keeper(keeper.clone());
             crate::embeddings::resources::spawn_resource_sweep(
                 keeper.clone(),
@@ -3323,10 +3346,7 @@ impl Orchestrator {
             .unwrap_or(false)
     }
 
-    pub(crate) fn turn_end_check_runtime_status(
-        &self,
-        job_id: &str,
-    ) -> Option<TurnEndCheckRuntimeStatus> {
+    pub fn turn_end_check_runtime_status(&self, job_id: &str) -> Option<TurnEndCheckRuntimeStatus> {
         self.turn_end_checks_in_flight
             .lock()
             .ok()?
@@ -3392,7 +3412,7 @@ impl Orchestrator {
 
     /// Advance the complete correctness generation for a job's settled check
     /// projection. Call only after the corresponding state transition commits.
-    pub(crate) fn invalidate_node_check_status(&self, job_id: &str, reason: &'static str) {
+    pub fn invalidate_node_check_status(&self, job_id: &str, reason: &'static str) {
         self.node_check_status_cache.invalidate(job_id, reason);
     }
 
@@ -3401,6 +3421,13 @@ impl Orchestrator {
             .invalidate_project_results(project_id);
     }
 
+    pub fn pr_refresh_cache(
+        &self,
+    ) -> &crate::orchestrator::generation_cache::GenerationCache<
+        Arc<crate::merge_requests::snapshot::PrSnapshot>,
+    > {
+        &self.pr_refresh_cache
+    }
     /// Advance the correctness generation for a job's PR projection.
     ///
     /// Call after the durable transition commits: the PR is seeded, bound, or
@@ -3908,13 +3935,13 @@ impl Orchestrator {
     }
 
     /// Fill `merge_requests.changed_files` for pull requests merged before
-    /// refresh recorded it, on its own task (cairn/9089). Gated by
-    /// `merge_request_changed_files_backfill_state`, so once it has finished
-    /// every later start pays one read.
+    /// refresh recorded it. Once the backfill completes, later starts pay one read.
     pub fn spawn_changed_files_backfill(&self) {
         let db = self.db.local.clone();
         cairn_common::task::spawn(async move {
-            match crate::pr_data::changed_files_backfill::run_changed_files_backfill(&db).await {
+            match crate::merge_requests::changed_files_backfill::run_changed_files_backfill(&db)
+                .await
+            {
                 Ok(report) if report.filled > 0 || report.unreadable > 0 => {
                     log::info!("changed-files backfill: {report:?}");
                 }
@@ -4039,38 +4066,14 @@ impl Orchestrator {
     /// continuations across every routed database, and periodically re-drives
     /// suspensions stuck mid-resolution with no live resolver.
     pub fn spawn_durable_wait_scheduler(&self) {
-        crate::mcp::handlers::durable_suspend::spawn_scheduler(self.clone());
+        crate::runs::durable_suspend::spawn_scheduler(self.clone());
     }
 
-    /// Spawn external human-gate delivery. Runtime owners choose and construct
-    /// the provider so channel processes remain outside the orchestrator.
-    pub fn spawn_channel_router(
-        &self,
-        provider: std::sync::Arc<dyn crate::channels::ChannelProvider>,
-        config: crate::models::IMessageChannelConfig,
-    ) {
-        crate::channels::router::spawn(
-            self.clone(),
-            provider,
-            "imessage",
-            config.to,
-            config.route,
-            config.inbound_capabilities,
-            crate::channels::router::SessionBoundary::Fresh,
-        );
-    }
-
-    /// Re-dispatch workflow runs that were in flight when the process died
-    /// (CAIRN-2498): re-spawn each crashed workflow's `bun <script>` for the
-    /// SAME run_id so its journal replays already-completed `agent()` calls
-    /// instead of re-running them. Called once at host startup, after the MCP
-    /// callback server is bound so the re-spawned scripts can call back. Owned
-    /// by the always-on hosts (runner, non-inert server).
     /// Re-arm durable inline waits after a host restart. Overdue deadlines and
     /// retained terminal conditions resolve immediately; pending conditions are
     /// watched again from their authoritative database rows.
     pub async fn reconcile_owned_waits(&self) {
-        crate::mcp::handlers::durable_suspend::reconcile(self).await;
+        crate::runs::durable_suspend::reconcile(self).await;
     }
 
     pub(crate) fn restart_resume_boot_pass_over(&self) -> bool {
@@ -4129,6 +4132,12 @@ impl Orchestrator {
         })
     }
 
+    /// Re-dispatch workflow runs that were in flight when the process died
+    /// (CAIRN-2498): re-spawn each crashed workflow's `bun <script>` for the
+    /// SAME run_id so its journal replays already-completed `agent()` calls
+    /// instead of re-running them. Called once at host startup, after the MCP
+    /// callback server is bound so the re-spawned scripts can call back. Owned
+    /// by the always-on hosts (runner, non-inert server).
     pub async fn redispatch_crashed_workflows(&self) {
         crate::execution::jobs::redispatch_crashed_workflows(self).await;
     }
@@ -4199,26 +4208,6 @@ impl Orchestrator {
     /// lost with the previous host process.
     pub async fn reconcile_turn_end_check_attempts_on_startup(&self) {
         crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(self).await;
-    }
-
-    /// Settle approved base merges whose outcome a crash or an unreachable
-    /// provider left open: once now, then on a slow cadence. A merge still
-    /// being driven in this process is left to its own call.
-    pub fn spawn_approved_merge_reconcile(&self) {
-        const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
-        // What waits on GitHub settles beside what waits on a landing: held
-        // create-pr versions, nodes told when GitHub answers, and `pr` nodes
-        // whose publication could not reach it.
-        crate::pr_data::actions::forge_wait::spawn_forge_settlement(self.clone());
-        let orch = self.clone();
-        cairn_common::task::spawn(async move {
-            let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
-            loop {
-                interval.tick().await;
-                crate::pr_data::actions::reconcile_approved_merges(&orch).await;
-                crate::pr_data::actions::reconcile_pending_landings(&orch).await;
-            }
-        });
     }
 
     /// Arm the main cadence for every project at boot and start its heartbeat.
@@ -4434,6 +4423,36 @@ impl Orchestrator {
         crate::storage::run_db_blocking(move || async move { Ok::<_, String>(lookup().await) })
             .map_err(|error| log::error!("GC: database lookup failed: {error}"))
             .ok()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn collect_warm_for_test(
+        &self,
+        spawn_room: crate::agent_process::gc::SpawnRoom,
+    ) -> Vec<String> {
+        self.collect_warm(spawn_room)
+    }
+
+    /// Engine state the PR host's landing tests inspect; production reaches it
+    /// only through the engine's own operations.
+    #[cfg(feature = "test-utils")]
+    pub fn base_branch_sync(&self) -> &Arc<base_branch_sync::BaseBranchSyncRegistry> {
+        &self.base_branch_sync
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn upstream_sync(&self) -> &Arc<upstream_sync::UpstreamSyncRegistry> {
+        &self.upstream_sync
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn hold_sources(&self) -> &Arc<crate::notifications::HoldRegistry> {
+        &self.hold_sources
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn automatic_compute_budget(&self) -> std::time::Duration {
+        self.automatic_compute_budget
     }
 
     /// Shared warm-eviction pass. `spawn_room` additionally frees room for work
@@ -4673,8 +4692,7 @@ impl Orchestrator {
                 crate::execution::handoff_followup::sweep_stranded_yields(&orch).await;
                 // A session's containment grants end with it, whichever writer
                 // closed it.
-                crate::mcp::handlers::permission::containment_grants::prune_ended_sessions(&orch)
-                    .await;
+                crate::authorization::containment_grants::prune_ended_sessions(&orch).await;
                 let orch = orch.clone();
                 // Off the async worker: the eviction lookup and kills block on
                 // DB round-trips, so keep the runtime responsive.
@@ -5343,7 +5361,7 @@ mod tests {
             db.clone(),
             services,
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let key = crate::runtime_admission::PROVIDER_ADMISSION_KEY;
@@ -5377,7 +5395,7 @@ mod tests {
             test_db().await,
             services,
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         match cairn_vcs::jj::testing::provisioned_jj() {
@@ -5680,7 +5698,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .browser_command_tx(Some(tx))
         .build();
@@ -5700,7 +5718,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let store = config_dir.join("jj-stores").join("phase-test");
@@ -5751,7 +5769,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let store = config_dir.join("jj-stores").join("abort-test");
@@ -5814,7 +5832,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let store = config_dir.join("jj-stores").join("preparation-wait");
@@ -5873,7 +5891,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let store = config_dir.join("jj-stores").join("timeout-test");
@@ -5925,7 +5943,7 @@ mod tests {
             test_db().await,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -6049,7 +6067,7 @@ mod tests {
             db,
             services,
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let state = ContextTokenState {
@@ -6117,7 +6135,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         orch.model_catalog.write().unwrap().insert(
@@ -6192,7 +6210,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -6265,7 +6283,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -6333,7 +6351,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         orch.get_context_token_state(session_id).await.unwrap()
@@ -6406,7 +6424,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -6451,7 +6469,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         orch.model_catalog.write().unwrap().insert(

@@ -121,7 +121,7 @@ pub const OPERATOR_TOKEN_HEADER: &str = "x-cairn-operator-token";
 ///
 /// The wrapper narrows the surface; it does not close it. What pins the set of
 /// deliberate exposures is a test that enumerates them
-/// (`cairn_core::mcp::auth::tests::the_operator_credential_has_no_unexpected_exposure_sites`),
+/// (`cairn_core::internal::callback::auth::tests::the_operator_credential_has_no_unexpected_exposure_sites`),
 /// which fails naming the new site on the change that adds one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SharedSecret([u8; SECRET_LEN]);

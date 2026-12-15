@@ -1,12 +1,13 @@
 //! Plan library edits without reading or writing the project checkout.
 mod definitions;
 use cairn_config::library::{LibraryKind, LibraryKindLayout};
-use cairn_core::internal::mcp::handlers::{branch, run_context};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::run_context;
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::{
     ResourceFileMutation, ResourceFilePlan, ResourceMutationFailure,
 };
+use cairn_core::internal::runs::branch;
 use cairn_uri::CairnResource;
 use std::collections::BTreeMap;
 
@@ -191,7 +192,7 @@ pub(crate) async fn plan(
             .map(|(path, bytes)| (cairn_config::project_source::tree_rel(path), bytes.clone()))
             .collect()
     } else {
-        cairn_core::internal::mcp::handlers::write::library_planning_files(
+        cairn_mcp::handlers::write::library_planning_files(
             resolution.as_ref().expect("InTree resolution"),
             request,
             changes,
@@ -218,7 +219,7 @@ pub(crate) async fn plan(
             if !context.is_workspace() && earlier.target.starts_with("file:") {
                 // Failed edits leave the view unchanged; the normal interpreter
                 // reports them at their original position during publication.
-                if cairn_core::internal::mcp::handlers::write::advance_file_planning_bytes(
+                if cairn_mcp::handlers::write::advance_file_planning_bytes(
                     &request.cwd,
                     &mut bytes,
                     earlier,
@@ -825,7 +826,7 @@ mod tests {
             state,
             Arc::new(TestServicesBuilder::new().build()),
             home,
-            Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         let request = McpCallbackRequest {

@@ -291,7 +291,7 @@ pub fn resume_jobs_interrupted_by_restart(
         let recovery = orch.clone();
         let boot_at = orch.boot_at;
         if let Err(error) = crate::storage::run_db_blocking(move || async move {
-            crate::mcp::handlers::permission::recover_batch_permission_answers(&recovery, boot_at)
+            crate::authorization::permission::recover_batch_permission_answers(&recovery, boot_at)
                 .await
                 .map_err(|error| error.to_string())
         }) {

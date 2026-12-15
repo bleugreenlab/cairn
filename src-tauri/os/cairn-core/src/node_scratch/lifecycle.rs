@@ -473,7 +473,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let scratch = owner::open_for_owner(

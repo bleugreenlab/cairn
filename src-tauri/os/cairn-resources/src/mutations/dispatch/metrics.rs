@@ -3,7 +3,7 @@
 //! service is cairn-core `orchestrator::wakes::metrics`.
 
 use super::super::build_failure;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::wakes::metrics::{self, payload, Actor};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::authority::ServiceRunRole;

@@ -66,7 +66,7 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
     let (_temp, _db, orch) = fixture(run).await;
     store(run).await;
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         json!([{
             "target": "cairn:~/db/intent/1",
@@ -91,7 +91,7 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
         "a patch stamps updated_at"
     );
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         json!([{
             "target": "cairn:~/db/journal",
@@ -102,7 +102,7 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
     )
     .await;
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         json!([{
             "target": "cairn:~/db/journal/1",
@@ -143,7 +143,7 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
         // the artifact address a session reaches for is its generic one.
         ("cairn:~/artifact", "A thread keeps no artifacts"),
     ] {
-        let refused = common::change_resource_as_run(
+        let refused = crate::callback_fixtures::change_resource_as_run(
             &orch,
             json!([{"target": target, "mode": "create", "payload": {"current_intent": "x"}}]),
             Some(run),
@@ -160,14 +160,16 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
         "a refused write stores nothing"
     );
 
-    let read = common::read_resource(&orch, format!("cairn://p/{PROJECT}/{THREAD}/arc")).await;
+    let read =
+        crate::callback_fixtures::read_resource(&orch, format!("cairn://p/{PROJECT}/{THREAD}/arc"))
+            .await;
     assert!(read.contains("The old direction"), "{read}");
 
     // The boot import moves that arc into the intent row nobody has written.
     let report = cairn_core::threads::intent_import::import_arc_intents(&orch.db).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.intents, 1);
-    let intent = common::read_resource(&orch, db_uri("/intent/1")).await;
+    let intent = crate::callback_fixtures::read_resource(&orch, db_uri("/intent/1")).await;
     assert!(intent.contains("The old direction"), "{intent}");
 }
 
@@ -223,7 +225,7 @@ async fn a_migrated_rulings_multi_paragraph_rationale_renders_byte_exact() {
     .await
     .expect("the tenet is stored");
 
-    let rendered = common::read_resource(
+    let rendered = crate::callback_fixtures::read_resource(
         &orch,
         format!("cairn://p/{PROJECT}/tenets/retry-needs-a-representable-failure"),
     )

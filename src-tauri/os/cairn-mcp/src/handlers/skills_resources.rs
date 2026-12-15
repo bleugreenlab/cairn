@@ -1,0 +1,627 @@
+//! Skill resources exposed through the canonical cairn:// URI graph.
+//!
+//! Skills are readable as `cairn://skills` (contextual collection) and
+//! `cairn://skills/{id}` (the skill's SKILL.md content, served inline with
+//! provenance and links to the `references/`, `scripts/`, and `assets/`
+//! package directories). SKILL.md lives at the skill root URI — there is no
+//! separate `.../SKILL.md` sub-resource. The explicit project forms
+//! `cairn://p/PROJECT/skills[/...]` resolve against a named project's context.
+//!
+//! This module also exposes the small scope-resolution helpers used by the
+//! `write` tool to route skill mutations (create/patch/delete).
+
+use cairn_config::library::{LibraryKind, LibraryRoots, Listed};
+use std::path::{Path, PathBuf};
+
+use cairn_core::internal::resource_support::library_listing::{links, render_collection};
+
+use cairn_core::config::library_roots;
+use cairn_core::config::project_source_context::ProjectSourceContext;
+use cairn_core::config::skills::FileSkill;
+use cairn_core::config::{skills as config_skills, ConfigResult};
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_uri::{build_project_skill_uri, build_skill_uri, CairnResource};
+
+/// Whether a skill subtree is addressed contextually or under an explicit project.
+#[derive(Debug, Clone)]
+pub enum SkillScopeUri {
+    Contextual,
+    Project(String),
+}
+
+impl SkillScopeUri {
+    fn skill_uri(&self, id: &str, path: &[String]) -> String {
+        match self {
+            SkillScopeUri::Contextual => build_skill_uri(id, path),
+            SkillScopeUri::Project(project) => build_project_skill_uri(project, id, path),
+        }
+    }
+}
+
+/// The project key + repo path of the current run, when one can be resolved.
+pub async fn current_run_project(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Option<(String, Option<PathBuf>)> {
+    let (ctx, db) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .ok()?;
+    let path = cairn_core::internal::callback::run_context::project_path(&db, &ctx.project_id)
+        .await
+        .ok()
+        .flatten()
+        .map(PathBuf::from);
+    Some((ctx.project_key, path))
+}
+
+/// Resolve a project's repo path by key (for explicit `cairn://p/PROJECT/skills`).
+pub async fn project_path_by_key(
+    orch: &Orchestrator,
+    project_key: &str,
+) -> Result<PathBuf, String> {
+    let key = cairn_uri::canonical_project(project_key);
+    let lookup_key = key.clone();
+    let id = orch
+        .db
+        .local
+        .query_text(
+            "SELECT id FROM projects WHERE key = ?1 LIMIT 1",
+            (lookup_key,),
+        )
+        .await
+        .map_err(|e| format!("Failed to load project: {e}"))?
+        .ok_or_else(|| format!("No project found with key '{key}'"))?;
+    cairn_core::internal::callback::run_context::project_path(&orch.db.local, &id)
+        .await?
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("Project '{key}' has no repository path"))
+}
+
+/// The config source of the current run's project, or `None` outside a run.
+/// A run whose project source cannot be resolved is an error, never the
+/// workspace alone.
+pub(crate) async fn current_run_source(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Result<Option<ProjectSourceContext>, String> {
+    let Ok((ctx, _)) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await
+    else {
+        return Ok(None);
+    };
+    ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, &ctx.project_id)
+        .await
+        .map(Some)
+}
+
+/// The config source of the project `project_key` names.
+pub(crate) async fn project_source_by_key(
+    orch: &Orchestrator,
+    project_key: &str,
+) -> Result<ProjectSourceContext, String> {
+    let id =
+        cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, project_key)
+            .await?;
+    ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, &id).await
+}
+
+/// The source a skill scope resolves through: the explicit project's, else
+/// the current run's.
+async fn scope_source(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    explicit_project: Option<&str>,
+) -> Result<Option<ProjectSourceContext>, String> {
+    match explicit_project {
+        Some(project) => project_source_by_key(orch, project).await.map(Some),
+        None => current_run_source(orch, request).await,
+    }
+}
+
+/// Resolve a skill for a given scope.
+///
+/// Contextual scope (no explicit project) resolves project-first then workspace,
+/// mirroring `get_skill`. Explicit project scope is **project-only**: it must not
+/// fall back to a workspace skill, because the caller asserted *where* the skill
+/// lives — silently editing/deleting the shared workspace skill instead would have
+/// a blast radius across every project.
+pub fn resolve_skill_for_scope(
+    roots: &LibraryRoots,
+    skill_id: &str,
+    explicit_project: bool,
+) -> Result<Option<FileSkill>, String> {
+    if !explicit_project {
+        return config_skills::get_skill(roots, skill_id);
+    }
+    // Reject the workspace fallthrough: only the project's own definition
+    // counts, and it is behind the project's trust gate.
+    let Some(layer) = roots.project_origin() else {
+        return Ok(None);
+    };
+    match config_skills::resolve_skill_in(roots, &layer, skill_id) {
+        Ok(resolved) => Ok(Some(resolved.item)),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Resolve a skill-script URI (`cairn://skills/<id>/scripts/<name>` or the
+/// project-scoped `cairn://p/<PROJECT>/skills/<id>/scripts/<name>`) to its
+/// on-disk path. Reuses skill scope resolution and the package-relative safe
+/// path join, so traversal is rejected exactly as for readable skill subpaths.
+/// Only paths under `scripts/` are allowed.
+pub(crate) async fn resolve_skill_script_path(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    resource: &CairnResource,
+) -> Result<PathBuf, String> {
+    let (skill_id, path, explicit_project) = match resource {
+        CairnResource::Skill { skill_id, path } => (skill_id.clone(), path.clone(), None),
+        CairnResource::ProjectSkill {
+            project,
+            skill_id,
+            path,
+        } => (skill_id.clone(), path.clone(), Some(project.clone())),
+        other => {
+            return Err(format!(
+                "Not a skill script target: {} (expected cairn://skills/<id>/scripts/<name>)",
+                other.to_uri()
+            ))
+        }
+    };
+
+    if path.first().map(String::as_str) != Some("scripts") || path.len() < 2 {
+        return Err(format!(
+            "Skill script target must address scripts/<name>, got '{}'",
+            path.join("/")
+        ));
+    }
+
+    let source = scope_source(orch, request, explicit_project.as_deref()).await?;
+    let skill = resolve_skill_for_scope(
+        &library_roots::roots(&orch.config_dir, source.as_ref()),
+        &skill_id,
+        explicit_project.is_some(),
+    )?
+    .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
+    let policy = library_roots::contextual_packages(source.as_ref());
+    if !policy.is_selected(
+        cairn_core::config::contextual_packages::ContextualPackageKind::Skill,
+        &skill.id,
+        &skill.bundles,
+    ) {
+        return Err(format!("Skill not found: {skill_id}"));
+    }
+
+    resolve_safe_path(&skill.dir_path, &path)
+}
+
+fn scope_label(skill: &FileSkill) -> String {
+    match &skill.origin {
+        cairn_config::library::Origin::Project { .. } => "project".to_string(),
+        cairn_config::library::Origin::Workspace => "workspace".to_string(),
+        cairn_config::library::Origin::Pack { id } => format!("pack {id}"),
+    }
+}
+
+/// The rows a project's contextual-package policy selects, rendered the way
+/// every library collection is: the rows in force with their layer and what
+/// they shadow, then the project definitions that are not in force and why.
+fn render_rows(
+    rows: Vec<Listed<FileSkill>>,
+    project_key: Option<&str>,
+    project_only: bool,
+    policy: &cairn_core::config::contextual_packages::ContextualPackagesConfig,
+) -> String {
+    let rows = rows
+        .into_iter()
+        .filter(|row| match &row.entry {
+            ConfigResult::Ok(skill) => policy.is_selected(
+                cairn_core::config::contextual_packages::ContextualPackageKind::Skill,
+                &row.name,
+                &skill.bundles,
+            ),
+            ConfigResult::Err { .. } => true,
+        })
+        .collect();
+    render_collection(
+        "Skills",
+        "skill",
+        LibraryKind::Skill,
+        rows,
+        project_key,
+        project_only,
+        &links(LibraryKind::Skill),
+        |skill: &FileSkill| skill.description.clone(),
+    )
+}
+
+/// Render the skills collection (workspace + project, project shadows workspace by id).
+pub async fn read_skills_collection(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    explicit_project: Option<&str>,
+) -> Result<String, String> {
+    // Resolve project context: the explicit project, or the current run's.
+    let source = scope_source(orch, request, explicit_project).await?;
+    let project_key = match explicit_project {
+        Some(project) => Some(cairn_uri::canonical_project(project)),
+        None => source.as_ref().map(|source| source.project_key.clone()),
+    };
+
+    let rows = match config_skills::list_skill_rows(&library_roots::roots(
+        &orch.config_dir,
+        source.as_ref(),
+    )) {
+        Ok(rows) => rows,
+        Err(e) => return Err(format!("Error listing skills: {e}")),
+    };
+    let policy = library_roots::contextual_packages(source.as_ref());
+    // The create action is the collection contract's, in the affordance block.
+    Ok(render_rows(
+        rows,
+        project_key.as_deref(),
+        explicit_project.is_some(),
+        &policy,
+    ))
+}
+
+/// Resolve and render a skill package given a scope URI context.
+pub async fn read_skill(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    skill_id: &str,
+    path: &[String],
+    explicit_project: Option<&str>,
+) -> Result<String, String> {
+    let source = scope_source(orch, request, explicit_project).await?;
+    let skill = match resolve_skill_for_scope(
+        &library_roots::roots(&orch.config_dir, source.as_ref()),
+        skill_id,
+        explicit_project.is_some(),
+    ) {
+        Ok(Some(skill)) => skill,
+        Ok(None) => {
+            return Err(match explicit_project {
+                Some(project) => {
+                    format!(
+                        "Skill not found in project {}: {skill_id}",
+                        cairn_uri::canonical_project(project)
+                    )
+                }
+                None => format!("Skill not found: {skill_id}"),
+            });
+        }
+        Err(e) => return Err(format!("Error loading skill: {e}")),
+    };
+
+    let policy = library_roots::contextual_packages(source.as_ref());
+    if !policy.is_selected(
+        cairn_core::config::contextual_packages::ContextualPackageKind::Skill,
+        &skill.id,
+        &skill.bundles,
+    ) {
+        return Err(match explicit_project {
+            Some(project) => format!(
+                "Skill not found in project {}: {skill_id}",
+                cairn_uri::canonical_project(project)
+            ),
+            None => format!("Skill not found: {skill_id}"),
+        });
+    }
+
+    let scope = match explicit_project {
+        Some(project) => SkillScopeUri::Project(cairn_uri::canonical_project(project)),
+        None => SkillScopeUri::Contextual,
+    };
+
+    if path.is_empty() {
+        return Ok(render_skill(&skill, Some(&scope)));
+    }
+
+    // SKILL.md content is served at the skill root, not as a sub-resource.
+    if path.len() == 1 && path[0].eq_ignore_ascii_case("SKILL.md") {
+        return Err(format!(
+            "SKILL.md content is served at the skill root: {}",
+            scope.skill_uri(&skill.id, &[])
+        ));
+    }
+
+    read_skill_subpath(&skill, path, &scope)
+}
+
+/// Render a skill at its root URI: the SKILL.md instruction body inline, plus
+/// provenance and links to supporting package directories. SKILL.md
+/// content lives here — there is no separate `.../SKILL.md` sub-resource.
+///
+/// `scope` is `None` for a pack's own version that a nearer definition
+/// shadows: its root is the pack item address, its package files have no
+/// address of their own, and it is never edited.
+pub fn render_skill(skill: &FileSkill, scope: Option<&SkillScopeUri>) -> String {
+    let mut out = format!("# Skill: {} (`{}`)\n\n", skill.name, skill.id);
+    out.push_str(&format!("[{}]\n\n", scope_label(skill)));
+    out.push_str(&format!("{}\n\n", skill.description));
+
+    // The SKILL.md instruction body is the skill's content; serve it inline.
+    out.push_str(skill.prompt.trim_end());
+    out.push_str("\n\n");
+
+    if let Some(meta) = &skill.meta {
+        let mut provenance = Vec::new();
+        if let Some(updated) = &meta.updated_at {
+            provenance.push(format!("- updated: {}", &updated[..10.min(updated.len())]));
+        }
+        if let Some(by) = &meta.updated_by {
+            provenance.push(format!("- updated by: {by}"));
+        }
+        if let Some(issue) = &meta.source_issue {
+            provenance.push(format!("- source issue: {issue}"));
+        }
+        if !provenance.is_empty() {
+            out.push_str("## provenance\n");
+            out.push_str(&provenance.join("\n"));
+            out.push_str("\n\n");
+        }
+    }
+
+    // Supporting package directories (SKILL.md itself is served at this URI).
+    let package: Vec<&str> = [
+        (skill.has_references, "references"),
+        (skill.has_scripts, "scripts"),
+        (skill.has_assets, "assets"),
+    ]
+    .into_iter()
+    .filter_map(|(present, dir)| present.then_some(dir))
+    .collect();
+    if !package.is_empty() {
+        out.push_str("## package\n");
+        for dir in &package {
+            match scope {
+                Some(scope) => out.push_str(&format!(
+                    "- [{dir}]({})\n",
+                    scope.skill_uri(&skill.id, &[dir.to_string()])
+                )),
+                None => out.push_str(&format!("- {dir}/\n")),
+            }
+        }
+        if scope.is_none() {
+            out.push_str(
+                "\nThese are the pack's own files. While a nearer definition shadows this skill \
+                 they have no address of their own: the skill's package address reads the \
+                 nearer definition's files.\n",
+            );
+        }
+        out.push('\n');
+    }
+
+    // Patch and delete are the skill contract's, in the affordance block.
+    out
+}
+
+fn read_skill_subpath(
+    skill: &FileSkill,
+    path: &[String],
+    scope: &SkillScopeUri,
+) -> Result<String, String> {
+    let resolved = resolve_safe_path(&skill.dir_path, path)?;
+
+    if resolved.is_dir() {
+        render_directory(skill, path, &resolved, scope)
+    } else {
+        match std::fs::read_to_string(&resolved) {
+            Ok(content) => Ok(content),
+            Err(e) => Err(format!("Failed to read {}: {e}", path.join("/"))),
+        }
+    }
+}
+
+fn render_directory(
+    skill: &FileSkill,
+    path: &[String],
+    resolved: &Path,
+    scope: &SkillScopeUri,
+) -> Result<String, String> {
+    let rel = path.join("/");
+    let mut out = format!("# {}/{}\n\n", skill.id, rel);
+
+    let mut entries: Vec<(String, bool)> = match std::fs::read_dir(resolved) {
+        Ok(reader) => reader
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_string();
+                let is_dir = entry.path().is_dir();
+                Some((name, is_dir))
+            })
+            .collect(),
+        Err(e) => return Err(format!("Failed to read directory {rel}: {e}")),
+    };
+    entries.sort();
+
+    if entries.is_empty() {
+        out.push_str("(empty)\n");
+        return Ok(out);
+    }
+
+    for (name, is_dir) in entries {
+        let mut child = path.to_vec();
+        child.push(name.clone());
+        let label = if is_dir { format!("{name}/") } else { name };
+        out.push_str(&format!(
+            "- [{}]({})\n",
+            label,
+            scope.skill_uri(&skill.id, &child)
+        ));
+    }
+    Ok(out)
+}
+
+/// Join package-relative segments under `dir_path`, rejecting traversal/escape.
+fn resolve_safe_path(dir_path: &Path, segments: &[String]) -> Result<PathBuf, String> {
+    for segment in segments {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains('/')
+            || segment.contains('\\')
+        {
+            return Err(format!("Invalid path segment: {segment:?}"));
+        }
+    }
+
+    let mut joined = dir_path.to_path_buf();
+    for segment in segments {
+        joined.push(segment);
+    }
+
+    let canonical_dir = dir_path
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve skill directory: {e}"))?;
+    let canonical = joined
+        .canonicalize()
+        .map_err(|_| format!("Path not found: {}", segments.join("/")))?;
+    if !canonical.starts_with(&canonical_dir) {
+        return Err("Path escapes skill directory".to_string());
+    }
+    Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn write_skill(dir: &Path, id: &str, description: &str) -> FileSkill {
+        let skill_dir = dir.join(id);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: {description}\n---\n\nBody for {id}.\n"),
+        )
+        .unwrap();
+        match config_skills::get_skill(&LibraryRoots::workspace(dir.parent().unwrap()), id) {
+            Ok(Some(skill)) => skill,
+            _ => panic!("failed to load fixture skill"),
+        }
+    }
+
+    fn write_project_skill(project_dir: &Path, id: &str, description: &str) {
+        let skill_dir = project_dir.join(".cairn").join("skills").join(id);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: {description}\n---\n\nProject body for {id}.\n"),
+        )
+        .unwrap();
+    }
+
+    /// Render the collection directly from listed rows, bypassing run-context
+    /// resolution (which needs a DB). Mirrors `read_skills_collection`'s body.
+    fn render(config_dir: &Path, source: Option<&ProjectSourceContext>) -> String {
+        render_rows(
+            config_skills::list_skill_rows(&library_roots::roots(config_dir, source)).unwrap(),
+            Some("cairn"),
+            false,
+            &library_roots::contextual_packages(source),
+        )
+    }
+
+    #[test]
+    fn project_skill_shadows_workspace_by_id() {
+        let temp = tempdir().unwrap();
+        let config_dir = temp.path().join("config");
+        let project_dir = temp.path().join("project");
+        std::fs::create_dir_all(config_dir.join("skills")).unwrap();
+        write_skill(&config_dir.join("skills"), "shared", "Workspace Version");
+        write_project_skill(&project_dir, "shared", "Project Version");
+        cairn_core::config::trust_for_test(&project_dir, "cairn");
+
+        let source = ProjectSourceContext {
+            project_id: "p".into(),
+            project_key: "cairn".into(),
+            checkout: project_dir.clone(),
+            workspace: None,
+        };
+        let rendered = render(&config_dir, Some(&source));
+        // Project version wins and links project-scoped.
+        assert!(rendered.contains("cairn://p/cairn/skills/shared"));
+        assert!(
+            rendered.contains("[@, shadows ~] — Project Version"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Workspace Version"));
+    }
+
+    #[test]
+    fn resolve_safe_path_rejects_traversal() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("skills").join("ui");
+        std::fs::create_dir_all(dir.join("references")).unwrap();
+        std::fs::write(dir.join("references/a.md"), "hello").unwrap();
+
+        assert!(resolve_safe_path(&dir, &["..".to_string()]).is_err());
+        assert!(resolve_safe_path(&dir, &["references".to_string(), "..".to_string()]).is_err());
+        assert!(resolve_safe_path(&dir, &["references".to_string(), "a.md".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn render_skill_serves_body_and_package_links() {
+        let temp = tempdir().unwrap();
+        let skills = temp.path().join("skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        let skill = write_skill(&skills, "ui", "UI work");
+        let rendered = render_skill(&skill, Some(&SkillScopeUri::Contextual));
+        // The SKILL.md body is served inline; there is no SKILL.md sub-resource link.
+        assert!(rendered.contains("Body for ui."));
+        assert!(!rendered.contains("cairn://skills/ui/SKILL.md"));
+        assert!(!rendered.contains("cairn://skills/ui/references"));
+
+        // Add a references dir and reload.
+        std::fs::create_dir_all(skills.join("ui/references")).unwrap();
+        let skill = write_skill(&skills, "ui", "UI work");
+        let rendered = render_skill(&skill, Some(&SkillScopeUri::Project("cairn".to_string())));
+        assert!(rendered.contains("cairn://p/cairn/skills/ui/references"));
+        assert!(!rendered.contains("cairn://p/cairn/skills/ui/SKILL.md"));
+        assert!(rendered.contains("Body for ui."));
+    }
+
+    #[test]
+    fn read_subpath_returns_file_and_lists_dir() {
+        let temp = tempdir().unwrap();
+        let skills = temp.path().join("skills");
+        std::fs::create_dir_all(skills.join("ui/references")).unwrap();
+        std::fs::write(skills.join("ui/references/a.md"), "alpha").unwrap();
+        let skill = write_skill(&skills, "ui", "UI work");
+
+        let listing = read_skill_subpath(
+            &skill,
+            &["references".to_string()],
+            &SkillScopeUri::Contextual,
+        );
+        assert!(listing.unwrap().contains("a.md"));
+
+        let content = read_skill_subpath(
+            &skill,
+            &["references".to_string(), "a.md".to_string()],
+            &SkillScopeUri::Contextual,
+        );
+        assert_eq!(content.unwrap(), "alpha");
+        let missing = read_skill_subpath(
+            &skill,
+            &["references".to_string(), "missing.md".to_string()],
+            &SkillScopeUri::Contextual,
+        );
+        assert!(missing.unwrap_err().contains("Path not found"));
+        assert!(
+            read_skill_subpath(&skill, &["..".to_string()], &SkillScopeUri::Contextual,).is_err()
+        );
+    }
+
+    // --- worktree-vs-base project skill resolution -----------------------
+    //
+    // These exercise the real read path end-to-end against a migrated DB with a
+    // seeded run, proving that an active worktree run resolves project skills
+    // from its branch checkout while a no-worktree run keeps the base-checkout
+    // resolution.
+}

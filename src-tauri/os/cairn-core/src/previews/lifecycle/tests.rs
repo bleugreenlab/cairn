@@ -230,7 +230,7 @@ fn test_orchestrator(db: LocalDb, jj: Option<String>) -> (Orchestrator, tempfile
         db_state,
         services,
         config.path().to_path_buf(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets();
     if let Some(jj) = jj {

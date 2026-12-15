@@ -462,7 +462,7 @@ fn quiet_event(
 /// Record `content` whole as a `system:message` transcript event of `run_id`
 /// and return the address that reads it back: where a result too large for its
 /// client continues when it has no other durable home.
-pub(crate) async fn record_full_result(
+pub async fn record_full_result(
     orch: &Orchestrator,
     run_id: &str,
     content: &str,
@@ -515,7 +515,7 @@ pub(crate) async fn record_full_result(
         )
         .await
         .map_err(|error| error.to_string())?;
-    crate::mcp::handlers::write::event_uri(&orch.db.local, run_id, sequence as i32)
+    build_current_event_uri(&orch.db.local, run_id, sequence as i32)
         .await
         .ok_or_else(|| "the recorded event has no address".to_string())
 }
@@ -963,6 +963,57 @@ pub(crate) async fn run_session_for_event(db: &LocalDb, run_id: &str) -> Option<
     .flatten()
 }
 
+/// The readable address of `event_seq` in a run's transcript.
+pub async fn build_current_event_uri(
+    db: &crate::storage::LocalDb,
+    run_id: &str,
+    event_seq: i32,
+) -> Option<String> {
+    use crate::storage::RowExt;
+
+    let run_id = run_id.to_string();
+    db.read(|conn| {
+        let run_id = run_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT j.id
+                         FROM runs r
+                         JOIN jobs j ON r.job_id = j.id
+                         WHERE r.id = ?1
+                         LIMIT 1",
+                    (run_id.as_str(),),
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            let job_id = row.text(0)?;
+            let Some(home_uri) = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?
+            else {
+                return Ok(None);
+            };
+            // The run's stored ordinal, the key its chat address resolves by.
+            let mut run_seq_rows = conn
+                .query("SELECT run_seq FROM runs WHERE id = ?1", (run_id.as_str(),))
+                .await?;
+            let Some(run_seq) = run_seq_rows
+                .next()
+                .await?
+                .and_then(|row| row.opt_i64(0).ok().flatten())
+            else {
+                return Ok(None);
+            };
+            Ok(i32::try_from(run_seq).ok().and_then(|run_seq| {
+                cairn_uri::build_transcript_event_uri(&home_uri, run_seq, event_seq)
+            }))
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,7 +1063,7 @@ mod tests {
                 db_state,
                 services,
                 config_dir,
-                crate::resource_support::testing::port(),
+                crate::surface_testing::surface_ports(),
             )
             .build(),
             events,

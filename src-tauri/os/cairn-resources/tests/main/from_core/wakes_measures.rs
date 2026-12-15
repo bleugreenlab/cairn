@@ -14,7 +14,7 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
         db,
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        Arc::new(cairn_resources::ResourcesHost),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build()
 }

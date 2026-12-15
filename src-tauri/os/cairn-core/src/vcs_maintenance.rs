@@ -267,7 +267,7 @@ pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) 
             );
         }
         if let Ok(repo) =
-            crate::mcp::handlers::branch::project_repository_path(orch, &project.project_id).await
+            crate::runs::branch::project_repository_path(orch, &project.project_id).await
         {
             let db = &orch.db.local;
             if let Err(error) = crate::operator_requests::fenced_command::commit_pin::reconcile(

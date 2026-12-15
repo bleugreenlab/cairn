@@ -162,7 +162,7 @@ pub(crate) async fn orchestrator_over(name: &str, sql: &str) -> Orchestrator {
         Arc::new(DbState::new(Arc::new(db), search)),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build()
 }
@@ -384,7 +384,7 @@ async fn a_repeat_resolution_of_a_settled_issue_runs_no_cascade() {
                 .build(),
         ),
         tempfile::tempdir().unwrap().keep(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build();
 
@@ -535,7 +535,7 @@ async fn a_tail_cut_short_by_a_restart_is_finished_by_the_reconcile_pass() {
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build();
     drop(orch);

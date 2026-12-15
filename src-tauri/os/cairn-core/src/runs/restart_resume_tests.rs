@@ -1,3 +1,7 @@
+//! Engine restart and resume coverage, with fixtures shared by the terminal host's
+//! tests for resuming a session without stopping its terminal. Cell and process
+//! fixtures for those tests live with the terminal host.
+
 #![cfg_attr(not(test), allow(unused_imports, dead_code))]
 use crate::agent_process::orphan::RecordingProcessTable;
 use crate::agent_process::process::RunHandle;
@@ -23,13 +27,18 @@ pub fn test_orchestrator(db: LocalDb, recovery_pending: bool) -> Orchestrator {
         state,
         Arc::new(TestServicesBuilder::new().build()),
         root,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     );
-    if recovery_pending {
+    let orch = if recovery_pending {
         builder.startup_recovery_pending().build()
     } else {
         builder.build()
-    }
+    };
+    // Outside core's own unit tests the fleet starts closed until its
+    // settings are published, as a booting server publishes them.
+    orch.fleet
+        .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
+    orch
 }
 /// A provider that records the prompt and session start each launch carried and
 /// registers a process for it, so a cold continuation completes without
@@ -397,7 +406,7 @@ async fn launched_runs(db: &LocalDb, job: &str) -> i64 {
 }
 /// Every prompt a launch of `job` carried: what the provider received, and what
 /// durable admission holds for a launch still queued.
-async fn launch_prompts(db: &LocalDb, recorded: &Mutex<Vec<String>>, job: &str) -> String {
+pub async fn launch_prompts(db: &LocalDb, recorded: &Mutex<Vec<String>>, job: &str) -> String {
     let mut prompts = recorded.lock().unwrap().clone();
     let job = job.to_string();
     let prepared = db
@@ -499,7 +508,7 @@ async fn restart_interrupted_job_is_reprojected_and_resumed_once() {
 }
 /// Wait for the provider to have received `count` prompts. Promotion after
 /// readiness runs in the background.
-async fn await_prompts(prompts: &Mutex<Vec<String>>, count: usize) {
+pub async fn await_prompts(prompts: &Mutex<Vec<String>>, count: usize) {
     for _ in 0..500 {
         if prompts.lock().unwrap().len() >= count {
             return;
@@ -616,478 +625,6 @@ async fn a_wake_inside_the_recovery_window_is_held_and_becomes_the_one_resume() 
     assert_eq!(launched_turns(&db, "j").await.len(), 1);
     assert_eq!(prompts.lock().unwrap().len(), 1);
 }
-/// A cell held by job `job`'s residency over the checkout at `repository`,
-/// with no process in it yet.
-fn terminal_cell(
-    job: &str,
-    repository: &str,
-) -> cairn_common::executor_protocol::PersistentCellState {
-    use cairn_common::executor_protocol::*;
-    PersistentCellState {
-        observed_head: None,
-        size_bytes: 0,
-        class_completions: Vec::new(),
-        executor_id: String::new(),
-        executor_display_name: None,
-        project_id: "p".into(),
-        cell_id: "cell".into(),
-        path: "/cell".into(),
-        workspace_name: "cell".into(),
-        repository: repository.into(),
-        checkout_kind: CellCheckoutKind::ExistingCheckout,
-        git_common_dir: None,
-        authority_path: "/cell/.authority".into(),
-        lifecycle: PersistentCellLifecycle::Active,
-        cell_epoch: 7,
-        last_sealed_commit: Some("base".into()),
-        last_distance: None,
-        quarantine_reason: None,
-        last_used_unix_ms: 1,
-        last_affinity_key: None,
-        preparation_fingerprint: None,
-        residency: Some(CellResidency {
-            shared_memory_acquisitions: Vec::new(),
-            retirement: None,
-            holder: ResidencyHolder::Job { job_id: job.into() },
-            repository: RepositoryLocator::ExistingCheckout {
-                project_id: "p".into(),
-                repository_id: "p".into(),
-                absolute_path: repository.into(),
-            },
-            owner_ref: None,
-            selector: None,
-            incarnation_id: "incarnation".into(),
-            current_base_commit: "base".into(),
-            phase: ResidencyPhase::Active,
-            last_heartbeat_unix_ms: 1,
-            reclaim_deadline_unix_ms: 0,
-            death_policy: OwnerDeathPolicy {
-                heartbeat_timeout_ms: 60_000,
-                reclaim_grace_ms: 60_000,
-            },
-            footprint: ResidencyFootprint {
-                memory_bytes: 1,
-                disk_growth_bytes: 1,
-            },
-            state_revision: 1,
-            events: Vec::new(),
-        }),
-        occupancy: CellOccupancy::default(),
-        seeded_from: None,
-        sticky_until_unix_ms: None,
-    }
-}
-/// Attach a colocated executor reporting `cell`, and answer every residency
-/// operation that reaches its link the way an executor does: a start puts a
-/// terminal process named `slug` in the cell, and a stop reports the cell and
-/// then the process's exit. Each operation is logged by name, a start or stop
-/// as `StartProcess:<process key>` / `StopProcess:<process key>`.
-fn attach_answering_executor(
-    orch: &Orchestrator,
-    mut cell: cairn_common::executor_protocol::PersistentCellState,
-    slug: &str,
-) -> Arc<Mutex<Vec<String>>> {
-    use cairn_common::executor_protocol::*;
-    let fleet = orch.fleet.clone();
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let generation = fleet.attach_executor(sender);
-    assert!(fleet.set_executor_snapshot(
-        crate::fleet::COLOCATED_EXECUTOR_ID,
-        generation,
-        FleetSnapshot {
-            cells: vec![cell.clone()],
-            ..Default::default()
-        },
-        ExecutorSubstrateReport::default(),
-    ));
-    let operations = Arc::new(Mutex::new(Vec::new()));
-    let log = operations.clone();
-    let slug = slug.to_string();
-    cairn_common::task::spawn(async move {
-        while let Some(message) = receiver.recv().await {
-            let ExecutorMessage::ResidencyRequest {
-                correlation_id,
-                operation,
-                ..
-            } = message
-            else {
-                continue;
-            };
-            let stopped = match &operation {
-                ResidencyOperation::StartProcess { process_key, .. } => {
-                    log.lock()
-                        .unwrap()
-                        .push(format!("StartProcess:{process_key}"));
-                    cell.occupancy.processes.insert(
-                        process_key.clone(),
-                        ResidentProcess {
-                            recorded_descendants: Vec::new(),
-                            generation: 1,
-                            kind: ResidentProcessKind::Terminal { slug: slug.clone() },
-                            spec: None,
-                            status: ResidentProcessStatus::Starting,
-                            reservation: None,
-                            live_usage: None,
-                            charge: None,
-                        },
-                    );
-                    assert!(fleet.set_executor_snapshot(
-                        crate::fleet::COLOCATED_EXECUTOR_ID,
-                        generation,
-                        FleetSnapshot {
-                            cells: vec![cell.clone()],
-                            ..Default::default()
-                        },
-                        ExecutorSubstrateReport::default(),
-                    ));
-                    None
-                }
-                ResidencyOperation::StopProcess { fence, process_key } => {
-                    log.lock()
-                        .unwrap()
-                        .push(format!("StopProcess:{process_key}"));
-                    Some((fence.clone(), process_key.clone()))
-                }
-                other => {
-                    let name = format!("{other:?}");
-                    log.lock()
-                        .unwrap()
-                        .push(name.split([' ', '{']).next().unwrap_or_default().into());
-                    None
-                }
-            };
-            fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
-                generation,
-                ExecutorMessage::ResidencyResponse {
-                    correlation_id,
-                    result: ResidencyResult::State { cell: cell.clone() },
-                },
-            );
-            if let Some((fence, process_key)) = stopped {
-                fleet.handle_executor_message(
-                    crate::fleet::COLOCATED_EXECUTOR_ID,
-                    generation,
-                    ExecutorMessage::ResidentProcessEvent {
-                        event: ResidentProcessEvent {
-                            holder: fence.holder,
-                            incarnation_id: fence.incarnation_id,
-                            cell_epoch: fence.cell_epoch,
-                            process_key,
-                            process_generation: 1,
-                            event: ResidentProcessEventKind::State {
-                                status: ResidentProcessStatus::Exited {
-                                    finished_at_unix_ms: 2,
-                                    exit_code: Some(143),
-                                    restartable: true,
-                                    executor_lost: false,
-                                    evidence: None,
-                                },
-                            },
-                        },
-                    },
-                );
-            }
-        }
-    });
-    operations
-}
-/// What retires the idle warm process in
-/// [`a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session`].
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-enum IdleRelease {
-    /// A direct retire on these grounds, recorded as this cause.
-    Retire(
-        crate::orchestrator::lifecycle::RetireGrounds,
-        crate::orchestrator::lifecycle::RetireCause,
-    ),
-    /// The warm collector's memory eviction, forced by a host with no memory
-    /// available.
-    MemoryEviction,
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pipe_pressure_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session()
-{
-    a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
-        IdleRelease::Retire(
-            crate::orchestrator::lifecycle::RetireGrounds::PipePressure,
-            crate::orchestrator::lifecycle::RetireCause::PipePressure,
-        ),
-        "pipe_pressure_release",
-    )
-    .await;
-}
-
-/// cairn/9043: a retire to the idle pipe budget is invisible to the job in
-/// the same way. The job settles as `complete`, as after any Keep retire of a
-/// job whose turn finished, never failed or cancelled; nothing reads the exit
-/// as a loss (no turn is minted for it); its terminal keeps running; and the
-/// next message resumes the persisted session cold.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pipe_budget_retire_is_invisible_and_the_next_message_resumes_the_session() {
-    a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
-        IdleRelease::Retire(
-            crate::orchestrator::lifecycle::RetireGrounds::PipeBudget,
-            crate::orchestrator::lifecycle::RetireCause::PipeBudget,
-        ),
-        "pipe_budget_idle",
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_memory_eviction_keeps_the_bound_terminal_and_the_next_message_resumes_the_session() {
-    a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
-        IdleRelease::MemoryEviction,
-        "warm_evict",
-    )
-    .await;
-}
-
-/// Retiring an idle warm process, under pipe or memory pressure, is a release,
-/// not a stop. The job's dev-server terminal, bound to a live process on an
-/// executor, receives no stop and keeps running; the next message is delivered
-/// through the ordinary continuation and resumes the same persisted session.
-/// An operator Stop of the same job is the control: it does send the
-/// terminal's process a stop, and the terminal ends.
-#[cfg(test)]
-async fn a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
-    release: IdleRelease,
-    exit_reason: &str,
-) {
-    use crate::orchestrator::lifecycle::{
-        kill_session_with_reason, retire_unowned_idle, TerminalPolicy,
-    };
-    let (mut orch, db, prompts, starts, _backend) =
-        host_recording(&format!("release-composed-{exit_reason}"), false).await;
-    orch.warm_gc = Some(Arc::new(match release {
-        IdleRelease::Retire(..) => crate::agent_process::gc::WarmProcessGC::new(6),
-        IdleRelease::MemoryEviction => crate::agent_process::gc::WarmProcessGC::with_probe(
-            6,
-            Arc::new(crate::agent_process::memory::StubMemoryProbe::new(Some(
-                crate::agent_process::memory::SystemMemory {
-                    total: 8 * cairn_session::agent_process::gc::GIB,
-                    available: 0,
-                },
-            ))),
-        ),
-    }));
-    seed_node_job(&db, "j", 1, "active").await;
-    seed_turn(
-        &db,
-        "turn-j",
-        "j",
-        Some("r-j"),
-        1,
-        "complete",
-        "initial",
-        None,
-    )
-    .await;
-
-    // The dev server, started through the terminal spawn path on an executor
-    // holding the job's cell: a live session whose lease names that cell's
-    // process, and the exit handler that settles its row.
-    let repository = text(&db, "SELECT repo_path FROM projects WHERE id = ?1", "p")
-        .await
-        .expect("the project row");
-    let operations = attach_answering_executor(&orch, terminal_cell("j", &repository), "dev");
-    let terminal = crate::mcp::handlers::terminal::spawn_job_terminal_for_test(
-        &orch,
-        cairn_uri::CairnResource::NodeTerminal {
-            project: "p".into(),
-            number: 1,
-            exec_seq: 1,
-            node_id: "builder".into(),
-            slug: "dev".into(),
-        },
-        "j",
-        "bun dev",
-        cairn_common::executor_protocol::ResidencyFence {
-            holder: cairn_common::executor_protocol::ResidencyHolder::Job { job_id: "j".into() },
-            incarnation_id: "incarnation".into(),
-            cell_epoch: 7,
-        },
-    )
-    .await
-    .expect("the dev server starts");
-    assert_eq!(
-        *operations.lock().unwrap(),
-        [format!("StartProcess:{terminal}")]
-    );
-    let terminal_status = || {
-        text(
-            &db,
-            "SELECT status FROM job_terminals WHERE session_id = ?1",
-            &terminal,
-        )
-    };
-    assert_eq!(terminal_status().await.as_deref(), Some("running"));
-    let stops = || {
-        operations
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|operation| operation.starts_with("StopProcess"))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-
-    orch.process_state
-        .register_process("r-j".into(), RunHandle::test_handle(Some("s-j"), Some("j")))
-        .unwrap();
-    orch.process_state.transition_to_warm("r-j");
-
-    let releasing = orch.clone();
-    match release {
-        IdleRelease::Retire(grounds, cause) => {
-            let retired = tokio::task::spawn_blocking(move || {
-                retire_unowned_idle(&releasing, "r-j", grounds)
-            })
-            .await
-            .unwrap()
-            .expect("idle, unowned and unprotected");
-            assert_eq!(retired.cause, cause);
-        }
-        IdleRelease::MemoryEviction => {
-            let evicted = tokio::task::spawn_blocking(move || {
-                releasing.collect_warm(crate::agent_process::gc::SpawnRoom::None)
-            })
-            .await
-            .unwrap();
-            assert_eq!(evicted, vec!["r-j".to_string()]);
-        }
-    }
-    assert!(!orch.process_state.has_process("r-j").unwrap_or(false));
-    assert_eq!(
-        text(&db, "SELECT exit_reason FROM runs WHERE id = ?1", "r-j")
-            .await
-            .as_deref(),
-        Some(exit_reason)
-    );
-    // Nothing reads the exit as a loss: the job settles as complete (its
-    // turn had finished and its process is gone, as after any Keep retire),
-    // the run exited rather than failed, and no turn was minted to report it.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(
-        text(&db, "SELECT status FROM jobs WHERE id = ?1", "j")
-            .await
-            .as_deref(),
-        Some("complete")
-    );
-    assert_eq!(
-        text(&db, "SELECT status FROM runs WHERE id = ?1", "r-j")
-            .await
-            .as_deref(),
-        Some("exited")
-    );
-    assert_eq!(
-        text(
-            &db,
-            "SELECT CAST(COUNT(*) AS TEXT) FROM turns WHERE job_id = ?1",
-            "j"
-        )
-        .await
-        .as_deref(),
-        Some("1")
-    );
-
-    let woken = orch.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::execution::jobs::continue_job_impl(
-            crate::execution::jobs::WakeCause::Addressed,
-            &woken,
-            "j",
-            Some(crate::execution::jobs::ResumeMessage::authored(
-                "next message",
-            )),
-            None,
-            None,
-        )
-    })
-    .await
-    .unwrap()
-    .expect("the message is delivered");
-    await_prompts(&prompts, 1).await;
-    let prompt = launch_prompts(&db, &prompts, "j").await;
-    assert!(prompt.contains("next message"), "{prompt}");
-    assert_eq!(
-        *starts.lock().unwrap(),
-        [crate::backends::SessionStart::Resume {
-            session_id: "s-j".into(),
-            backend_id: "handle-j".into(),
-        }],
-        "the delivery resumes the persisted session natively"
-    );
-    assert_eq!(
-        text(&db, "SELECT status FROM sessions WHERE id = ?1", "s-j")
-            .await
-            .as_deref(),
-        Some("open")
-    );
-    assert_eq!(
-        text(
-            &db,
-            "SELECT current_session_id FROM jobs WHERE id = ?1",
-            "j"
-        )
-        .await
-        .as_deref(),
-        Some("s-j")
-    );
-
-    // Nothing the release or the delivery did reached the terminal's process.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(stops().is_empty(), "{:?}", operations.lock().unwrap());
-    assert_eq!(
-        terminal_status().await.as_deref(),
-        Some("running"),
-        "the dev server survives the release"
-    );
-    assert!(orch
-        .pty_state
-        .sessions
-        .lock()
-        .unwrap()
-        .contains_key(&terminal));
-
-    // The control: an operator Stop of the resumed run ends the job's work.
-    let resumed = text(
-        &db,
-        "SELECT id FROM runs WHERE job_id = ?1 AND id != 'r-j'",
-        "j",
-    )
-    .await
-    .expect("the delivery launched a run");
-    let stopping = orch.clone();
-    tokio::task::spawn_blocking(move || {
-        kill_session_with_reason(&stopping, &resumed, "user_stop", TerminalPolicy::Finalize)
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    // The Stop's own stop goes out first; the exit it produces settles the
-    // terminal, whose handler then releases the exited process with another.
-    let expected = format!("StopProcess:{terminal}");
-    let sent = stops();
-    assert!(
-        !sent.is_empty() && sent.iter().all(|stop| *stop == expected),
-        "{sent:?}"
-    );
-    for _ in 0..500 {
-        if terminal_status().await.as_deref() != Some("running") {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        terminal_status().await.as_deref(),
-        Some("exited"),
-        "the operator's Stop ends the terminal"
-    );
-}
 /// A `run` call held open on its socket past grace (cairn/4887), as a host
 /// leaves it when it dies: the turn still `running`, and a pending
 /// `hold='inline'` run-batch row bound to the call.
@@ -1160,9 +697,9 @@ async fn a_held_call_resumes_once_after_restart(name: &str, stale_sweep_first: b
             "yielded/-",
             "a turn holding a call open settles as the park it becomes"
         );
-        crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+        crate::runs::durable_suspend::reconcile(&orch).await;
     } else {
-        crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+        crate::runs::durable_suspend::reconcile(&orch).await;
         reconcile(&orch).await;
     }
 
@@ -1197,7 +734,7 @@ async fn a_held_call_resumes_once_after_restart(name: &str, stale_sweep_first: b
         "the boot resume must not resume a turn its wait will resume: {summary:?}"
     );
 
-    crate::mcp::handlers::run::adopted::deliver_batch_result(
+    crate::runs::batches::adopted::deliver_batch_result(
         &orch,
         &db,
         "req-held",
@@ -1413,7 +950,7 @@ async fn a_rebase_replay_write_cut_off_by_a_restart_resolves_once_and_the_sessio
         &db,
         "jw",
         "toolu_replay",
-        crate::mcp::handlers::write::replay::RESOURCE_PENDING,
+        crate::callback::write_replay::RESOURCE_PENDING,
     )
     .await;
 
@@ -1434,7 +971,7 @@ async fn a_rebase_replay_write_cut_off_by_a_restart_resolves_once_and_the_sessio
     .await
     .unwrap();
     assert!(
-        !crate::mcp::handlers::write::replay::is_pending(&row),
+        !crate::callback::write_replay::is_pending(&row),
         "the ledger settles with the transcript: {row}"
     );
 
@@ -1488,7 +1025,7 @@ fn each_kind_of_call_is_answered_with_what_the_restart_can_know() {
 
     let checkpoint = format!(
         "{}\n{}",
-        crate::mcp::handlers::write::replay::RESOURCE_PENDING,
+        crate::callback::write_replay::RESOURCE_PENDING,
         json!({"applied": [{"index": 0, "target": "cairn:~/todos", "mode": "patch"}]}),
     );
     let pending = restart_answer(write, &resource_write, Some(&row(&checkpoint)), false);
@@ -2911,7 +2448,7 @@ fn reboot_with(
         predecessor.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     );
     let orch = if recovery_pending {
         builder.startup_recovery_pending().build()
@@ -4080,7 +3617,7 @@ async fn seed_pending_batch_permission(db: &LocalDb, job: &str, turn: &str, tool
             turn,
             tool_use_id,
             condition,
-            crate::mcp::handlers::durable_suspend::TRANSFERRED_OUTCOME
+            crate::runs::durable_suspend::TRANSFERRED_OUTCOME
         ],
     )
     .await
@@ -4155,7 +3692,7 @@ async fn assert_permission_untouched(
             .as_deref(),
         Some(format!(
             "resolved/{}",
-            crate::mcp::handlers::durable_suspend::TRANSFERRED_OUTCOME
+            crate::runs::durable_suspend::TRANSFERRED_OUTCOME
         ))
         .as_deref(),
         "{at}: the handed-over batch wait is not reclaimed"
@@ -4171,7 +3708,7 @@ async fn assert_permission_untouched(
 /// successor on a fresh run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_batch_permission_survives_a_restart_and_a_later_denial_resumes_once() {
-    use crate::mcp::handlers::permission::{
+    use crate::authorization::permission::{
         resolve_permission_request, testing::desktop_approval, PermissionAnswer, PermissionDecision,
     };
     const NOTE: &str = "write it under $TMPDIR instead";
@@ -4192,7 +3729,7 @@ async fn a_pending_batch_permission_survives_a_restart_and_a_later_denial_resume
     // Before readiness, then after it, in the order startup runs them.
     assert_eq!(resume(&orch).await, super::RestartResumeSummary::default());
     orch.mark_startup_recovery_ready();
-    crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+    crate::runs::durable_suspend::reconcile(&orch).await;
     assert_permission_untouched(&db, "jp", "turn-jp", "toolu-guarded", "wait reconcile").await;
     let summary = resume(&orch).await;
     assert_eq!(summary.selected, 0, "{summary:?}");
@@ -4256,7 +3793,7 @@ async fn a_pending_batch_permission_survives_a_restart_and_a_later_denial_resume
     await_permission_successor_start(&db, &successors[0].0).await;
 
     // A later boot finds the call answered and its continuation already owned.
-    crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+    crate::runs::durable_suspend::reconcile(&orch).await;
     assert_eq!(resume(&orch).await.admitted, 0);
     assert_eq!(results_for(&db, "toolu-guarded").await.len(), 1);
     assert_eq!(launched_turns(&db, "jp").await.len(), 1);
@@ -4299,7 +3836,7 @@ async fn seed_answered_batch_permission(
             serde_json::json!({"behavior": "allow"}).to_string(),
         ),
     };
-    let resume = crate::mcp::handlers::permission::record_permission_response(
+    let resume = crate::authorization::permission::record_permission_response(
         db,
         &format!("perm-{job}"),
         status,
@@ -4415,7 +3952,7 @@ async fn assert_answered_permission_recovers_once(
         "pending/permission_response/turn-ja",
         "the stale-run sweep keeps the answer's exact successor"
     );
-    crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+    crate::runs::durable_suspend::reconcile(&orch).await;
     assert_eq!(resume(&orch).await, super::RestartResumeSummary::default());
     assert_eq!(
         turn_shape(&db, &successor).await,
@@ -4463,7 +4000,7 @@ async fn assert_answered_permission_recovers_once(
     );
 
     // A second pass, as a later boot would make, finds nothing owed.
-    crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+    crate::runs::durable_suspend::reconcile(&orch).await;
     assert_eq!(resume(&orch).await, super::RestartResumeSummary::default());
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(results_for(&db, "toolu-guarded").await.len(), 1);

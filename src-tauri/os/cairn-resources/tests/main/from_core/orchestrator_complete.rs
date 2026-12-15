@@ -42,7 +42,7 @@ async fn a_prompt_goes_to_the_named_model_and_is_journaled() {
 
     let entry = cairn_resources::testing::read_cairn_resource(
         &orch,
-        &cairn_core::internal::mcp::types::McpCallbackRequest {
+        &cairn_core::internal::callback::types::McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
             cwd: "/tmp".into(),

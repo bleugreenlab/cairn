@@ -7,6 +7,12 @@ fn core_source(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("failed to read core source {relative}: {error}"))
 }
 
+fn callback_source(relative: &str) -> String {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cairn-mcp/src");
+    std::fs::read_to_string(root.join(relative))
+        .unwrap_or_else(|error| panic!("failed to read cairn-mcp source {relative}: {error}"))
+}
+
 /// The whole Rust workspace, minus build output.
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -911,7 +917,7 @@ fn the_secret_store_is_never_written_from_tool_dispatch() {
         .into_iter()
         .filter(|(path, _)| {
             let path = path.to_string_lossy();
-            path.contains("cairn-core/src/mcp/handlers/") || path.contains("dispatch_tool")
+            path.contains("cairn-mcp/src/handlers/") || path.contains("dispatch_tool")
         })
         .collect();
     assert!(
@@ -1165,25 +1171,27 @@ fn brokered_plaintext_is_unwrapped_only_where_it_is_injected() {
             "security/broker.rs",
             "security/lease.rs",
             // Cairn's own outbound requests.
-            "cairn-transport/src/mcp_gateway.rs",
+            "cairn-mcp/src/mcp_gateway.rs",
             "search/web.rs",
-            "mcp/handlers/fetch_web.rs",
+            "cairn-mcp/src/handlers/fetch_web.rs",
             // A provider's credential-sourced choices (Cloudflare's accounts),
             // listed with that credential through the web providers' gated send.
             "web_providers/choices.rs",
             "account/team_token_minter.rs",
-            // Channel provider clients inject credentials into their SDK transports.
+            // Channel provider clients inject credentials into their SDK
+            // transports, and the channel host hands them to those clients.
             "channels/mod.rs",
+            "cairn-mcp/src/channels/host.rs",
             // The runner's own callback credential, which predates the broker
             // and is minted rather than resolved from a store.
-            "mcp/auth.rs",
+            "callback/auth.rs",
             "cairn-common/src/auth.rs",
             // A run's MCP bearer: injected into the environment of the agent
             // or project service that carries it to the runner (and into a
             // service call's frame on the service's stdin), and compared in
             // constant time where `/mcp` receives it. The service supervisor
             // holds bearers as leases and takes their value from here.
-            "mcp/run_bearer.rs",
+            "callback/run_bearer.rs",
             // A Codex subscription login: the `account/login/start` params,
             // written onto the stdin of the session's app-server, of the
             // short-lived app-server that discovers the account's models, and
@@ -1236,7 +1244,7 @@ fn a_lease_is_presented_only_at_a_destination() {
             // A run's MCP bearer is presented into the environment of the agent
             // that carries it to `/mcp`, and into the environment or call frame
             // of the project service that carries it to the callback.
-            "mcp/run_bearer.rs",
+            "callback/run_bearer.rs",
         ],
         "a lease must be presented only where the credential is actually sent",
     );
@@ -1255,7 +1263,7 @@ fn a_lease_is_presented_only_at_a_destination() {
 fn a_brokered_config_is_unwrapped_only_at_the_connect_boundary() {
     assert_only_in(
         &[".resolved_for_connect()"],
-        &["security/broker.rs", "cairn-transport/src/mcp_gateway.rs"],
+        &["security/broker.rs", "cairn-mcp/src/mcp_gateway.rs"],
         "an expanded MCP config must be unwrapped only where it is handed to a transport",
     );
 }
@@ -1270,8 +1278,8 @@ fn a_brokered_config_is_unwrapped_only_at_the_connect_boundary() {
 /// authored form and is legitimately `Serialize`.
 #[test]
 fn the_mcp_continuation_row_expands_its_credentials_per_call() {
-    assert_absent("mcp/handlers/mcp_continuation.rs", &["&state.config"]);
-    let source = core_source("mcp/handlers/mcp_continuation.rs");
+    assert_absent("runs/mcp_continuation.rs", &["&state.config"]);
+    let source = core_source("runs/mcp_continuation.rs");
     assert!(
         source.contains("fn brokered("),
         "the continuation state must expand its config through the broker"
@@ -1308,7 +1316,7 @@ fn assert_absent(relative: &str, forbidden: &[&str]) {
 /// the entire mechanism, and type checking cannot see it.
 #[test]
 fn read_equivalent_dispatch_sits_below_head_resolution_and_above_admission() {
-    let source = core_source("mcp/handlers/run/mod.rs");
+    let source = callback_source("handlers/run/mod.rs");
     let at = |needle: &str| {
         source
             .find(needle)
@@ -1579,7 +1587,7 @@ fn is_inside_event_insert(lines: &[(usize, &str)], index: usize) -> bool {
 fn sanitize_is_implemented_only_where_a_guarded_payload_lives() {
     const ALLOWED: &[&str] = &[
         "os/cairn-common/src/security/crossing.rs",
-        "os/cairn-core/src/dispatch.rs",
+        "os/cairn-core/src/callback/dispatch_types.rs",
         "os/cairn-session/src/agent_process/stream.rs",
     ];
     let mut offenders = Vec::new();
@@ -1736,6 +1744,8 @@ fn orchestrator_async_spawns_use_counted_task_wrappers() {
     let mut violations = Vec::new();
     for relative in [
         "os/cairn-core",
+        "os/cairn-mcp",
+        "os/cairn-pr",
         "cairn-transport",
         "os/cairn-session",
         "cairn-orch",
@@ -1889,22 +1899,22 @@ const NOTIFICATION_INPUT_EXCEPTIONS: &[(&str, &str, &str)] = &[
         "running: the job stays or becomes live, which its caller's turn admission records",
     ),
     (
-        "mcp/handlers/host_wait_successor.rs",
+        "runs/host_wait_successor.rs",
         "record_resume_error",
         "writes resume_error only",
     ),
     (
-        "mcp/handlers/host_wait_successor.rs",
+        "runs/host_wait_successor.rs",
         "start_turn_for_run",
         "starts a turn: running",
     ),
     (
-        "mcp/handlers/planning.rs",
+        "authorization/prompts.rs",
         "check_forward_conn",
         "rewrites a source question's source_prompt_id to itself, so a forward conflicts with an answer of it; no state change",
     ),
     (
-        "mcp/handlers/permission.rs",
+        "authorization/handoff.rs",
         "yield_turn_for_host",
         "yields a running turn for the host: neither cancelled nor failed",
     ),
@@ -2124,12 +2134,12 @@ const STORED_STATUS_INPUTS: &[(&str, &[&str], bool, &[&str])] = &[
 /// staleness, so it only shrinks.
 const STORED_STATUS_UNSET: &[(&str, &str, &str)] = &[
     (
-        "os/cairn-core/src/mcp/handlers/durable_suspend.rs",
+        "os/cairn-core/src/runs/durable_suspend.rs",
         "INSERT_WAIT_SQL",
         "executed only by insert_as, which adds the wait to its job's count",
     ),
     (
-        "os/cairn-core/src/mcp/handlers/durable_suspend.rs",
+        "os/cairn-core/src/runs/durable_suspend.rs",
         "STORE_CONDITION_SQL",
         "executed only by store_columns_conn, which moves its job's count by the kind change",
     ),

@@ -7,7 +7,7 @@
 //! search returns such a caller only what it could read directly, and every
 //! exclusion below is consulted once per request from [`for_caller`].
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 
 /// The public kind an outside client's grant excludes.
 pub(crate) const THREAD_ROW_KIND: &str = "thread_row";
@@ -299,11 +299,10 @@ impl SearchGrant {
         orch: &crate::orchestrator::Orchestrator,
         request: &McpCallbackRequest,
     ) -> Self {
-        if crate::mcp::api_client::database_read_refusal(request).is_some() {
+        if request.api_client().is_some() {
             return self;
         }
-        let Ok(coordinate) =
-            crate::mcp::handlers::branch::resolve_current_for_read(orch, request).await
+        let Ok(coordinate) = crate::runs::branch::resolve_current_for_read(orch, request).await
         else {
             return self;
         };
@@ -323,13 +322,13 @@ impl SearchGrant {
             return self;
         };
         let changed = orch
-            .project_overlays
+            .project_overlays()
             .changed_paths(
                 &coordinate.project_id,
                 &coordinate.object_repository_path,
                 &coordinate.default_commit_id,
                 &coordinate.commit_id,
-                &crate::mcp::handlers::read::object_read::serve_limits(),
+                &crate::git::object_read::serve_limits(),
             )
             .unwrap_or_default();
         let checkout: std::path::PathBuf = checkout.into();
@@ -354,7 +353,7 @@ impl SearchGrant {
 /// Only the enrolled API client profile excludes storage. Unattributed
 /// local callers can read thread databases directly, so search includes them.
 pub(crate) fn for_caller(request: &McpCallbackRequest) -> SearchGrant {
-    if crate::mcp::api_client::database_read_refusal(request).is_some() {
+    if request.api_client().is_some() {
         SearchGrant {
             excluded_kinds: vec![THREAD_ROW_KIND],
             files: None,

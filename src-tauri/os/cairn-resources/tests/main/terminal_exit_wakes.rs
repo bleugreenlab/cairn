@@ -7,14 +7,15 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common::{change_resource, resource_orchestrator_fixture};
+use crate::callback_fixtures::change_resource;
+use crate::common::resource_orchestrator_fixture;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::db::DbState;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::{wakes, Orchestrator};
 use cairn_core::internal::services::{testing::TestServicesBuilder, RealPtyFactory};
 use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
+use cairn_mcp::handlers::write::handle_write;
 use serde_json::{json, Value};
 
 async fn real_pty_orchestrator_fixture() -> (tempfile::TempDir, Arc<LocalDb>, Orchestrator) {
@@ -32,7 +33,7 @@ async fn real_pty_orchestrator_fixture() -> (tempfile::TempDir, Arc<LocalDb>, Or
         db_state,
         services,
         temp.path().join("config"),
-        crate::resource_port(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
     common::load_fleet_settings(&orch);

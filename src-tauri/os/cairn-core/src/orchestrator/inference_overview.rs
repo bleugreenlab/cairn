@@ -1685,7 +1685,7 @@ pub async fn try_prompt(
                 "model": format!("{}/{model}", cairn_models::types::catalog::INFERENCE_BACKEND_KEY),
                 "prompt": prompt,
             }),
-            &crate::mcp::handlers::run::response_item_bound(Some(120_000)),
+            &crate::runs::batches::bounds::response_item_bound(Some(120_000)),
             None,
         )
         .await?;

@@ -1,61 +1,10 @@
 use crate::common;
 use crate::queued_direct_messages_fixtures::*;
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::handlers::messages::append_direct_message;
+
+use cairn_core::internal::messages::send::append_direct_message;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
-/// A program's call under an agent's run (`@cairn/sdk` from a procedure, a
-/// `run` item's inline code, a service, the CLI) carries the same run id but
-/// hands its result to a program, not the model. Claiming at its boundary
-/// stamped the steer delivered and the SDK dropped it, so it was lost. Only a
-/// model-facing call claims; the others leave the steer pending for it.
-///
-/// The gate reads only the origin stamp, never the tool, so the calls name a
-/// tool no handler answers and the test measures delivery alone.
-#[tokio::test(flavor = "current_thread")]
-async fn only_a_model_facing_call_claims_the_runs_queued_steer() {
-    let (_temp, orch) = common::test_orchestrator().await;
-    let db = orch.db.local.clone();
-    insert_dm_recipient(&db, "proj", "running").await;
-    common::enqueue_steer(&db, "qm-steer", "look at the parser").await;
 
-    let read = |origin: Option<&str>| {
-        let mut request = callback_request("bogus_tool", Some("run-1"));
-        if let Some(origin) = origin {
-            cairn_common::protocol::stamp_callback_origin(&mut request.payload, origin);
-        }
-        request
-    };
-
-    for (label, origin) in [("unstamped (SDK)", None), ("cli", Some("cli"))] {
-        let output = dispatch_tool(&orch, &read(origin)).await.into_inner();
-        assert!(
-            output.reminders.is_empty(),
-            "{label}: a program's call must not deliver: {:?}",
-            output.reminders
-        );
-        assert!(
-            common::pending(&db, "qm-steer").await,
-            "{label}: the steer stays pending for the model"
-        );
-    }
-
-    let output = dispatch_tool(
-        &orch,
-        &read(Some(cairn_common::protocol::MODEL_FACING_ORIGIN)),
-    )
-    .await
-    .into_inner();
-    assert!(
-        output
-            .reminders
-            .iter()
-            .any(|reminder| reminder.contains("look at the parser")),
-        "the model-facing call delivers the steer: {:?}",
-        output.reminders
-    );
-    assert!(!common::pending(&db, "qm-steer").await);
-}
 /// COUNT(*) FROM turns for the recipient job. The queue path must not create
 /// a new turn — only the pre-existing one (sequence 1) should be there after
 /// `append_direct_message` returns.

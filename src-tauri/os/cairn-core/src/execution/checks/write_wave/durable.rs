@@ -35,7 +35,7 @@ impl Drop for DriverGuard {
 pub(super) struct Snapshot {
     pub run: RunContext,
     pub cwd: String,
-    pub logical: crate::mcp::handlers::branch::BranchResolution,
+    pub logical: crate::runs::branch::BranchResolution,
     pub base: String,
     pub planned: PlannedWriteWave,
     pub misses: Vec<usize>,
@@ -98,7 +98,7 @@ pub(super) async fn load(db: &Arc<LocalDb>, id: &str) -> Result<Option<Snapshot>
     let mut snapshot: Snapshot = serde_json::from_str(&json).map_err(|e| e.to_string())?;
     // Scalar row references are rekeyed with the project. Serialized identity is
     // historical context, never routing authority after that move.
-    snapshot.run = crate::mcp::handlers::run_context::lookup_run_by_id(db, &run_id).await?;
+    snapshot.run = crate::callback::run_context::lookup_run_by_id(db, &run_id).await?;
     snapshot.logical.project_id = snapshot.run.project_id.clone();
     Ok(Some(snapshot))
 }
@@ -758,7 +758,7 @@ mod tests {
                 agent_config_id: None,
             },
             cwd: "/unused".into(),
-            logical: crate::mcp::handlers::branch::BranchResolution {
+            logical: crate::runs::branch::BranchResolution {
                 project_id: "p".into(),
                 repository_path: "/unused".into(),
                 object_repository_path: "/unused".into(),

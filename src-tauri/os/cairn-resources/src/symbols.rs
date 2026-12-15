@@ -39,7 +39,7 @@ pub(crate) async fn read_node_symbols(
     node: NodeCoordinate<'_>,
     symbol: Option<&str>,
     params: &[QueryParam],
-    reader: &cairn_core::internal::mcp::types::McpCallbackRequest,
+    reader: &cairn_core::internal::callback::types::McpCallbackRequest,
 ) -> Result<String, String> {
     let NodeCoordinate {
         project,
@@ -60,7 +60,7 @@ pub(crate) async fn read_node_symbols(
         Ok(run_id) => run_id,
         Err(error) => return Err(format!("instance unavailable — {error}")),
     };
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
@@ -74,24 +74,21 @@ pub(crate) async fn read_node_symbols(
     // The same coordinate the node's own `file:` reads resolve: its branch, else
     // the base branch it runs on (a thread), else the project default.
     let resolution =
-        match cairn_core::internal::mcp::handlers::branch::resolve_current_for_read(orch, &request)
-            .await
-        {
+        match cairn_core::internal::runs::branch::resolve_current_for_read(orch, &request).await {
             Ok(resolution) => resolution,
             Err(error) => return Err(format!("instance unavailable — {error}")),
         };
     // The node's synthetic request above resolves the coordinate; the object
     // limits follow the audience the read itself is for.
-    let service =
-        match cairn_core::internal::mcp::handlers::read::object_read::ObjectReadService::for_request(
-            resolution.object_repository_path.clone(),
-            resolution.commit_id.clone(),
-            String::new(),
-            reader,
-        ) {
-            Ok(service) => service,
-            Err(error) => return Err(error),
-        };
+    let service = match cairn_core::internal::git::object_read::ObjectReadService::for_request(
+        resolution.object_repository_path.clone(),
+        resolution.commit_id.clone(),
+        String::new(),
+        reader,
+    ) {
+        Ok(service) => service,
+        Err(error) => return Err(error),
+    };
     let Some(symbol) = symbol else {
         return Ok("append a symbol name, e.g. `/IssueStatus`".to_string());
     };
@@ -99,7 +96,7 @@ pub(crate) async fn read_node_symbols(
         Ok(query) => query,
         Err(error) => return Err(error),
     };
-    let entries = match orch.project_overlays.entries(
+    let entries = match orch.project_overlays().entries(
         &resolution.project_id,
         &resolution.object_repository_path,
         &resolution.default_commit_id,
@@ -118,7 +115,7 @@ pub(crate) async fn read_node_symbols(
         Ok(entries) => entries,
         Err(error) => return Err(error),
     };
-    let files = match orch.project_overlays.load_entries(
+    let files = match orch.project_overlays().load_entries(
         &resolution.project_id,
         &resolution.object_repository_path,
         &entries,

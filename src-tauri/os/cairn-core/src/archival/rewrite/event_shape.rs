@@ -116,7 +116,7 @@ pub(super) fn parse_change_report(tool_result: &str) -> Option<ChangeReport> {
     Some(ChangeReport { sha, applied })
 }
 
-pub(super) use crate::mcp::handlers::run::run_commit_sha;
+pub(super) use crate::runs::batches::records::run_commit_sha;
 
 /// The gitcoord-read stub: drop the heavy rendered `toolResult`, pin
 /// `toolInput.paths` (the contract reconstruction dispatches on). Other fields

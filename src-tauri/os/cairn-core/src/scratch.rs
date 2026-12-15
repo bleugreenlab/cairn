@@ -284,7 +284,7 @@ fn sanitize_slug(slug: &str) -> String {
 /// Nothing writes here any more. A terminal that began before the move is read
 /// from it, and adopts it into its retained record when Cairn restarts or
 /// re-adopts that same terminal.
-pub(crate) fn legacy_terminal_log_path(job_id: &str, slug: &str) -> PathBuf {
+pub fn legacy_terminal_log_path(job_id: &str, slug: &str) -> PathBuf {
     job_scratch_dir(job_id)
         .join("terminals")
         .join(format!("{}.log", sanitize_slug(slug)))

@@ -34,7 +34,7 @@ async fn fixture() -> (tempfile::TempDir, Orchestrator) {
         Arc::new(crate::db::DbState::new(db, search)),
         Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
         temp.path().join("config"),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .boot_at(0)
     .build();

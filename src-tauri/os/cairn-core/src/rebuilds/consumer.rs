@@ -40,12 +40,12 @@ use cairn_db::storage::requests as request_store;
 use serde_json::{json, Value};
 
 use super::{ActorJob, ActorState};
-use crate::mcp::handlers::branch::CommitRefusal;
 use crate::operator_requests::registry::{
     ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer,
 };
 use crate::operator_requests::{recover_claimed_request, AcceptedRequestContext};
 use crate::orchestrator::Orchestrator;
+use crate::runs::branch::CommitRefusal;
 use crate::storage::RowExt;
 use crate::updates::UpdateInstall;
 
@@ -226,7 +226,7 @@ pub(crate) fn signing_identity_at(
     commit: &str,
 ) -> Result<String, String> {
     const TAURI_CONF: &str = "src-tauri/tauri.conf.json";
-    let bytes = crate::mcp::handlers::read::file_at_commit(
+    let bytes = crate::git::file_at_commit(
         object_repository.to_path_buf(),
         commit.to_string(),
         TAURI_CONF,
@@ -289,9 +289,7 @@ impl SourceStore for ProjectStores {
                 found.iter().map(|(_, key, _)| key.as_str()).collect::<Vec<_>>().join(", ")
             )),
         };
-        let main =
-            crate::mcp::handlers::branch::resolve_for_project_read(orch, &project_id, "main")
-                .await?;
+        let main = crate::runs::branch::resolve_for_project_read(orch, &project_id, "main").await?;
         Ok(Source {
             project_id,
             project_key,
@@ -306,8 +304,7 @@ impl SourceStore for ProjectStores {
         source: &Source,
         revision: &str,
     ) -> Result<String, CommitRefusal> {
-        crate::mcp::handlers::branch::resolve_project_commit(orch, &source.project_id, revision)
-            .await
+        crate::runs::branch::resolve_project_commit(orch, &source.project_id, revision).await
     }
 
     async fn contains(
@@ -317,12 +314,8 @@ impl SourceStore for ProjectStores {
         ancestor: &str,
         descendant: &str,
     ) -> Result<bool, String> {
-        let store = crate::mcp::handlers::branch::resolve_for_project_read(
-            orch,
-            &source.project_id,
-            "main",
-        )
-        .await?;
+        let store =
+            crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main").await?;
         cairn_vcs::history::contains(&store.repository_path, ancestor, descendant)
             .await
             .map_err(|error| error.to_string())
@@ -334,12 +327,8 @@ impl SourceStore for ProjectStores {
         source: &Source,
         running: &str,
     ) -> Result<CommitsSince, String> {
-        let store = crate::mcp::handlers::branch::resolve_for_project_read(
-            orch,
-            &source.project_id,
-            "main",
-        )
-        .await?;
+        let store =
+            crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main").await?;
         let limit = Duration::from_secs(5);
         let ancestry = cairn_vcs::history::ancestry(
             &store.repository_path,
@@ -380,12 +369,8 @@ impl SourceStore for ProjectStores {
         source: &Source,
         commit: &str,
     ) -> Result<String, String> {
-        let store = crate::mcp::handlers::branch::resolve_for_project_read(
-            orch,
-            &source.project_id,
-            "main",
-        )
-        .await?;
+        let store =
+            crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main").await?;
         let commit = commit.to_string();
         tokio::task::spawn_blocking(move || {
             signing_identity_at(&store.object_repository_path, &commit)
@@ -399,12 +384,8 @@ impl SourceStore for ProjectStores {
         orch: &Orchestrator,
         source: &Source,
     ) -> Result<PathBuf, String> {
-        let store = crate::mcp::handlers::branch::resolve_for_project_read(
-            orch,
-            &source.project_id,
-            "main",
-        )
-        .await?;
+        let store =
+            crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main").await?;
         Ok(store.object_repository_path)
     }
 }

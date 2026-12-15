@@ -37,7 +37,7 @@ use std::path::Path;
 use super::super::{build_failure, payload_non_empty_str, target_resource_for_request};
 use cairn_common::authorization::AuthorityDecision;
 use cairn_core::authorization::prepare::Prepared;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::base_advance::preparation::{
     AcceptanceDebt, AcceptanceDismissal,
 };
@@ -254,7 +254,7 @@ async fn authorize_branch_owner(
     act: &str,
 ) -> Result<(), String> {
     let (ctx, _) =
-        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
             .await
             .map_err(|_| {
                 format!(
@@ -284,11 +284,9 @@ async fn dismiss_acceptance(
         expected_head,
         reason,
     } = dismissal;
-    let project_id = cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
-        &orch.db.local,
-        project,
-    )
-    .await?;
+    let project_id =
+        cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, project)
+            .await?;
     let repo = cairn_core::internal::orchestrator::base_advance::load_project_repo_path(
         &orch.db,
         &project_id,
@@ -313,15 +311,15 @@ async fn dismiss_acceptance(
             &store,
             &[branch],
             DISMISSAL_PURPOSE,
-            cairn_core::internal::mcp::vcs::STORE_LOCK_TIMEOUT,
+            cairn_core::internal::orchestrator::STORE_LOCK_TIMEOUT,
         )
         .await?;
-    let guard = cairn_core::internal::mcp::vcs::acquire_store_lock(
+    let guard = cairn_core::internal::orchestrator::acquire_store_lock(
         orch,
         Some(&store),
         cairn_core::internal::orchestrator::StoreLockClass::Foreground,
         DISMISSAL_PURPOSE,
-        cairn_core::internal::mcp::vcs::STORE_LOCK_TIMEOUT,
+        cairn_core::internal::orchestrator::STORE_LOCK_TIMEOUT,
     )
     .await?
     .ok_or_else(|| "the store lock was not taken".to_string())?;
@@ -690,16 +688,16 @@ async fn cancel_holding(
     else {
         return Ok("No run batch held this branch, so nothing was cancelled.\n\n".to_string());
     };
-    let report = cairn_core::internal::mcp::handlers::run::cancel::cancel_batch(
+    let report = cairn_core::internal::runs::batches::cancel::cancel_batch(
         orch,
         db,
         &batch.request_id,
         &by,
-        cairn_core::internal::mcp::handlers::run::cancel::CANCEL_SETTLE_WAIT,
+        cairn_core::internal::runs::batches::cancel::CANCEL_SETTLE_WAIT,
     )
     .await;
     let progress =
-        cairn_core::internal::mcp::handlers::run::detached::live_progress(orch, &batch.request_id);
+        cairn_core::internal::runs::batches::detached::live_progress(orch, &batch.request_id);
     Ok(format!(
         "{}\n\n",
         report.sentence_with_progress(
@@ -1316,7 +1314,7 @@ async fn dispatch_action(
                         )
                     } else {
                         let project_id =
-                            cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
+                            cairn_core::internal::callback::run_context::project_id_by_key(
                                 &orch.db.local,
                                 project,
                             )
@@ -1348,7 +1346,7 @@ async fn dispatch_action(
                         )
                     } else {
                         let project_id =
-                            cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
+                            cairn_core::internal::callback::run_context::project_id_by_key(
                                 &orch.db.local,
                                 project,
                             )
@@ -1500,7 +1498,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         let item = ChangeItem {
@@ -1594,7 +1592,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         (db, orch)
@@ -1751,7 +1749,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .jj_binary_path(bin)
         .build();
@@ -1821,11 +1819,7 @@ mod tests {
             return;
         };
         let s = catch_up_store(&bin, "catch-up-bad-mark.db").await;
-        cairn_core::internal::mcp::handlers::write::handle_write(
-            &s.orch,
-            &as_run(catch_up_change("nope")),
-        )
-        .await;
+        cairn_mcp::handlers::write::handle_write(&s.orch, &as_run(catch_up_change("nope"))).await;
         assert_eq!(s.permission_requests().await, 0);
     }
 
@@ -1833,7 +1827,7 @@ mod tests {
     /// handler: exactly one card, naming the resolved commit, and nothing set
     /// until the operator's approval sets the mode with that mark.
     async fn approve_catch_up(s: &CatchUpStore, mark: &str) {
-        use cairn_core::internal::mcp::handlers::permission::{
+        use cairn_core::internal::authorization::permission::{
             resolve_permission_request, testing::desktop_approval, PermissionAnswer,
             PermissionDecision,
         };
@@ -1842,7 +1836,7 @@ mod tests {
         let write = {
             let (orch, request) = (s.orch.clone(), request.clone());
             cairn_common::task::spawn(async move {
-                cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await
+                cairn_mcp::handlers::write::handle_write(&orch, &request).await
             })
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1884,8 +1878,7 @@ mod tests {
         let mut result = write.await.unwrap();
         if result.contains("suspended pending authority approval") {
             // The run parked on the card; its resume re-drives the batch.
-            result =
-                cairn_core::internal::mcp::handlers::write::handle_write(&s.orch, &request).await;
+            result = cairn_mcp::handlers::write::handle_write(&s.orch, &request).await;
         }
         assert!(result.contains("now catches up by merge"), "{result}");
         let mode = s.mode().await.expect("the approval set the mode");
@@ -1938,11 +1931,8 @@ mod tests {
     async fn follow_mark_instruction(s: &CatchUpStore, message: &str, expected: &str) {
         let through = instructed_mark(message);
         assert_eq!(through, expected, "{message}");
-        cairn_core::internal::mcp::handlers::write::handle_write(
-            &s.orch,
-            &as_run(mark_reviewed_change(&through)),
-        )
-        .await;
+        cairn_mcp::handlers::write::handle_write(&s.orch, &as_run(mark_reviewed_change(&through)))
+            .await;
         assert_eq!(s.mode().await.unwrap().reviewed_through, expected);
     }
 
@@ -2072,18 +2062,15 @@ mod tests {
         .await
         .expect("reviewing the parent clears the landing gate");
         assert_eq!(instructed_mark(&page), parent_tip, "{page}");
-        cairn_core::internal::mcp::handlers::write::handle_write(
+        cairn_mcp::handlers::write::handle_write(
             &s.orch,
             &as_run(mark_reviewed_change(&s.main_ahead)),
         )
         .await;
         assert_eq!(s.mode().await.unwrap().reviewed_through, parent_tip);
 
-        cairn_core::internal::mcp::handlers::write::handle_write(
-            &s.orch,
-            &as_run(mark_reviewed_change(&s.base)),
-        )
-        .await;
+        cairn_mcp::handlers::write::handle_write(&s.orch, &as_run(mark_reviewed_change(&s.base)))
+            .await;
         cairn_core::internal::orchestrator::catch_up::clear(
             &s.db,
             "proj-1",
@@ -2094,11 +2081,8 @@ mod tests {
         )
         .await
         .unwrap();
-        cairn_core::internal::mcp::handlers::write::handle_write(
-            &s.orch,
-            &as_run(catch_up_change(&s.main_ahead)),
-        )
-        .await;
+        cairn_mcp::handlers::write::handle_write(&s.orch, &as_run(catch_up_change(&s.main_ahead)))
+            .await;
         assert_eq!(s.permission_requests().await, 0);
         assert!(s.mode().await.is_none());
         approve_catch_up(&s, &parent_tip).await;

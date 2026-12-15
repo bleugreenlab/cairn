@@ -1,6 +1,6 @@
 //! Moved from cairn-core `pages/tests.rs`.
 
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::services::testing::CapturingEmitter;
 use cairn_core::internal::storage::RowExt;
@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 /// The seeded workspace, answering resources through this crate's host.
 pub(crate) async fn seeded() -> (Orchestrator, Arc<CapturingEmitter>) {
-    seeded_with(Arc::new(cairn_resources::ResourcesHost)).await
+    seeded_with(cairn_core::surface_testing::surface_ports()).await
 }
 
 /// The run that owns `target`'s page: the thread's own, or the issue node's.
@@ -115,7 +115,7 @@ async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
         ]}),
         ..request()
     };
-    let raw = cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await;
+    let raw = cairn_mcp::handlers::write::handle_write(&orch, &request).await;
     let report: Value = serde_json::from_str(&raw).unwrap_or_else(|_| panic!("{raw}"));
     assert!(report.get("failures").is_none(), "{report}");
     let summaries: Vec<&str> = report["applied"]
@@ -726,7 +726,7 @@ async fn a_page_read_carries_a_body_past_the_agent_budget_whole() {
     let description = seed_large_issue(&orch).await;
 
     // An agent's read of the same target is windowed under its context budget.
-    let agent = cairn_core::internal::mcp::handlers::read::handle_read_batch(
+    let agent = cairn_mcp::handlers::read::handle_read_batch(
         &orch,
         &McpCallbackRequest {
             tool: "read_batch".to_string(),
@@ -1210,8 +1210,7 @@ async fn a_page_origin_reaches_only_its_owners_rows_in_the_write_path() {
                 ))),
                 ..request()
             };
-            let raw =
-                cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await;
+            let raw = cairn_mcp::handlers::write::handle_write(orch, &request).await;
             serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| panic!("{raw}"))
         }
     };
@@ -1286,7 +1285,7 @@ async fn a_runless_row_write_without_an_origin_is_refused() {
     }))
     .unwrap();
     assert!(forged.origin.is_none());
-    let raw = cairn_core::internal::mcp::handlers::write::handle_write(&orch, &forged).await;
+    let raw = cairn_mcp::handlers::write::handle_write(&orch, &forged).await;
     let report: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(report["applied"], json!([]));
     assert_eq!(attempt_count(&orch).await, 0);
@@ -1454,7 +1453,7 @@ async fn an_agent_reader_is_recorded_as_the_viewer() {
 #[tokio::test]
 async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
     use cairn_common::protocol::{DispatchOrigin, RelayedProcess};
-    use cairn_core::internal::mcp::{api_client, run_bearer};
+    use cairn_core::internal::callback::{api_client, run_bearer};
 
     let (orch, _) = seeded().await;
     let uri = "cairn://p/prj/roadmap/pages/board";

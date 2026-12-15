@@ -1457,8 +1457,8 @@ mod load_run_tests {
 #[cfg(test)]
 mod child_agent_snapshot_tests {
     use super::*;
+    use crate::authorization::fence::fence_policy_for_run;
     use crate::db::DbState;
-    use crate::mcp::handlers::permission::fence_policy_for_run;
     use crate::models::{Fence, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType};
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::{migrated_test_db, SearchIndex};
@@ -1499,7 +1499,7 @@ mod child_agent_snapshot_tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         for sql in [

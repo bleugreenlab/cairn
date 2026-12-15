@@ -16,7 +16,7 @@ use cairn_db::turso::params;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub(crate) enum TeardownScope {
+pub enum TeardownScope {
     /// A resolved issue, as of the resolution generation that resolved it:
     /// its transcripts become immutable, so they are archived before its
     /// branches go. The teardown runs only while that resolution still owes
@@ -140,8 +140,8 @@ pub(crate) async fn issue_branches(db: &LocalDb, issue_id: &str) -> Result<Vec<S
 /// Settle processes independently of the producing job's projected status.
 /// Terminal rows live on the runner; job coordinates and durable batches belong
 /// to the issue's metadata database. A stop acknowledgement is not an exit event.
-#[cfg(test)]
-pub(crate) async fn settle_issue_resources(
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn settle_issue_resources(
     orch: &Orchestrator,
     db: &LocalDb,
     issue_id: &str,
@@ -150,6 +150,28 @@ pub(crate) async fn settle_issue_resources(
     settle_issue_resources_timed(orch, db, issue_id, resolution)
         .await
         .resources
+}
+
+/// Enrol a resolved fixture, mark its tail settled, and settle its resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn settle_issue_resources_for_test(
+    orch: &Orchestrator,
+    issue_id: &str,
+    generation: i64,
+    resolution: crate::transitions::Resolution,
+) {
+    use crate::execution::resolution_cleanups as cleanups;
+    let db = &orch.db.local;
+    db.write(|conn| {
+        let issue_id = issue_id.to_string();
+        Box::pin(async move { cleanups::record_issue(conn, &issue_id, resolution).await })
+    })
+    .await
+    .unwrap();
+    cleanups::mark_tail_settled(db, issue_id, generation)
+        .await
+        .unwrap();
+    settle_issue_resources(orch, db, issue_id, resolution).await;
 }
 
 /// What one resource settlement found, and how long each of its steps took.
@@ -363,7 +385,7 @@ async fn settle_job_resources(
             &mut steps,
             "owned batches",
             settlement_step(issue_id, "owned batches", || {
-                crate::mcp::handlers::run::cancel::settle_owned_batches(
+                crate::runs::batches::cancel::settle_owned_batches(
                     orch, db, job_ids, resolution, &issue_uri,
                 )
             }),
@@ -453,14 +475,13 @@ async fn stop_job_terminals(
                 };
                 let already_exited = status == "exited";
                 let result = if already_exited {
-                    Ok(crate::mcp::handlers::terminal::StopOutcome::AlreadyEnded)
+                    Ok(crate::execution::terminal_refs::StopOutcome::AlreadyEnded)
                 } else {
                     settlement_step(issue_id, "terminal stop", || {
                         bounded_teardown(
                             "the terminal stop",
-                            crate::mcp::handlers::terminal::stop_terminal_for_resolution(
-                                orch, &session, resolution,
-                            ),
+                            orch.callbacks()
+                                .stop_terminal_for_resolution(orch, &session, resolution),
                         )
                     })
                     .await
@@ -477,10 +498,10 @@ async fn stop_job_terminals(
                     .await;
                 let proven = matches!(ended, Ok(Some(ref state)) if state == "exited");
                 let (outcome, diagnostic) = if proven {
-                    match crate::mcp::handlers::terminal::finalize_exited_terminal_capture(
-                        orch, &session,
-                    )
-                    .await
+                    match orch
+                        .callbacks()
+                        .finalize_exited_terminal_capture(orch, &session)
+                        .await
                     {
                         Ok(note) => (
                             if already_exited {
@@ -736,12 +757,12 @@ async fn environments_pending(
         note(&job_id, "terminal exit or output capture is not finalized");
     }
     let settling: std::collections::HashSet<&str> = job_ids.iter().map(String::as_str).collect();
-    for batch in crate::mcp::handlers::run::detached::all_running_unhomed(db).await? {
+    for batch in crate::runs::batches::detached::all_running_unhomed(db).await? {
         if batch.holds_branch && settling.contains(batch.job_id.as_str()) {
             note(&batch.job_id, "batch cleanup is not confirmed");
         }
     }
-    for (_, owner) in crate::mcp::handlers::run::detached::live_environment_owners() {
+    for (_, owner) in crate::runs::batches::detached::live_environment_owners() {
         if settling.contains(owner.job_id.as_str()) {
             note(&owner.job_id, "batch cleanup is not confirmed");
         }
@@ -755,7 +776,7 @@ async fn environments_pending(
     )
     .await?
     {
-        let condition: crate::mcp::handlers::durable_suspend::Condition =
+        let condition: crate::runs::durable_suspend::Condition =
             serde_json::from_str(&json).map_err(|error| error.to_string())?;
         if condition.holds_branch() {
             note(&job_id, "parked batch cleanup is not confirmed");
@@ -805,12 +826,12 @@ async fn resolution_calls_pending(db: &LocalDb, job_ids: &[String]) -> Result<Ve
 /// the pass leaves owed is deferred, and a pass reads only the entries that
 /// are due, so an idle pass (nothing owed, or nothing due) is one read per
 /// database.
-pub(crate) async fn reconcile_resolved_resources(orch: &Orchestrator) {
+pub async fn reconcile_resolved_resources(orch: &Orchestrator) {
     reconcile_resolved_resources_at(orch, chrono::Utc::now().timestamp_millis()).await
 }
 
 /// [`reconcile_resolved_resources`] as of `now_ms` (unix milliseconds).
-pub(crate) async fn reconcile_resolved_resources_at(orch: &Orchestrator, now_ms: i64) {
+pub async fn reconcile_resolved_resources_at(orch: &Orchestrator, now_ms: i64) {
     use crate::execution::resolution_cleanups::{self, Cleanup};
     use std::time::Instant;
     for db in orch.db.all_dbs().await {
@@ -1349,7 +1370,7 @@ pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str = concat!(
 ///
 /// It does not settle resources: the resolution that preceded it did, under
 /// the guard, and the entry says whether anything is left.
-pub(crate) async fn cleanup_issue_jobs(
+pub async fn cleanup_issue_jobs(
     orch: &Orchestrator,
     scope: TeardownScope,
     reason: TeardownReason,
@@ -1508,7 +1529,7 @@ async fn retire_branch(
             &store,
             &[branch],
             "retire a resolved issue's branch",
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+            crate::orchestrator::STORE_LOCK_TIMEOUT,
         )
         .await
     {
@@ -1520,12 +1541,12 @@ async fn retire_branch(
             &store,
             crate::orchestrator::StoreLockClass::Foreground,
             format!("retire branch {branch}"),
-            Some(crate::mcp::vcs::STORE_LOCK_TIMEOUT),
+            Some(crate::orchestrator::STORE_LOCK_TIMEOUT),
         )
         .await
     {
         Ok(guard) => guard,
-        Err(()) => return keep("the store is busy".into()),
+        Err(crate::orchestrator::StoreLockTimedOut) => return keep("the store is busy".into()),
     };
     let outcome = retire_local_copies(
         orch,
@@ -1728,12 +1749,12 @@ async fn retire_remote_copy(
             store,
             crate::orchestrator::StoreLockClass::Foreground,
             format!("record retirement of {branch} on origin"),
-            Some(crate::mcp::vcs::STORE_LOCK_TIMEOUT),
+            Some(crate::orchestrator::STORE_LOCK_TIMEOUT),
         )
         .await
     {
         Ok(guard) => guard,
-        Err(()) => {
+        Err(crate::orchestrator::StoreLockTimedOut) => {
             return log::warn!(
                 "Teardown: deleted origin's `{branch}`; the store is busy, so its tracking copy is \
                  recorded by the next import"
@@ -2012,7 +2033,7 @@ async fn resolve_archive_range(
     orch: &Orchestrator,
     db: &LocalDb,
     job: &ArchivalJob,
-    history: std::sync::Arc<crate::pr_data::actions::LandingHistoryCache>,
+    history: std::sync::Arc<crate::merge_requests::landing_journal::LandingHistoryCache>,
 ) -> Option<ArchiveRange> {
     let repo_path =
         match crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &job.project_id)
@@ -2031,7 +2052,7 @@ async fn resolve_archive_range(
                 return None;
             }
         };
-    let landing = match crate::pr_data::actions::recorded_node_landing_range(
+    let landing = match crate::merge_requests::landing_journal::recorded_node_landing_range(
         db,
         &job.job_id,
         &repo_path,
@@ -2041,7 +2062,7 @@ async fn resolve_archive_range(
     )
     .await
     {
-        Ok(crate::pr_data::actions::NodeLanding::Proved(landing)) => Some(landing),
+        Ok(crate::merge_requests::landing_journal::NodeLanding::Proved(landing)) => Some(landing),
         Ok(_) => None,
         Err(error) => {
             log::warn!(
@@ -2247,11 +2268,11 @@ async fn kill_repls_for_jobs(orch: &Orchestrator, job_ids: &[String]) {
         let repl_id = session.repl_id.clone();
         let generation = session.generation;
         session.stop_and_release(orch).await;
-        if let Err(error) = crate::mcp::handlers::repl::store::mark_exited(
+        if let Err(error) = crate::execution::repl::store::mark_exited(
             &orch.db.local,
             &repl_id,
             generation,
-            crate::mcp::handlers::repl::store::ReplExitReason::Closed,
+            crate::execution::repl::store::ReplExitReason::Closed,
         )
         .await
         {
@@ -2260,7 +2281,7 @@ async fn kill_repls_for_jobs(orch: &Orchestrator, job_ids: &[String]) {
         killed = true;
     }
     if killed {
-        crate::mcp::handlers::repl::emit_repl_change(orch, "update");
+        crate::execution::repl::emit_repl_change(orch, "update");
     }
 }
 
@@ -2323,8 +2344,10 @@ async fn kill_terminals_for_jobs(
     match load_running_terminals_for_jobs(&orch.db.local, job_ids).await {
         Ok(running) => {
             for (terminal_id, session_id) in &running {
-                if let Err(error) =
-                    crate::mcp::handlers::terminal::stop_terminal_by_session(orch, session_id).await
+                if let Err(error) = orch
+                    .callbacks()
+                    .stop_terminal_by_session(orch, session_id)
+                    .await
                 {
                     log::warn!("Teardown: failed to stop terminal {terminal_id}: {error}");
                 } else {
@@ -2447,211 +2470,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn completed_producers_keep_pending_terminal_and_batch_cleanup_retryable() {
-        use crate::issues::status::SettlementOutcome;
-        use crate::transitions::Resolution;
-        let root = tempfile::tempdir().unwrap();
-        let db = crate::storage::migrated_test_db("resource-settlement-retry.db").await;
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-               VALUES('p','w','P','p','',1,1);
-             INSERT INTO issues(id,project_id,number,title,status,completed_at,created_at,updated_at)
-               VALUES('i','p',1,'I','merged',100,1,100);
-             INSERT INTO executions(id,recipe_id,project_id,issue_id,status,seq,started_at)
-               VALUES('e','r','p','i','complete',1,1);
-             INSERT INTO jobs(id,execution_id,project_id,issue_id,uri_segment,status,created_at,updated_at)
-               VALUES('producer','e','p','i','builder','complete',1,1);
-             INSERT INTO job_terminals(id,job_id,project_id,session_id,command,status,created_at,slug)
-               VALUES('terminal','producer','p','session','sleep 100','running',1,'watch');
-             INSERT INTO terminal_outputs(id,terminal_id,job_id,project_id,slug,terminal_uri,expiry_basis,created_at,updated_at)
-               VALUES('output','terminal','producer','p','watch',
-                      'cairn://p/p/1/1/builder/terminal/watch','resolution',1,1);
-             INSERT INTO run_batch_detached(request_id,job_id,run_id,commits,holds_branch,state,reason,created_ms)
-               VALUES('mutating','producer','run',1,1,'running','detached',1),
-                     ('verdict-only','producer','run',0,0,'running','detached',1);
-             CREATE TRIGGER retention_unavailable BEFORE UPDATE ON terminal_outputs
-               BEGIN SELECT RAISE(ABORT,'retention unavailable'); END;"
-        ).await.unwrap();
-        let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
-        );
-        let orch = Orchestrator::builder(
-            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
-            root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
-        )
-        .build();
-        // The fixture resolved the issue by raw SQL, so it records the owed
-        // resources a settled resolution would have left.
-        orch.db
-            .local
-            .write(|conn| {
-                Box::pin(async move {
-                    crate::execution::resolution_cleanups::record_acquisition(
-                        conn,
-                        "i",
-                        Resolution::Merged,
-                    )
-                    .await
-                })
-            })
-            .await
-            .unwrap();
-        let first = settle_issue_resources(&orch, &orch.db.local, "i", Resolution::Merged).await;
-        assert!(first.iter().any(|r| r
-            .diagnostic
-            .as_deref()
-            .is_some_and(|d| d.contains("retention unavailable"))));
-        for suffix in ["/terminal/watch", "/batches/mutating"] {
-            let resource = first
-                .iter()
-                .find(|r| r.uri.ends_with(suffix))
-                .expect(suffix);
-            assert_eq!(resource.outcome, SettlementOutcome::CleanupPending);
-        }
-        assert!(!first
-            .iter()
-            .any(|r| r.uri.ends_with("/batches/verdict-only")));
-        let terminal = orch
-            .db
-            .local
-            .query_one(
-                "SELECT status,restart_policy,exit_reason FROM job_terminals WHERE id='terminal'",
-                (),
-                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            terminal,
-            (
-                "running".into(),
-                "never".into(),
-                "issue resolved: merged".into()
-            )
-        );
-        assert_eq!(
-            orch.db
-                .local
-                .query_opt_text(
-                    "SELECT state FROM run_batch_detached WHERE request_id='mutating'",
-                    (),
-                )
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("running"),
-            "an absent executor is not death evidence"
-        );
-        orch.db
-            .local
-            .execute_script("DROP TRIGGER retention_unavailable;")
-            .await
-            .unwrap();
-        reconcile_resolved_resources(&orch).await;
-        let output = crate::terminal_output::load(&orch.db.local, "output")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(output.resolved_at, Some(100));
-        assert_eq!(output.expires_at, Some(100 + 7 * 24 * 60 * 60));
-        assert!(
-            output.is_capturing(),
-            "retry never fabricates an exit or output barrier"
-        );
-        // Model an authoritative exit arriving between settlement attempts.
-        orch.db
-            .local
-            .execute(
-                "UPDATE job_terminals SET status='exited',exited_at=150 WHERE id='terminal'",
-                (),
-            )
-            .await
-            .unwrap();
-        orch.db
-            .local
-            .execute_script(
-                "CREATE TRIGGER capture_unavailable BEFORE UPDATE ON terminal_outputs
-             WHEN NEW.capture != OLD.capture
-             BEGIN SELECT RAISE(ABORT,'capture unavailable'); END;",
-            )
-            .await
-            .unwrap();
-        let pending = settle_issue_resources(&orch, &orch.db.local, "i", Resolution::Merged).await;
-        let terminal = pending
-            .iter()
-            .find(|r| r.uri.ends_with("/terminal/watch"))
-            .unwrap();
-        assert_eq!(terminal.outcome, SettlementOutcome::CleanupPending);
-        assert!(terminal
-            .diagnostic
-            .as_deref()
-            .unwrap()
-            .contains("capture unavailable"));
-        assert!(crate::terminal_output::load(&orch.db.local, "output")
-            .await
-            .unwrap()
-            .unwrap()
-            .is_capturing());
-        orch.db
-            .local
-            .execute_script("DROP TRIGGER capture_unavailable;")
-            .await
-            .unwrap();
-        orch.db.local.execute_script(
-            "UPDATE issues SET status='active',resolution_generation=resolution_generation+1,
-                 merged_at=NULL,completed_at=NULL WHERE id='i';
-             INSERT INTO jobs(id,execution_id,project_id,issue_id,uri_segment,status,created_at,updated_at)
-                 VALUES('fresh','e','p','i','fresh','pending',200,200);"
-        ).await.unwrap();
-        crate::terminal_host::reconcile_terminal_lifecycle_with(&orch, false)
-            .await
-            .unwrap();
-        assert_eq!(
-            orch.db
-                .local
-                .query_opt_text("SELECT status FROM jobs WHERE id='fresh'", (),)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("pending"),
-            "capture retry must not stop reopened work"
-        );
-        assert_eq!(
-            orch.db
-                .local
-                .query_opt_text("SELECT status FROM issues WHERE id='i'", (),)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("active")
-        );
-        let capture = crate::terminal_output::load(&orch.db.local, "output")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            capture.capture, "incomplete",
-            "a lost live capture must not become complete"
-        );
-        assert_eq!(capture.exit_code, None, "no synthetic exit code");
-        assert_eq!(capture.exited_at, Some(150));
-        crate::mcp::handlers::terminal::finalize_exited_terminal_capture(&orch, "session")
-            .await
-            .expect("capture finalization is idempotent");
-        assert_eq!(
-            crate::terminal_output::load(&orch.db.local, "output")
-                .await
-                .unwrap()
-                .unwrap()
-                .resolved_at,
-            Some(100)
-        );
-    }
-
-    #[tokio::test]
     async fn retry_finds_resolved_source_of_branch_dependent_descendants() {
         let db = crate::storage::migrated_test_db("dependent-resource-retry.db").await;
         db.execute_script(
@@ -2719,165 +2537,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    async fn event_columns(db: &LocalDb, id: &str) -> (Option<String>, Option<String>) {
-        db.query_one(
-            "SELECT storage_mode, content_commit FROM events WHERE id = ?1",
-            (id.to_string(),),
-            |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
-        )
-        .await
-        .unwrap()
-    }
-
-    /// Resolving an issue archives its execution against the branch's live
-    /// range in the project's jj store, before the branch is deleted: the
-    /// sealed write and a read of its result become git coordinates and the
-    /// execution's pack is recorded.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial(jj)]
-    async fn issue_teardown_archives_against_the_live_branch() {
-        use crate::storage::event_fixture::{
-            assistant_read, assistant_write, render_targets, tool_result, write_result,
-        };
-        let Some(bin) = crate::jj::tests::jj_bin() else {
-            eprintln!(
-                "skipping issue_teardown_archives_against_the_live_branch: jj not resolvable"
-            );
-            return;
-        };
-        crate::mcp::handlers::read::register_archived_file_renderer();
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let workspaces = tempfile::tempdir().unwrap();
-        crate::jj::tests::init_project(project.path());
-        let jj = crate::jj::environment(&bin, home.path());
-        let store = crate::jj::project_store_dir(home.path(), project.path());
-        crate::jj::ensure_project_store(&jj, &store, project.path()).unwrap();
-        let branch = "agent/archive-teardown";
-        let node = workspaces.path().join("node");
-        crate::jj::add_workspace(&jj, &store, &node, branch, "main", None).unwrap();
-        std::fs::write(node.join("branch.rs"), "branch work\n").unwrap();
-        // The files `assistant_write` targets: archival only rewrites a write
-        // whose changes the sealed commit's diff can regenerate.
-        std::fs::write(node.join("a.txt"), "HEAVYPAYLOADALPHA\n").unwrap();
-        std::fs::write(node.join("c.txt"), "HEAVYPAYLOADNEWFILE\n").unwrap();
-        crate::jj::seal(&jj, &node, "branch work", None).unwrap();
-        let sealed = crate::jj::head_commit(&jj, &node).unwrap();
-
-        let db = crate::storage::migrated_test_db("teardown-archival.db").await;
-        db.execute_script(format!(
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('ws','w',1,1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
-               VALUES ('proj','ws','P','p','{repo}','main',1,1);
-             INSERT INTO issues(id, project_id, number, title, status, completed_at, created_at, updated_at)
-               VALUES ('issue','proj',1,'T','closed',5,1,5);
-             INSERT INTO executions(id, recipe_id, status, started_at) VALUES ('exec','r','complete',1);
-             INSERT INTO jobs(id, execution_id, project_id, issue_id, branch, base_branch, status, created_at, updated_at)
-               VALUES ('job','exec','proj','issue','{branch}','main','complete',1,1);
-             INSERT INTO runs(id, job_id, project_id, status, created_at, updated_at)
-               VALUES ('run','job','proj','exited',1,1);
-             INSERT INTO job_browsers(id,job_id,project_id,slug,webview_label,status,created_at,last_active_at)
-               VALUES('node-browser','job','proj','node','node-view','running',1,1),
-                     ('project-browser',NULL,'proj','project','project-view','running',1,1);",
-            repo = project.path().display(),
-        ))
-        .await
-        .unwrap();
-        let stored = render_targets(&[("file:branch.rs", b"branch work\n")]);
-        insert_event(&db, "a-w1", 1, "assistant", &assistant_write("w1")).await;
-        insert_event(&db, "e-w1", 2, "tool_result", &write_result("w1", &sealed)).await;
-        insert_event(
-            &db,
-            "a-r1",
-            3,
-            "assistant",
-            &assistant_read("r1", &["file:branch.rs"]),
-        )
-        .await;
-        insert_event(&db, "e-r1", 4, "tool_result", &tool_result("r1", &stored)).await;
-
-        let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
-        );
-        let db_state =
-            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search));
-        // Archival runs before the discarded branch is deleted; the mock git
-        // client reports the branch already gone so deletion is a no-op.
-        let mut git = crate::services::testing::MockGitClient::new();
-        git.expect_branch_exists().returning(|_, _| Ok(false));
-        let orch = crate::orchestrator::OrchestratorBuilder::new(
-            db_state,
-            std::sync::Arc::new(
-                crate::services::testing::TestServicesBuilder::new()
-                    .with_git(git)
-                    .build(),
-            ),
-            home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
-        )
-        .fixture_compute_budgets()
-        .jj_binary_path(bin.clone())
-        .build();
-
-        // Resolved by raw SQL: enrol it as its resolution would have.
-        orch.db
-            .local
-            .write(|conn| {
-                Box::pin(async move {
-                    crate::execution::resolution_cleanups::record_issue(
-                        conn,
-                        "issue",
-                        crate::transitions::Resolution::Closed,
-                    )
-                    .await
-                })
-            })
-            .await
-            .unwrap();
-        crate::execution::resolution_cleanups::mark_tail_settled(&orch.db.local, "issue", 0)
-            .await
-            .unwrap();
-        cleanup_issue_jobs(
-            &orch,
-            TeardownScope::Issue {
-                issue_id: "issue".to_string(),
-                generation: 0,
-            },
-            TeardownReason::Discarded,
-        )
-        .await
-        .unwrap();
-
-        let db = &orch.db.local;
-        assert_eq!(
-            db.query_all("SELECT id FROM job_browsers ORDER BY id", (), |row| row
-                .text(0))
-                .await
-                .unwrap(),
-            vec!["project-browser".to_string()],
-            "normal issue resolution closes only node-scoped browsers"
-        );
-        assert_eq!(
-            event_columns(db, "a-w1").await,
-            (Some("gitcoord".to_string()), Some(sealed.clone())),
-            "the sealed write is addressed by its commit"
-        );
-        assert_eq!(
-            event_columns(db, "e-r1").await,
-            (Some("gitcoord".to_string()), Some(sealed.clone())),
-            "the read reproduces at the sealed tip"
-        );
-        let tip = db
-            .query_one(
-                "SELECT tip_sha FROM execution_history WHERE execution_id = 'exec'",
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(tip, sealed);
     }
 
     /// A resolved issue's branch is retired only as its landing recorded it,
@@ -2954,7 +2613,7 @@ mod tests {
             db_state,
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
@@ -3117,7 +2776,7 @@ mod tests {
                     .build(),
             ),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let store = crate::jj::project_store_dir(home.path(), &repo);
@@ -3217,7 +2876,7 @@ mod tests {
             db_state,
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -3229,7 +2888,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            event_columns(&orch.db.local, "u1").await.0.as_deref(),
+            crate::archival::testing::event_columns(&orch.db.local, "u1")
+                .await
+                .0
+                .as_deref(),
             Some("full")
         );
     }

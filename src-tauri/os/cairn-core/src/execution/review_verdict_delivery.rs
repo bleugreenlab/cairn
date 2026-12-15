@@ -299,18 +299,17 @@ mod tests {
         db.write(|conn| {
             let data = data.clone();
             Box::pin(async move {
-                let artifact =
-                    crate::mcp::handlers::comments_artifacts::insert_next_artifact_version(
-                        conn,
-                        "reviewer",
-                        "review-verdict",
-                        "verdict",
-                        &data,
-                        true,
-                        Some("1234567890abcdef"),
-                        Some("reviewer"),
-                    )
-                    .await?;
+                let artifact = crate::artifacts::writes::insert_next_artifact_version(
+                    conn,
+                    "reviewer",
+                    "review-verdict",
+                    "verdict",
+                    &data,
+                    true,
+                    Some("1234567890abcdef"),
+                    Some("reviewer"),
+                )
+                .await?;
                 record_conn(conn, &artifact.artifact_id).await?;
                 Ok(artifact.artifact_id)
             })

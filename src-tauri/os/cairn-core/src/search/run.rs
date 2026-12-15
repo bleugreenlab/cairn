@@ -8,7 +8,7 @@ tokio::task_local! {
 
 /// Carry translation provenance to the search engine without admitting a query
 /// key that callers could use to forge it.
-pub(crate) async fn with_redirect<T>(
+pub async fn with_redirect<T>(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     from: cairn_uri::legacy::Legacy,
@@ -70,7 +70,7 @@ pub(super) fn record_web(
 
 use cairn_uri::CairnResource;
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{ReadLimits, RecordPage};
 

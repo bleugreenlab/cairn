@@ -2489,7 +2489,7 @@ pub mod background_completion_testing {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .credential_store(credential_store)
         .build()

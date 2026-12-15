@@ -24,6 +24,8 @@
 //! requested page, while code with no explicit limit retrieves every match
 //! before place merging and rank fusion.
 
+pub mod opened;
+
 pub mod catalog;
 #[cfg(test)]
 mod eval;
@@ -36,8 +38,7 @@ pub mod sources;
 mod thin;
 mod web;
 
-pub(crate) use run::with_redirect;
-pub use run::{run, SearchPlace};
+pub use run::{run, with_redirect, SearchPlace};
 mod run;
 mod sql;
 pub mod stored;
@@ -1411,13 +1412,13 @@ fn storage_error(error: DbError) -> String {
 /// no turn.
 pub(crate) async fn asking_turn_keys(
     orch: &crate::orchestrator::Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
+    request: &crate::callback::types::McpCallbackRequest,
 ) -> Vec<String> {
     if request.run_id.is_none() {
         return Vec::new();
     }
     let Ok((ctx, run_db)) =
-        crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await
+        crate::callback::run_context::lookup_run_routed(&orch.db, request).await
     else {
         return Vec::new();
     };

@@ -3,6 +3,7 @@
 //! Caching system for command results at checkpoint nodes to avoid
 //! re-executing expensive operations.
 
+use crate::authorization::normalize::normalize_command;
 use crate::execution::check_parsers::CheckPhases;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbResult, LocalDb, RowExt};
@@ -55,7 +56,7 @@ impl RowFamily {
 
 /// The SQL predicate selecting verdict rows (as opposed to infrastructure
 /// suppression rows) of `check_result_cache` under `column`.
-pub(crate) fn verdict_row_predicate(column: &str) -> String {
+pub fn verdict_row_predicate(column: &str) -> String {
     RowFamily::Verdict.predicate(column)
 }
 
@@ -4649,7 +4650,7 @@ fn get_reusable_check_observation_id(
 /// formatted string could not — which is how a thread asking for a check was
 /// told that a database row had failed to convert.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum JobLogicalHeadError {
+pub enum JobLogicalHeadError {
     /// The job exists and carries no branch. `thread_owned` comes from the one
     /// canonical ownership answer ([`crate::threads::job_owner`], reading
     /// `jobs.thread_id`), so a thread reads as a thread rather than as an
@@ -4747,7 +4748,7 @@ pub(crate) async fn job_branch_coordinate(
 
 /// Resolve a job's current runner-owned logical head. The durable branch and
 /// project repository are the complete coordinate; process cwd never participates.
-pub(crate) async fn resolve_job_logical_head(
+pub async fn resolve_job_logical_head(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<String, JobLogicalHeadError> {
@@ -5152,6 +5153,165 @@ pub mod testing {
             transient_within_grace: false,
         }
     }
+}
+
+/// The items of a routed batch whose cache checkpoint the runner never
+/// acknowledged while the batch ran, as the `(command, exit_code)` the
+/// checkpoint callback would have carried.
+pub fn missed_cache_checkpoints(
+    items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
+) -> impl Iterator<Item = (&str, Option<i32>)> {
+    items
+        .iter()
+        .filter(|item| item.unrecorded_cache_checkpoint.is_some())
+        .map(|item| (item.header.as_str(), item.exit_code))
+}
+
+/// Record, from a routed batch's result, every cache checkpoint whose callback
+/// the runner did not answer in time. The executor keeps the item's result
+/// whatever the callback met, so this is the checkpoint's second chance, and a
+/// missed callback costs nothing at all.
+pub(crate) async fn record_missed_cache_checkpoints(
+    orch: &Orchestrator,
+    job_id: &str,
+    items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
+) {
+    for (command, exit_code) in missed_cache_checkpoints(items) {
+        log::info!(
+            "recording cache checkpoint for job {job_id} from its batch result; its callback was not answered"
+        );
+        record_cache_checkpoint(orch, job_id, command, exit_code).await;
+    }
+}
+
+/// Cache a checkpoint command result if the executed command matches the job's checkpoint command.
+/// This enables the checkpoint lookback optimization: when the programmatic checkpoint runs,
+/// it can use this cached result instead of re-running the command.
+pub async fn record_cache_checkpoint(
+    orch: &Orchestrator,
+    job_id: &str,
+    command: &str,
+    exit_code: Option<i32>,
+) {
+    // Check if this command matches the job's checkpoint command
+    let checkpoint_cmd = match get_job_checkpoint_command(&orch.db.local, job_id).await {
+        Some(cmd) => cmd,
+        None => return, // No checkpoint command configured for this job
+    };
+
+    let normalized_checkpoint = normalize_command(&checkpoint_cmd);
+    let normalized_executed = normalize_command(command);
+
+    if normalized_checkpoint != normalized_executed {
+        return; // Command doesn't match checkpoint command
+    }
+
+    let commit_sha = match resolve_job_logical_head(orch, job_id).await {
+        Ok(sha) => sha,
+        Err(_) => return,
+    };
+    let is_dirty = false;
+    let now = chrono::Utc::now().timestamp() as i32;
+
+    let cache_id = uuid::Uuid::new_v4().to_string();
+    if let Err(e) = orch
+        .db
+        .local
+        .write(|conn| {
+            let cache_id = cache_id.clone();
+            let job_id = job_id.to_string();
+            let command = command.to_string();
+            let normalized_executed = normalized_executed.clone();
+            let commit_sha = commit_sha.clone();
+            Box::pin(async move {
+                conn.execute(
+                    "DELETE FROM checkpoint_command_cache WHERE job_id = ?1",
+                    (job_id.as_str(),),
+                )
+                .await?;
+                conn.execute(
+                    "
+                    INSERT INTO checkpoint_command_cache (
+                        id, job_id, command, normalized_command, exit_code,
+                        commit_sha, is_dirty, ran_at, created_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    ",
+                    (
+                        cache_id.as_str(),
+                        job_id.as_str(),
+                        command.as_str(),
+                        normalized_executed.as_str(),
+                        exit_code.unwrap_or(-1),
+                        commit_sha.as_str(),
+                        if is_dirty { 1 } else { 0 },
+                        now,
+                        now,
+                    ),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+    {
+        log::warn!("Failed to cache checkpoint result: {}", e);
+        return;
+    }
+
+    log::info!(
+        "Cached checkpoint command result for job {}: exit={}, sha={}, dirty={}",
+        &job_id[..8.min(job_id.len())],
+        exit_code.unwrap_or(-1),
+        &commit_sha[..7.min(commit_sha.len())],
+        is_dirty
+    );
+}
+
+async fn get_job_checkpoint_command(db: &LocalDb, job_id: &str) -> Option<String> {
+    let job_id = job_id.to_string();
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "
+                    SELECT j.recipe_node_id, e.snapshot
+                    FROM jobs j
+                    LEFT JOIN executions e ON j.execution_id = e.id
+                    WHERE j.id = ?1
+                    LIMIT 1
+                    ",
+                    (job_id.as_str(),),
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            let Some(agent_node_id) = row.opt_text(0)? else {
+                return Ok(None);
+            };
+            let Some(snapshot_json) = row.opt_text(1)? else {
+                return Ok(None);
+            };
+            let snapshot: crate::models::ExecutionSnapshot =
+                serde_json::from_str(&snapshot_json)
+                    .map_err(|e| crate::storage::DbError::Row(e.to_string()))?;
+
+            // Find a standalone checkpoint node docked to this agent (parent_id)
+            // and return its command for the CI lookback cache. Embedded
+            // checkpoints no longer exist; only standalone command checkpoints.
+            let checkpoint_node = snapshot.recipe.nodes.iter().find(|node| {
+                node.parent_id.as_deref() == Some(agent_node_id.as_str())
+                    && node.node_type.to_string() == "checkpoint"
+            });
+            Ok(checkpoint_node
+                .and_then(|node| node.checkpoint_config.as_ref())
+                .and_then(|config| config.command.clone()))
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use super::repair;
 use super::tools::render_tool_result;
 use super::{HttpUsageExt, TurnToolCall, TurnUsage};
 use crate::agent_process::stream::{TokenCounts, ToolUseInfo, TranscriptEvent};
-use crate::dispatch::DispatchOutput;
+use crate::callback::dispatch_types::DispatchOutput;
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 use crate::transcripts::stream_store::{

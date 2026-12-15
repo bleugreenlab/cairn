@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use super::super::{build_failure, mode_name, payload_str};
 use super::append_payload;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::protocol::{CallerFrame, CallerKind};
 use cairn_core::internal::project_services::supervisor::{
@@ -68,11 +68,9 @@ async fn actor(
     }
     let run_id = run_id.unwrap();
     let agent =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await?;
+        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let (run, _) =
-        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
-            .await?;
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
     if run.project_key != target.project_key {
         return Err(format!(
             "a service is acted on from its own project; this run belongs to {}",

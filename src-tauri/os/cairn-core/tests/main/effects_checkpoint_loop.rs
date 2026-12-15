@@ -56,7 +56,7 @@ async fn ctx() -> Ctx {
         db_state,
         services,
         config_dir.clone(),
-        crate::resource_port(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
     common::load_fleet_settings(&orch);

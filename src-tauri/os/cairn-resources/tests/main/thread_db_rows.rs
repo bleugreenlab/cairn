@@ -77,7 +77,7 @@ async fn fixture() -> Fixture {
         Arc::new(DbState::new(db.clone(), search)),
         Arc::new(services),
         temp.path().join("config"),
-        crate::resource_port(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
     Fixture {
@@ -99,7 +99,12 @@ async fn write(fixture: &Fixture, target: &str, mode: &str, payload: Option<Valu
     if let Some(payload) = payload {
         change["payload"] = payload;
     }
-    common::change_resource_as_run(&fixture.orch, json!([change]), Some(&fixture.run)).await
+    crate::callback_fixtures::change_resource_as_run(
+        &fixture.orch,
+        json!([change]),
+        Some(&fixture.run),
+    )
+    .await
 }
 
 async fn sql(fixture: &Fixture, sql: &str) -> String {
@@ -121,7 +126,8 @@ async fn commits_table(fixture: &Fixture) -> String {
 }
 
 async fn total(fixture: &Fixture, uri: &str) -> Value {
-    json_document(&common::read_resource(&fixture.orch, uri).await)["total"].clone()
+    json_document(&crate::callback_fixtures::read_resource(&fixture.orch, uri).await)["total"]
+        .clone()
 }
 
 /// The one-line JSON document a `format=json` row read renders.
@@ -163,7 +169,7 @@ async fn a_thread_creates_appends_reads_filters_patches_and_deletes_rows_without
         .await;
     }
 
-    let filtered = common::read_resource(
+    let filtered = crate::callback_fixtures::read_resource(
         &fixture.orch,
         format!("{attempts}?where=problem=two-sum&order=-created_at&limit=5&format=json"),
     )
@@ -190,7 +196,9 @@ async fn a_thread_creates_appends_reads_filters_patches_and_deletes_rows_without
         Some(json!({ "old_string": "two", "new_string": "four", "field": "problem" })),
     )
     .await;
-    let row = common::read_resource(&fixture.orch, format!("{first}?format=json")).await;
+    let row =
+        crate::callback_fixtures::read_resource(&fixture.orch, format!("{first}?format=json"))
+            .await;
     assert_eq!(
         json_document(&row)["row"],
         json!({ "id": 1, "problem": "four-sum", "created_at": 10 })
@@ -238,7 +246,8 @@ async fn a_text_edit_without_field_lands_in_the_one_column_containing_old_string
         summary.contains("Adjusted: `payload.field` absent \u{2192} `working` (the only column containing old_string)."),
         "{summary}"
     );
-    let read = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
+    let read =
+        crate::callback_fixtures::read_resource(&fixture.orch, format!("{row}?format=json")).await;
     assert_eq!(
         json_document(&read)["row"],
         json!({
@@ -307,7 +316,8 @@ async fn a_text_edit_without_field_lands_in_the_one_column_containing_old_string
     );
 
     // Neither refusal changed the row.
-    let after = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
+    let after =
+        crate::callback_fixtures::read_resource(&fixture.orch, format!("{row}?format=json")).await;
     assert_eq!(json_document(&after)["row"], json_document(&read)["row"]);
 }
 
@@ -339,7 +349,9 @@ async fn replace_all_without_field_edits_every_column_containing_old_string() {
         .to_string();
     // `note` and `refs` as stored, `refs` parsed whichever way the row renders it.
     let stored = || async {
-        let read = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
+        let read =
+            crate::callback_fixtures::read_resource(&fixture.orch, format!("{row}?format=json"))
+                .await;
         let row = json_document(&read)["row"].clone();
         let refs = match &row["refs"] {
             Value::String(text) => serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}")),
@@ -468,11 +480,15 @@ async fn rows_of_untyped_columns_are_addressable_by_the_uri_append_returns() {
     )
     .await;
     let row = format!("{kv}/7");
-    let read = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
+    let read =
+        crate::callback_fixtures::read_resource(&fixture.orch, format!("{row}?format=json")).await;
     assert_eq!(json_document(&read)["row"]["v"], "x");
 
-    let filtered =
-        common::read_resource(&fixture.orch, format!("{kv}?where=score=5&format=json")).await;
+    let filtered = crate::callback_fixtures::read_resource(
+        &fixture.orch,
+        format!("{kv}?where=score=5&format=json"),
+    )
+    .await;
     assert_eq!(json_document(&filtered)["total"], 1);
 
     write(
@@ -483,7 +499,9 @@ async fn rows_of_untyped_columns_are_addressable_by_the_uri_append_returns() {
     )
     .await;
     let text_row = format!("{kv}/007");
-    let read = common::read_resource(&fixture.orch, format!("{text_row}?format=json")).await;
+    let read =
+        crate::callback_fixtures::read_resource(&fixture.orch, format!("{text_row}?format=json"))
+            .await;
     assert_eq!(json_document(&read)["row"]["v"], "text");
 }
 
@@ -495,7 +513,7 @@ async fn only_the_owning_thread_writes_its_rows() {
         "CREATE TABLE attempts(id INTEGER PRIMARY KEY, problem TEXT)",
     )
     .await;
-    let intruded = common::change_resource_as_run(
+    let intruded = crate::callback_fixtures::change_resource_as_run(
         &fixture.orch,
         json!([{
             "target": format!("{}/attempts", root()),
@@ -798,7 +816,8 @@ async fn an_upsert_updates_only_the_columns_it_names_and_inserts_a_new_key() {
         Some(json!({ "sha": "a1", "subject": "new", "upsert": true })),
     )
     .await;
-    let stored = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
+    let stored =
+        crate::callback_fixtures::read_resource(&fixture.orch, format!("{row}?format=json")).await;
     assert_eq!(
         json_document(&stored)["row"],
         json!({ "sha": "a1", "subject": "new", "release": "1.0", "landed_at": 5 }),
@@ -822,7 +841,8 @@ async fn an_upsert_updates_only_the_columns_it_names_and_inserts_a_new_key() {
         json!([row.clone(), format!("{commits}/b2")]),
         "{bulk}"
     );
-    let stored = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
+    let stored =
+        crate::callback_fixtures::read_resource(&fixture.orch, format!("{row}?format=json")).await;
     assert_eq!(json_document(&stored)["row"]["release"], Value::Null);
     assert_eq!(json_document(&stored)["row"]["subject"], "new");
     assert_eq!(total(&fixture, &format!("{commits}?format=json")).await, 2);
@@ -952,8 +972,8 @@ async fn collection_patch_and_delete_change_exactly_the_rows_where_matches() {
 async fn same_table_rows_from_two_threads_print_one_affordance_block() {
     use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
     use cairn_common::read::ReadBatchEnvelope;
-    use cairn_core::internal::dispatch::dispatch_tool;
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
+    use cairn_mcp::dispatch::dispatch_tool;
 
     let fixture = fixture().await;
     {
@@ -996,7 +1016,7 @@ async fn same_table_rows_from_two_threads_print_one_affordance_block() {
                 "payload": { "body": "entry" }
             }
         ]);
-        common::change_resource_as_run(&fixture.orch, changes, Some(run)).await;
+        crate::callback_fixtures::change_resource_as_run(&fixture.orch, changes, Some(run)).await;
     }
     let rows: Vec<String> = roots
         .iter()
@@ -1062,8 +1082,8 @@ async fn same_table_rows_from_two_threads_print_one_affordance_block() {
 async fn a_rows_short_block_names_the_address_that_returns_its_full_block() {
     use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
     use cairn_common::read::ReadBatchEnvelope;
-    use cairn_core::internal::dispatch::dispatch_tool;
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
+    use cairn_mcp::dispatch::dispatch_tool;
 
     let fixture = fixture().await;
     let changes = json!([
@@ -1078,7 +1098,8 @@ async fn a_rows_short_block_names_the_address_that_returns_its_full_block() {
             "payload": { "kind": "decision", "body": "entry", "refs": "[]", "at": 1 }
         }
     ]);
-    common::change_resource_as_run(&fixture.orch, changes, Some(&fixture.run)).await;
+    crate::callback_fixtures::change_resource_as_run(&fixture.orch, changes, Some(&fixture.run))
+        .await;
     let row = format!("{}/journal/1", root());
     let read = |target: String| {
         let mut payload = json!({ "paths": [target] });
@@ -1136,10 +1157,10 @@ async fn a_rows_short_block_names_the_address_that_returns_its_full_block() {
 async fn the_application_database_reads_rows_and_refuses_every_write() {
     let fixture = fixture().await;
     let project_row = format!("cairn://db/projects/project-{PROJECT}");
-    let row = common::read_resource(&fixture.orch, &project_row).await;
+    let row = crate::callback_fixtures::read_resource(&fixture.orch, &project_row).await;
     assert!(row.contains(&format!("| key | {PROJECT} |")), "{row}");
 
-    let collection = common::read_resource(
+    let collection = crate::callback_fixtures::read_resource(
         &fixture.orch,
         format!("cairn://db/projects?where=key={PROJECT}&format=json"),
     )
@@ -1415,7 +1436,11 @@ async fn address_strings_become_json_arrays_on_insert_upsert_and_patch() {
         assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
         assert!(result.contains(".refs` one string of"), "{result}");
         let document = json_document(
-            &common::read_resource(&fixture.orch, format!("{journal}/{id}?format=json")).await,
+            &crate::callback_fixtures::read_resource(
+                &fixture.orch,
+                format!("{journal}/{id}?format=json"),
+            )
+            .await,
         );
         assert_eq!(
             document["row"]["refs"],
@@ -1441,7 +1466,11 @@ async fn address_strings_become_json_arrays_on_insert_upsert_and_patch() {
         assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
         assert!(result.contains(".refs` one string of"), "{result}");
         let document = json_document(
-            &common::read_resource(&fixture.orch, format!("{journal}/1?format=json")).await,
+            &crate::callback_fixtures::read_resource(
+                &fixture.orch,
+                format!("{journal}/1?format=json"),
+            )
+            .await,
         );
         assert_eq!(document["row"]["refs"], expected, "{document}");
     }
@@ -1461,7 +1490,8 @@ async fn address_strings_become_json_arrays_on_insert_upsert_and_patch() {
     .await;
     assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
     let document = json_document(
-        &common::read_resource(&fixture.orch, format!("{links}/1?format=json")).await,
+        &crate::callback_fixtures::read_resource(&fixture.orch, format!("{links}/1?format=json"))
+            .await,
     );
     assert_eq!(
         document["row"]["refs"], r#"["cairn://p/a/1"]"#,
@@ -1488,7 +1518,11 @@ async fn closed_journal_outcomes_are_kept_in_notes_only_for_structured_writes() 
             "{result}"
         );
         let document = json_document(
-            &common::read_resource(&fixture.orch, format!("{journal}/{id}?format=json")).await,
+            &crate::callback_fixtures::read_resource(
+                &fixture.orch,
+                format!("{journal}/{id}?format=json"),
+            )
+            .await,
         );
         assert_eq!(
             document["row"]["note"],
@@ -1523,7 +1557,11 @@ async fn closed_journal_outcomes_are_kept_in_notes_only_for_structured_writes() 
             "{result}"
         );
         let document = json_document(
-            &common::read_resource(&fixture.orch, format!("{journal}/{id}?format=json")).await,
+            &crate::callback_fixtures::read_resource(
+                &fixture.orch,
+                format!("{journal}/{id}?format=json"),
+            )
+            .await,
         );
         assert_eq!(document["row"]["note"], expected);
         assert!(document["row"]["resolution"].is_null(), "{document}");
@@ -1540,7 +1578,8 @@ async fn closed_journal_outcomes_are_kept_in_notes_only_for_structured_writes() 
     .await;
     assert!(!result.contains("Adjusted:"), "{result}");
     let document = json_document(
-        &common::read_resource(&fixture.orch, format!("{journal}/4?format=json")).await,
+        &crate::callback_fixtures::read_resource(&fixture.orch, format!("{journal}/4?format=json"))
+            .await,
     );
     assert_eq!(document["row"]["note"], "Watched it.");
     assert_eq!(document["row"]["resolution"], "Done.");
@@ -1554,7 +1593,8 @@ async fn closed_journal_outcomes_are_kept_in_notes_only_for_structured_writes() 
     .await;
     assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
     let document = json_document(
-        &common::read_resource(&fixture.orch, format!("{journal}/4?format=json")).await,
+        &crate::callback_fixtures::read_resource(&fixture.orch, format!("{journal}/4?format=json"))
+            .await,
     );
     assert_eq!(document["row"]["note"], "Watched it.\n\nOutcome: Done.");
     assert!(document["row"]["resolution"].is_null(), "{document}");

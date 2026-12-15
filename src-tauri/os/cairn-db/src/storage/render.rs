@@ -17,7 +17,6 @@ use cairn_common::token_meter::{Cut, TokenMeter};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::OnceLock;
 
 use cairn_common::read::{
     Affordance, ImageBlock, NaturalUnit, ReadBatchEnvelope, ReadSegment, SegmentKind, SegmentMeta,
@@ -42,12 +41,9 @@ pub fn error_segment(uri: impl Into<String>, message: impl Into<String>) -> Read
 
 /// The render seam for an archived read's file bytes.
 ///
-/// Archival reconstruction lives in `storage` (it will descend into `cairn-db`),
-/// but reproducing a read's rendered [`ReadSegment`] requires the mcp read
-/// layer's byte renderers and in-process ast-grep/outline machinery, which sit
-/// above `storage`. The mcp layer registers an implementation at `Orchestrator`
-/// construction; reconstruction calls it through this registry. All boundary
-/// types already live in [`cairn_common::read`], so the seam is clean both ways.
+/// Reproducing a read's rendered [`ReadSegment`] requires the callback host's
+/// byte renderers and in-process symbol tools. The runtime supplies that
+/// implementation to its database handle before reading archived events.
 pub trait ArchivedFileRenderer: Send + Sync {
     /// `composition` selects which era's read composition the segment is
     /// produced under; the live read and the archival writer always pass
@@ -92,22 +88,6 @@ pub enum ReadComposition {
     /// fair-share estimate is the character formula of that era, with no
     /// reservation for affordance blocks.
     Summer2026,
-}
-
-static ARCHIVED_FILE_RENDERER: OnceLock<&'static dyn ArchivedFileRenderer> = OnceLock::new();
-
-/// Register the archived-file renderer. Idempotent (first writer wins); the mcp
-/// read layer calls this at every `Orchestrator` construction. A binary that
-/// reconstructs archived reads WITHOUT registering a renderer degrades every
-/// archived read to a labeled coordinate stub — never a panic.
-pub fn set_archived_file_renderer(renderer: &'static dyn ArchivedFileRenderer) {
-    let _ = ARCHIVED_FILE_RENDERER.set(renderer);
-}
-
-/// The registered archived-file renderer, or `None` when none has been
-/// registered (reconstruction then degrades archived reads to stubs).
-pub(crate) fn archived_file_renderer() -> Option<&'static dyn ArchivedFileRenderer> {
-    ARCHIVED_FILE_RENDERER.get().copied()
 }
 
 fn metadata_elision(kind: &str, ceiling: usize) -> String {

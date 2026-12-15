@@ -685,8 +685,8 @@ pub async fn drain_all(orch: &Orchestrator) {
 
 /// A report-ending recipe for core's unit tests: one agent whose gated
 /// `context-out` artifact ends the recipe, beside a `context-self` living doc.
-#[cfg(test)]
-pub(crate) const REPORT_RECIPE_YAML: &str = r#"# Minimal proof recipe for the port-based context model (CAIRN-1941, Wave 4).
+#[cfg(any(test, feature = "test-utils"))]
+pub const REPORT_RECIPE_YAML: &str = r#"# Minimal proof recipe for the port-based context model (CAIRN-1941, Wave 4).
 #
 # A single agent owns BOTH of the artifact-bearing context ports:
 #   - context-out -> `summary` ArtifactNode (user-gated): the terminal output.

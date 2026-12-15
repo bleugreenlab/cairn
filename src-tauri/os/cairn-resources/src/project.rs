@@ -619,8 +619,7 @@ async fn scope_rows(
     scope: &AttachmentScopeRef,
 ) -> Result<(String, Vec<AttachmentRow>), String> {
     let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(db, project_key)
-            .await?;
+        cairn_core::internal::callback::run_context::project_id_by_key(db, project_key).await?;
     let rows = cairn_core::attachments::list_attachments(db, &project_id, scope)
         .await
         .map_err(|error| error.to_string())?;
@@ -2562,7 +2561,7 @@ mod project_issues_query_tests {
             Arc::new(DbState::new(Arc::new(db), search_index)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         let overview = read_project(&orch, "lbl").await.unwrap();
@@ -2613,7 +2612,7 @@ mod project_issues_query_tests {
             Arc::new(DbState::new(Arc::new(db), search_index)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         let overview = read_project(&orch, "lbl").await.unwrap();
@@ -2965,7 +2964,7 @@ mod ref_store_render_tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().to_path_buf(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         let repo = temp.path().join("repo");

@@ -504,7 +504,7 @@ pub fn state(message: &Message, outbound: Option<&OutboundRecord>) -> State {
                 .unwrap_or_else(|| "unknown error".to_string()),
             attempts: row.attempts,
             retrying: row.next_attempt_at.is_some()
-                && row.attempts < crate::channels::router::MAX_ATTEMPTS,
+                && row.attempts < crate::channels::ledger::MAX_ATTEMPTS,
         },
         _ => State::Sent,
     }

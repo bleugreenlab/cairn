@@ -8341,7 +8341,7 @@ pub mod testing {
             state,
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -10108,7 +10108,7 @@ mod tests {
     #[test]
     fn only_authored_words_feed_the_references_block() {
         use cairn_common::references::cited_resource_uris;
-        let denial = crate::mcp::handlers::permission::denial_text(
+        let denial = crate::authorization::permission::denial_text(
             "read of a sensitive host path",
             r#"{"deniedBy":"cairn://p/prj/1/1/parent","message":"use cairn://p/prj/2 instead"}"#,
         );
@@ -10891,7 +10891,7 @@ mod tests {
             "continue_job_impl must return with the resumed run active"
         );
 
-        let request = crate::mcp::types::McpCallbackRequest {
+        let request = crate::callback::types::McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
             cwd: "/tmp/p".to_string(),
@@ -10902,15 +10902,15 @@ mod tests {
             origin: None,
             callback_id: None,
         };
-        let payload = crate::mcp::types::AskUserPayload {
-            questions: vec![crate::mcp::types::Question {
+        let payload = crate::callback::types::AskUserPayload {
+            questions: vec![crate::callback::types::Question {
                 question: "Continue?".to_string(),
                 header: None,
                 options: vec![],
                 multi_select: false,
             }],
         };
-        crate::mcp::handlers::planning::ask_questions(
+        crate::authorization::prompts::ask_questions(
             &orch,
             &request,
             payload,
@@ -11332,7 +11332,7 @@ mod tests {
     /// reading and says why in the log.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_last_request_lookup_still_launches_and_warns() {
-        crate::test_support::capture_log(super::CONTINUATION_LOG_TARGET);
+        crate::log_capture::capture_log(super::CONTINUATION_LOG_TARGET);
         let (orch, db) = failed_over_node("failed-last-request", true).await;
         // The lookup attributes the request through its run's account; one that
         // is not text cannot be decoded, so the lookup fails while the schema
@@ -11374,7 +11374,7 @@ mod tests {
                 orch.db.clone(),
                 orch.services.clone(),
                 orch.config_dir.clone(),
-                crate::resource_support::testing::port(),
+                crate::surface_testing::surface_ports(),
             )
             .credential_store(Some(store))
             .build()
@@ -11995,7 +11995,7 @@ mod tests {
                 state,
                 Arc::new(services),
                 config_dir,
-                crate::resource_support::testing::port(),
+                crate::surface_testing::surface_ports(),
             )
             .build(),
         ))
@@ -13277,7 +13277,7 @@ mod tests {
             state,
             Arc::new(TestServicesBuilder::new().build()),
             root.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .effect_tx(Some(effects))
         .build();

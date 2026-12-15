@@ -1864,7 +1864,7 @@ mod restart_call_tests {
             Arc::new(DbState::new(local, search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .host_memory(Arc::new(
             crate::agent_process::memory::StubMemoryProbe::new(system),
@@ -1887,7 +1887,7 @@ mod restart_call_tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         (orch, local)

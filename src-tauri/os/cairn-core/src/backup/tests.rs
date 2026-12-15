@@ -33,7 +33,7 @@ async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
         db,
         Arc::new(TestServicesBuilder::new().build()),
         root.clone(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     );
     if let Some(jj) = jj {
         builder = builder.jj_binary_path(jj);

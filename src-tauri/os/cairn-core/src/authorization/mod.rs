@@ -27,9 +27,15 @@
 //! containment (kernel sandbox denials, sensitive host reads, writes escaping
 //! the project namespace); it no longer stands in for authority.
 
+pub mod authority_prompt;
+pub mod containment_grants;
+pub mod fence;
+pub mod handoff;
 pub mod normalize;
+pub mod permission;
 pub mod policy;
 pub mod prepare;
+pub mod prompts;
 pub mod protected;
 pub mod revoke;
 
@@ -46,7 +52,7 @@ use cairn_common::protocol::{RowWriteInstrument, RowWriteOrigin};
 use cairn_db::storage::authority as store;
 use cairn_db::storage::authority::NewAuthorizationEvent;
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 
@@ -95,11 +101,11 @@ pub async fn resolve_actor(
     // The run's own rows may live in a team replica, so identity is resolved
     // through the router; the grants are not, so they are read from the private
     // database.
-    let (ctx, run_db) = crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
+    let (ctx, run_db) = crate::callback::run_context::lookup_run_routed(&orch.db, request)
         .await
         .ok()?;
     let run_id = ctx.run_id.clone();
-    let node_uri = crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
+    let node_uri = crate::callback::run_context::lookup_home_uri_routed(&orch.db, request)
         .await
         .ok();
     let session_id = session_id_for_run(&run_db, &run_id).await;
@@ -143,7 +149,7 @@ pub async fn mutation_principal(
              who made it, and the request carries no authenticated run or operator identity. \
              Nothing changed: send it from an agent's run, or make the change in the app.",
         )?;
-        let node = crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
+        let node = crate::callback::run_context::lookup_home_uri_routed(&orch.db, request)
             .await
             .map_err(|error| {
                 format!("Refused: the calling run's identity could not be resolved: {error}")

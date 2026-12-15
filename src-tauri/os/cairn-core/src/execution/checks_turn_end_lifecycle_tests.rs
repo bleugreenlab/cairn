@@ -677,7 +677,7 @@ fn group_results(
             let publication = crate::fleet::PublicationCoordination::for_request(request.clone());
             let output = format!("{name}: {kind:?} result of {}\n", request.0);
             let result = match kind {
-                Kind::Pass | Kind::Red => Ok(crate::mcp::handlers::run::CheckExecResult {
+                Kind::Pass | Kind::Red => Ok(crate::runs::batches::checks::CheckExecResult {
                     exit_code: Some(if kind == Kind::Pass { 0 } else { 1 }),
                     output,
                     timed_out: false,
@@ -746,7 +746,7 @@ fn build_orchestrator(db: Arc<LocalDb>, config_dir: &Path) -> Orchestrator {
         db_state,
         services,
         config_dir.to_path_buf(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build()
 }

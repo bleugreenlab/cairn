@@ -296,10 +296,7 @@ pub(super) async fn ask(
         }),
         ..Default::default()
     };
-    serde_json::from_str(
-        &cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await,
-    )
-    .unwrap()
+    serde_json::from_str(&cairn_mcp::handlers::write::handle_write(orch, &request).await).unwrap()
 }
 
 pub(super) fn question(text: &str, source: Option<&str>) -> serde_json::Value {
@@ -479,7 +476,7 @@ async fn a_direct_answer_to_the_child_moots_the_parents_forward() {
         "every refused forward wrote nothing"
     );
 
-    cairn_core::internal::mcp::handlers::planning::answer_prompt_payload(
+    cairn_core::internal::authorization::prompts::answer_prompt_payload(
         orch,
         &child_prompt,
         &serde_json::json!({"answer": "Drive p95."}),
@@ -544,7 +541,7 @@ async fn an_answer_to_the_forward_wakes_the_parent_and_leaves_the_child_waiting(
     pin_parent_questions(&tree).await;
     let forward_prompt = prompt_of(orch, &tree.parent_session, "q-1").await;
 
-    cairn_core::internal::mcp::handlers::planning::answer_prompt_payload(
+    cairn_core::internal::authorization::prompts::answer_prompt_payload(
         orch,
         &forward_prompt,
         &serde_json::json!({"answer": "Only after 22:00."}),
@@ -815,7 +812,7 @@ async fn a_forward_answered_before_the_withdrawal_stays_answered() {
     let tree = tree().await;
     let orch = &tree.orch;
     let (child_q, _, forward_q, forward_prompt) = forwarded_question(&tree).await;
-    cairn_core::internal::mcp::handlers::planning::answer_prompt_payload(
+    cairn_core::internal::authorization::prompts::answer_prompt_payload(
         orch,
         &forward_prompt,
         &serde_json::json!({"answer": "Drive p95."}),

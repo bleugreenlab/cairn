@@ -250,7 +250,7 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.clone())

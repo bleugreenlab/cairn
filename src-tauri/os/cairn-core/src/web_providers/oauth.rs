@@ -1,5 +1,5 @@
 //! Authorizing a pack's `oauth` credential: the declared pre-registered client,
-//! run by the generic PKCE and token-store code in [`crate::mcp::oauth`].
+//! run by the generic PKCE and token-store code in [`crate::security::mcp_oauth`].
 //!
 //! Nothing here names a provider. The endpoints, client id, scopes and redirect
 //! come from the credential's declaration; the token lives in the OAuth store
@@ -20,8 +20,10 @@ use std::path::Path;
 
 use cairn_packs::provider::{CredentialDecl, OAuthDecl, OAuthRedirect};
 
-use crate::mcp::oauth::store::{self, OAuthStatus, PendingAuthorization, StoredAuth};
-use crate::mcp::oauth::{build_authorize_url, exchange_code, generate_pkce, generate_state};
+use crate::security::mcp_oauth::store::{self, OAuthStatus, PendingAuthorization, StoredAuth};
+use crate::security::mcp_oauth::{
+    build_authorize_url, exchange_code, generate_pkce, generate_state,
+};
 
 /// How long a started authorization may wait for its callback.
 const PENDING_MAX_AGE_SECS: i64 = 600;

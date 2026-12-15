@@ -25,7 +25,7 @@ use cairn_uri::{build_stored_search_uri, CairnResource};
 use super::grant::{self, SearchGrant};
 use super::reads;
 use super::resource::{format_time, parse_limit, parse_offset, row_head};
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use crate::storage::{LocalDb, RowExt};
@@ -179,7 +179,7 @@ impl Kept {
 async fn searcher(db: &LocalDb, run_id: Option<&str>) -> String {
     match run_id {
         None => "the operator".to_string(),
-        Some(run_id) => crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(db, run_id)
+        Some(run_id) => crate::callback::run_context::lookup_home_uri_by_run_id(db, run_id)
             .await
             .unwrap_or_else(|_| "a run that is gone".to_string()),
     }
@@ -228,7 +228,7 @@ async fn stored(
     };
     if let Some(origin) = request.api_client() {
         if let Some(refusal) =
-            crate::mcp::api_client::origin_read_target_refusal(origin, &scope_uri)
+            crate::callback::api_client::origin_read_target_refusal(origin, &scope_uri)
         {
             return Err(refusal);
         }
@@ -309,7 +309,7 @@ async fn stored(
     if let Some(afresh) = kept.afresh() {
         out.push_str(&format!("\n\nrun afresh (a new search): {afresh}"));
     }
-    if let Ok(home) = crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(
+    if let Ok(home) = crate::callback::run_context::lookup_home_uri_by_run_id(
         db,
         kept.run_id.as_deref().unwrap_or_default(),
     )
@@ -718,7 +718,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), index.clone())),
             Arc::new(TestServicesBuilder::new().build()),
             config.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         orch.search_records().reserved(&db).await;
@@ -851,14 +851,14 @@ mod tests {
             ),
         };
         let opened_uri = format!("{}?offset=3", kept[1].1);
-        crate::mcp::handlers::read::batch::mark_opened_results(
+        crate::search::opened::mark_opened_results(
             &orch,
             &request("run-2"),
             "run-2",
             &[segment(opened_uri.clone())],
         )
         .await;
-        crate::mcp::handlers::read::batch::mark_opened_results(
+        crate::search::opened::mark_opened_results(
             &orch,
             &request("run-1"),
             "run-1",
@@ -941,10 +941,10 @@ mod tests {
             Arc::new(DbState::new(db.clone(), index)),
             Arc::new(TestServicesBuilder::new().build()),
             config.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
-        let (_, appearance) = crate::mcp::handlers::run_context::AuthenticatedAgent {
+        let (_, appearance) = crate::callback::run_context::AuthenticatedAgent {
             home: "cairn://p/cairn/harness".into(),
             run_id: "r".into(),
             job_id: "j".into(),

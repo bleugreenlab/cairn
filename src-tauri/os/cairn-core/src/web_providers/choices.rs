@@ -136,7 +136,7 @@ async fn list(
 /// a stand-in over the one network step of a listing; everything before it
 /// (the credential read, the prepared request) and after it (the deadline,
 /// the response contract, the settle rule) is the real path.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) mod test_listing {
     use std::future::Future;
     use std::pin::Pin;
@@ -309,7 +309,7 @@ pub fn still_needs(config_dir: &Path, pack: &str, credential: &str) -> Option<No
 
 /// What a slot about to run a provider does about its required options.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Gap {
+pub enum Gap {
     /// Nothing required is blank; any blank fetched choice was just filled.
     Ready,
     /// A blank fetched choice whose credential holds nothing usable: the
@@ -331,7 +331,7 @@ pub(crate) enum Gap {
 /// Fill the active provider's blank required fetched choices by the settle
 /// rule, reloading its options after each store, and say what remains. This
 /// runs inside a use of the credential its accessor already permits.
-pub(crate) async fn fill_required(config_dir: &Path, active: &mut Active) -> Gap {
+pub async fn fill_required(config_dir: &Path, active: &mut Active) -> Gap {
     loop {
         let provider = &active.provider;
         let Some(option) =
@@ -390,11 +390,7 @@ const NAMED_CHOICES: usize = 5;
 /// slot's verb phrase ("web fetch"). `None` for the gaps a slot words itself.
 /// Choices are named by label only: a value is an identifier the operator
 /// never needs to see.
-pub(crate) fn choice_guidance(
-    label: &str,
-    noun: &str,
-    gap: &Gap,
-) -> Option<Result<String, String>> {
+pub fn choice_guidance(label: &str, noun: &str, gap: &Gap) -> Option<Result<String, String>> {
     match gap {
         Gap::Choose { option, choices } => {
             let mut names: Vec<&str> = choices

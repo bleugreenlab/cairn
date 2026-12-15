@@ -11670,6 +11670,10 @@ pub struct LearnedResourceEstimate {
 /// no frame, field, launch policy or executor obligation changes, so an older
 /// executor gets nothing wrong talking to this runner.
 ///
+/// cairn/8120 does not move the number. The runner owns the terminal
+/// heartbeat timeout and reclaim grace beside its residency request builder.
+/// Both remain five minutes, and the same fields carry the same values, so
+/// an older executor interprets the request and reclaims terminals as before.
 /// cairn/9121 does not move the number. The runner arbitrates a queued check
 /// consumer's withdrawal before granting an outstanding offer. It answers a
 /// withdrawn offer with the existing Lost response; no executor reads a new

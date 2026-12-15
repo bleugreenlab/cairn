@@ -2,7 +2,7 @@
 
 use super::super::actions::{apply_action_create, apply_action_delete, apply_action_patch};
 use super::super::build_failure;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;

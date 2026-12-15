@@ -1,0 +1,18 @@
+//! Pull-request integration tests with the real PR surface installed.
+
+#[path = "../../../cairn-core/tests/main/common/repo.rs"]
+#[allow(dead_code)]
+mod common;
+mod pr_actions;
+mod pr_actions_fixtures;
+
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn install_pr_surface() {
+        cairn_common::test_seal::seal_process();
+        cairn_checkenv::install_test_identity();
+        let mut ports = cairn_core::surface_testing::tripwires();
+        ports.pr = std::sync::Arc::new(cairn_pr::PrHost);
+        cairn_core::surface_testing::install_surface_ports(ports);
+    }
+}

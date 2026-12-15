@@ -4,7 +4,7 @@ use super::super::skills::{apply_skill_create, apply_skill_delete, apply_skill_p
 use super::super::{
     build_failure, payload_non_empty_str, payload_str, payload_trimmed_non_empty_str,
 };
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;

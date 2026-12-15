@@ -33,7 +33,7 @@
 //!    external MCP server is sanitized before any Cairn code sees it. Cairn
 //!    hands those servers real credentials, so a server possesses secrets and
 //!    the protocol gives it many ways to hand them back. See
-//!    [`crate::mcp::untrusted`].
+//!    [`crate::gateway::untrusted`].
 //!
 //! Credential *resolution* is brokered rather than accessed: [`broker`] is the
 //! one place a stored credential becomes plaintext, and it registers what it
@@ -107,6 +107,7 @@ pub mod local_verification;
 pub mod mac_key_enrollment;
 pub mod mac_key_notices;
 pub mod mac_key_verification;
+pub mod mcp_oauth;
 pub mod prose_scrub;
 pub mod remediation;
 pub mod sanitize;

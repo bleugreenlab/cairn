@@ -661,7 +661,7 @@ async fn fire_scheduled_recipe(
     // Canonical issue-creation path (durable issue + embed/sync/db-change side
     // effects). `execution: None` — the execution is started below through the
     // trigger-typed path so it is stamped `schedule`, not `manual`.
-    let outcome = crate::mcp::handlers::issues::create_issue_in_project(
+    let outcome = crate::issues::mutations::create_issue_in_project(
         orch,
         &recipe.project_key,
         title,
@@ -934,7 +934,7 @@ edges:
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

@@ -1,6 +1,6 @@
 //! Moved from cairn-core `routes/worker_post_relevance_tests.rs`.
 
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::decide_fixtures::{self};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::RowExt;
@@ -229,7 +229,17 @@ async fn each_non_admitted_outcome_journals_its_own_unrouted_row_and_delivers_no
     }
 }
 
-use cairn_core::routes::worker::post_relevance_tests::*;
+use cairn_core::routes::worker::post_relevance_tests::client_request;
+
+async fn dispatch(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> cairn_core::internal::callback::dispatch_types::DispatchOutput {
+    orch.callbacks()
+        .dispatch_tool(orch, request)
+        .await
+        .into_inner()
+}
 
 /// The acceptance criterion for enrolled outside agents: a client's message
 /// to a live thread is stored under the client's address with its verified
@@ -487,4 +497,177 @@ async fn issue_parent_facts_route_without_deciding_and_other_parents_classify() 
             .count(),
         2
     );
+}
+
+/// Whatever spelling a client gives `cc`, `urgency` or `escalate`, no variant
+/// reaches delivery: the item fails and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_spelling_of_a_forbidden_message_key_reaches_delivery() {
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    install(&orch, false).await;
+    let thread = "cairn://p/cairn/devops/messages";
+    let variants = [
+        ("URGENCY", json!("interrupt")),
+        ("Urgency", json!("interrupt")),
+        ("urgancy", json!("interrupt")),
+        ("CC", json!(["cairn://p/cairn/general"])),
+        ("Cc", json!(["cairn://p/cairn/general"])),
+        ("ESCALATE", json!(true)),
+        ("escalat", json!(true)),
+    ];
+    for (n, (written, value)) in variants.into_iter().enumerate() {
+        let (request, uri) = client_request(
+            &orch,
+            &format!("variant{n}"),
+            true,
+            "write",
+            json!({"changes": [{"target": thread, "mode": "append",
+                                "payload": {"content": "hi", written: value}}]}),
+        )
+        .await;
+        let output = dispatch(&orch, &request).await;
+        let report: Value = serde_json::from_str(&output.content).unwrap_or(Value::Null);
+        assert!(
+            report["applied"].as_array().is_none_or(Vec::is_empty),
+            "{written}: {}",
+            output.content
+        );
+        assert!(directs_from(&orch, &uri).await.is_empty(), "{written}");
+    }
+}
+/// A client that holds only what it was minted with cannot post, and no
+/// client may run, claim a run, or read storage; each is told why as a tool
+/// result, not a 401.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    install(&orch, false).await;
+    let thread = "cairn://p/cairn/devops/messages";
+
+    let (request, uri) = client_request(
+        &orch,
+        "dig",
+        false,
+        "write",
+        json!({"changes": [{"target": thread, "mode": "append", "payload": {"content": "hi"}}]}),
+    )
+    .await;
+    let output = dispatch(&orch, &request).await;
+    assert!(
+        output.content.contains(&format!(
+            "Refused: client dig ({uri}) holds no grant for workspace/default/messages:write"
+        )),
+        "{}",
+        output.content
+    );
+    assert!(directs_from(&orch, &uri).await.is_empty());
+
+    let (run, uri) = client_request(
+        &orch,
+        "runner",
+        true,
+        "run",
+        json!({"commands": [{"waitFor": {"duration": "1s"}}]}),
+    )
+    .await;
+    let output = dispatch(&orch, &run).await;
+    assert_eq!(
+        output.refusal,
+        Some(cairn_common::protocol::RefusalClass::OutOfScope)
+    );
+    assert!(
+        output.content.starts_with(&format!(
+            "Refused: client runner ({uri}) is an enrolled outside agent. Its grants \
+             (workspace/default/messages:write, workspace/default:read)"
+        )) && output.content.contains("this `run` call is none of those")
+            && output.content.contains("Nothing ran."),
+        "{}",
+        output.content
+    );
+
+    let (mut claim, _) = client_request(
+        &orch,
+        "claimer",
+        true,
+        "read_batch",
+        json!({"paths": ["cairn://p/cairn/devops"]}),
+    )
+    .await;
+    claim.run_id = Some("r-devops".into());
+    let output = dispatch(&orch, &claim).await;
+    assert_eq!(
+        output.content,
+        "Refused: client claimer speaks for no run, and the request claims run r-devops. \
+         Nothing ran. Send without the run id; a client key speaks only for the client."
+    );
+
+    let (read, reader) = client_request(
+        &orch,
+        "reader2",
+        true,
+        "read_batch",
+        json!({"paths": ["cairn://db?sql=SELECT 1", "file:README.md", "cairn:~/todos"]}),
+    )
+    .await;
+    let output = dispatch(&orch, &read).await;
+    assert_eq!(output.refusal, None);
+    assert!(
+        output
+            .content
+            .contains("cairn://db is outside a client's read grant"),
+        "{}",
+        output.content
+    );
+    assert!(output.content.contains("speaks for no run, so it reads"));
+    assert!(output.content.contains("has no home node"));
+    let reader_id = reader.rsplit('/').next().unwrap();
+    let attributed = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM authorization_events
+              WHERE reason = 'api_client_correspondence'
+                AND appearance_snapshot_json LIKE ?1",
+            (format!("%served-api-client:{reader_id}%"),),
+        )
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(
+        attributed, 3,
+        "each refused read target is journaled with the client's appearance"
+    );
+
+    // The single-resource read is held to the same targets as the batch read.
+    for (n, target) in ["cairn://mcp/turso/tables", "cairn://search/web?q=cairn"]
+        .into_iter()
+        .enumerate()
+    {
+        let (single, _) = client_request(
+            &orch,
+            &format!("single{n}"),
+            true,
+            "read_issue_resource",
+            json!({ "uri": target }),
+        )
+        .await;
+        let output = dispatch(&orch, &single).await;
+        assert!(
+            output.content.contains("speaks for no run, so it reads"),
+            "{target}: {}",
+            output.content
+        );
+    }
+
+    let journaled = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM authorization_events WHERE reason = 'api_client_correspondence'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert!(journaled >= 3, "refusals are journaled: {journaled}");
 }

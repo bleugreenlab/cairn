@@ -1,6 +1,6 @@
 use super::*;
 use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
-use crate::mcp::handlers::branch::BranchResolution;
+use crate::runs::branch::BranchResolution;
 
 fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
     for (path, content) in files {
@@ -476,7 +476,7 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
 #[serial_test::serial(jj)]
 async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses_the_parent() {
     use crate::execution::cache::OwnedHeadVerdictKeys;
-    use crate::execution::checks_status::complete_input_projection_tests::Fixture;
+    use crate::execution::checks_status::projection_testing::Fixture;
     use crate::execution::checks_status::{
         lane_existence, LaneExistence, NodeCheckState, WaveCadence,
     };

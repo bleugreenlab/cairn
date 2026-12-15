@@ -1189,7 +1189,7 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
         "{preview}"
     );
     let requests_before = update_cards(&steward).await;
-    let execution_filing = crate::mcp::handlers::executions::resolve_filing(
+    let execution_filing = crate::execution::filing::resolve_filing(
         orch,
         "project",
         1,

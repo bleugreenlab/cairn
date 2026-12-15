@@ -31,7 +31,7 @@ use super::inference_models::{weight_sources, Hub};
 use super::Orchestrator;
 use crate::fleet::pools::Pool;
 
-pub(crate) mod scope;
+pub mod scope;
 use crate::storage::{LocalDb, RowExt};
 
 /// The operator's own answers a generated draft's origin records.

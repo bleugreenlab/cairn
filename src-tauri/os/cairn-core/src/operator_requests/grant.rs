@@ -232,8 +232,8 @@ pub(crate) async fn freeze(
         .iter()
         .map(parse_reach)
         .collect::<Result<Vec<_>, _>>()?;
-    let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await?;
-    let resolution = crate::mcp::handlers::branch::resolve_current_for_read(orch, request).await?;
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
+    let resolution = crate::runs::branch::resolve_current_for_read(orch, request).await?;
     let project_id = resolution.project_id;
     let project_key = project_key(orch, &project_id).await?;
     let executor_id = match target.executor.as_deref() {
@@ -245,7 +245,7 @@ pub(crate) async fn freeze(
     // A run whose fence is `allow` already reaches every host and login the
     // operator's account can; a grant would add only a card.
     if matches!(
-        crate::mcp::handlers::permission::resolve_fence_policy(orch, Some(&agent.run_id)).await,
+        crate::authorization::fence::resolve_fence_policy(orch, Some(&agent.run_id)).await,
         Some(crate::models::Fence::Allow)
     ) {
         return Err(format!(

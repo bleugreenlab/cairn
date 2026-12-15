@@ -2,10 +2,10 @@
 
 use super::super::{build_failure, payload_bool, payload_str, payload_trimmed_non_empty_str};
 use super::append_payload;
-use cairn_core::internal::mcp::handlers::terminal;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_mcp::terminal;
 use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(

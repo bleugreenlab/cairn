@@ -2123,7 +2123,7 @@ fn prepare_home(root: &Path, name: &str, seed_dir: &Path) -> Result<(PathBuf, St
             seed_dir.display()
         ));
     }
-    let token = crate::mcp::auth::McpAuthState::new(home.clone())
+    let token = crate::callback::auth::McpAuthState::new(home.clone())
         .get_secret_for_mcp()
         .map_err(|error| format!("minting the preview's secret: {error}"))?;
     Ok((home, token))

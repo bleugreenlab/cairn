@@ -130,19 +130,19 @@ pub struct SpawnCallPacketsInput<'a> {
 /// supervised `bun <script>` — but it reuses the call-packet suspend/resume tail
 /// to wake the caller with the workflow's output artifact.
 pub struct SpawnWorkflowPacketsInput<'a> {
-    pub(crate) run_id: Option<&'a str>,
-    pub(crate) model_facing: bool,
-    pub(crate) workflow_id: &'a str,
+    pub run_id: Option<&'a str>,
+    pub model_facing: bool,
+    pub workflow_id: &'a str,
     /// Absolute path to the workflow's resolved script entry.
-    pub(crate) script_path: std::path::PathBuf,
+    pub script_path: std::path::PathBuf,
     /// The workflow's declared output schema (preset or inline), or `None` for
     /// the default `return` contract.
-    pub(crate) output_schema: Option<OutputSchema>,
+    pub output_schema: Option<OutputSchema>,
     /// The validated named args, forwarded to the script as `CAIRN_WORKFLOW_ARGS`.
-    pub(crate) args_json: String,
-    pub(crate) branch_policy: crate::execution::jobs::CallBranchPolicy,
-    pub(crate) parent_tool_use_id: Option<&'a str>,
-    pub(crate) background: bool,
+    pub args_json: String,
+    pub branch_policy: crate::execution::jobs::CallBranchPolicy,
+    pub parent_tool_use_id: Option<&'a str>,
+    pub background: bool,
 }
 
 pub struct SpawnTaskPacketsInput<'a> {

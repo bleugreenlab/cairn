@@ -679,7 +679,7 @@ macro_rules! job_pending_permission_sql {
     };
 }
 
-pub(crate) const JOB_PENDING_PERMISSION_SQL: &str = job_pending_permission_sql!();
+pub const JOB_PENDING_PERMISSION_SQL: &str = job_pending_permission_sql!();
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

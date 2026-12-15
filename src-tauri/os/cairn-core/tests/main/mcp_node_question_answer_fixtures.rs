@@ -5,9 +5,7 @@
 
 use crate::common;
 use crate::common::orchestrator;
-use cairn_core::internal::mcp::handlers::read::handle_read_file;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::question::{PromptAnswers, StoredAnswer};
 use cairn_db::turso::params;

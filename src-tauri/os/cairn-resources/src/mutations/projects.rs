@@ -21,7 +21,7 @@ use cairn_core::config::project_settings::{
 };
 use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::credentials::AccountOverrides;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
 use cairn_core::internal::services::RealClock;
 use cairn_core::internal::storage::{LocalDb, RowExt};
@@ -1374,7 +1374,7 @@ mod tests {
         ] {
             orch.db.local.execute(sql, ()).await.unwrap();
         }
-        let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+        let request = cairn_core::internal::callback::types::McpCallbackRequest {
             cwd: repo.to_string_lossy().into_owned(),
             run_id: Some("creation-run".into()),
             tool: "write".into(),

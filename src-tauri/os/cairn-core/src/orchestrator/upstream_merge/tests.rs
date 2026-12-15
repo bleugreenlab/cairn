@@ -54,7 +54,7 @@ async fn upstream_sync_futures_stay_small() {
         Arc::new(DbState::new(db.clone(), search)),
         Arc::new(TestServicesBuilder::new().build()),
         dir.path().to_path_buf(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .build();
@@ -131,7 +131,7 @@ async fn upstream_sync_futures_stay_small() {
     check(
         "create_issue_in_project",
         ISSUE_CREATION_STATE,
-        crate::mcp::handlers::issues::create_issue_in_project(
+        crate::issues::mutations::create_issue_in_project(
             &orch,
             "p",
             String::new(),

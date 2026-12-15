@@ -854,6 +854,26 @@ impl Default for RetryConfig {
     }
 }
 
+impl LocalDb {
+    /// The callback renderer used by this handle for archived file segments.
+    pub fn archived_file_renderer(
+        &self,
+    ) -> Option<&'static dyn crate::storage::render::ArchivedFileRenderer> {
+        self.archived_file_renderer.get().copied()
+    }
+
+    /// Install before the handle is used to reconstruct archived events.
+    pub fn set_archived_file_renderer(
+        &self,
+        renderer: &'static dyn crate::storage::render::ArchivedFileRenderer,
+    ) {
+        assert!(
+            self.archived_file_renderer.set(renderer).is_ok(),
+            "database already has an archived-file renderer"
+        );
+    }
+}
+
 pub struct LocalDb {
     path: PathBuf,
     database: Arc<turso::Database>,
@@ -880,6 +900,7 @@ pub struct LocalDb {
     /// database), installed once at open through
     /// [`Self::set_private_content_store`] after the handle is shared.
     private_content_store: OnceLock<Arc<dyn ContentStore>>,
+    archived_file_renderer: OnceLock<&'static dyn crate::storage::render::ArchivedFileRenderer>,
     /// Connections that hold no open transaction and are free to be reused.
     ///
     /// The first `BEGIN CONCURRENT` on a fresh turso connection pays a one-time
@@ -1040,6 +1061,7 @@ impl LocalDb {
             instance: next_instance(),
             mutation_generation: AtomicU64::new(0),
             private_content_store: OnceLock::new(),
+            archived_file_renderer: OnceLock::new(),
             idle: Mutex::new(Vec::new()),
             gate,
             checkpoint_lock: AsyncMutex::new(()),

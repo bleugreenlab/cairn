@@ -79,6 +79,14 @@ impl WarmProcessGC {
     }
 
     /// Create a GC with an injected memory probe (for tests).
+    #[cfg(feature = "test-utils")]
+    pub fn with_memory_for_test(max_warm: usize, memory: super::memory::SystemMemory) -> Self {
+        Self::with_probe(
+            max_warm,
+            Arc::new(super::memory::StubMemoryProbe::new(Some(memory))),
+        )
+    }
+
     pub(crate) fn with_probe(max_warm: usize, probe: Arc<dyn MemoryProbe>) -> Self {
         Self {
             max_warm,

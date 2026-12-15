@@ -38,8 +38,7 @@ fn wants_json(params: &[QueryParam]) -> Result<bool, String> {
 /// The project row a camps read stands on.
 async fn project(db: &LocalDb, project_key: &str) -> Result<(String, String), String> {
     let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(db, project_key)
-            .await?;
+        cairn_core::internal::callback::run_context::project_id_by_key(db, project_key).await?;
     Ok((project_id, cairn_uri::canonical_project(project_key)))
 }
 

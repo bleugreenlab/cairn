@@ -29,7 +29,9 @@ the dependency versions Cairn ships.
 | `cairn-packs` | Pack schemas, ownership, and filesystem installation |
 | `cairn-channels` | Channel message contracts and Telegram/Discord transport adapters |
 | `cairn-analytics` | Agent-economics SQL aggregates, pricing, and tool extraction |
-| `cairn-mcp-server` | The MCP server: the read/write/run tool surface over stdio and streamable HTTP |
+| `cairn-mcp` | The callback host: serves the engine's callback port and provides the archived-file renderer |
+| `cairn-mcp-server` | The tool schema and MCP protocol server over stdio and streamable HTTP |
+| `cairn-pr` | The pull-request host: serves the engine's PR port and starts forge reconciliation |
 | `cairn-cmd` | The `cairn` command-line helper agents and scripts use |
 | `cairn-common` | Shared types: the `cairn://` URI parser, the resource contract, authentication, and protocol types |
 

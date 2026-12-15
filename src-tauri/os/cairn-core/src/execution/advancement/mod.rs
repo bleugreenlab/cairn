@@ -24,6 +24,8 @@ pub use cairn_workflow::advancement::{
     reconcile_removed_nodes, restart_node, JobStatusChange, RecomputeOutcome,
     RemovedNodesReconcile, RestartNodeOutcome,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use recompute::warm_provider_run_testing;
 pub use recompute::{
     heal_parked_parents, heal_stuck_delegated_children, recompute_execution_jobs, recompute_job,
     reduce_delegated_child_job, settle_stranded_jobs,

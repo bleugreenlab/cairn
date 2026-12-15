@@ -432,7 +432,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(db), search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

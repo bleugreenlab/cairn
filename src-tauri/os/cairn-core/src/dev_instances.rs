@@ -45,7 +45,7 @@ const RENEW_INTERVAL: Duration = Duration::from_secs(10);
 /// A dev checkout is a projection, not an authoring surface. Its refresh is
 /// therefore stricter than a terminal's: tracked dirt refuses the move and the
 /// owner receives a blocking state instead of the old tree continuing silently.
-pub(crate) async fn sync_live_branch_instances(
+pub async fn sync_live_branch_instances(
     orch: &Orchestrator,
     project_id: &str,
     branch: &str,
@@ -1742,7 +1742,7 @@ mod tests {
             db_state,
             services,
             config.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(jj_binary)

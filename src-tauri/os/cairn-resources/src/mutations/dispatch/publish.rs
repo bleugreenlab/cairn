@@ -8,7 +8,7 @@
 //! the operator's accepted `bump` (its `then`) or declared `release` act.
 
 use super::super::{build_failure, payload_str};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::publications::{self, StartRequest, DESKTOP_RELEASE};
@@ -89,11 +89,9 @@ async fn requester(
         );
     }
     let agent =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await?;
+        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let (run, _) =
-        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
-            .await?;
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
     if run.project_key != project_key {
         return Err(format!(
             "a publication is started from its own project; this run belongs to {}",

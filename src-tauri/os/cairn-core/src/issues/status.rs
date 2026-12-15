@@ -1,4 +1,5 @@
 use crate::issues::crud;
+use crate::merge_requests::lane_snapshot::LaneSnapshot;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 use crate::transitions::Resolution;
@@ -364,7 +365,7 @@ async fn update_status_under(
                         )
                         .into());
                     }
-                    let response_run = crate::pr_data::actions::merge_response_run();
+                    let response_run = crate::merge_requests::resolution::merge_response_run();
                     resolve_terminal_locked(
                         orch,
                         &owning_db,
@@ -383,7 +384,7 @@ async fn update_status_under(
                 // that closes the issue, which runs under the issue's hold.
                 None if duplicate_of.is_some() => {
                     let guard = crud::lock_resolution(&owning_db, id).await;
-                    let response_run = crate::pr_data::actions::merge_response_run();
+                    let response_run = crate::merge_requests::resolution::merge_response_run();
                     resolve_terminal_locked(
                         orch,
                         &owning_db,
@@ -459,7 +460,7 @@ async fn update_status_under(
                     format!("Project not found for terminal issue: {}", issue.project_id)
                 })?;
             let target = format!("cairn://p/{}/{}", project.key, issue.number);
-            if crate::channels::discord_surfaces::request_issue_lock(
+            if crate::channels::discord_intent::request_issue_lock(
                 &owning_db,
                 guild_id,
                 &target,
@@ -536,7 +537,7 @@ async fn update_status_under(
 /// The observed outcome of settling a resource, not merely its job projection.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SettlementOutcome {
+pub enum SettlementOutcome {
     Stopped,
     Cancelled,
     AlreadySettled,
@@ -544,7 +545,7 @@ pub(crate) enum SettlementOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SettlementResource {
+pub struct SettlementResource {
     pub uri: String,
     pub outcome: SettlementOutcome,
     pub diagnostic: Option<String>,
@@ -552,7 +553,7 @@ pub(crate) struct SettlementResource {
 
 /// What resolution settled and what reconciliation still owes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SettlementReport {
+pub struct SettlementReport {
     pub resolution: Resolution,
     pub resources: Vec<SettlementResource>,
     /// The live work the cascade's census found and settled, in the reader's
@@ -563,7 +564,7 @@ pub(crate) struct SettlementReport {
     /// before its cascade cancelled the review wave: what an agent's merge
     /// reply names. Never part of the report's own rendering.
     #[serde(skip)]
-    pub lanes: Option<crate::pr_data::actions::resolution::LaneSnapshot>,
+    pub lanes: Option<LaneSnapshot>,
     /// The issue already read this resolution: only what its
     /// `resolution_cleanups` entry still owed was settled, and nothing was
     /// recorded or announced.
@@ -577,7 +578,7 @@ pub(crate) struct SettlementReport {
 }
 
 impl SettlementReport {
-    pub(crate) fn new(resolution: Resolution) -> Self {
+    pub fn new(resolution: Resolution) -> Self {
         Self {
             resolution,
             resources: Vec::new(),
@@ -588,7 +589,7 @@ impl SettlementReport {
         }
     }
 
-    pub(crate) fn pending(
+    pub fn pending(
         uri: impl Into<String>,
         resolution: Resolution,
         diagnostic: impl Into<String>,
@@ -607,7 +608,7 @@ impl SettlementReport {
         }
     }
 
-    pub(crate) fn has_pending(&self) -> bool {
+    pub fn has_pending(&self) -> bool {
         self.resources
             .iter()
             .any(|resource| resource.outcome == SettlementOutcome::CleanupPending)
@@ -645,7 +646,7 @@ impl std::fmt::Display for SettlementReport {
 
 /// How a failed stop is handled when an issue is going terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopFailure {
+pub enum StopFailure {
     /// Nothing has been recorded yet, so a stop that fails refuses the whole
     /// resolution: the issue stays open rather than resolving over work that is
     /// still running, and the caller can simply send the same write again.
@@ -692,7 +693,7 @@ pub(crate) enum StopFailure {
 /// Process and output settlement and the resolution announcement belong here.
 /// Branch retirement, archival, and dependent-execution release remain with
 /// callers and run afterwards, outside the publication-revocation store lock.
-pub(crate) async fn resolve_terminal(
+pub async fn resolve_terminal(
     orch: &Orchestrator,
     owning_db: &LocalDb,
     issue_id: &str,
@@ -721,7 +722,7 @@ pub(crate) async fn resolve_terminal_requested_at(
     on_stop_failure: StopFailure,
     requested_at_ms: i64,
 ) -> Result<SettlementReport, ResolutionRefusal> {
-    let response_run = crate::pr_data::actions::merge_response_run();
+    let response_run = crate::merge_requests::resolution::merge_response_run();
     resolve_terminal_preserving_run(
         orch,
         owning_db,
@@ -772,7 +773,7 @@ pub(crate) fn resolve_terminal_preserving_run<'a>(
 /// asked for the resolution happened, taken by the caller before it waited for
 /// the guard.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_terminal_locked<'a>(
+pub fn resolve_terminal_locked<'a>(
     orch: &'a Orchestrator,
     owning_db: &'a LocalDb,
     issue_id: &'a str,
@@ -904,7 +905,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
 
         // Recording the resolution revokes publication to the issue's branches, so
         // it is recorded under the project store's lock: every seal and bookmark
-        // advance asks `mcp::handlers::branch::publication_authority` under that
+        // advance asks `runs::branch::publication_authority` under that
         // lock, and a write either finishes before this edge or is refused after
         // it. Only the row write sits inside the hold; stopping processes above and
         // teardown afterwards never do.
@@ -974,7 +975,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
                 };
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         if tail_cut::take(issue_id) {
             return Ok(report);
         }
@@ -1501,12 +1502,12 @@ impl SettlementTimings {
 
 /// Stops the steps after a resolution's row, as a restart would: the row and
 /// its `resolution_cleanups` entry are written, and nothing after them runs.
-#[cfg(test)]
-pub(crate) mod tail_cut {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod tail_cut {
     static ARMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     /// The next resolution of `issue_id` returns right after its row.
-    pub(crate) fn arm(issue_id: &str) {
+    pub fn arm(issue_id: &str) {
         ARMED.lock().unwrap().push(issue_id.to_string());
     }
 
@@ -1752,7 +1753,7 @@ pub(crate) const SETTLEMENT_STEP_STUCK: std::time::Duration = std::time::Duratio
 /// sequence, and a step held inline beside its stuck timer costs about twice
 /// its child in every caller's state and debug poll frame: enough to take the
 /// merge path past the 2 MiB a tokio worker has (`stack_headroom`).
-pub(crate) async fn settlement_step<T, F: std::future::Future<Output = T> + Send>(
+pub async fn settlement_step<T, F: std::future::Future<Output = T> + Send>(
     subject: &str,
     step: &str,
     make: impl FnOnce() -> F,
@@ -2187,14 +2188,14 @@ async fn stop_live_work(
     }
 }
 
-pub(crate) async fn settlement_uri_for_job(db: &LocalDb, job_id: &str) -> String {
+pub async fn settlement_uri_for_job(db: &LocalDb, job_id: &str) -> String {
     match crate::jobs::queries::home_uri_for_job(db, job_id).await {
         Ok(Some(uri)) => uri,
         _ => issue_uri_for_job(db, job_id).await,
     }
 }
 
-pub(crate) async fn pending_for_job(
+pub async fn pending_for_job(
     orch: &Orchestrator,
     job_id: &str,
     resolution: Resolution,
@@ -2350,7 +2351,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(db), search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -2568,7 +2569,7 @@ mod tests {
     /// the successor session's own work is not.
     #[tokio::test]
     async fn a_reopen_does_not_reauthorize_the_session_the_resolution_closed() {
-        use crate::mcp::handlers::branch::{
+        use crate::runs::branch::{
             publication_authority_in, PublicationAuthority, RetirementCause,
         };
         let orch = orch_with_queued_job().await;
@@ -3284,7 +3285,7 @@ mod tests {
     /// resolution through while the hold lasts.
     #[tokio::test]
     async fn a_resolution_waits_for_a_publication_holding_the_store_lock() {
-        use crate::mcp::handlers::branch::{publication_authority_in, PublicationAuthority};
+        use crate::runs::branch::{publication_authority_in, PublicationAuthority};
         let orch = orch_with_queued_job().await;
         let store =
             crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new("/tmp/proj"));
@@ -3464,7 +3465,7 @@ mod projection_tests {
             Arc::new(DbState::new(Arc::new(db), search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

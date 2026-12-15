@@ -123,9 +123,9 @@ impl EffectsNotice {
     }
 
     fn write_report(&mut self, report: &str, finalized: bool) {
-        let pending = crate::mcp::handlers::write::replay::is_pending(report);
+        let pending = crate::callback::write_replay::is_pending(report);
         let body = report
-            .strip_prefix(crate::mcp::handlers::write::replay::RESOURCE_PENDING)
+            .strip_prefix(crate::callback::write_replay::RESOURCE_PENDING)
             .unwrap_or(report)
             .trim_start();
         let Ok(value) = serde_json::from_str::<Value>(body) else {

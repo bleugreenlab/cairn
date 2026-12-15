@@ -9,10 +9,7 @@ use crate::storage::{run_db_blocking, LocalDb};
 /// [`crate::orchestrator::wakes::coordinating_job_for_child`], so the direct
 /// parent-push path and the subscription path can never disagree about who owns
 /// a child.
-pub(crate) fn load_parent_job(
-    db: &LocalDb,
-    child_issue_id: &str,
-) -> Result<Option<String>, String> {
+pub fn load_parent_job(db: &LocalDb, child_issue_id: &str) -> Result<Option<String>, String> {
     let child_issue_id = child_issue_id.to_string();
     run_db_blocking(move || async move {
         db.write(|conn| {

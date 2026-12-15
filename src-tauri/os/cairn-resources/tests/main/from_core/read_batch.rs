@@ -1,8 +1,8 @@
 //! Moved from cairn-core `mcp/handlers/read/batch.rs` (`tests`).
 
 use cairn_common::read::{NaturalUnit, SegmentKind};
-use cairn_core::internal::mcp::handlers::read::batch::testing::*;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_mcp::handlers::read::batch::testing::*;
 use cairn_uri::CairnResource;
 
 /// End-to-end proof of the fix through the real batch dispatch: an image read
@@ -111,7 +111,7 @@ async fn a_failed_blame_returns_its_error_whole_under_an_offset() {
 /// `uri`'s failure and its affordance block's first line, as the producer
 /// reports them with nothing projected over the read.
 async fn failure_of(orch: &Orchestrator, uri: &str) -> (String, String) {
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
@@ -772,8 +772,8 @@ async fn following_the_patch_continuation_reaches_the_last_file() {
 
     use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
     use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
-    use cairn_core::internal::dispatch::dispatch_tool;
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
+    use cairn_mcp::dispatch::dispatch_tool;
 
     let mut target = "cairn://p/rb/1/1/builder/create-pr?diff=full".to_string();
     for page in 1..100 {

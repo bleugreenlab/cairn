@@ -244,10 +244,6 @@ name = "concurrent_db_probe"
 required-features = ["internal-api"]
 
 [[example]]
-name = "export_project"
-required-features = ["internal-api"]
-
-[[example]]
 name = "db_lock_probe"
 required-features = ["internal-api"]
 

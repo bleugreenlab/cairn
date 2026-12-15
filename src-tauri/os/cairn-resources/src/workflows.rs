@@ -13,7 +13,7 @@ use cairn_db::models::OutputSchema;
 use crate::library_scope::LibraryScope;
 use cairn_core::config::workflows::{self as config_workflows, FileWorkflow};
 use cairn_core::config::ConfigResult;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_uri::{build_project_workflow_uri, build_workflow_uri};
 

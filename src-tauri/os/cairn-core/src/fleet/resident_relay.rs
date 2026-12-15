@@ -30,12 +30,12 @@
 //!   it acts as on every call, so it outlives the turn that created it. A
 //!   project's speaks for no run.
 //! - A project service presents run bearers that change with every call. Each
-//!   is bound to [`crate::mcp::run_bearer::relay_audience`] of the executor the
+//!   is bound to [`crate::callback::run_bearer::relay_audience`] of the executor the
 //!   service runs on, and the run it verifies to must belong to this
 //!   incarnation of this service.
 //!
 //! Either way the request is then held to its run by
-//! [`crate::mcp::run_bearer::bind_request_to_run`], the same rule the HTTP
+//! [`crate::callback::run_bearer::bind_request_to_run`], the same rule the HTTP
 //! callback applies to a bearer.
 
 use std::collections::HashMap;
@@ -50,7 +50,7 @@ use cairn_common::executor_protocol::{
 };
 use cairn_common::wire_vocabulary::ResidentRelayId;
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::security::lease::LeaseAudience;
 
 /// What a relayed resident process is allowed to present, and for whom.
@@ -262,7 +262,7 @@ impl ResidentRelays {
     }
 
     /// Record the generation the executor assigned the process's start.
-    pub(crate) fn learn_generation(&mut self, relay_id: &ResidentRelayId, generation: u64) {
+    pub fn learn_generation(&mut self, relay_id: &ResidentRelayId, generation: u64) {
         let exited = match self.contexts.get_mut(relay_id) {
             Some(context) => {
                 context.process_generation = Some(generation);
@@ -336,12 +336,7 @@ impl ResidentRelays {
     /// One already bound to this link was started on it after the executor
     /// composed the announcement, and is kept. An announced relay this runner
     /// does not hold is ignored: its calls are refused as unknown.
-    pub(crate) fn reattach(
-        &mut self,
-        executor_id: &str,
-        generation: u64,
-        relays: &[RelayIdentity],
-    ) {
+    pub fn reattach(&mut self, executor_id: &str, generation: u64, relays: &[RelayIdentity]) {
         let mut announced = std::collections::HashSet::new();
         for relay in relays {
             let RelayIdentity::Resident {
@@ -432,7 +427,8 @@ impl ResidentRelays {
                 run_id,
                 capability_digest,
             } => {
-                if !crate::mcp::run_bearer::constant_time_eq(&digest(token), capability_digest) {
+                if !crate::callback::run_bearer::constant_time_eq(&digest(token), capability_digest)
+                {
                     return Err(
                         "this credential is not the one this process was started with".into(),
                     );
@@ -443,7 +439,8 @@ impl ResidentRelays {
                 job_id,
                 capability_digest,
             } => {
-                if !crate::mcp::run_bearer::constant_time_eq(&digest(token), capability_digest) {
+                if !crate::callback::run_bearer::constant_time_eq(&digest(token), capability_digest)
+                {
                     return Err(
                         "this credential is not the one this process was started with".into(),
                     );
@@ -462,7 +459,7 @@ impl ResidentRelays {
                 return Ok(());
             }
             ResidentRelayAuthority::ServiceBearers(incarnation) => {
-                let audience = crate::mcp::run_bearer::relay_audience(executor_id);
+                let audience = crate::callback::run_bearer::relay_audience(executor_id);
                 let verified = verify_service(token, &audience)?;
                 let same_service = verified.incarnation.project_id == incarnation.project_id
                     && verified.incarnation.owner_key == incarnation.owner_key
@@ -478,12 +475,12 @@ impl ResidentRelays {
             }
         };
         match run_id {
-            Some(run_id) => crate::mcp::run_bearer::bind_request_to_run(request, &run_id),
+            Some(run_id) => crate::callback::run_bearer::bind_request_to_run(request, &run_id),
             None => {
                 if request.run_id.as_deref().is_some_and(|run| !run.is_empty()) {
                     return Err("this process was started for no run and cannot claim one".into());
                 }
-                crate::mcp::run_bearer::hold_to_run_less_process(request)?;
+                crate::callback::run_bearer::hold_to_run_less_process(request)?;
                 request.origin = Some(
                     cairn_common::protocol::DispatchOrigin::RelayedRunLessProcess(
                         cairn_common::protocol::RelayedProcess {
@@ -512,8 +509,8 @@ impl ResidentRelays {
     }
 
     /// The relay this runner holds for the process at `process_key`, if any.
-    #[cfg(test)]
-    pub(crate) fn relay_of_process(
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn relay_of_process(
         &self,
         holder: &ResidencyHolder,
         process_key: &str,
@@ -1084,7 +1081,7 @@ mod tests {
         relays.bind(&relay_id, "machine-b", 1).unwrap();
         relays.learn_generation(&relay_id, 1);
         let verify = |token: &str, audience: &LeaseAudience| {
-            if *audience != crate::mcp::run_bearer::relay_audience("machine-b") {
+            if *audience != crate::callback::run_bearer::relay_audience("machine-b") {
                 return Err("wrong audience".to_string());
             }
             let verified = |run_id: &str, incarnation, standing| {

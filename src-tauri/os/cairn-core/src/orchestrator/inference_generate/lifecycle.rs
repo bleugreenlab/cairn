@@ -787,12 +787,12 @@ pub async fn withdraw_questions(orch: &Orchestrator, job_id: &str) {
                     ids.push(row.text(0)?);
                 }
                 drop(rows);
-                let mut forwards = crate::mcp::handlers::planning::MootedForwards::default();
+                let mut forwards = crate::authorization::prompts::MootedForwards::default();
                 for id in &ids {
-                    let (_, mooted) = crate::mcp::handlers::planning::withdraw_prompt_conn(
+                    let (_, mooted) = crate::authorization::prompts::withdraw_prompt_conn(
                         conn,
                         id,
-                        crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                        crate::authorization::handoff::WithdrawalCause::OperatorStop,
                         now,
                         &process_state,
                     )
@@ -1205,7 +1205,7 @@ mod tests {
             state,
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

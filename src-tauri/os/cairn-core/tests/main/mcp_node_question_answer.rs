@@ -1,8 +1,7 @@
 use crate::common;
 use crate::common::orchestrator;
 use crate::mcp_node_question_answer_fixtures::*;
-use cairn_core::internal::mcp::handlers::read::handle_read_file;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::question::{PromptAnswers, StoredAnswer};
 use cairn_db::turso::params;
@@ -62,7 +61,7 @@ async fn stored_response(db: &LocalDb, prompt_id: &str) -> Option<String> {
 /// two-question prompt.
 #[tokio::test]
 async fn structured_multi_line_answers_are_accepted() {
-    use cairn_core::internal::mcp::handlers::planning::answer_node_question;
+    use cairn_core::internal::authorization::prompts::answer_node_question;
 
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
@@ -140,7 +139,7 @@ async fn structured_multi_line_answers_are_accepted() {
 /// two-answer claim on a one-question prompt is refused naming the extra index.
 #[tokio::test]
 async fn typed_lines_parse_and_phantom_answers_are_refused() {
-    use cairn_core::internal::mcp::handlers::planning::answer_node_question;
+    use cairn_core::internal::authorization::prompts::answer_node_question;
 
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
@@ -184,8 +183,8 @@ async fn typed_lines_parse_and_phantom_answers_are_refused() {
 /// is refused before anything is stored.
 #[tokio::test]
 async fn asking_no_questions_is_refused() {
-    use cairn_core::internal::mcp::handlers::planning::ask_questions;
-    use cairn_core::internal::mcp::types::AskUserPayload;
+    use cairn_core::internal::authorization::prompts::ask_questions;
+    use cairn_core::internal::callback::types::AskUserPayload;
 
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
@@ -209,117 +208,4 @@ async fn asking_no_questions_is_refused() {
         .await
         .unwrap();
     assert_eq!(stored, Some(0));
-}
-#[tokio::test]
-async fn file_read_returns_structured_text_without_implicit_2000_line_cap() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    let orch = orchestrator(&temp, db);
-    let content = (1..=2105)
-        .map(|line| format!("line {line}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(temp.path().join("large.txt"), content).unwrap();
-    // A read is bounded by its run's delivery limit; a Claude run's carries the
-    // whole ~30 KB file, so only an implicit line cap could cut it.
-    let mut handle = cairn_core::internal::agent_process::process::RunHandle::new(
-        Arc::new(std::sync::Mutex::new(None)),
-        Arc::new(std::sync::Mutex::new(None)),
-        Some("sess-large".to_string()),
-        None,
-    );
-    handle.facts = Some(cairn_models::interface::session::SessionFacts {
-        provider: "claude".to_string(),
-        backend_session_id: None,
-        account_id: None,
-        host: cairn_models::interface::LOCAL_HOST.to_string(),
-        model: Some("opus".to_string()),
-    });
-    orch.process_state
-        .processes
-        .lock()
-        .unwrap()
-        .register("run-large".to_string(), handle);
-
-    let output = handle_read_file(
-        &orch,
-        &McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: temp.path().display().to_string(),
-            run_id: Some("run-large".to_string()),
-            tool: "read".to_string(),
-            payload: json!({"path": "file:large.txt"}),
-            tool_use_id: None,
-            origin: None,
-            callback_id: None,
-        },
-    )
-    .await;
-    // Reads render to structured text: a header reporting the true total plus
-    // gutter-numbered lines. The full file is present (past the old 2000 cap).
-    assert!(output.contains("line 2105"), "{output}");
-}
-#[tokio::test]
-async fn file_read_preview_is_bounded_but_reports_true_total() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    let orch = orchestrator(&temp, db);
-    let content = (1..=5000)
-        .map(|line| format!("line {line} {}", "x".repeat(100)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(temp.path().join("huge.log"), content).unwrap();
-
-    let output = handle_read_file(
-        &orch,
-        &McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: temp.path().display().to_string(),
-            run_id: None,
-            tool: "read".to_string(),
-            payload: json!({"path": "file:huge.log"}),
-            tool_use_id: None,
-            origin: None,
-            callback_id: None,
-        },
-    )
-    .await;
-    // The preview is bounded but the header still reports the true total, and
-    // the last line is outside the bounded window.
-    assert!(
-        output.len() < 110_000,
-        "preview was too large: {}",
-        output.len()
-    );
-    assert!(!output.contains("line 5000"), "{output}");
-}
-#[tokio::test]
-async fn file_read_negative_offset_resolves_to_tail_window() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    let orch = orchestrator(&temp, db);
-    std::fs::write(temp.path().join("tail.txt"), "a\nb\nc\nd\ne").unwrap();
-
-    let output = handle_read_file(
-        &orch,
-        &McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: temp.path().display().to_string(),
-            run_id: None,
-            tool: "read".to_string(),
-            payload: json!({"path": "file:tail.txt", "offset": -2}),
-            tool_use_id: None,
-            origin: None,
-            callback_id: None,
-        },
-    )
-    .await;
-    // A negative offset resolves to the tail window: the last two of five lines.
-    assert!(
-        output.trim_end().ends_with("     4\td\n     5\te"),
-        "{output}"
-    );
 }

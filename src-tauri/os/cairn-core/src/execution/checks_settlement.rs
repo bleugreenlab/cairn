@@ -1,7 +1,7 @@
 //! Whether a node's check lanes have stopped moving, and what they stopped on.
 //!
 //! One predicate, shared by the two surfaces that ask it: the `waitFor`
-//! condition an agent parks its turn on ([`crate::mcp::handlers::owned_wait`]),
+//! condition an agent parks its turn on (cairn-mcp's `handlers::owned_wait`),
 //! and the elective `checks` wake it subscribes to instead when its turn is
 //! otherwise complete ([`crate::orchestrator::wakes`]). Both need the same
 //! answer, and an orchestrator that merges on one and is woken by the other must
@@ -154,7 +154,7 @@ fn plural_lanes(count: usize, one: &str, many: &str) -> String {
 
 /// A node's watched lanes and what they are doing, taken together.
 #[derive(Debug, Clone)]
-pub(crate) struct ChecksSnapshot {
+pub struct ChecksSnapshot {
     /// The watched lanes, in the order the `/checks` resource renders them.
     pub(crate) statuses: Vec<NodeCheckStatus>,
     pub(crate) settlement: Settlement,
@@ -674,7 +674,7 @@ fn group_lane_entries(
 /// A node whose issue has resolved is never `Err` for want of a branch: its
 /// lanes are the ones recorded for its last planned head, and one that retired
 /// before any wave recorded a plan answers with no lanes and its retirement.
-pub(crate) async fn node_checks_settlement(
+pub async fn node_checks_settlement(
     orch: &Orchestrator,
     job_id: &str,
     suite: Option<&str>,
@@ -835,11 +835,7 @@ pub(crate) fn owes_a_review_wave(snapshot: &ChecksSnapshot) -> bool {
 /// resolved issue arms nothing, and single-flight coalesces concurrent waiters
 /// — and a lane whose inputs the advance did not touch is answered from reuse
 /// without taking admission.
-pub(crate) fn arm_wave_for_waiter(
-    orch: &Orchestrator,
-    job_id: &str,
-    snapshot: &ChecksSnapshot,
-) -> bool {
+pub fn arm_wave_for_waiter(orch: &Orchestrator, job_id: &str, snapshot: &ChecksSnapshot) -> bool {
     if !owes_a_review_wave(snapshot) {
         return false;
     }

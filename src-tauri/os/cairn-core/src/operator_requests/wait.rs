@@ -33,9 +33,9 @@ use cairn_db::storage::requests as store;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use crate::mcp::handlers::durable_suspend::{self, Condition, Record};
-use crate::mcp::handlers::tool_use_correlation::{claim_tool_use_id, Claim};
 use crate::orchestrator::Orchestrator;
+use crate::runs::durable_suspend::{self, Condition, Record};
+use crate::runs::tool_use_correlation::{claim_tool_use_id, Claim};
 use crate::storage::LocalDb;
 
 /// What a waiting filer reads when its request outlived the inline budget. The
@@ -299,7 +299,7 @@ pub async fn file_and_wait(
     let parsed = split_filing(payload)?;
     let filed = super::file_for(orch, request, parsed.input, true).await?;
     // Filed: the write's effect. Holding for its outcome is not.
-    crate::dispatch::note_effect_landed(None, None);
+    crate::callback::delivery::note_effect_landed(None, None);
     let summary = filed_summary(&filed, &parsed.adjustments);
     // Attempts already settled when this call joined are some earlier
     // filer's outcome; only a later one answers this wait. A fresh request has
@@ -369,10 +369,7 @@ pub(crate) async fn hand_back(
     baseline: &[String],
 ) -> Result<Option<String>, String> {
     let legacy_home = if contribution_id.is_none() {
-        Some(
-            crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(&orch.db.local, run_id)
-                .await?,
-        )
+        Some(crate::callback::run_context::lookup_home_uri_by_run_id(&orch.db.local, run_id).await?)
     } else {
         None
     };
@@ -505,10 +502,9 @@ async fn legacy_parked_contribution(
     let request = store::get_request(&orch.db.local, request_id)
         .await
         .ok()??;
-    let home =
-        crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(wait_db, &record.run_id)
-            .await
-            .ok();
+    let home = crate::callback::run_context::lookup_home_uri_by_run_id(wait_db, &record.run_id)
+        .await
+        .ok();
     let mut candidates = request.requesters.into_iter().filter(|c| {
         c.answered_by_call
             && c.request_id == request_id
@@ -540,7 +536,7 @@ async fn park(
     filed: &FiledOperatorRequest,
     baseline: Vec<String>,
 ) -> Result<String, String> {
-    let (ctx, db) = crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (ctx, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request).await?;
     let turn_id = orch
         .process_state
         .get_current_turn_id(&ctx.run_id)
@@ -1421,7 +1417,7 @@ mod tests {
         }]})
         .to_string();
         assert_eq!(
-            crate::mcp::handlers::tool_use_correlation::claim_from_events(
+            crate::runs::tool_use_correlation::claim_from_events(
                 &[event],
                 &std::collections::HashSet::new(),
                 files_a_request,
@@ -1461,7 +1457,7 @@ mod tests {
             std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(local), search)),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

@@ -44,10 +44,91 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use cairn_db::turso::params;
 
 use crate::storage::{DbResult, LocalDb, RowExt};
+
+/// PTY data event payload (mirrors Tauri-side PtyDataPayload)
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PtyDataPayload {
+    pub session_id: String,
+    pub data: String,
+}
+
+/// Say something in a live terminal's transcript from outside its own event
+/// handler — into the screen an attached reader sees and the log a post-exit
+/// read replays, which is what makes a restart legible to whoever left the
+/// terminal running.
+///
+/// Returns whether a live transcript took the message.
+pub fn announce_in_terminal(
+    orch: &crate::orchestrator::Orchestrator,
+    session_id: &str,
+    message: &str,
+) -> bool {
+    announce_in_terminal_on(
+        &orch.pty_state,
+        &*orch.services.emitter,
+        session_id,
+        message,
+    )
+}
+
+/// [`announce_in_terminal`] from the parts it reads, for a caller that holds
+/// them rather than the orchestrator.
+pub fn announce_in_terminal_on(
+    pty_state: &crate::services::PtyState,
+    emitter: &dyn crate::services::EventEmitter,
+    session_id: &str,
+    message: &str,
+) -> bool {
+    let transcript = pty_state
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|sessions| sessions.get(session_id).cloned())
+        .and_then(|session| {
+            let session = session.lock().ok()?;
+            Some((session.output_buffer.clone()?, session.output_log.clone()?))
+        });
+    let Some((buffer, log)) = transcript else {
+        return false;
+    };
+    emit_terminal_data(emitter, session_id, message, &buffer, &log);
+    true
+}
+
+pub fn emit_terminal_data(
+    emitter: &dyn crate::services::EventEmitter,
+    session_id: &str,
+    data: &str,
+    buffer: &Arc<Mutex<crate::services::OutputRing>>,
+    log: &Arc<Mutex<Option<TerminalLog>>>,
+) {
+    let _ = emitter.emit(
+        "pty-data",
+        serde_json::to_value(PtyDataPayload {
+            session_id: session_id.to_string(),
+            data: data.to_string(),
+        })
+        .unwrap_or_default(),
+    );
+    if let Ok(mut buf_guard) = buffer.lock() {
+        buf_guard.push(data.as_bytes());
+    }
+    // Tee the same bytes the ring buffer received to the retained capture, so a
+    // post-exit read shows exactly what a live read displayed — including
+    // synthetic Cairn messages (fence denials, restart notices), not just raw PTY
+    // output. A capture that could not be opened records why instead.
+    if let Ok(mut guard) = log.lock() {
+        if let Some(terminal_log) = guard.as_mut() {
+            terminal_log.append(data.as_bytes());
+        }
+    }
+}
 
 /// How long a record is kept past the later of exit and resolution.
 pub const RETENTION_SECS: i64 = 7 * 86_400;
@@ -715,7 +796,7 @@ pub const READOPT_GAP_NOTE: &str =
 /// A recovery restart (`replaces`) carries the replaced row's record across,
 /// noting the possible gap; any other create mints a fresh record, so the
 /// previous same-slug terminal's record is left exactly as it was.
-pub(crate) async fn attach_in(
+pub async fn attach_in(
     conn: &cairn_db::storage::TrackedConnection,
     terminal_id: &str,
     replaces: Option<&str>,
@@ -1026,7 +1107,7 @@ pub async fn expire_for_project(db: &LocalDb, project_id: &str, now: i64) -> DbR
     Ok(())
 }
 
-pub(crate) fn remove_capture_file(output_id: &str) -> bool {
+pub fn remove_capture_file(output_id: &str) -> bool {
     match std::fs::remove_file(output_log_path(output_id)) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,

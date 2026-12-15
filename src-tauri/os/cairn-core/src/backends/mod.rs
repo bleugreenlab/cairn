@@ -57,6 +57,10 @@ pub(crate) fn transition_recording_run_to_live(
 pub mod stdin;
 pub mod typesafe;
 pub(crate) mod workflow;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod workflow_testing {
+    pub use super::workflow::{spawn_workflow_process, WorkflowSpawnParams};
+}
 
 #[cfg(feature = "test-utils")]
 pub fn replayed_anthropic_context_for_test(
@@ -200,7 +204,7 @@ pub struct SessionConfig {
     /// Session start always mints one; a backend that attaches Cairn's MCP
     /// server refuses to start without it. `None` only in fixtures for
     /// backends that never present it.
-    pub(crate) mcp_bearer: Option<crate::mcp::run_bearer::RunBearer>,
+    pub(crate) mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
     /// Stable home URI for this run (full node URI). The stdio attachment
     /// forwards it to `cairn-cmd` as `CAIRN_HOME_URI`.
     pub(crate) home_uri: String,
@@ -552,10 +556,7 @@ mod endpoint_network_tests {
 /// A request with no run, a run with no live session, or a session whose
 /// provider no backend recognizes gets the smallest declared limit, which no
 /// client overshoots.
-pub(crate) fn tool_result_delivery_bytes_for_run(
-    orch: &Orchestrator,
-    run_id: Option<&str>,
-) -> usize {
+pub fn tool_result_delivery_bytes_for_run(orch: &Orchestrator, run_id: Option<&str>) -> usize {
     let session = run_id.and_then(|run_id| {
         let processes = orch.process_state.processes.lock().ok()?;
         let process = processes.get(run_id)?;
@@ -583,7 +584,7 @@ pub(crate) fn tool_result_delivery_bytes_for_run(
 /// Whether the live process of `run_id` takes input only between turns
 /// ([`AgentBackend::takes_input_only_between_turns`]). A run with no live
 /// process answers false: nothing is written to it either way.
-pub(crate) fn run_takes_input_only_between_turns(
+pub fn run_takes_input_only_between_turns(
     process_state: &crate::agent_process::process::AgentProcessState,
     run_id: &str,
 ) -> bool {

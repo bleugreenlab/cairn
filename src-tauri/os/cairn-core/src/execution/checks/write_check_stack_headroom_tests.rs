@@ -5,7 +5,7 @@ pub(super) use super::requests::testing::passed_batch;
 use super::*;
 use crate::db::DbState;
 use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
-use crate::mcp::handlers::branch::BranchResolution;
+use crate::runs::branch::BranchResolution;
 use crate::services::testing::TestServicesBuilder;
 use crate::stack_headroom::within_budget;
 use crate::storage::SearchIndex;
@@ -88,7 +88,7 @@ fn a_write_check_submission_fits_in_half_a_default_stack() {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin.clone())

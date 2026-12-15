@@ -1381,7 +1381,7 @@ pub(crate) async fn resolve_recording(
 
 /// Orders an issue's terminal cascade against explicit reopen. This is not a
 /// database transaction or a store lock: process stops may await while it is held.
-pub(crate) struct IssueResolutionGuard {
+pub struct IssueResolutionGuard {
     _hold: tokio::sync::OwnedMutexGuard<()>,
     key: (std::path::PathBuf, String),
 }
@@ -1413,7 +1413,7 @@ fn resolution_mutex(
     (key, mutex)
 }
 
-pub(crate) async fn lock_resolution(db: &LocalDb, id: &str) -> IssueResolutionGuard {
+pub async fn lock_resolution(db: &LocalDb, id: &str) -> IssueResolutionGuard {
     let (key, mutex) = resolution_mutex(db, id);
     IssueResolutionGuard {
         _hold: mutex.lock_owned().await,
@@ -1424,7 +1424,7 @@ pub(crate) async fn lock_resolution(db: &LocalDb, id: &str) -> IssueResolutionGu
 /// The issue's resolution hold if nobody holds it now. For a caller that only
 /// repeats a resolution someone may already be settling (a pull-request read
 /// that observed the merge), which must not wait out that settlement.
-pub(crate) fn try_lock_resolution(db: &LocalDb, id: &str) -> Option<IssueResolutionGuard> {
+pub fn try_lock_resolution(db: &LocalDb, id: &str) -> Option<IssueResolutionGuard> {
     let (key, mutex) = resolution_mutex(db, id);
     Some(IssueResolutionGuard {
         _hold: mutex.try_lock_owned().ok()?,
@@ -2618,12 +2618,12 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod endorsement_lifecycle_tests {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod endorsement_lifecycle_tests {
     use crate::storage::{LocalDb, RowExt};
     use cairn_db::turso::params;
 
-    pub(crate) async fn seed(db: &LocalDb, issue_id: &str) {
+    pub async fn seed(db: &LocalDb, issue_id: &str) {
         db.execute(
             "INSERT INTO issue_endorsements(issue_id,principal_key,reason,since)
              VALUES (?1,'thread:release-test','keep the reason',1),
@@ -2634,7 +2634,7 @@ pub(crate) mod endorsement_lifecycle_tests {
         .unwrap();
     }
 
-    pub(crate) async fn assert_released(db: &LocalDb, issue_id: &str, cause: &str) {
+    pub async fn assert_released(db: &LocalDb, issue_id: &str, cause: &str) {
         assert_eq!(
             db.query_opt_text(
                 "SELECT ended_by FROM issue_endorsements WHERE issue_id=?1",

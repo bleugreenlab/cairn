@@ -7,8 +7,8 @@
 
 use serde_json::{json, Value};
 
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 use cairn_core::internal::execution::gates::sweep::testing::{count, env, Env};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
 
 const ALPHA: &str = "run-alpha";
 
@@ -244,8 +244,10 @@ pub(crate) async fn thread_run(env: &Env, run: &str, thread: Option<&str>, paren
     env.db.execute("INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at) VALUES(?1,'p',?2,'live',1,1)",(run,job.as_str())).await.unwrap();
 }
 
-pub(crate) fn request(run: Option<&str>) -> cairn_core::internal::mcp::types::McpCallbackRequest {
-    cairn_core::internal::mcp::types::McpCallbackRequest {
+pub(crate) fn request(
+    run: Option<&str>,
+) -> cairn_core::internal::callback::types::McpCallbackRequest {
+    cairn_core::internal::callback::types::McpCallbackRequest {
         callback_id: None,
         answer_bound_ms: None,
         cwd: "/".into(),

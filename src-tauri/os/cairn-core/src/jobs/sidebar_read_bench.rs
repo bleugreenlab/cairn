@@ -1106,7 +1106,7 @@ async fn sidebar_reads_at_production_row_counts() {
         state,
         Arc::new(TestServicesBuilder::new().build()),
         root,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build();
     let dbs = orch.db.clone();

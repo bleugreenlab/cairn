@@ -111,7 +111,7 @@ async fn patch_as(
     run: Option<&str>,
     payload: serde_json::Value,
 ) -> String {
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         orch,
         json!([{
             "target": format!("cairn://grants/{}", grant.id),
@@ -284,7 +284,7 @@ async fn patch_client(
     run: Option<&str>,
     payload: serde_json::Value,
 ) -> String {
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         orch,
         json!([{
             "target": format!("cairn://models/clients/{client_id}"),

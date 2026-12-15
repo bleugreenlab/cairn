@@ -25,7 +25,7 @@ pub(super) const CODEX_BACKEND_NAME: &str = "Codex";
 pub(crate) const NO_CODEX_CREDENTIAL: &str = "No ChatGPT account is configured. Sign in to a ChatGPT account, or add an OpenAI API key, in Settings → Providers.";
 
 #[cfg(any(test, feature = "test-utils"))]
-type ScriptedStdinFixture = (
+pub type ScriptedStdinFixture = (
     Box<dyn crate::agent_process::process::SessionControl>,
     std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -49,7 +49,7 @@ pub(crate) enum GoalPauseCause {
 /// What a live Codex thread's goal looks like right now: the provider's status
 /// and Cairn's claim on why it is paused.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct GoalObservation {
+pub struct GoalObservation {
     pub status: goal::GoalStatus,
     pub claim: Option<GoalPause>,
 }
@@ -339,9 +339,9 @@ pub(crate) fn scripted_owned_goal_stdin_for_test(
 }
 
 /// The one request a [`fake_goal_control_for_test`] provider refuses.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FakeRefusal {
+pub enum FakeRefusal {
     Nothing,
     /// A `thread/goal/set` to `paused`.
     Pause,
@@ -354,8 +354,8 @@ pub(crate) enum FakeRefusal {
 /// thread has no goal) and takes every status it is set to, refusing only the
 /// request `refusal` names. A `turn/start` answers with `delivered_turn`.
 /// Every request is recorded.
-#[cfg(test)]
-pub(crate) fn fake_goal_control_for_test(
+#[cfg(any(test, feature = "test-utils"))]
+pub fn fake_goal_control_for_test(
     goal: Option<&'static str>,
     refusal: FakeRefusal,
     delivered_turn: &'static str,

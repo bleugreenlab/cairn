@@ -321,7 +321,7 @@ async fn assert_store_check_contract(orch: &Orchestrator, id: &str, checkout: &P
     );
     // The code tree's package.json still does not sanction an unfenced run.
     assert!(
-        !crate::mcp::handlers::run::is_declared_check(
+        !crate::runs::batches::sandbox_policy::is_declared_check(
             orch,
             id,
             &checkout.to_string_lossy(),

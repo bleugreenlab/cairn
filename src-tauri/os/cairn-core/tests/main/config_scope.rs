@@ -58,7 +58,7 @@ async fn test_config_orchestrator() -> TestOrchestrator {
         db_state,
         services,
         config_dir.clone(),
-        crate::resource_port(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .mcp_binary_path(String::new())
     .build();

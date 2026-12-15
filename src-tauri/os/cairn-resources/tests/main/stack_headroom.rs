@@ -19,12 +19,12 @@ use crate::common;
 
 use std::sync::Arc;
 
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::stack_headroom::within_budget;
 use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
+use cairn_mcp::dispatch::dispatch_tool;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 

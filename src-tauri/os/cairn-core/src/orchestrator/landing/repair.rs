@@ -37,8 +37,8 @@ use std::sync::Mutex;
 use cairn_db::turso::params;
 
 use super::bind::{self, BindPlan};
+use crate::orchestrator::landing::transaction::RequestLandingError;
 use crate::orchestrator::Orchestrator;
-use crate::pr_data::actions::RequestLandingError;
 use crate::storage::{LocalDb, RowExt};
 
 /// How many times a repair seals again after a landing moved the tip first.
@@ -73,7 +73,7 @@ impl Examined {
 
 /// What one repair did.
 #[derive(Debug)]
-pub(crate) enum Repair {
+pub enum Repair {
     /// The tip carries nothing provisional.
     Clean,
     /// The bind commit landed on the default branch.
@@ -94,7 +94,7 @@ pub(crate) enum Repair {
 
 /// Look at `branch`'s tip once per tip, and repair it if it carries a
 /// provisional identifier. Called after each base-branch poll.
-pub(crate) async fn check(
+pub async fn check(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -118,7 +118,7 @@ pub(crate) async fn check(
 
 /// Bind every provisional identifier `branch` carries at `tip`, landing the
 /// binding as one commit (see the module doc).
-pub(crate) async fn repair(
+pub async fn repair(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -173,7 +173,7 @@ pub(crate) async fn repair(
         let attempt_id = format!("{ATTEMPT_PREFIX}{}", uuid::Uuid::new_v4());
         let request_branch = crate::jj::request_branch(&attempt_id);
         let trailer = crate::jj::request_attempt_trailer(&attempt_id);
-        let sealed = crate::pr_data::actions::seal_request_edits(
+        let sealed = crate::orchestrator::landing::request_branch::seal_request_edits(
             orch,
             project_id,
             &request_branch,
@@ -195,25 +195,25 @@ pub(crate) async fn repair(
             Ok(None) => return Repair::Clean,
             Err(error) => return refused(provisional, None, error),
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         {
             let hook = AFTER_SEAL.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
             }
         }
-        let landed = crate::pr_data::actions::land_request_commit(
+        let landed = crate::orchestrator::landing::transaction::land_request_commit(
             orch,
             project_id,
             &attempt_id,
             &request_branch,
             bind::BIND_SUBJECT,
-            crate::pr_data::actions::RequestCheckout::WholeCheckoutClean,
+            crate::orchestrator::landing::transaction::RequestCheckout::WholeCheckoutClean,
         )
         .await;
         let ended = match &landed {
             Ok(landing) => {
-                crate::pr_data::actions::retire_request_branch(
+                crate::orchestrator::landing::request_branch::retire_request_branch(
                     orch,
                     project_id,
                     &request_branch,
@@ -223,7 +223,7 @@ pub(crate) async fn repair(
                 .await
             }
             Err(_) => {
-                crate::pr_data::actions::discard_request_branch(
+                crate::orchestrator::landing::request_branch::discard_request_branch(
                     orch,
                     project_id,
                     &request_branch,
@@ -260,8 +260,8 @@ pub(crate) async fn repair(
 }
 
 /// Runs once, between a repair's seal and its landing.
-#[cfg(test)]
-pub(crate) static AFTER_SEAL: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+#[cfg(any(test, feature = "test-utils"))]
+pub static AFTER_SEAL: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 /// The merged pull request a provisional identifier came in with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,7 +341,7 @@ async fn report(
     let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
     let merged = merged_issue(orch, db, project_id, &store, branch, tip, provisional).await;
     if let Repair::Landed { commit, plan, .. } = outcome {
-        crate::pr_data::actions::insert_allocations(
+        crate::orchestrator::landing::record::insert_allocations(
             orch,
             project_id,
             merged.as_ref().map(|merged| merged.issue_id.as_str()),
@@ -356,7 +356,8 @@ async fn report(
         None => body,
     };
     if let Some(merged) = &merged {
-        crate::pr_data::actions::comment_on_issue(orch, db, &merged.issue_id, &body).await;
+        crate::orchestrator::landing::record::comment_on_issue(orch, db, &merged.issue_id, &body)
+            .await;
     }
     let mut threads = Vec::new();
     if let Some(thread) = merged.and_then(|merged| merged.parent_thread_id) {

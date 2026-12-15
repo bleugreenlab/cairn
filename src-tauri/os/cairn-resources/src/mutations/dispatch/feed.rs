@@ -7,7 +7,7 @@
 //! "now".
 
 use super::super::build_failure;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::internal::storage::{FeedAck, FeedHome, FeedSkip};
@@ -104,8 +104,7 @@ async fn authorize_skip(
         );
     }
     let caller =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await?;
+        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
     // A thread home's `feed` parses as a thread descendant, exactly as the
     // target did before dispatch, so it takes the same delegation to `HomeFeed`.
     let own_feed = format!("{}/feed", caller.home);

@@ -1,10 +1,12 @@
+pub mod images;
+
 use std::{future::Future, pin::Pin, sync::OnceLock};
 
 use regex::Regex;
 use serde_json::Value;
 
 use crate::{
-    attachments, mcp::types::McpCallbackRequest, orchestrator::Orchestrator, storage::LocalDb,
+    attachments, callback::types::McpCallbackRequest, orchestrator::Orchestrator, storage::LocalDb,
 };
 
 const MATERIALIZATION_READ_CAP: u64 = 32 * 1024 * 1024;
@@ -50,7 +52,7 @@ impl RunAuthority<'_> {
                     run_id: Some(self.run_id.clone()),
                     ..Default::default()
                 };
-                crate::mcp::handlers::branch::resolve_current_for_read(self.orch, &request)
+                crate::runs::branch::resolve_current_for_read(self.orch, &request)
                     .await
                     .map(|resolution| resolution.commit_id)
             })
@@ -210,7 +212,7 @@ async fn authority_for_request<'a>(
     let Some(run_id) = request.run_id.as_deref() else {
         return Ok(None);
     };
-    let (run, db) = crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (run, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request).await?;
     if !run.project_key.eq_ignore_ascii_case(project_key) {
         return Ok(None);
     }
@@ -233,7 +235,7 @@ async fn authority_for_run<'a>(
     let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
-    let run = crate::mcp::handlers::run_context::lookup_run_by_id(&db, run_id).await?;
+    let run = crate::callback::run_context::lookup_run_by_id(&db, run_id).await?;
     Ok(Some(RunAuthority {
         orch,
         db,
@@ -258,7 +260,7 @@ pub async fn normalize_text(
     normalize_text_with(&authority, input).await
 }
 
-pub(crate) async fn normalize_json(
+pub async fn normalize_json(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project_key: &str,

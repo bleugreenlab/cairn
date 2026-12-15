@@ -143,8 +143,7 @@ pub async fn freeze(
             ))
         }
         Some(content) => Some(
-            crate::mcp::handlers::messages::freeze_opening(orch, request, &project_key, &content)
-                .await?,
+            crate::messages::send::freeze_opening(orch, request, &project_key, &content).await?,
         ),
     };
     let act = CreateThreadAct {
@@ -963,7 +962,7 @@ mod tests {
                     .build(),
             ),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         for statement in [
@@ -1057,7 +1056,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

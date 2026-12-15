@@ -67,8 +67,7 @@ fn codex_mcp_elicitation_preflight_response(
         let run_id = run_id.to_string();
         async move {
             Ok::<_, String>(
-                crate::mcp::handlers::permission::containment_grants::session_on(&db, &run_id)
-                    .await,
+                crate::authorization::containment_grants::session_on(&db, &run_id).await,
             )
         }
     })
@@ -384,11 +383,11 @@ fn request_codex_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::handlers::permission::containment_grants::session_for_run;
-    use crate::mcp::handlers::permission::testing::{
+    use crate::authorization::containment_grants::session_for_run;
+    use crate::authorization::permission::testing::{
         desktop_approval, seed_allow_all_permission, seed_two_sessions, test_orchestrator,
     };
-    use crate::mcp::handlers::permission::{
+    use crate::authorization::permission::{
         resolve_permission_request, PermissionAnswer, PermissionDecision, PermissionScope,
     };
 

@@ -5,11 +5,12 @@ use super::super::{
 };
 use super::append_payload;
 use cairn_common::adjustment::{self, Adjustment};
-use cairn_core::internal::mcp::handlers::{comments_artifacts, issues};
-use cairn_core::internal::mcp::text_replacement::TextReplacement;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::issues::mutations as issues;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core::internal::text_edits::text_replacement::TextReplacement;
+use cairn_core::issues::comments;
 use cairn_core::issues::criteria::{self, payload::ParsedSuccess};
 use cairn_core::issues::filing_receipt;
 use cairn_uri::CairnResource;
@@ -211,7 +212,7 @@ pub(super) async fn dispatch(
                                 .map_err(|error| build_failure(index, item, error))?;
                                 // The launch the create would make, overrides
                                 // and branch target applied.
-                                cairn_core::internal::mcp::handlers::executions::check_create_launch(
+                                cairn_core::internal::execution::filing::check_create_launch(
                                     orch,
                                     &resolved.project_id,
                                     &resolution.recipe,
@@ -235,7 +236,7 @@ pub(super) async fn dispatch(
                     None => format!("Would create issue in project {project}: {title}"),
                 }
             } else {
-                let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
+                let agent = cairn_core::internal::callback::run_context::authenticated_agent(
                     &orch.db, request,
                 )
                 .await
@@ -735,7 +736,7 @@ pub(super) async fn dispatch(
                     content.len()
                 )
             } else {
-                comments_artifacts::append_issue_comment(orch, request, project, *number, content)
+                comments::append_issue_comment(orch, request, project, *number, content)
                     .await
                     .map_err(|error| build_failure(index, item, error))?
             }
@@ -1252,7 +1253,7 @@ mod tests {
             db_state,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build()
     }

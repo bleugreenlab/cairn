@@ -54,7 +54,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cairn_core::archival::pack::{run_pack_pass, PackBudget, PackPolicy};
-use cairn_core::internal::mcp::handlers::read::register_archived_file_renderer;
 use cairn_db::storage::content_store::{ContentStore, FileContentStore};
 use cairn_db::storage::events::history::HistorySource;
 use cairn_db::storage::history_pack::HistoryPack;
@@ -99,7 +98,6 @@ async fn main() {
         _ => log::LevelFilter::Info,
     };
     let _ = log::set_logger(&Stderr).map(|()| log::set_max_level(level));
-    register_archived_file_renderer();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -173,6 +171,7 @@ async fn open(path: &str, archive: Option<&str>) -> Res<(LocalDb, f64)> {
     let db = LocalDb::open(path)
         .await
         .map_err(|e| format!("open {path}: {e}"))?;
+    db.set_archived_file_renderer(cairn_mcp::CallbackHost.archived_file_renderer());
     MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
         .run(&db)
         .await

@@ -4,23 +4,18 @@
 //! operations like creating PRs, or custom shell commands. They execute inline
 //! during DAG advancement when their dependencies are satisfied.
 //!
-//! This module is the cairn-core equivalent of the Tauri-only
-//! `commands/action_execution.rs`. All functions take `&Orchestrator` instead
-//! of `AppHandle`.
+//! The engine advances the action; `PrPort` owns pull-request publication and
+//! records the head actually pushed.
 
 use crate::action_runs::queries::action_run_from_row;
-use crate::github::cli::OriginRepo;
 use crate::models::{
     interpolate_template, ActionConfig, ActionNodeConfig, ActionRun, Artifact, ExecutionSnapshot,
     RecipeEdge, RecipeNode,
 };
 use crate::orchestrator::Orchestrator;
-use crate::services::GitClient;
 use crate::storage::{DbError, LocalDb, RowExt};
-use cairn_common::ids;
 use cairn_db::turso::params;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 
 fn parse_json_option(
     value: Option<String>,
@@ -194,18 +189,45 @@ pub async fn execute_action_node(
     // ActionConfig lookup. It opens the PR and holds the DAG open (the action_run
     // is set to `Blocked` by `complete_action_run`). See CAIRN-1220.
     if node.node_type == crate::models::RecipeNodeType::Pr {
-        let outcome = handle_pr_node(orch, &action_run, inputs)
-            .await
-            .inspect_err(|error| {
-                // A publication that could not reach GitHub retries by itself;
-                // the forge settlement starts its backoff.
-                if crate::github::reachability::ForgeUnreachable::from_command_failure(error)
-                    .is_some()
-                {
-                    crate::pr_data::actions::forge_wait::arm();
-                }
-            })?;
-        return Ok(Some(outcome.output()));
+        let implementation = find_implementation_context(orch, &action_run).await?;
+        if let Some(upstream) = implementation
+            .base_branch
+            .as_deref()
+            .and_then(cairn_common::upstream_base::UpstreamBase::parse)
+        {
+            let db = crate::execution::routing::owning_db_for_execution(
+                &orch.db,
+                &action_run.execution_id,
+            )
+            .await?;
+            let (title, body) = extract_pr_details(&inputs, orch, &action_run).await?;
+            let producing_job_id = action_run
+                .parent_job_id
+                .as_deref()
+                .ok_or("PR action run has no parent_job_id for contribution ownership")?;
+            let step = crate::upstream_contributions::cut::publish_step(
+                orch,
+                &db,
+                producing_job_id,
+                &action_run.project_id,
+                action_run.issue_id.as_deref(),
+                &implementation.branch,
+                &upstream,
+                &title,
+                body.as_deref(),
+            )
+            .await?;
+            cairn_workflow::ports::fire_pr_node_port(
+                &db,
+                &action_run.execution_id,
+                &action_run.recipe_node_id,
+                "open",
+            )
+            .await?;
+            return Ok(Some(step.output()));
+        }
+        let pr_url = orch.pr().handle_pr_node(orch, &action_run, inputs).await?;
+        return Ok(Some(serde_json::json!({ "pr_url": pr_url })));
     }
 
     let node_config: ActionNodeConfig = node
@@ -288,47 +310,6 @@ async fn execute_builtin_action(
     }
 }
 
-/// Handle a first-class PR node: open the PR with the same mechanics the legacy
-/// `create_pr` action used, link the `merge_requests` row to the producing
-/// builder job, and fire the fixed `open` port. The action_run is left `Running`;
-/// the shared `complete_action_run` flips it to `Blocked` (holding the DAG open
-/// while the PR awaits merge/close). See CAIRN-1220.
-async fn handle_pr_node(
-    orch: &Orchestrator,
-    action_run: &ActionRun,
-    inputs: HashMap<String, serde_json::Value>,
-) -> Result<PrStepOutcome, String> {
-    let db = crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
-        .await?;
-    let implementation = find_implementation_context(orch, action_run).await?;
-    let (title, body) = extract_pr_details(&inputs, orch, action_run).await?;
-
-    let producing_job_id = action_run
-        .parent_job_id
-        .as_deref()
-        .ok_or("PR action run has no parent_job_id for merge_request ownership")?;
-    let outcome = open_pr_for_job(
-        orch,
-        &db,
-        producing_job_id,
-        &action_run.project_id,
-        action_run.issue_id.as_deref(),
-        &implementation.branch,
-        implementation.base_branch.as_deref(),
-        &title,
-        body.as_deref(),
-    )
-    .await?;
-    crate::pr_data::ports::fire_pr_node_port(
-        &db,
-        &action_run.execution_id,
-        &action_run.recipe_node_id,
-        "open",
-    )
-    .await?;
-    Ok(outcome)
-}
-
 /// Execute a custom shell action in a disposable executor cell and publish its
 /// delta through the runner-owned logical-head transaction.
 async fn execute_shell_action(
@@ -365,8 +346,15 @@ async fn execute_shell_action(
         &config.name,
         &action_run.id,
     );
-    let encoded = crate::mcp::handlers::run::handle_run(orch, &request).await;
-    let envelope: cairn_common::read::RunBatchEnvelope = serde_json::from_str(&encoded)
+    let output = orch
+        .callbacks()
+        .dispatch_tool(orch, &request)
+        .await
+        .into_inner();
+    if output.refusal.is_some() {
+        return Err(output.content);
+    }
+    let envelope: cairn_common::read::RunBatchEnvelope = serde_json::from_str(&output.content)
         .map_err(|error| format!("Action executor returned an invalid result: {error}"))?;
     shell_action_result(envelope).map(Some)
 }
@@ -382,8 +370,8 @@ fn shell_action_request(
     command: &str,
     action_name: &str,
     action_run_id: &str,
-) -> crate::mcp::types::McpCallbackRequest {
-    crate::mcp::types::McpCallbackRequest {
+) -> crate::callback::types::McpCallbackRequest {
+    crate::callback::types::McpCallbackRequest {
         callback_id: None,
         answer_bound_ms: None,
         cwd,
@@ -429,7 +417,7 @@ fn shell_action_result(
             _ => envelope.text,
         });
     }
-    if crate::mcp::handlers::run::envelope_reports_run_failure(&envelope.text) {
+    if crate::runs::batches::records::envelope_reports_run_failure(&envelope.text) {
         return Err(envelope.text);
     }
 
@@ -560,267 +548,6 @@ async fn resolve_action_inputs(
 // Built-in action handlers
 // ============================================================================
 
-/// Where PR-creation `gh` commands run: the user's project checkout, with the
-/// repository pinned to origin's ([`OriginRepo`]), while branch publication and
-/// head resolution operate only on the runner-owned shared store.
-#[derive(Clone)]
-struct PrVcs {
-    /// cwd for `gh`: the project checkout supplies remote configuration only.
-    gh_cwd: PathBuf,
-    /// The jj driver for the shared store.
-    jj: crate::jj::JjEnv,
-    /// The job's branch / jj bookmark name.
-    branch: String,
-    /// Cairn home, for locating the shared jj store of the project.
-    config_dir: PathBuf,
-}
-
-impl PrVcs {
-    fn resolve(orch: &Orchestrator, repo_path: &str, branch: &str) -> Self {
-        Self {
-            gh_cwd: PathBuf::from(repo_path),
-            jj: crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
-            branch: branch.to_string(),
-            config_dir: orch.config_dir.clone(),
-        }
-    }
-
-    /// Does the PR target have a usable `origin`? Checked in `gh_cwd` (the
-    /// project checkout); the jj workspace itself has no remote.
-    fn has_remote(&self) -> bool {
-        crate::mcp::git::has_remote(&self.gh_cwd)
-    }
-
-    /// Publish the runner-owned bookmark to origin from the shared store,
-    /// through the same recovering wrapper every other managed push uses.
-    ///
-    /// Fails closed. This push is a precondition of opening a pull request, not
-    /// a best-effort side errand: a swallowed failure here is how a create-pr
-    /// artifact came to describe a pull request over a branch that had never
-    /// reached GitHub. The push itself verifies that origin ended up holding
-    /// what was published, so a success here is a fact rather than an exit code.
-    /// Answers the head it pushed (`None` without an `origin`).
-    async fn publish(&self, orch: &Orchestrator) -> Result<Option<String>, String> {
-        let store = crate::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
-        crate::orchestrator::base_advance::publish_managed_branch_head(
-            orch,
-            &store,
-            &self.branch,
-            crate::orchestrator::BatchAdmission::None,
-        )
-        .await
-        .map_err(|error| {
-            format!(
-                "could not publish `{}` to GitHub, so no pull request was opened: {error}",
-                self.branch
-            )
-        })
-    }
-
-    /// Resolve the runner-owned logical bookmark recorded as the merge request head.
-    async fn head_sha(&self) -> Result<String, String> {
-        let store = crate::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
-        cairn_vcs::resolve_coordinate(&store, &self.branch)
-            .await
-            .map_err(|error| error.to_string())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EffectivePrBase {
-    branch: String,
-    original: Option<String>,
-    substituted: bool,
-}
-
-async fn project_default_branch(
-    db: &LocalDb,
-    home: &std::path::Path,
-    project_id: &str,
-) -> Result<String, String> {
-    crate::orchestrator::base_advance::load_project_default_branch(db, home, project_id)
-        .await?
-        .ok_or_else(|| format!("Project {project_id} has no integration default"))
-}
-
-async fn resolve_effective_pr_base(
-    db: &LocalDb,
-    git: &dyn GitClient,
-    vcs: &PrVcs,
-    project_id: &str,
-    has_remote: bool,
-    recorded_base: Option<&str>,
-) -> Result<EffectivePrBase, String> {
-    let default_branch = project_default_branch(db, &vcs.config_dir, project_id).await?;
-    let Some(recorded_base) = recorded_base.map(str::trim).filter(|base| !base.is_empty()) else {
-        return Ok(EffectivePrBase {
-            branch: default_branch,
-            original: None,
-            substituted: false,
-        });
-    };
-
-    if recorded_base == "HEAD" || recorded_base.starts_with("origin/") || !has_remote {
-        return Ok(EffectivePrBase {
-            branch: recorded_base.to_string(),
-            original: Some(recorded_base.to_string()),
-            substituted: false,
-        });
-    }
-
-    // A coordinator integration branch lives as a bookmark in the shared jj
-    // store, and `open_or_update_github_pr` publishes it to origin on demand
-    // right before opening the PR (see `ensure_base_branch_on_origin`). So a base
-    // that still resolves in the store is live even when it has not been pushed
-    // yet — the case of a brand-new Feature coordinator that has not landed (or
-    // pushed) any commits when its first child opens a PR. The store, not origin,
-    // is the source of truth: probing origin alone would find no ref and wrongly
-    // rewrite the base to the project default branch, collapsing the child onto
-    // `main`. The origin probe below still handles a base that no longer resolves
-    // in the store (the parent coordinator was reclaimed).
-    // Read at the store's one settled operation, so the answer settles
-    // nothing. A store that cannot answer leaves the base unknown, which is
-    // never a reason to substitute the default branch.
-    let store = crate::jj::project_store_dir(&vcs.config_dir, vcs.gh_cwd.as_path());
-    if crate::jj::is_jj_dir(&store) {
-        let unknown = |error: String| {
-            format!(
-                "whether PR base branch `{recorded_base}` still exists is unknown ({error}); the \
-                 pull request was not opened against a substitute base"
-            )
-        };
-        let pinned = vcs.jj.pin_settled_read(&store).map_err(unknown)?;
-        if crate::jj::bookmark_commit_checked(&pinned, &store, recorded_base)
-            .map_err(unknown)?
-            .is_some()
-        {
-            return Ok(EffectivePrBase {
-                branch: recorded_base.to_string(),
-                original: Some(recorded_base.to_string()),
-                substituted: false,
-            });
-        }
-    }
-
-    match crate::pr_data::publication::live_origin_branch_exists(
-        git,
-        vcs.gh_cwd.as_path(),
-        recorded_base,
-    ) {
-        Ok(true) => Ok(EffectivePrBase {
-            branch: recorded_base.to_string(),
-            original: Some(recorded_base.to_string()),
-            substituted: false,
-        }),
-        Ok(false) => {
-            log::warn!(
-                "Recorded PR base branch `{}` no longer exists on origin; targeting project default branch `{}` instead.",
-                recorded_base,
-                default_branch
-            );
-            Ok(EffectivePrBase {
-                branch: default_branch,
-                original: Some(recorded_base.to_string()),
-                substituted: true,
-            })
-        }
-        Err(error) => Err(format!(
-            "Failed to check whether PR base branch `{recorded_base}` exists on origin: {error}"
-        )),
-    }
-}
-
-fn pr_base_substitution_note(original: &str, effective: &str) -> String {
-    format!(
-        "Note: The recorded base branch `{original}` no longer exists, so Cairn targeted `{effective}` instead."
-    )
-}
-
-fn pr_body_with_effective_base_note(
-    body: Option<&str>,
-    effective_base: &EffectivePrBase,
-) -> Option<String> {
-    if !effective_base.substituted {
-        return body.map(ToOwned::to_owned);
-    }
-
-    let original = effective_base.original.as_deref()?;
-    let note = pr_base_substitution_note(original, &effective_base.branch);
-    let body = body.unwrap_or("").trim_end();
-    if body.contains(&note) {
-        return Some(body.to_string());
-    }
-    if body.is_empty() {
-        Some(note)
-    } else {
-        Some(format!("{body}\n\n{note}"))
-    }
-}
-
-/// Record the branch HEAD as the merge_request's `head_sha` and fire the
-/// in-process PR-open review edge. The single shared tail of both in-process
-/// PR-opening paths — the legacy `create_pr` action ([`handle_create_pr`]) and
-/// the first-class PR node ([`handle_pr_node`]) — so the two cannot diverge.
-///
-/// CAIRN-1891: the PR is open in-process right now. The webhook PR-open edge can
-/// be missed (the relay WebSocket can be disconnected when GitHub delivers the
-/// `opened` event, and reconnect fetches 0 missed events), so this is the
-/// reliable, in-process edge. Recording `head_sha` FIRST makes this edge and the
-/// (later) webhook edge compute the SAME review fingerprint — the webhook's
-/// `pull_request.head.sha` is this same commit — and the shared creator's
-/// fingerprint-dedup collapses them to exactly one wake. It also keeps
-/// `merge_requests.head_sha` non-NULL on the PR-node path, so the review
-/// fingerprint uses the precise head-SHA form rather than degrading to the
-/// diffstat. Fires for local PRs too (no webhook ever comes).
-///
-/// CAIRN-2410: `handle_pr_node` (the modern first-class PR node) must call this
-/// too. Without it, a builder's `create-pr` artifact auto-confirms and the PR
-/// opens in a window where the drain/wake liveness predicate reads the review as
-/// dead, so an idle coordinator loses the child-PR review wake entirely.
-async fn fire_pr_open_review(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    vcs: &PrVcs,
-    job_id: &str,
-    issue_id: Option<&str>,
-    branch_name: &str,
-    published_head: Option<&str>,
-) {
-    // Serialize the initial projection with later owner commits and replay.
-    // Otherwise a read before an advance could overwrite its newer PR head.
-    let store = crate::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
-    let guard = orch
-        .acquire_jj_store_lock(
-            &store,
-            crate::orchestrator::StoreLockClass::Foreground,
-            "record opened PR head",
-        )
-        .await;
-    // The head the push carried is what the PR shows. The bookmark may have
-    // moved since (a delivery producer keeps committing after it publishes),
-    // and labelling the PR with that newer head would start its review on a
-    // commit GitHub does not have. Only a local PR, which pushed nothing,
-    // reads the bookmark.
-    let head_sha = match published_head {
-        Some(head) => Ok(head.to_string()),
-        None => vcs.head_sha().await,
-    };
-    if let Ok(head_sha) = head_sha {
-        if let Err(e) = set_mr_head_sha(db, job_id, &head_sha).await {
-            log::warn!(
-                "Failed to record merge_request head_sha for job {}: {}",
-                job_id,
-                e
-            );
-        }
-    }
-    drop(guard);
-    if let Some(issue_id) = issue_id {
-        crate::orchestrator::lifecycle::create_review_push_for_pr_open(orch, issue_id, branch_name)
-            .await;
-    }
-}
-
 /// Handle the create_pr action using `gh` CLI.
 async fn handle_create_pr(
     orch: &Orchestrator,
@@ -847,516 +574,21 @@ async fn handle_create_pr(
         .parent_job_id
         .as_deref()
         .ok_or("Action run has no parent_job_id")?;
-    let outcome = open_pr_for_job(
-        orch,
-        &db,
-        producing_job_id,
-        &action_run.project_id,
-        action_run.issue_id.as_deref(),
-        &implementation.branch,
-        implementation.base_branch.as_deref(),
-        &title,
-        body.as_deref(),
-    )
-    .await?;
-    Ok(Some(outcome.output()))
-}
-
-/// What a PR step did: opened (or updated) a pull request, or, for a job on a
-/// read-only upstream base, handed its verified branch to the contribution
-/// request.
-#[derive(Debug, Clone)]
-pub(crate) enum PrStepOutcome {
-    PullRequest { url: String },
-    Contribution(crate::upstream_contributions::cut::ContributionStep),
-}
-
-impl PrStepOutcome {
-    /// The action run's output: `{pr_url}` or `{contribution:{state,detail,request?}}`.
-    fn output(&self) -> serde_json::Value {
-        match self {
-            Self::PullRequest { url } => serde_json::json!({ "pr_url": url }),
-            Self::Contribution(step) => step.output(),
-        }
-    }
-}
-
-/// Open or update the pull request owned by an existing durable job.
-///
-/// This is the canonical boundary for callers that already own a branch. It
-/// deliberately receives the owning database because execution routing is part
-/// of the caller's sealed context. The merge-request row is seeded before the
-/// potentially slow publication, then promoted with remote metadata only after
-/// the open succeeds.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_pr_for_job(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    producing_job_id: &str,
-    project_id: &str,
-    issue_id: Option<&str>,
-    branch_name: &str,
-    base_branch: Option<&str>,
-    title: &str,
-    body: Option<&str>,
-) -> Result<PrStepOutcome, String> {
-    // A branch on a read-only upstream base never becomes a fork pull
-    // request: it returns here, before the effective base is resolved (which
-    // would substitute the fork's default branch), before any merge-request
-    // row is seeded and before anything is pushed or asked of GitHub.
-    if let Some(upstream) = base_branch.and_then(cairn_common::upstream_base::UpstreamBase::parse) {
-        return crate::upstream_contributions::cut::publish_step(
+    let pr_url = orch
+        .pr()
+        .open_pr_for_job(
             orch,
-            db,
+            &db,
             producing_job_id,
-            project_id,
-            issue_id,
-            branch_name,
-            &upstream,
-            title,
-            body,
-        )
-        .await
-        .map(PrStepOutcome::Contribution);
-    }
-    let repository =
-        crate::projects::crud::resolve_project_repository(&orch.db, project_id, &orch.config_dir)
-            .await
-            .map_err(|error| error.to_string())?;
-    let repo_path = repository.local_repo_path.to_string_lossy().into_owned();
-    let vcs = PrVcs::resolve(orch, &repo_path, branch_name);
-    let has_remote = vcs.has_remote();
-    let effective_base = resolve_effective_pr_base(
-        db,
-        orch.services.git.as_ref(),
-        &vcs,
-        project_id,
-        has_remote,
-        base_branch,
-    )
-    .await?;
-    let body = pr_body_with_effective_base_note(body, &effective_base);
-    let now = chrono::Utc::now().timestamp() as i32;
-    let store = crate::jj::project_store_dir(&orch.config_dir, &repository.local_repo_path);
-    let record = MergeRequestRecord {
-        producing_job_id,
-        project_id,
-        issue_id,
-        title,
-        body: body.as_deref(),
-        source_branch: branch_name,
-        declared_base: base_branch,
-        target_branch: effective_base.branch.as_str(),
-        is_local: !has_remote,
-    };
-
-    let seeded = record_merge_request(orch, db, &store, &record, None, None, now).await?;
-    orch.invalidate_pr_refresh(producing_job_id, "pull-request-seeded");
-    let _ = orch.services.emitter.emit(
-        "db-change",
-        crate::notify::merge_request_db_change_ids(
-            "insert",
-            None,
-            Some(producing_job_id),
-            issue_id,
-            project_id,
-        ),
-    );
-
-    let mut published_head = None;
-    let github = if has_remote {
-        let (pr_url, pushed) = open_or_update_github_pr(
-            orch,
-            &vcs,
-            branch_name,
-            Some(effective_base.branch.as_str()),
-            title,
+            &action_run.project_id,
+            action_run.issue_id.as_deref(),
+            &implementation.branch,
+            implementation.base_branch.as_deref(),
+            &title,
             body.as_deref(),
         )
         .await?;
-        published_head = pushed;
-        let pr_number = pr_url
-            .rsplit('/')
-            .next()
-            .and_then(|value| value.parse::<i32>().ok())
-            .ok_or_else(|| format!("Could not parse PR number from URL: {pr_url}"))?;
-        Some((pr_url, pr_number))
-    } else {
-        None
-    };
-
-    record_merge_request(
-        orch,
-        db,
-        &store,
-        &record,
-        Some(&seeded),
-        github.as_ref().map(|(url, number)| (url.as_str(), *number)),
-        chrono::Utc::now().timestamp() as i32,
-    )
-    .await?;
-    if let Some(pr_number) = github.as_ref().map(|(_, number)| *number) {
-        let reconciled = reconcile_github_pr_base(
-            || merge_request_target(db, &seeded),
-            |base| edit_github_pr_base(orch, vcs.clone(), pr_number, base),
-            &effective_base.branch,
-        )
-        .await;
-        if let Err(error) = reconciled {
-            log::warn!(
-                "pull request #{pr_number} for `{branch_name}` may present a stale base: {error}"
-            );
-        }
-    }
-    fire_pr_open_review(
-        orch,
-        db,
-        &vcs,
-        producing_job_id,
-        issue_id,
-        branch_name,
-        published_head.as_deref(),
-    )
-    .await;
-    orch.invalidate_pr_refresh(producing_job_id, "pull-request-opened");
-    let _ = orch.services.emitter.emit(
-        "db-change",
-        crate::notify::merge_request_db_change_ids(
-            "update",
-            None,
-            Some(producing_job_id),
-            issue_id,
-            project_id,
-        ),
-    );
-
-    match crate::pr_data::actions::refresh_pr_for_job(orch, producing_job_id).await {
-        Ok(_) => {
-            if let Err(error) = crate::execution::advancement::recompute_job(orch, producing_job_id)
-            {
-                log::warn!(
-                    "Failed to recompute job {} after PR cache refresh: {}",
-                    producing_job_id,
-                    error
-                );
-            }
-        }
-        Err(error) => log::warn!(
-            "Failed to refresh PR cache after creating PR for job {} (PR is open; continuing): {}",
-            producing_job_id,
-            error
-        ),
-    }
-    if let Some(issue_id) = issue_id {
-        orch.wake_for_issue(issue_id).await;
-    }
-
-    Ok(PrStepOutcome::PullRequest {
-        url: github
-            .map(|(url, _)| url)
-            .unwrap_or_else(|| format!("local://{branch_name}")),
-    })
-}
-
-/// Publish the branch, then open its pull request or update the one it has.
-/// Answers the PR's URL and the head the push carried.
-///
-/// The existing PR is looked up before anything is created: an earlier attempt
-/// whose creation reached GitHub but whose answer was lost is found and
-/// updated, never duplicated. Only gh's own "no pull requests found" proves
-/// there is none; any other lookup failure stops the attempt with nothing
-/// created. A PR for the branch that was closed or merged is refused rather
-/// than replaced, so a filer's close is never silently undone.
-async fn open_or_update_github_pr(
-    orch: &Orchestrator,
-    vcs: &PrVcs,
-    branch_name: &str,
-    base_branch: Option<&str>,
-    title: &str,
-    body: Option<&str>,
-) -> Result<(String, Option<String>), String> {
-    log::info!("Creating PR for branch {}", branch_name);
-    let pushed = vcs.publish(orch).await?;
-    if let Some(base) = base_branch {
-        ensure_base_branch_on_origin(orch, vcs, base).await?;
-    }
-    let vcs = vcs.clone();
-    let branch_name = branch_name.to_string();
-    let base_branch = base_branch.map(ToString::to_string);
-    let title = title.to_string();
-    let body = body.map(ToString::to_string);
-    let pr_url = tokio::task::spawn_blocking(move || {
-        let body_str = body.as_deref().unwrap_or("");
-        let origin = OriginRepo::of_checkout(&vcs.gh_cwd)?;
-        if let Some(pr_url) =
-            update_existing_github_pr(&origin, &vcs.gh_cwd, &branch_name, &title, body_str)?
-        {
-            return Ok(pr_url);
-        }
-        // The PR is opened from the project checkout, which sits on the user's
-        // branch rather than the agent branch, so the head is named explicitly.
-        let output = origin
-            .pr_create(
-                &vcs.gh_cwd,
-                &title,
-                body_str,
-                base_branch.as_deref(),
-                &branch_name,
-            )
-            .output()
-            .map_err(|e| format!("Failed to run gh: {}", e))?;
-
-        if output.status.success() {
-            let pr_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            log::info!("Created PR at {}", pr_url);
-            return Ok(pr_url);
-        }
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !(stderr.contains("already exists") || stderr.contains("pull request for")) {
-            return Err(format!("gh pr create failed: {}", stderr));
-        }
-
-        // Created between the lookup and the create: update it.
-        log::info!(
-            "PR already exists for branch {}, updating instead",
-            branch_name
-        );
-        update_existing_github_pr(&origin, &vcs.gh_cwd, &branch_name, &title, body_str)?.ok_or_else(
-            || format!("gh reported a pull request for `{branch_name}` that it cannot find"),
-        )
-    })
-    .await
-    .map_err(|error| format!("PR subprocess task failed: {error}"))??;
-    Ok((pr_url, pushed))
-}
-
-/// Update the open pull request whose head is `branch_name` and answer its URL,
-/// or `None` when gh proves the branch has none. From the project checkout the
-/// current branch is not the agent branch, so the PR is found by its head.
-fn update_existing_github_pr(
-    origin: &OriginRepo,
-    checkout: &std::path::Path,
-    branch_name: &str,
-    title: &str,
-    body: &str,
-) -> Result<Option<String>, String> {
-    let view_output = origin
-        .pr_view_for_head(checkout, branch_name)
-        .output()
-        .map_err(|e| format!("Failed to run gh pr view: {}", e))?;
-    if !view_output.status.success() {
-        let view_stderr = String::from_utf8_lossy(&view_output.stderr);
-        if view_stderr.contains("no pull requests found") {
-            return Ok(None);
-        }
-        return Err(format!(
-            "could not tell whether `{branch_name}` already has a pull request, so none was \
-             created: {view_stderr}"
-        ));
-    }
-    let view_json: serde_json::Value = serde_json::from_slice(&view_output.stdout)
-        .map_err(|e| format!("Failed to parse PR details: {}", e))?;
-    let pr_number = view_json
-        .get("number")
-        .and_then(|n| n.as_i64())
-        .ok_or("Missing PR number in response")?;
-    let pr_url = view_json
-        .get("url")
-        .and_then(|u| u.as_str())
-        .ok_or("Missing PR URL in response")?
-        .to_string();
-    match view_json.get("state").and_then(|s| s.as_str()) {
-        Some("OPEN") | None => {}
-        Some(state) => {
-            return Err(format!(
-                "pull request #{pr_number} for `{branch_name}` is {}; Cairn does not open a \
-                 replacement for it. Reopen it on GitHub, or ask the issue's filer how to proceed.",
-                state.to_lowercase()
-            ));
-        }
-    }
-    let edit_output = origin
-        .pr_edit_prose(checkout, pr_number, title, body)
-        .output()
-        .map_err(|e| format!("Failed to run gh pr edit: {}", e))?;
-    if !edit_output.status.success() {
-        let edit_stderr = String::from_utf8_lossy(&edit_output.stderr);
-        return Err(format!("Failed to update PR: {}", edit_stderr));
-    }
-    log::info!("Updated PR #{} at {}", pr_number, pr_url);
-    Ok(Some(pr_url))
-}
-
-/// Ensure a non-default base branch exists on origin before opening a PR against
-/// it. A git worktree shares the project's remotes, so the base ref is pushed
-/// from `gh_cwd`. A jj integration-branch base (e.g. a Coordinator's
-/// `agent/CAIRN-<n>-coordinator-<k>`) lives only as a bookmark in the shared
-/// store — the project checkout has no local ref for it — so it is published
-/// from the store instead.
-/// How many times [`reconcile_github_pr_base`] follows a target that moves
-/// while it is retargeting the remote.
-const PR_BASE_RECONCILE_ATTEMPTS: usize = 3;
-
-/// Bring the remote pull request's base to the target its merge-request row
-/// records. The open asked the remote for `requested`, resolved before the
-/// network I/O; a repoint that landed meanwhile kept the row's target, so the
-/// remote can lag it. Runs with no store guard or reservation held. The row is
-/// re-read after every edit and the newest target wins, so a stale target never
-/// overrides one recorded during the retarget; the follow is bounded.
-async fn reconcile_github_pr_base<R, RF, E, EF>(
-    mut read_target: R,
-    mut edit_base: E,
-    requested: &str,
-) -> Result<(), String>
-where
-    R: FnMut() -> RF,
-    RF: std::future::Future<Output = Result<String, String>>,
-    E: FnMut(String) -> EF,
-    EF: std::future::Future<Output = Result<(), String>>,
-{
-    let mut asked = requested.to_string();
-    for _ in 0..PR_BASE_RECONCILE_ATTEMPTS {
-        let target = read_target().await?;
-        if target == asked {
-            return Ok(());
-        }
-        edit_base(target.clone()).await?;
-        asked = target;
-    }
-    let target = read_target().await?;
-    if target == asked {
-        Ok(())
-    } else {
-        Err(format!(
-            "the recorded target kept moving while the remote was retargeted (now `{target}`, \
-             remote asked for `{asked}`)"
-        ))
-    }
-}
-
-async fn merge_request_target(db: &LocalDb, mr_id: &str) -> Result<String, String> {
-    db.query_text(
-        "SELECT target_branch FROM merge_requests WHERE id = ?1",
-        (mr_id.to_string(),),
-    )
-    .await
-    .map_err(|error| format!("could not read merge request {mr_id}'s target: {error}"))?
-    .ok_or_else(|| format!("merge request {mr_id} has no target"))
-}
-
-async fn edit_github_pr_base(
-    orch: &Orchestrator,
-    vcs: PrVcs,
-    pr_number: i32,
-    base: String,
-) -> Result<(), String> {
-    ensure_base_branch_on_origin(orch, &vcs, &base).await?;
-    tokio::task::spawn_blocking(move || {
-        let output = OriginRepo::of_checkout(&vcs.gh_cwd)?
-            .pr_edit_base(&vcs.gh_cwd, i64::from(pr_number), &base)
-            .output()
-            .map_err(|e| format!("Failed to run gh pr edit: {e}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "gh pr edit --base `{base}` failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        }
-    })
-    .await
-    .map_err(|error| format!("pull request retarget task failed: {error}"))?
-}
-
-/// Publish a pull request's base branch to origin when the remote cannot
-/// already hold it, so the pull request can target it.
-///
-/// The push goes through the one managed-branch publication funnel, which
-/// admits the branch's writer and keeps the store's operation log serialized;
-/// a raw `jj git push` records an operation and tracking state, so it is never
-/// run beside it.
-async fn ensure_base_branch_on_origin(
-    orch: &Orchestrator,
-    vcs: &PrVcs,
-    base_branch: &str,
-) -> Result<(), String> {
-    refuse_upstream_base(base_branch)?;
-    let (probe, base) = (vcs.clone(), base_branch.to_string());
-    let needed = tokio::task::spawn_blocking(move || base_needs_publication(&probe, &base))
-        .await
-        .map_err(|error| format!("pull request base check failed: {error}"))??;
-    if !needed {
-        return Ok(());
-    }
-    // The base bookmark lives in the shared store, not the project checkout.
-    // A base the store does not hold is one origin already carries (the
-    // effective base keeps only a base the store or origin holds), so there is
-    // nothing to publish; a store that cannot answer is not that case.
-    let store = crate::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
-    if !crate::jj::is_jj_dir(&store) {
-        return Ok(());
-    }
-    let unknown = |error: String| {
-        format!("could not tell whether PR base `{base_branch}` needs publishing: {error}")
-    };
-    let pinned = vcs.jj.pin_settled_read(&store).map_err(unknown)?;
-    if crate::jj::bookmark_commit_checked(&pinned, &store, base_branch)
-        .map_err(unknown)?
-        .is_none()
-    {
-        return Ok(());
-    }
-    crate::orchestrator::base_advance::publish_managed_branch(
-        orch,
-        &store,
-        base_branch,
-        crate::orchestrator::BatchAdmission::None,
-    )
-    .await
-}
-
-/// A fork's upstream is read-only: its branches are never published to origin,
-/// whichever spelling names them (`upstream/<branch>` in Git, `<branch>@upstream`
-/// in jj).
-fn refuse_upstream_base(base_branch: &str) -> Result<(), String> {
-    if base_branch.starts_with("upstream/") || base_branch.ends_with("@upstream") {
-        return Err(format!(
-            "refusing to publish `{base_branch}` to origin: it names the fork's upstream, \
-             which Cairn only reads"
-        ));
-    }
-    Ok(())
-}
-
-/// Whether `base_branch` must be pushed for a pull request to target it: not
-/// `HEAD`, not a remote ref, and not origin's own default branch. An upstream
-/// branch is refused, never published.
-fn base_needs_publication(vcs: &PrVcs, base_branch: &str) -> Result<bool, String> {
-    refuse_upstream_base(base_branch)?;
-    let gh_cwd = vcs.gh_cwd.as_path();
-    if base_branch == "HEAD" || base_branch.starts_with("origin/") {
-        return Ok(false);
-    }
-
-    let default_branch = crate::env::git()
-        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .current_dir(gh_cwd)
-        .output()
-        .ok()
-        .and_then(|output| {
-            output.status.success().then(|| {
-                String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .strip_prefix("origin/")
-                    .unwrap_or("")
-                    .to_string()
-            })
-        })
-        .filter(|branch| !branch.is_empty())
-        .unwrap_or_else(|| "main".to_string());
-    Ok(base_branch != default_branch)
+    Ok(Some(serde_json::json!({ "pr_url": pr_url })))
 }
 
 /// A recipe's close-issue action must not discard work it may still need to
@@ -1394,17 +626,21 @@ async fn handle_merge_pr(
     // so a conflicted intermediate commit the merge can heal is not refused
     // here on a policy the in-app merge does not share. Passing `None` selects
     // the default `squash` shape, one commit per PR.
-    let result = crate::pr_data::actions::merge_pr_for_job(
-        orch,
-        &mr_job_id,
-        None,
-        Some(crate::pr_data::actions::PrResolutionAttribution::internal(
-            "recipe-merge-action",
-            action_run.id.clone(),
-        )),
-        None,
-    )
-    .await?;
+    let result = orch
+        .pr()
+        .merge_pr_for_job(
+            orch,
+            &mr_job_id,
+            None,
+            Some(
+                crate::merge_requests::resolution::PrResolutionAttribution::internal(
+                    "recipe-merge-action",
+                    action_run.id.clone(),
+                ),
+            ),
+            None,
+        )
+        .await?;
     Ok(Some(
         serde_json::json!({ "merged": true, "result": result }),
     ))
@@ -1416,15 +652,18 @@ async fn handle_close_pr(
     action_run: &ActionRun,
 ) -> Result<Option<serde_json::Value>, String> {
     let mr_job_id = find_mr_job_id_for_action(orch, action_run).await?;
-    crate::pr_data::actions::close_pr_for_job(
-        orch,
-        &mr_job_id,
-        Some(crate::pr_data::actions::PrResolutionAttribution::internal(
-            "recipe-close-action",
-            action_run.id.clone(),
-        )),
-    )
-    .await?;
+    orch.pr()
+        .close_pr_for_job(
+            orch,
+            &mr_job_id,
+            Some(
+                crate::merge_requests::resolution::PrResolutionAttribution::internal(
+                    "recipe-close-action",
+                    action_run.id.clone(),
+                ),
+            ),
+        )
+        .await?;
     Ok(Some(serde_json::json!({ "closed": true })))
 }
 
@@ -1482,7 +721,7 @@ async fn find_mr_job_id_for_action(
 // ============================================================================
 
 /// Extract PR title and body from inputs or issue.
-async fn extract_pr_details(
+pub async fn extract_pr_details(
     inputs: &HashMap<String, serde_json::Value>,
     orch: &Orchestrator,
     action_run: &ActionRun,
@@ -1534,55 +773,14 @@ async fn extract_pr_details(
 }
 
 #[derive(Debug, Clone)]
-struct ImplementationContext {
-    job_id: String,
-    branch: String,
-    base_branch: Option<String>,
-}
-
-/// Authoritative publication revision: the producer's Create-PR artifact and
-/// the implementation branch/head. Missing coordinates never authorize retry.
-pub async fn pr_publish_input_revision(
-    orch: &Orchestrator,
-    action_run: &ActionRun,
-) -> Result<Option<String>, String> {
-    use sha2::{Digest, Sha256};
-    let Some(parent) = action_run.parent_job_id.as_deref() else {
-        return Ok(None);
-    };
-    let db = crate::execution::routing::owning_db_for_action_run(&orch.db, &action_run.id).await?;
-    let artifact = db.query_all(
-        "SELECT id, version FROM artifacts WHERE job_id = ?1 AND artifact_type = 'create-pr' ORDER BY version DESC, updated_at DESC, id DESC LIMIT 1",
-        (parent.to_owned(),),
-        |row| Ok((row.text(0)?, row.i64(1)?)),
-    ).await.map_err(|e| e.to_string())?.into_iter().next();
-    let Some((artifact_id, version)) = artifact else {
-        return Ok(None);
-    };
-    let Ok(implementation) = find_implementation_context(orch, action_run).await else {
-        return Ok(None);
-    };
-    let Ok(head) =
-        crate::execution::cache::resolve_job_logical_head(orch, &implementation.job_id).await
-    else {
-        return Ok(None);
-    };
-    if head.is_empty() || implementation.branch.is_empty() {
-        return Ok(None);
-    }
-    let input = serde_json::json!({
-        "artifact": {"id": artifact_id, "version": version},
-        "branch": implementation.branch,
-        "head": head,
-    });
-    Ok(Some(format!(
-        "{:x}",
-        Sha256::digest(input.to_string().as_bytes())
-    )))
+pub struct ImplementationContext {
+    pub job_id: String,
+    pub branch: String,
+    pub base_branch: Option<String>,
 }
 
 /// Find the implementation job's durable branch coordinate via context edges.
-async fn find_implementation_context(
+pub async fn find_implementation_context(
     orch: &Orchestrator,
     action_run: &ActionRun,
 ) -> Result<ImplementationContext, String> {
@@ -1973,364 +1171,6 @@ async fn latest_complete_implementation_job(
     .map_err(|e| format!("Failed to query job: {}", e))
 }
 
-/// What a pull-request open records on its merge-request row.
-struct MergeRequestRecord<'a> {
-    producing_job_id: &'a str,
-    project_id: &'a str,
-    issue_id: Option<&'a str>,
-    title: &'a str,
-    body: Option<&'a str>,
-    source_branch: &'a str,
-    /// The job's declared base as this open read it, before it resolved
-    /// `target_branch` from it.
-    declared_base: Option<&'a str>,
-    /// The target the open resolved and asked the remote for.
-    target_branch: &'a str,
-    is_local: bool,
-}
-
-fn declared(base: Option<&str>) -> Option<&str> {
-    base.map(str::trim).filter(|base| !base.is_empty())
-}
-
-/// Record a pull-request open on its merge-request row, serialized with the
-/// declared-base relationship: the source branch's reservation (so a landing
-/// that holds it across its push cannot be overtaken), then the store guard
-/// (so a repoint cannot land between the re-read and the write), then a short
-/// SQL-only transaction. Neither is held across the open's network I/O; each of
-/// the open's two writes takes them afresh. `seeded` is the row an earlier
-/// write of this same open created. Returns the row's id.
-async fn record_merge_request(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    store: &Path,
-    record: &MergeRequestRecord<'_>,
-    seeded: Option<&str>,
-    github: Option<(&str, i32)>,
-    now: i32,
-) -> Result<String, String> {
-    let purpose = "pull-request target record";
-    let reservation = orch
-        .reserve_branches(
-            store,
-            &[record.source_branch],
-            purpose,
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
-        )
-        .await?;
-    let guard = crate::mcp::vcs::acquire_store_lock(
-        orch,
-        Some(store),
-        crate::orchestrator::StoreLockClass::Foreground,
-        purpose,
-        crate::mcp::vcs::STORE_LOCK_TIMEOUT,
-    )
-    .await?
-    .expect("a named store always yields a guard");
-    write_merge_request_row(db, store, &guard, &reservation, record, seeded, github, now).await
-}
-
-/// The merge-request write itself, under the witnesses
-/// [`record_merge_request`] takes. SQL only: `LocalDb::write` may rerun it.
-///
-/// The target is re-derived from the job's declared base as it stands now. When
-/// that base moved after the open read it, a repoint has already re-targeted the
-/// row, so the row keeps its target (or, new, takes the current declared base or
-/// project default) rather than the stale one the open resolved. A merged row is
-/// a landing record: it is never reopened or re-targeted, only given the
-/// remote's facts, and a fresh open after it gets a row of its own.
-#[allow(clippy::too_many_arguments)]
-async fn write_merge_request_row(
-    db: &LocalDb,
-    store: &Path,
-    guard: &crate::orchestrator::JjStoreGuard,
-    reservation: &crate::orchestrator::BranchReservation,
-    record: &MergeRequestRecord<'_>,
-    seeded: Option<&str>,
-    github: Option<(&str, i32)>,
-    now: i32,
-) -> Result<String, String> {
-    if !guard.covers(store) || !reservation.covers(store, record.source_branch) {
-        return Err(format!(
-            "merge_request for `{}` must be written under its store guard and source reservation",
-            record.source_branch
-        ));
-    }
-    let producing_job_id = record.producing_job_id.to_string();
-    let project_id = record.project_id.to_string();
-    let issue_id = record.issue_id.map(ToOwned::to_owned);
-    let title = record.title.to_string();
-    let body = record.body.map(ToOwned::to_owned);
-    let source_branch = record.source_branch.to_string();
-    let declared_seen = declared(record.declared_base).map(ToOwned::to_owned);
-    let resolved_target = record.target_branch.to_string();
-    let is_local = i64::from(record.is_local);
-    let seeded = seeded.map(ToOwned::to_owned);
-    let (github_pr_url, github_pr_number) = github
-        .map(|(url, number)| (Some(url.to_string()), Some(number)))
-        .unwrap_or((None, None));
-    let github_state = github.map(|_| "OPEN".to_string());
-
-    db.write(|conn| {
-        let (producing_job_id, project_id, issue_id, title, body, source_branch) = (
-            producing_job_id.clone(),
-            project_id.clone(),
-            issue_id.clone(),
-            title.clone(),
-            body.clone(),
-            source_branch.clone(),
-        );
-        let (declared_seen, resolved_target, seeded) = (
-            declared_seen.clone(),
-            resolved_target.clone(),
-            seeded.clone(),
-        );
-        let (github_pr_url, github_state) = (github_pr_url.clone(), github_state.clone());
-        Box::pin(async move {
-            validate_merge_request_job(conn, &producing_job_id, &project_id, &source_branch)
-                .await?;
-            let mut rows = conn
-                .query(
-                    "SELECT base_branch FROM jobs WHERE id = ?1",
-                    params![producing_job_id.as_str()],
-                )
-                .await?;
-            let current_declared = match rows.next().await? {
-                Some(row) => row.opt_text(0)?,
-                None => None,
-            };
-            let current_declared = declared(current_declared.as_deref()).map(ToOwned::to_owned);
-            let moved = current_declared != declared_seen;
-            if moved {
-                log::warn!(
-                    "job {producing_job_id}'s declared base moved from {declared_seen:?} to \
-                     {current_declared:?} while its pull request was being opened against \
-                     `{resolved_target}`; keeping the re-pointed target"
-                );
-            }
-
-            let mut existing = match seeded.as_deref() {
-                Some(id) => {
-                    conn.query(
-                        "SELECT id, target_branch, status FROM merge_requests WHERE id = ?1",
-                        params![id],
-                    )
-                    .await?
-                }
-                None => {
-                    conn.query(
-                        "SELECT id, target_branch, status
-                         FROM merge_requests
-                         WHERE (job_id = ?1
-                            OR job_id IN (
-                                SELECT ar.id
-                                FROM action_runs ar
-                                WHERE ar.parent_job_id = ?1
-                            ))
-                         ORDER BY CASE WHEN job_id = ?1 THEN 0 ELSE 1 END, updated_at DESC
-                         LIMIT 1",
-                        params![producing_job_id.as_str()],
-                    )
-                    .await?
-                }
-            };
-            if let Some(row) = existing.next().await? {
-                let existing_id = row.text(0)?;
-                let existing_target = row.opt_text(1)?.unwrap_or_else(|| "main".to_string());
-                let status = row.text(2)?;
-                // A job has one merge-request row, and a merged one is its
-                // landing record. A fresh open must neither reopen it nor add a
-                // second row, so it is refused here, before any network I/O.
-                if status == "merged" && seeded.is_none() {
-                    return Err(DbError::internal(format!(
-                        "job {producing_job_id}'s pull request already landed (merge request \
-                         {existing_id} is merged); a landed record is never reopened, so no new \
-                         pull request was opened"
-                    )));
-                }
-                if status == "merged" {
-                    conn.execute(
-                        "UPDATE merge_requests
-                         SET github_pr_number = COALESCE(github_pr_number, ?1),
-                             github_pr_url = COALESCE(github_pr_url, ?2),
-                             updated_at = ?3
-                         WHERE id = ?4",
-                        params![
-                            github_pr_number,
-                            github_pr_url.as_deref(),
-                            now,
-                            existing_id.as_str()
-                        ],
-                    )
-                    .await?;
-                    return Ok(existing_id);
-                }
-                let target_branch = if moved {
-                    existing_target
-                } else {
-                    resolved_target
-                };
-                // COALESCE, not assignment: this write runs twice per open —
-                // once to seed the row before the slow push, once to record the
-                // result. A plain assignment lets the seeding call erase a
-                // binding an earlier open established, so a retry whose open then
-                // fails strands an artifact that used to know its pull request.
-                // Publication facts are promoted here, never withdrawn.
-                conn.execute(
-                    "UPDATE merge_requests
-                     SET job_id = ?1,
-                         title = ?2,
-                         body = ?3,
-                         source_branch = ?4,
-                         target_branch = ?5,
-                         status = 'open',
-                         github_pr_number = COALESCE(?6, github_pr_number),
-                         github_pr_url = COALESCE(?7, github_pr_url),
-                         github_state = COALESCE(?8, github_state),
-                         is_local = ?9,
-                         updated_at = ?10
-                     WHERE id = ?11",
-                    params![
-                        producing_job_id.as_str(),
-                        title.as_str(),
-                        body.as_deref(),
-                        source_branch.as_str(),
-                        target_branch.as_str(),
-                        github_pr_number,
-                        github_pr_url.as_deref(),
-                        github_state.as_deref(),
-                        is_local,
-                        now,
-                        existing_id.as_str()
-                    ],
-                )
-                .await?;
-                if status != "open" {
-                    conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                }
-                merge_request_opened_conn(conn, &existing_id, &producing_job_id, i64::from(now))
-                    .await?;
-                return Ok(existing_id);
-            }
-
-            let target_branch = if moved {
-                match current_declared {
-                    Some(base) => base,
-                    None => {
-                        let mut rows = conn
-                            .query(
-                                "SELECT default_branch FROM projects WHERE id = ?1",
-                                (project_id.as_str(),),
-                            )
-                            .await?;
-                        rows.next()
-                            .await?
-                            .and_then(|row| row.opt_text(0).ok().flatten())
-                            .unwrap_or_else(|| "main".to_string())
-                    }
-                }
-            } else {
-                resolved_target
-            };
-            let mr_id = ids::mint_child(project_id.as_str());
-            conn.execute(
-                "INSERT INTO merge_requests(
-                    id, job_id, project_id, issue_id, title, body,
-                    source_branch, target_branch, status, merge_method, opened_at,
-                    updated_at, github_pr_number, github_pr_url, github_state, is_local
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open',
-                         'squash', ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![
-                    mr_id.as_str(),
-                    producing_job_id.as_str(),
-                    project_id.as_str(),
-                    issue_id.as_deref(),
-                    title.as_str(),
-                    body.as_deref(),
-                    source_branch.as_str(),
-                    target_branch.as_str(),
-                    now,
-                    now,
-                    github_pr_number,
-                    github_pr_url.as_deref(),
-                    github_state.as_deref(),
-                    is_local,
-                ],
-            )
-            .await?;
-            merge_request_opened_conn(conn, &mr_id, &producing_job_id, i64::from(now)).await?;
-            conn.on_commit(cairn_db::admission_hint::evidence_changed);
-            Ok(mr_id)
-        })
-    })
-    .await
-    .map_err(|e| format!("Failed to record merge_request: {}", e))
-}
-
-/// A merge request set open for `job_id` at `now`: its PR entry opens, and the
-/// job's artifact reviews end, the PR's own lifecycle being its approval.
-async fn merge_request_opened_conn(
-    conn: &crate::storage::TrackedConnection,
-    mr_id: &str,
-    job_id: &str,
-    now: i64,
-) -> Result<(), DbError> {
-    use cairn_db::stored_status::notifications as stored;
-    let _ = stored::pr_row_opened(conn, mr_id).await?;
-    let _ = stored::reviews_closed_for_job(conn, job_id, now).await?;
-    Ok(())
-}
-
-async fn validate_merge_request_job(
-    conn: &crate::storage::TrackedConnection,
-    job_id: &str,
-    project_id: &str,
-    source_branch: &str,
-) -> Result<(), DbError> {
-    let mut rows = conn
-        .query(
-            "SELECT branch FROM jobs WHERE id = ?1 AND project_id = ?2 LIMIT 1",
-            params![job_id, project_id],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Err(DbError::internal(format!(
-            "merge_request job_id {job_id} does not reference a persisted job"
-        )));
-    };
-    let branch = row.opt_text(0)?;
-    if branch.as_deref() != Some(source_branch) {
-        return Err(DbError::internal(format!(
-            "merge_request job_id {job_id} has branch {:?}, expected source_branch {source_branch}",
-            branch
-        )));
-    }
-    Ok(())
-}
-
-/// Record the PR head commit SHA on the open merge_request for `job_id`
-/// (CAIRN-1891). Set in-process at PR creation from the builder's worktree HEAD
-/// so the in-process and webhook PR-open review edges share one fingerprint.
-async fn set_mr_head_sha(db: &LocalDb, job_id: &str, head_sha: &str) -> Result<(), String> {
-    let job_id = job_id.to_string();
-    let head_sha = head_sha.to_string();
-    db.write(|conn| {
-        let job_id = job_id.clone();
-        let head_sha = head_sha.clone();
-        Box::pin(async move {
-            conn.execute(
-                "UPDATE merge_requests SET head_sha = ?1 WHERE job_id = ?2 AND status = 'open'",
-                (head_sha.as_str(), job_id.as_str()),
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
 async fn find_mr_job_id_for_execution(db: &LocalDb, execution_id: &str) -> Result<String, String> {
     let execution_id = execution_id.to_string();
     db.query_text(
@@ -2389,24 +1229,11 @@ fn artifact_from_row(row: &cairn_db::turso::Row) -> Result<Artifact, DbError> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::services::{testing::MockGitClient, GitOutput, RealGitClient};
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::{LocalDb, Orchestrator};
 
-    use std::process::Command as StdCommand;
-
-    #[test]
-    fn an_upstream_base_is_never_published() {
-        for base in ["upstream/main", "main@upstream"] {
-            let refused = refuse_upstream_base(base).unwrap_err();
-            assert!(refused.contains("only reads"), "{refused}");
-        }
-        refuse_upstream_base("main").unwrap();
-        refuse_upstream_base("agent/upstream-sync").unwrap();
-    }
-
-    async fn test_db() -> LocalDb {
+    pub async fn test_db() -> LocalDb {
         let temp = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(temp.path().join("actions.db"))
             .await
@@ -2416,11 +1243,9 @@ mod tests {
         db
     }
 
-    const PR_STORE: &str = "/fixture/pr-store";
-
     /// An orchestrator used only for its lock registries; the rows live in the
     /// test's own database.
-    async fn lock_orchestrator() -> Orchestrator {
+    pub async fn lock_orchestrator() -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();
         let search = std::sync::Arc::new(
             crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
@@ -2432,11 +1257,16 @@ mod tests {
             )),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::testing::{lock_orchestrator, test_db};
+    use super::*;
     #[tokio::test]
     async fn recipe_close_releases_endorsements() {
         let orch = lock_orchestrator().await;
@@ -2478,365 +1308,6 @@ mod tests {
         .await;
     }
 
-    fn mr_record<'a>(
-        job: &'a str,
-        project: &'a str,
-        issue: Option<&'a str>,
-        declared_base: Option<&'a str>,
-        target: &'a str,
-    ) -> MergeRequestRecord<'a> {
-        MergeRequestRecord {
-            producing_job_id: job,
-            project_id: project,
-            issue_id: issue,
-            title: "Title",
-            body: Some("Body"),
-            source_branch: "agent/p-1-builder",
-            declared_base,
-            target_branch: target,
-            is_local: true,
-        }
-    }
-
-    /// Write a merge-request row under a real source reservation and store
-    /// guard, the witnesses production takes in `record_merge_request`.
-    async fn write_row(
-        db: &LocalDb,
-        record: &MergeRequestRecord<'_>,
-        seeded: Option<&str>,
-        github: Option<(&str, i32)>,
-    ) -> Result<String, String> {
-        let orch = lock_orchestrator().await;
-        let store = Path::new(PR_STORE);
-        let reservation = orch
-            .reserve_branches(
-                store,
-                &[record.source_branch],
-                "test pull-request open",
-                std::time::Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-        let guard = orch
-            .acquire_jj_store_lock(
-                store,
-                crate::orchestrator::StoreLockClass::Foreground,
-                "test pull-request open",
-            )
-            .await;
-        write_merge_request_row(db, store, &guard, &reservation, record, seeded, github, 10).await
-    }
-
-    /// A project `p-race` with a child job on `agent/p-1-builder` whose
-    /// declared base is `agent/parent`.
-    async fn seed_child_job(db: &LocalDb) {
-        db.execute_script(
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at) VALUES ('p-race','default','P','p','/tmp/p','main',1,1);
-             INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-race','p-race',1,'T','active','none',1,1);
-             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-race','recipe','i-race','p-race','running',1,1,'{}');
-             INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, branch, base_branch, status, uri_segment, node_name, created_at, updated_at) VALUES ('job-race','e-race','builder','i-race','p-race','agent/p-1-builder','agent/parent','complete','builder','Builder',1,1);",
-        )
-        .await
-        .unwrap();
-    }
-
-    /// The parent merged while the child's open was on the network: the
-    /// repoint moved the job and its row to `main` together.
-    async fn repoint_child_to_main(db: &LocalDb) {
-        db.execute_script(
-            "UPDATE jobs SET base_branch = 'main' WHERE id = 'job-race';
-             UPDATE merge_requests SET target_branch = 'main' WHERE job_id = 'job-race';",
-        )
-        .await
-        .unwrap();
-    }
-
-    async fn row_text(db: &LocalDb, id: &str, column: &str) -> Option<String> {
-        db.query_opt(
-            format!("SELECT {column} FROM merge_requests WHERE id = ?1"),
-            params![id],
-            |row| row.opt_text(0),
-        )
-        .await
-        .unwrap()
-        .flatten()
-    }
-
-    #[tokio::test]
-    async fn post_network_write_keeps_a_target_repointed_during_the_open() {
-        let db = test_db().await;
-        seed_child_job(&db).await;
-        let stale = mr_record(
-            "job-race",
-            "p-race",
-            Some("i-race"),
-            Some("agent/parent"),
-            "agent/parent",
-        );
-        let seeded = write_row(&db, &stale, None, None).await.unwrap();
-        assert_eq!(
-            row_text(&db, &seeded, "target_branch").await.as_deref(),
-            Some("agent/parent")
-        );
-
-        repoint_child_to_main(&db).await;
-        let recorded = write_row(&db, &stale, Some(&seeded), Some(("https://g/pr/7", 7)))
-            .await
-            .unwrap();
-
-        assert_eq!(recorded, seeded);
-        assert_eq!(
-            row_text(&db, &seeded, "target_branch").await.as_deref(),
-            Some("main")
-        );
-        assert_eq!(
-            row_text(&db, &seeded, "github_pr_url").await.as_deref(),
-            Some("https://g/pr/7")
-        );
-    }
-
-    #[tokio::test]
-    async fn seed_after_a_repoint_targets_the_current_declared_base() {
-        let db = test_db().await;
-        seed_child_job(&db).await;
-        db.execute_script(
-            "UPDATE jobs SET base_branch = 'agent/grandparent' WHERE id = 'job-race';",
-        )
-        .await
-        .unwrap();
-        let stale = mr_record(
-            "job-race",
-            "p-race",
-            Some("i-race"),
-            Some("agent/parent"),
-            "agent/parent",
-        );
-
-        let seeded = write_row(&db, &stale, None, None).await.unwrap();
-        assert_eq!(
-            row_text(&db, &seeded, "target_branch").await.as_deref(),
-            Some("agent/grandparent")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_landed_row_is_never_reopened_or_retargeted() {
-        let db = test_db().await;
-        seed_child_job(&db).await;
-        let open = mr_record(
-            "job-race",
-            "p-race",
-            Some("i-race"),
-            Some("agent/parent"),
-            "agent/parent",
-        );
-        let seeded = write_row(&db, &open, None, None).await.unwrap();
-        db.execute_script("UPDATE merge_requests SET status = 'merged', github_state = 'MERGED';")
-            .await
-            .unwrap();
-
-        let changed_target = MergeRequestRecord {
-            target_branch: "main",
-            ..mr_record(
-                "job-race",
-                "p-race",
-                Some("i-race"),
-                Some("agent/parent"),
-                "main",
-            )
-        };
-        write_row(
-            &db,
-            &changed_target,
-            Some(&seeded),
-            Some(("https://g/pr/8", 8)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            row_text(&db, &seeded, "status").await.as_deref(),
-            Some("merged")
-        );
-        assert_eq!(
-            row_text(&db, &seeded, "github_state").await.as_deref(),
-            Some("MERGED")
-        );
-        assert_eq!(
-            row_text(&db, &seeded, "target_branch").await.as_deref(),
-            Some("agent/parent")
-        );
-        assert_eq!(
-            row_text(&db, &seeded, "github_pr_url").await.as_deref(),
-            Some("https://g/pr/8")
-        );
-
-        // A job has one merge-request row: a fresh open after the landing is
-        // refused, and the landing record is left exactly as it was.
-        write_row(&db, &open, None, None).await.unwrap_err();
-        assert_eq!(
-            row_text(&db, &seeded, "status").await.as_deref(),
-            Some("merged")
-        );
-        assert_eq!(
-            row_text(&db, &seeded, "target_branch").await.as_deref(),
-            Some("agent/parent")
-        );
-        assert_eq!(
-            db.query_opt("SELECT COUNT(*) FROM merge_requests", (), |row| row.i64(0))
-                .await
-                .unwrap(),
-            Some(1)
-        );
-    }
-
-    #[tokio::test]
-    async fn the_row_write_refuses_witnesses_for_another_branch() {
-        let db = test_db().await;
-        seed_child_job(&db).await;
-        let orch = lock_orchestrator().await;
-        let store = Path::new(PR_STORE);
-        let reservation = orch
-            .reserve_branches(
-                store,
-                &["agent/other"],
-                "test",
-                std::time::Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-        let guard = orch
-            .acquire_jj_store_lock(
-                store,
-                crate::orchestrator::StoreLockClass::Foreground,
-                "test",
-            )
-            .await;
-        let record = mr_record(
-            "job-race",
-            "p-race",
-            None,
-            Some("agent/parent"),
-            "agent/parent",
-        );
-
-        write_merge_request_row(&db, store, &guard, &reservation, &record, None, None, 10)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            db.query_opt("SELECT COUNT(*) FROM merge_requests", (), |row| row.i64(0))
-                .await
-                .unwrap(),
-            Some(0)
-        );
-    }
-
-    /// A landing that reserves the source across its push holds the row still:
-    /// the open's write waits for the reservation and lands only after release.
-    #[tokio::test]
-    async fn the_record_waits_for_a_landing_that_holds_the_source_reservation() {
-        let db = std::sync::Arc::new(test_db().await);
-        seed_child_job(&db).await;
-        let orch = std::sync::Arc::new(lock_orchestrator().await);
-        let store = Path::new(PR_STORE);
-        let landing = orch
-            .reserve_branches(
-                store,
-                &["agent/p-1-builder", "agent/parent"],
-                "test landing",
-                std::time::Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-
-        let open = {
-            let (db, orch) = (db.clone(), orch.clone());
-            cairn_common::task::spawn(async move {
-                let record = mr_record(
-                    "job-race",
-                    "p-race",
-                    Some("i-race"),
-                    Some("agent/parent"),
-                    "agent/parent",
-                );
-                record_merge_request(&orch, &db, Path::new(PR_STORE), &record, None, None, 10).await
-            })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(
-            !open.is_finished(),
-            "the open must wait for the landing's reservation"
-        );
-        assert_eq!(
-            db.query_opt("SELECT COUNT(*) FROM merge_requests", (), |row| row.i64(0))
-                .await
-                .unwrap(),
-            Some(0)
-        );
-        drop(landing);
-
-        tokio::time::timeout(std::time::Duration::from_secs(10), open)
-            .await
-            .expect("the open proceeds once the landing releases")
-            .unwrap()
-            .unwrap();
-    }
-
-    /// Drive [`reconcile_github_pr_base`] over a scripted sequence of recorded
-    /// targets (one per read; the last repeats) and return the edits it made.
-    async fn reconcile_over(
-        targets: &[&str],
-        requested: &str,
-    ) -> (Result<(), String>, Vec<String>) {
-        let reads = std::sync::Mutex::new(
-            targets
-                .iter()
-                .map(|target| target.to_string())
-                .collect::<Vec<_>>(),
-        );
-        let edits = std::sync::Mutex::new(Vec::new());
-        let result = reconcile_github_pr_base(
-            || {
-                let mut reads = reads.lock().unwrap();
-                let next = if reads.len() > 1 {
-                    reads.remove(0)
-                } else {
-                    reads[0].clone()
-                };
-                async move { Ok(next) }
-            },
-            |base| {
-                edits.lock().unwrap().push(base);
-                async { Ok(()) }
-            },
-            requested,
-        )
-        .await;
-        (result, edits.into_inner().unwrap())
-    }
-
-    #[tokio::test]
-    async fn remote_base_untouched_when_the_record_matches_the_request() {
-        let (result, edits) = reconcile_over(&["agent/parent"], "agent/parent").await;
-        assert!(result.is_ok());
-        assert!(edits.is_empty());
-    }
-
-    /// A repoint that lands while the remote is being retargeted wins: the
-    /// row is re-read after the edit and the newer target replaces the older.
-    #[tokio::test]
-    async fn a_newer_target_is_never_overridden_by_the_stale_one() {
-        let (result, edits) = reconcile_over(&["main", "release"], "agent/parent").await;
-        assert!(result.is_ok());
-        assert_eq!(edits, ["main", "release"]);
-    }
-
-    #[tokio::test]
-    async fn a_target_that_keeps_moving_is_followed_a_bounded_number_of_times() {
-        let (result, edits) = reconcile_over(&["a", "b", "c", "d", "e"], "agent/parent").await;
-        assert_eq!(edits.len(), PR_BASE_RECONCILE_ATTEMPTS);
-        assert!(result.unwrap_err().contains("kept moving"));
-    }
-
     /// The recipe merge decides nothing ahead of the canonical merge boundary:
     /// no conflict probe of its own, exactly one call into `merge_pr_for_job`.
     #[test]
@@ -2862,355 +1333,6 @@ mod tests {
                 "handle_merge_pr must not decide `{probe}` itself"
             );
         }
-    }
-
-    /// The body of production function `name` in this file.
-    fn production_fn<'a>(source: &'a str, name: &str) -> &'a str {
-        let start = source
-            .find(&format!("fn {name}("))
-            .unwrap_or_else(|| panic!("{name} exists"));
-        let end = start + source[start..].find("\n}\n").expect("a closing brace");
-        &source[start..end]
-    }
-
-    /// A pull request's base reaches origin only through the managed-branch
-    /// publication funnel, never through a raw `jj git push` of its own.
-    #[test]
-    fn the_pull_request_base_is_published_through_the_managed_funnel() {
-        let source = include_str!("actions.rs");
-        let body = production_fn(source, "ensure_base_branch_on_origin");
-        assert!(body.contains("publish_managed_branch("), "{body}");
-        // An absent base is decided from a pinned read before the funnel,
-        // which refuses a branch the store does not hold.
-        assert!(body.contains(".pin_settled_read(&store)"), "{body}");
-        assert!(
-            body.find("bookmark_commit_checked(&pinned") < body.find("publish_managed_branch("),
-            "{body}"
-        );
-    }
-
-    /// The effective base's store read is pinned to the settled operation and
-    /// an unknown answer is an error, not a fallback to the default.
-    #[test]
-    fn the_effective_base_reads_a_pinned_view_and_never_guesses() {
-        let source = include_str!("actions.rs");
-        let body = production_fn(source, "resolve_effective_pr_base");
-        assert!(body.contains(".pin_settled_read(&store)"), "{body}");
-        assert!(body.contains("bookmark_commit_checked(&pinned"), "{body}");
-        assert!(
-            !body.contains("crate::jj::bookmark_commit(&vcs.jj"),
-            "{body}"
-        );
-    }
-
-    async fn seed_project_with_default_branch(
-        db: &LocalDb,
-        project_id: &str,
-        default_branch: &str,
-    ) {
-        let project_id = project_id.to_string();
-        let default_branch = default_branch.to_string();
-        db.write(|conn| {
-            let project_id = project_id.clone();
-            let default_branch = default_branch.clone();
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at) VALUES (?1, 'default', 'P', 'p', '/tmp/p', ?2, 1, 1)",
-                    params![project_id.as_str(), default_branch.as_str()],
-                )
-                .await?;
-                Ok::<_, DbError>(())
-            })
-        })
-        .await
-        .unwrap();
-    }
-
-    fn test_pr_vcs() -> PrVcs {
-        test_pr_vcs_with_repo(Path::new("/tmp/p"))
-    }
-
-    fn test_pr_vcs_with_repo(repo: &Path) -> PrVcs {
-        PrVcs {
-            gh_cwd: repo.to_path_buf(),
-            jj: crate::jj::environment("jj", Path::new("/tmp/cairn")),
-            branch: "agent/p-1-builder".to_string(),
-            config_dir: PathBuf::from("/tmp/cairn"),
-        }
-    }
-
-    fn run_git(repo: &Path, args: &[&str]) {
-        let output = StdCommand::new("git")
-            .args(args)
-            .current_dir(repo)
-            .output()
-            .unwrap_or_else(|error| panic!("failed to run git {args:?}: {error}"));
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    /// The canonical origin probe (`pr_data::publication::origin_branch_tip`)
-    /// asks for the fully-qualified ref and reads the answer out of stdout:
-    /// absence is a zero exit with no output, which keeps "origin does not have
-    /// this branch" distinct from "the probe could not run".
-    fn expect_live_origin_probe(git: &mut MockGitClient, branch: &'static str, exists: bool) {
-        let stdout = if exists {
-            format!("1111111111111111111111111111111111111111\trefs/heads/{branch}\n")
-        } else {
-            String::new()
-        };
-        git.expect_run()
-            .withf(move |repo, args| {
-                repo == Path::new("/tmp/p")
-                    && args
-                        == &vec![
-                            "ls-remote".to_string(),
-                            "--heads".to_string(),
-                            "origin".to_string(),
-                            format!("refs/heads/{branch}"),
-                        ]
-            })
-            .return_once(move |_, _| {
-                Ok(GitOutput {
-                    success: true,
-                    stdout,
-                    stderr: String::new(),
-                })
-            });
-    }
-
-    #[tokio::test]
-    async fn resolve_effective_pr_base_keeps_existing_remote_base() {
-        let db = test_db().await;
-        seed_project_with_default_branch(&db, "p-base-live", "main").await;
-        let vcs = test_pr_vcs();
-        let mut git = MockGitClient::new();
-        expect_live_origin_probe(&mut git, "agent/live-parent", true);
-
-        let effective = resolve_effective_pr_base(
-            &db,
-            &git,
-            &vcs,
-            "p-base-live",
-            true,
-            Some("agent/live-parent"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(effective.branch, "agent/live-parent");
-        assert_eq!(effective.original.as_deref(), Some("agent/live-parent"));
-        assert!(!effective.substituted);
-    }
-
-    #[tokio::test]
-    async fn resolve_effective_pr_base_falls_back_when_remote_base_missing() {
-        let db = test_db().await;
-        seed_project_with_default_branch(&db, "p-base-missing", "main").await;
-        let vcs = test_pr_vcs();
-        let mut git = MockGitClient::new();
-        expect_live_origin_probe(&mut git, "agent/deleted-parent", false);
-
-        let effective = resolve_effective_pr_base(
-            &db,
-            &git,
-            &vcs,
-            "p-base-missing",
-            true,
-            Some("agent/deleted-parent"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(effective.branch, "main");
-        assert_eq!(effective.original.as_deref(), Some("agent/deleted-parent"));
-        assert!(effective.substituted);
-    }
-
-    #[tokio::test]
-    async fn resolve_effective_pr_base_keeps_local_only_recorded_base_without_note() {
-        let db = test_db().await;
-        seed_project_with_default_branch(&db, "p-local", "main").await;
-        let vcs = test_pr_vcs();
-        let git = MockGitClient::new();
-
-        let effective = resolve_effective_pr_base(
-            &db,
-            &git,
-            &vcs,
-            "p-local",
-            false,
-            Some("agent/local-parent"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(effective.branch, "agent/local-parent");
-        assert_eq!(effective.original.as_deref(), Some("agent/local-parent"));
-        assert!(!effective.substituted);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(jj)]
-    async fn resolve_effective_pr_base_keeps_unpushed_store_bookmark() {
-        // A brand-new Feature coordinator has sealed its integration bookmark in
-        // the shared jj store but has not pushed it to origin. The recorded child
-        // base must be KEPT: the store is the source of truth, and the branch is
-        // published to origin on demand at PR-create time. The origin-only probe
-        // used to find no ref and wrongly rewrite the base to `main`. The
-        // MockGitClient carries no expectations, so if the origin probe were
-        // reached it would panic — the store short-circuit must win.
-        use std::path::Path;
-
-        use crate::jj::tests::jj_bin;
-        fn git(repo: &Path, args: &[&str]) {
-            let ok = crate::env::git()
-                .args(args)
-                .current_dir(repo)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            assert!(ok, "git {args:?} failed");
-        }
-
-        let Some(bin) = jj_bin() else {
-            eprintln!("skipping resolve_effective_pr_base_keeps_unpushed_store_bookmark: jj not resolvable");
-            return;
-        };
-
-        let temp = tempfile::tempdir().unwrap();
-        let config_dir = temp.path().join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-
-        // A project git repo on `main` with a base commit.
-        let project_repo = temp.path().join("project");
-        std::fs::create_dir_all(&project_repo).unwrap();
-        git(&project_repo, &["init", "-q", "-b", "main"]);
-        git(&project_repo, &["config", "user.email", "a@b.c"]);
-        git(&project_repo, &["config", "user.name", "tester"]);
-        std::fs::write(project_repo.join("README.md"), "base\n").unwrap();
-        git(&project_repo, &["add", "-A"]);
-        git(&project_repo, &["commit", "-qm", "init"]);
-
-        // Shared jj store + a coordinator workspace whose bookmark is sealed in
-        // the store but never pushed to any origin.
-        let jj = crate::jj::environment(&bin, &config_dir);
-        let store_dir = crate::jj::project_store_dir(&config_dir, &project_repo);
-        crate::jj::ensure_project_store(&jj, &store_dir, &project_repo).unwrap();
-        let ws_path = temp.path().join("wt");
-        crate::jj::add_workspace(
-            &jj,
-            &store_dir,
-            &ws_path,
-            "agent/coord-integration",
-            "main",
-            None,
-        )
-        .unwrap();
-
-        let db = test_db().await;
-        seed_project_with_default_branch(&db, "p-store", "main").await;
-        let vcs = PrVcs {
-            gh_cwd: project_repo.clone(),
-            jj: crate::jj::environment(&bin, &config_dir),
-            branch: "agent/coord-integration".to_string(),
-            config_dir: config_dir.clone(),
-        };
-        let git_client = MockGitClient::new();
-
-        let effective = resolve_effective_pr_base(
-            &db,
-            &git_client,
-            &vcs,
-            "p-store",
-            true,
-            Some("agent/coord-integration"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(effective.branch, "agent/coord-integration");
-        assert_eq!(
-            effective.original.as_deref(),
-            Some("agent/coord-integration")
-        );
-        assert!(!effective.substituted);
-    }
-
-    #[tokio::test]
-    async fn resolve_effective_pr_base_uses_live_origin_not_local_tracking_ref() {
-        let temp = tempfile::tempdir().unwrap();
-        let origin = temp.path().join("origin.git");
-        let source = temp.path().join("source");
-        let checkout = temp.path().join("checkout");
-        std::fs::create_dir(&source).unwrap();
-
-        run_git(
-            temp.path(),
-            &["init", "-b", "main", "--bare", origin.to_str().unwrap()],
-        );
-        run_git(&source, &["init", "-b", "main"]);
-        run_git(&source, &["config", "user.email", "agent@example.com"]);
-        run_git(&source, &["config", "user.name", "Cairn Agent"]);
-        std::fs::write(source.join("README.md"), "base\n").unwrap();
-        run_git(&source, &["add", "README.md"]);
-        run_git(&source, &["commit", "-m", "base"]);
-        run_git(
-            &source,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
-        );
-        run_git(&source, &["push", "origin", "main"]);
-        run_git(&source, &["checkout", "-b", "agent/live-parent"]);
-        std::fs::write(source.join("README.md"), "base\nlive parent\n").unwrap();
-        run_git(&source, &["commit", "-am", "live parent"]);
-        run_git(&source, &["push", "origin", "agent/live-parent"]);
-        run_git(
-            temp.path(),
-            &[
-                "clone",
-                "--single-branch",
-                "--branch",
-                "main",
-                origin.to_str().unwrap(),
-                checkout.to_str().unwrap(),
-            ],
-        );
-
-        let local_tracking = StdCommand::new("git")
-            .args([
-                "rev-parse",
-                "--verify",
-                "refs/remotes/origin/agent/live-parent",
-            ])
-            .current_dir(&checkout)
-            .output()
-            .unwrap();
-        assert!(
-            !local_tracking.status.success(),
-            "test setup should leave the live branch absent from local tracking refs"
-        );
-
-        let db = test_db().await;
-        seed_project_with_default_branch(&db, "p-live-origin", "main").await;
-        let vcs = test_pr_vcs_with_repo(&checkout);
-        let git = RealGitClient;
-
-        let effective = resolve_effective_pr_base(
-            &db,
-            &git,
-            &vcs,
-            "p-live-origin",
-            true,
-            Some("agent/live-parent"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(effective.branch, "agent/live-parent");
-        assert!(!effective.substituted);
     }
 
     /// A coordinator/pr-shaped job that wrote BOTH a `create-pr` terminal
@@ -3259,125 +1381,6 @@ mod tests {
             .unwrap()
             .expect("plan artifact still present");
         assert_eq!(plan.output_name.as_deref(), Some("plan"));
-    }
-
-    #[tokio::test]
-    async fn upsert_merge_request_persists_inherited_integration_target() {
-        // A Feature coordinator child opens its PR against the coordinator's
-        // integration branch (its inherited `base_branch`). PR creation must
-        // persist that as `merge_requests.target_branch`, not the project
-        // default, because `resolve_merge_mr_context_for_job` and
-        // `merge_pr_for_job` trust the stored target for routing.
-        let db = test_db().await;
-        db.write(|conn| {
-            Box::pin(async move {
-                conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at) VALUES ('p-int','default','P','p','/tmp/p','main',1,1)", ()).await?;
-                conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-int','p-int',1,'T','active','none',1,1)", ()).await?;
-                conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-int','recipe','i-int','p-int','running',1,1,'{}')", ()).await?;
-                conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, branch, status, uri_segment, node_name, created_at, updated_at) VALUES ('job-int','e-int','builder','i-int','p-int','agent/p-1-builder','complete','builder','Builder',1,1)", ()).await?;
-                Ok::<_, DbError>(())
-            })
-        }).await.unwrap();
-
-        write_row(
-            &db,
-            &mr_record(
-                "job-int",
-                "p-int",
-                Some("i-int"),
-                None,
-                "agent/coord-integration",
-            ),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-        let stored = db
-            .query_text(
-                "SELECT target_branch FROM merge_requests WHERE job_id = 'job-int' LIMIT 1",
-                (),
-            )
-            .await
-            .unwrap()
-            .expect("merge_request row exists");
-        assert_eq!(stored, "agent/coord-integration");
-    }
-
-    #[tokio::test]
-    async fn upsert_merge_request_rejects_dangling_job_id() {
-        let db = test_db().await;
-        db.execute_script(
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at) VALUES ('p-missing','default','P','p','/tmp/p','main',1,1);",
-        )
-        .await
-        .unwrap();
-
-        write_row(
-            &db,
-            &mr_record("not-a-job", "p-missing", None, None, "main"),
-            None,
-            None,
-        )
-        .await
-        .expect_err("dangling merge_request job_id must fail closed");
-    }
-
-    #[tokio::test]
-    async fn upsert_merge_request_relinks_existing_dangling_open_row() {
-        let db = test_db().await;
-        db.write(|conn| {
-            Box::pin(async move {
-                conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at) VALUES ('p-relink','default','P','p','/tmp/p','main',1,1)", ()).await?;
-                conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-relink','p-relink',1,'T','active','none',1,1)", ()).await?;
-                conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-relink','recipe','i-relink','p-relink','running',1,1,'{}')", ()).await?;
-                conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, branch, status, uri_segment, node_name, created_at, updated_at) VALUES ('job-relink','e-relink','builder','i-relink','p-relink','agent/p-1-builder','complete','builder','Builder',1,1)", ()).await?;
-                conn.execute("INSERT INTO action_runs(id, execution_id, recipe_node_id, action_config_id, issue_id, project_id, status, parent_job_id, created_at) VALUES ('pr-action-run','e-relink','pr','builtin:pr','i-relink','p-relink','blocked','job-relink',1)", ()).await?;
-                conn.execute("INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at) VALUES ('mr-relink','pr-action-run','p-relink','i-relink','Old','agent/p-1-builder','main','open',1,1)", ()).await?;
-                Ok::<_, DbError>(())
-            })
-        }).await.unwrap();
-
-        write_row(
-            &db,
-            &MergeRequestRecord {
-                title: "New",
-                body: None,
-                ..mr_record("job-relink", "p-relink", Some("i-relink"), None, "main")
-            },
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            db.query_text(
-                "SELECT job_id FROM merge_requests WHERE id = 'mr-relink'",
-                ()
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-            "job-relink"
-        );
-        assert_eq!(
-            db.query_text(
-                "SELECT title FROM merge_requests WHERE id = 'mr-relink'",
-                ()
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-            "New"
-        );
-        let count = db
-            .query_opt("SELECT COUNT(*) FROM merge_requests", (), |row| row.i64(0))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(count, 1);
     }
 
     #[tokio::test]
@@ -3466,7 +1469,7 @@ mod tests {
                 db,
                 Arc::new(TestServicesBuilder::new().build()),
                 temp.path().join("config"),
-                crate::resource_support::testing::port(),
+                crate::surface_testing::surface_ports(),
             )
             .boot_at(0)
             .build();

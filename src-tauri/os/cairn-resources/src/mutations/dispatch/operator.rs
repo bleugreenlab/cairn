@@ -8,7 +8,7 @@ use super::super::build_failure;
 use super::append_payload;
 use crate::channels::{check_send_length, provider_summaries};
 use cairn_core::channels::{agent_message, operator_message, provider_notify_fit};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::internal::storage::RowExt;
@@ -388,12 +388,11 @@ async fn send(
     {
         return Err("Refused: a message to the operator is sent by a live thread or issue node, and this request speaks for no run.".to_string());
     }
-    let agent =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await
-            .map_err(|error| {
-                format!("Only a live agent node may send the operator a message: {error}")
-            })?;
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+        .await
+        .map_err(|error| {
+            format!("Only a live agent node may send the operator a message: {error}")
+        })?;
     let content = bounded_text(payload, "content", true)?.expect("required");
     let default = bounded_text(payload, "default", false)?;
     if let Some(line) = super::threads::child_reporting_line(orch, request).await? {
@@ -728,8 +727,8 @@ async fn mark_seen(
 #[cfg(test)]
 mod tests {
     use super::super::dispatch_resource_change;
+    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
     use cairn_core::internal::db::DbState;
-    use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
     use cairn_core::internal::services::testing::{CapturingEmitter, TestServicesBuilder};
     use cairn_core::internal::storage::{LocalDb, SearchIndex};
@@ -799,7 +798,7 @@ mod tests {
                     .build(),
             ),
             config_dir,
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         (orch, emitter)
@@ -1192,7 +1191,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(unread.len(), 1);
-        let seen = cairn_core::channels::imessage_receipts::apply(
+        let seen = cairn_mcp::channels::imessage_receipts::apply(
             &orch,
             "imessage",
             &unread,
@@ -1267,11 +1266,11 @@ mod tests {
             "{agent_answer}"
         );
 
-        let opened = cairn_core::channels::read_as_operator(&orch, &uri)
+        let opened = cairn_mcp::channels::read_as_operator(&orch, &uri)
             .await
             .unwrap();
         assert!(opened.contains("- content: Rename?"), "{opened}");
-        let answered = cairn_core::channels::write_as_operator(
+        let answered = cairn_mcp::channels::write_as_operator(
             &orch,
             &uri,
             "append",
@@ -1339,7 +1338,7 @@ mod tests {
         let announced = || emitter.events_named("db-change").len();
 
         let before = announced();
-        let opened = cairn_core::channels::read_as_operator(&orch, &uri)
+        let opened = cairn_mcp::channels::read_as_operator(&orch, &uri)
             .await
             .unwrap();
         assert!(opened.contains("delivered, not yet seen"), "{opened}");
@@ -1369,7 +1368,7 @@ mod tests {
         assert_eq!(state_of(&orch, &id).await, State::Delivered);
 
         let seen = || {
-            cairn_core::channels::write_as_operator(
+            cairn_mcp::channels::write_as_operator(
                 &orch,
                 &uri,
                 "patch",
@@ -1516,7 +1515,7 @@ mod tests {
     .await;
         let uri = stored_uri(&orch, &id).await;
         let answer = || {
-            cairn_core::channels::write_as_operator(
+            cairn_mcp::channels::write_as_operator(
                 &orch,
                 &uri,
                 "append",

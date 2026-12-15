@@ -1085,7 +1085,7 @@ pub(crate) fn held_open_config(
         )
         .ok_or_else(|| format!("Claude account {account} is not available"))?;
     let mcp = crate::config::mcp_setup::runner_stdio_attachment(orch, Some(&home_uri));
-    let bearer = crate::mcp::run_bearer::bearer_for_attachment(orch, &mcp, run_id, &home_uri)?;
+    let bearer = crate::callback::run_bearer::bearer_for_attachment(orch, &mcp, run_id, &home_uri)?;
     let working_dir = crate::scratch::ensure_job_scratch_dir(&job.id, Some(&home_uri))
         .to_string_lossy()
         .into_owned();

@@ -30,7 +30,15 @@ use super::registry::ActorFacts;
 use crate::orchestrator::Orchestrator;
 
 pub(crate) mod commit_pin;
+// Public only to the cross-crate landing tests, which drive a declared act
+// through the PR crate's store fixture.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod consumer;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod consumer;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod declared;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod declared;
 pub mod offer;
 pub mod read_alternative;
@@ -652,7 +660,7 @@ async fn run_posture(
     project_id: &str,
     command: &str,
 ) -> RunPosture {
-    use crate::mcp::handlers::permission::resolve_fence_policy;
+    use crate::authorization::fence::resolve_fence_policy;
     if matches!(
         resolve_fence_policy(orch, Some(run_id)).await,
         Some(crate::models::Fence::Allow)
@@ -666,7 +674,14 @@ async fn run_posture(
         .ok()
         .and_then(|(path, _key)| path)
         .unwrap_or_default();
-    if crate::mcp::handlers::run::is_declared_check(orch, project_id, &repository, command).await {
+    if crate::runs::batches::sandbox_policy::is_declared_check(
+        orch,
+        project_id,
+        &repository,
+        command,
+    )
+    .await
+    {
         return RunPosture::DeclaredCheck;
     }
     let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
@@ -713,8 +728,8 @@ pub(crate) async fn freeze(
         None => Ok(crate::fleet::desktop_executor().to_string()),
     }
     .and_then(|executor_id| executor_floor(orch, &executor_id));
-    let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await?;
-    let resolution = crate::mcp::handlers::branch::resolve_current_for_read(orch, request).await?;
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
+    let resolution = crate::runs::branch::resolve_current_for_read(orch, request).await?;
     let posture = run_posture(orch, &agent.run_id, &resolution.project_id, &target.command).await;
     // Counted from the log: how often agents file what `run` could already run.
     let refused = match posture {
@@ -847,7 +862,7 @@ pub(super) async fn recover_legacy_inputs(
             sequence: *sequence,
         }),
     };
-    let repo = crate::mcp::handlers::branch::project_repository_path(orch, &inputs.project_id)
+    let repo = crate::runs::branch::project_repository_path(orch, &inputs.project_id)
         .await
         .map_err(|error| (Failure::CommitUnavailable, error.to_string()))?;
     let pin = commit_pin::stage(

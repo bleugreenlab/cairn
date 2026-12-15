@@ -459,7 +459,7 @@ fn job_wait_readers_share_the_permission_predicate() {
             "cairn_db::pending_permission_card_sql!()",
         ),
         (
-            include_str!("../../mcp/handlers/permission.rs"),
+            include_str!("../../authorization/permission.rs"),
             "async fn has_pending_permission_request",
             "cairn_db::pending_permission_sql!()",
         ),
@@ -484,7 +484,7 @@ fn job_wait_readers_share_the_permission_predicate() {
             "job_pending_permission_sql!()",
         ),
         (
-            include_str!("../../channels/state_card.rs"),
+            include_str!("../../../../cairn-mcp/src/channels/state_card.rs"),
             "pub async fn derive_agent_state",
             "{JOB_PENDING_PERMISSION_SQL}",
         ),
@@ -495,7 +495,7 @@ fn job_wait_readers_share_the_permission_predicate() {
         ),
         // The router lists cards, not suspended jobs.
         (
-            include_str!("../../channels/router.rs"),
+            include_str!("../../../../cairn-mcp/src/channels/router.rs"),
             "const PERMISSION_GATES_SQL",
             "cairn_db::pending_permission_card_sql!()",
         ),

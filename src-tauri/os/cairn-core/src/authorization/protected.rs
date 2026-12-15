@@ -305,18 +305,18 @@ pub fn read_refusal(config_dir: &Path, path: &Path) -> Option<&'static str> {
 /// An unparseable envelope contributes no paths: the apply path rejects it with
 /// the parse error, and inventing paths from a malformed one would refuse valid
 /// work for the wrong reason.
-fn change_item_paths(item: &crate::mcp::types::ChangeItem, residence: &Path) -> Vec<PathBuf> {
-    use crate::mcp::file_targets::normalize_change_target;
+fn change_item_paths(item: &crate::callback::types::ChangeItem, residence: &Path) -> Vec<PathBuf> {
+    use crate::git::file_targets::normalize_change_target;
 
     let mut targets: Vec<String> = vec![item.target.clone()];
-    if item.mode == crate::mcp::types::ChangeMode::UnifiedPatch {
+    if item.mode == crate::callback::types::ChangeMode::UnifiedPatch {
         if let Some(patch) = item
             .payload
             .as_ref()
             .and_then(|payload| payload.get("patch"))
             .and_then(|patch| patch.as_str())
         {
-            if let Ok(sections) = crate::mcp::diff::parse_patch_envelope(patch) {
+            if let Ok(sections) = crate::git::diff::parse_patch_envelope(patch) {
                 for section in sections {
                     let path = section.path();
                     targets.push(if path.starts_with("file:") {
@@ -364,7 +364,7 @@ fn change_item_paths(item: &crate::mcp::types::ChangeItem, residence: &Path) -> 
 pub fn structured_change_refusal(
     config_dir: &Path,
     residence: &Path,
-    item: &crate::mcp::types::ChangeItem,
+    item: &crate::callback::types::ChangeItem,
 ) -> Option<String> {
     change_item_paths(item, residence)
         .iter()
@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn rebuild_writes_are_non_grantable_including_patch_envelopes() {
-        use crate::mcp::types::{ChangeItem, ChangeMode};
+        use crate::callback::types::{ChangeItem, ChangeMode};
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("override-home");
         let root = config.join("rebuilds");

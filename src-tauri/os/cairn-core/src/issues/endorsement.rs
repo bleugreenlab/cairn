@@ -1,8 +1,8 @@
 //! Thread budget stamps and immutable audit attribution.
 //! thread:<id> must become principal-scoped before stamps enter a shared team store.
+use crate::callback::run_context;
 use crate::error::CairnError;
 use crate::execution::placement::{demand::root_threads_conn, endorsement::shares_of};
-use crate::mcp::handlers::run_context;
 use crate::models::Issue;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, DbResult, RowExt, TrackedConnection};

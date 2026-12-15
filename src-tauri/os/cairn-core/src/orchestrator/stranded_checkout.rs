@@ -24,9 +24,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use crate::merge_requests::helpers::LeftBehind;
 use crate::notifications::{ExpectedRelease, Hold, HoldSource, HOLDS_TABLE, RECENT_WINDOW_SECS};
 use crate::orchestrator::Orchestrator;
-use crate::pr_data::helpers::LeftBehind;
 
 const SOURCE: &str = "stranded_checkout";
 

@@ -2,9 +2,9 @@ use super::{CheckRequestRow, ManualCheckRevision};
 use crate::config::project_settings::CheckWhen;
 use crate::execution::checks_status::{self, NodeCheckState, NodeCheckStatus};
 use crate::fleet::seat::CheckSeat;
-use crate::mcp::handlers::branch::RevisionAuthority;
+use crate::merge_requests::lane_snapshot::{classify_lane, NoVerdict, LANE_SNAPSHOT_BOUND};
 use crate::orchestrator::Orchestrator;
-use crate::pr_data::actions::resolution::{classify_lane, NoVerdict, LANE_SNAPSHOT_BOUND};
+use crate::runs::branch::RevisionAuthority;
 use crate::storage::RowExt;
 
 pub(super) struct RequestedSeat {

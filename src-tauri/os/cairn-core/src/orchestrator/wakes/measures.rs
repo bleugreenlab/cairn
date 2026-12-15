@@ -20,7 +20,7 @@ use super::rebuild::{
     boot_containment, current_boot, issue_merge_commit, unstamped_build_wait, BootContainment,
     Containment, RunnerBoot, StoreContainment, STAMPED_BOOT_SOURCE, UNSTAMPED_BUILD_CAUSE,
 };
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::sql_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
@@ -527,15 +527,11 @@ impl MergePatch for StoreMergePatch<'_> {
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             let db = self.orch.db.for_project(project).await;
-            let project_id =
-                crate::mcp::handlers::run_context::project_id_by_key(&db, project).await?;
-            let objects = crate::mcp::handlers::branch::resolve_for_project_read(
-                self.orch,
-                &project_id,
-                "main",
-            )
-            .await?
-            .object_repository_path;
+            let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
+            let objects =
+                crate::runs::branch::resolve_for_project_read(self.orch, &project_id, "main")
+                    .await?
+                    .object_repository_path;
             let commit = commit.to_string();
             tokio::task::spawn_blocking(move || {
                 let store = cairn_codec::objects::ObjectStore::new(&objects, None)?;
@@ -1654,11 +1650,9 @@ async fn comment_on_issue(
     let Ok(CairnResource::Issue { project, number }) = cairn_uri::classify_uri(issue) else {
         return Err(format!("{issue} is not an issue URI"));
     };
-    crate::mcp::handlers::comments_artifacts::append_issue_comment(
-        orch, request, &project, number, content,
-    )
-    .await
-    .map(drop)
+    crate::issues::comments::append_issue_comment(orch, request, &project, number, content)
+        .await
+        .map(drop)
 }
 
 #[cfg(test)]
@@ -1675,7 +1669,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

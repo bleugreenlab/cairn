@@ -77,7 +77,7 @@ async fn orchestrator(home: std::path::PathBuf) -> Orchestrator {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         home,
-        std::sync::Arc::new(crate::ResourcesHost),
+        crate::test_support::test_surface_ports(),
     )
     .build()
 }
@@ -152,7 +152,7 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
         "{resolved}"
     );
     // Through the read frame, the root's `children` key reaches both sections.
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
@@ -187,7 +187,7 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
         .execute("UPDATE issues SET status = 'active' WHERE id = 'i2'", ())
         .await
         .unwrap();
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),

@@ -478,7 +478,9 @@ async fn retire_intent(
             Some(LOCK_WAIT),
         )
         .await
-        .map_err(|()| format!("the store writer lock stayed busy for {LOCK_WAIT:?}"))?;
+        .map_err(|crate::orchestrator::StoreLockTimedOut| {
+            format!("the store writer lock stayed busy for {LOCK_WAIT:?}")
+        })?;
 
     // A store that no longer exists has no head to export.
     let mut heads = HashMap::new();

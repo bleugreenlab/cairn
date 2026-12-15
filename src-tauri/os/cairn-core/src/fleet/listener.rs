@@ -273,8 +273,8 @@ impl Fleet {
 
     /// [`Fleet::attach_executor`] for an executor that ends each resident
     /// PTY's output, as every current executor advertises.
-    #[cfg(test)]
-    pub(crate) fn attach_executor_ending_output(
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn attach_executor_ending_output(
         &self,
         sender: mpsc::UnboundedSender<ExecutorMessage>,
     ) -> u64 {
@@ -673,7 +673,7 @@ impl Fleet {
                 .is_ok()
     }
 
-    pub(crate) fn named_executor_is_connected(&self, executor_name: &str) -> bool {
+    pub fn named_executor_is_connected(&self, executor_name: &str) -> bool {
         self.lock_connections().values().any(|entry| {
             !entry.sender.is_closed()
                 && executor_names_match(&executor_public_name(entry), executor_name)

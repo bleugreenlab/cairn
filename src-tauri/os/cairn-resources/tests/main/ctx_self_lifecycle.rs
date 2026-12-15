@@ -161,7 +161,7 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     let summary_uri = "cairn://p/csl/1/1/worker/summary";
 
     // --- ctx-self living doc: create then patch repeatedly -----------------
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(scratch_uri, "create", json!({"note": "v1"})),
     )
@@ -169,14 +169,18 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     // A ctx-self write never advances the job: terminal output still missing.
     assert_eq!(job_status(&db).await, "blocked");
 
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(scratch_uri, "patch", json!({"extra": "more"})),
     )
     .await;
     assert_eq!(job_status(&db).await, "blocked");
 
-    common::change_resource(&orch, write_to(scratch_uri, "patch", json!({"note": "v3"}))).await;
+    crate::callback_fixtures::change_resource(
+        &orch,
+        write_to(scratch_uri, "patch", json!({"note": "v3"})),
+    )
+    .await;
     assert_eq!(job_status(&db).await, "blocked");
 
     // Per-name version chain: scratch owns [1,2,3]; the terminal name has none.
@@ -186,7 +190,7 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     // Addressable as a named resource; patch is a shallow per-key merge, so the
     // first-create `note` plus the later `extra` both survive, with `note`
     // overwritten by v3.
-    let rendered = common::read_resource(&orch, scratch_uri).await;
+    let rendered = crate::callback_fixtures::read_resource(&orch, scratch_uri).await;
     assert!(
         rendered.contains("v3"),
         "latest note in resource: {rendered}"
@@ -194,7 +198,7 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     assert!(rendered.contains("more"), "merged key survives: {rendered}");
 
     // --- terminal output: gates on user-confirm, then advances -------------
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(summary_uri, "create", json!({"result": "done"})),
     )
@@ -205,8 +209,8 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     // The filing thread confirms the gate (the reserved `confirmed` key on a
     // patch).
     // The lead reads the report it confirms.
-    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
-    common::change_resource_as_run(
+    crate::callback_fixtures::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         write_to(summary_uri, "patch", json!({"confirmed": true})),
         Some("run-lead"),
@@ -268,13 +272,13 @@ async fn status_done_confirms_a_pending_report_only_for_its_gate_owner() {
     let orch = orchestrator(&temp, db.clone());
     let summary_uri = "cairn://p/csl/1/1/worker/summary";
     let issue_uri = "cairn://p/csl/1";
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(summary_uri, "create", json!({"result": "findings"})),
     )
     .await;
 
-    let refused = common::change_resource_as_run(
+    let refused = crate::callback_fixtures::change_resource_as_run(
         &orch,
         write_to(issue_uri, "patch", json!({"status": "done"})),
         Some("run-worker"),
@@ -287,7 +291,7 @@ async fn status_done_confirms_a_pending_report_only_for_its_gate_owner() {
     assert_ne!(status.as_deref(), Some("done"));
 
     // Resolving done confirms the report, so the gate owner must have read it.
-    let unread = common::change_resource_as_run(
+    let unread = crate::callback_fixtures::change_resource_as_run(
         &orch,
         write_to(issue_uri, "patch", json!({"status": "done"})),
         Some("run-lead"),
@@ -301,8 +305,8 @@ async fn status_done_confirms_a_pending_report_only_for_its_gate_owner() {
         common::scalar_text_by_id(&db, "SELECT status FROM issues WHERE id = ?1", "i-1").await;
     assert_ne!(status.as_deref(), Some("done"));
 
-    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
-    let confirmed = common::change_resource_as_run(
+    crate::callback_fixtures::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
+    let confirmed = crate::callback_fixtures::change_resource_as_run(
         &orch,
         write_to(issue_uri, "patch", json!({"status": "done"})),
         Some("run-lead"),
@@ -328,7 +332,7 @@ async fn artifact_reads_tell_declared_names_from_unknown_ones() {
     seed(&db).await;
     let orch = orchestrator(&temp, db.clone());
 
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(
             "cairn://p/csl/1/1/worker/zzz",
@@ -339,7 +343,8 @@ async fn artifact_reads_tell_declared_names_from_unknown_ones() {
     .await;
     assert_eq!(job_status(&db).await, "blocked");
 
-    let reread = common::read_resource(&orch, "cairn://p/csl/1/1/worker/zzz").await;
+    let reread =
+        crate::callback_fixtures::read_resource(&orch, "cairn://p/csl/1/1/worker/zzz").await;
     assert!(reread.contains("borrowed-shape-proof"), "{reread}");
 }
 
@@ -376,7 +381,7 @@ async fn an_auto_report_resolves_its_issue_done_at_handoff_and_leaves_the_queue(
     assert!(execution_is_live(&db).await);
 
     let summary_uri = "cairn://p/csl/1/1/worker/summary";
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(summary_uri, "create", json!({"result": "measured"})),
     )
@@ -409,14 +414,14 @@ async fn a_report_confirmed_first_resolves_when_a_non_job_branch_finishes_last()
     .unwrap();
     let orch = orchestrator(&temp, db.clone());
     let summary_uri = "cairn://p/csl/1/1/worker/summary";
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(summary_uri, "create", json!({"result": "findings"})),
     )
     .await;
     // The lead reads the report it confirms.
-    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
-    common::change_resource_as_run(
+    crate::callback_fixtures::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         write_to(summary_uri, "patch", json!({"confirmed": true})),
         Some("run-lead"),
@@ -455,7 +460,7 @@ async fn the_drain_resolves_recorded_intent_and_never_backfills() {
     let db = Arc::new(db);
     seed(&db).await;
     let orch = orchestrator(&temp, db.clone());
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(
             "cairn://p/csl/1/1/worker/summary",
@@ -501,12 +506,12 @@ async fn a_deferred_report_holds_its_issue() {
     seed(&db).await;
     let orch = orchestrator(&temp, db.clone());
     let summary_uri = "cairn://p/csl/1/1/worker/summary";
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(summary_uri, "create", json!({"result": "draft"})),
     )
     .await;
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         write_to(
             summary_uri,
@@ -555,7 +560,7 @@ async fn a_report_waits_on_review_in_its_seat_and_done_hands_the_seat_on() {
     .unwrap();
 
     let summary_uri = "cairn://p/csl/1/1/worker/summary";
-    common::change_resource(
+    crate::callback_fixtures::change_resource(
         &orch,
         write_to(summary_uri, "create", json!({"result": "findings"})),
     )
@@ -577,9 +582,9 @@ async fn a_report_waits_on_review_in_its_seat_and_done_hands_the_seat_on() {
 
     // The lead reads the report it confirms.
 
-    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
+    crate::callback_fixtures::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         write_to(summary_uri, "patch", json!({"confirmed": true})),
         Some("run-lead"),

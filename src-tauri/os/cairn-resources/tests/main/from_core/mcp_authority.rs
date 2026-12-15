@@ -1,6 +1,6 @@
-//! Moved from cairn-core `mcp/handlers/authority.rs` (`tests`).
+//! Moved from cairn-core `authorization/authority_prompt.rs` (`tests`).
 
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 
 /// Two items of one `write` that each cross an authority boundary raise a
 /// card each under the one tool call, in turn, and both are reported once
@@ -8,7 +8,7 @@ use cairn_core::internal::mcp::types::McpCallbackRequest;
 /// first on `(run_id, tool_use_id)` and fail to store.
 #[tokio::test]
 async fn two_items_needing_approval_in_one_write_each_raise_a_card() {
-    use cairn_core::internal::mcp::handlers::permission::{
+    use cairn_core::internal::authorization::permission::{
         resolve_permission_request,
         testing::{desktop_approval, seed_allow_all_permission, test_orchestrator},
         PermissionAnswer, PermissionDecision,
@@ -41,7 +41,7 @@ async fn two_items_needing_approval_in_one_write_each_raise_a_card() {
     let write = {
         let (orch, request) = (orch.clone(), request.clone());
         cairn_common::task::spawn(async move {
-            cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await
+            cairn_mcp::handlers::write::handle_write(&orch, &request).await
         })
     };
     for card in 1..=2 {
@@ -170,7 +170,7 @@ fn two_mcp_servers(tool_use_id: &str) -> McpCallbackRequest {
 #[tokio::test]
 async fn a_re_dispatched_write_takes_an_answer_given_inside_the_inline_budget() {
     use cairn_core::internal::agent_process::process::RunHandle;
-    use cairn_core::internal::mcp::handlers::permission::{
+    use cairn_core::internal::authorization::permission::{
         resolve_permission_request,
         testing::{
             desktop_approval, seed_allow_all_permission, seed_two_sessions, test_orchestrator,
@@ -214,7 +214,7 @@ async fn a_re_dispatched_write_takes_an_answer_given_inside_the_inline_budget() 
     let write = {
         let (orch, request) = (orch.clone(), two_mcp_servers("toolu-redispatch"));
         cairn_common::task::spawn(async move {
-            cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await
+            cairn_mcp::handlers::write::handle_write(&orch, &request).await
         })
     };
     for card in 1..=2 {
@@ -281,7 +281,7 @@ async fn a_re_dispatched_write_takes_an_answer_given_inside_the_inline_budget() 
 #[tokio::test]
 async fn an_answer_whose_call_lost_its_process_fails_the_write_and_tells_the_job_once() {
     use cairn_core::internal::agent_process::process::RunHandle;
-    use cairn_core::internal::mcp::handlers::permission::{
+    use cairn_core::internal::authorization::permission::{
         resolve_permission_request,
         testing::{
             desktop_approval, seed_allow_all_permission, seed_two_sessions, test_orchestrator,
@@ -313,7 +313,7 @@ async fn an_answer_whose_call_lost_its_process_fails_the_write_and_tells_the_job
     let write = {
         let (orch, request) = (orch.clone(), two_mcp_servers("toolu-lost"));
         cairn_common::task::spawn(async move {
-            cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await
+            cairn_mcp::handlers::write::handle_write(&orch, &request).await
         })
     };
     let pending = next_card(&orch, &write, 1).await;

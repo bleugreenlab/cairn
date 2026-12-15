@@ -89,7 +89,7 @@ pub(crate) async fn read_project_headlines(
 ) -> Result<String, String> {
     let query = parse_params(project, params, limits)?;
     let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(db, project).await?;
+        cairn_core::internal::callback::run_context::project_id_by_key(db, project).await?;
     let project = cairn_uri::canonical_project(project);
     let merged = headlines::merged(db, &project_id, &query.filter).await?;
     if query.json {

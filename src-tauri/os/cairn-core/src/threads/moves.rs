@@ -156,7 +156,7 @@ pub struct ThreadMove {
     pub parents: Vec<Thread>,
     pub took_former_address: Option<super::aliases::TakenAddress>,
     pub handover: Handover,
-    mooted: crate::mcp::handlers::planning::MootedForwards,
+    mooted: crate::authorization::prompts::MootedForwards,
 }
 
 impl ThreadMove {
@@ -700,7 +700,7 @@ async fn hand_questions_conn(
     process_state: &crate::agent_process::process::AgentProcessState,
 ) -> DbResult<(
     Vec<HandedQuestion>,
-    crate::mcp::handlers::planning::MootedForwards,
+    crate::authorization::prompts::MootedForwards,
 )> {
     let mut rows = conn
         .query(
@@ -720,7 +720,7 @@ async fn hand_questions_conn(
     }
     drop(rows);
     let mut handed = Vec::new();
-    let mut mooted = crate::mcp::handlers::planning::MootedForwards::default();
+    let mut mooted = crate::authorization::prompts::MootedForwards::default();
     for (prompt_id, job_id, segment) in open {
         // An issue's job beneath the thread is the operator's, whatever the
         // thread's place: only the thread's own session and tasks move.
@@ -741,14 +741,14 @@ async fn hand_questions_conn(
             segment,
         ) {
             (Some(home), Some(segment)) => {
-                crate::mcp::handlers::planning::question_uri_under_home(&home, &segment)
+                crate::authorization::prompts::question_uri_under_home(&home, &segment)
             }
             _ => None,
         }
         .unwrap_or_else(|| format!("question {prompt_id}"));
         let mut forwarded = false;
         if matches!(from, Reader::Thread { .. }) {
-            let closed = crate::mcp::handlers::planning::moot_forwards_of_handed_question_conn(
+            let closed = crate::authorization::prompts::moot_forwards_of_handed_question_conn(
                 conn,
                 &prompt_id,
                 to.label(),

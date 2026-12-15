@@ -79,7 +79,7 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin.clone())

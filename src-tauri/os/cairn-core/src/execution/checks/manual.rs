@@ -282,7 +282,7 @@ pub(super) struct ManualCheckCoordinate {
 /// Preparation refusals remain typed until the request's durable terminal reply.
 #[derive(Debug)]
 pub(crate) enum ManualCheckError {
-    Capture(crate::mcp::handlers::branch::RevisionCaptureError),
+    Capture(crate::runs::branch::RevisionCaptureError),
     Other(String),
 }
 
@@ -323,7 +323,7 @@ pub(super) async fn capture_manual_check_coordinate(
         // does not manage: its head is taken as it stands.
         ManualCheckRevision::OwnHead => match row.branch.as_deref() {
             Some(branch) => {
-                let revision = crate::mcp::handlers::branch::resolve_own_branch_revision(
+                let revision = crate::runs::branch::resolve_own_branch_revision(
                     orch,
                     &row.project_id,
                     branch,
@@ -417,7 +417,7 @@ pub(super) async fn capture_managed_for_check(
     revision: TypedRevision,
     request_named: Option<CheckRequestNamed>,
 ) -> Result<CapturedRevision, ManualCheckError> {
-    use crate::mcp::handlers::branch::CapturePurpose;
+    use crate::runs::branch::CapturePurpose;
     let store = manual_check_store(orch, &revision.project_path).await?;
     let purpose = match request_named {
         Some(CheckRequestNamed {
@@ -429,7 +429,7 @@ pub(super) async fn capture_managed_for_check(
         },
         None => CapturePurpose::Check,
     };
-    crate::mcp::handlers::branch::capture_revision(orch, revision, store, purpose)
+    crate::runs::branch::capture_revision(orch, revision, store, purpose)
         .await
         .map_err(ManualCheckError::Capture)
 }
@@ -547,7 +547,7 @@ pub(crate) async fn classify_manual_check_revision(
     job_id: &str,
     branch: &str,
 ) -> Result<ManualCheckRevision, String> {
-    use crate::mcp::handlers::branch::{
+    use crate::runs::branch::{
         capture_revision, resolve_typed_revision, CapturePurpose, RevisionAuthority,
         RevisionCaptureError, RevisionScope,
     };
@@ -572,9 +572,9 @@ pub(crate) async fn classify_manual_check_revision(
 }
 
 pub(super) fn manual_check_branch_refusal(
-    error: &crate::mcp::handlers::branch::BranchRefResolutionError,
+    error: &crate::runs::branch::BranchRefResolutionError,
 ) -> String {
-    use crate::mcp::handlers::branch::BranchRefResolutionError;
+    use crate::runs::branch::BranchRefResolutionError;
     match error {
         BranchRefResolutionError::Invalid { .. }
         | BranchRefResolutionError::Unresolvable { .. }

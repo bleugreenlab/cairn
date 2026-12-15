@@ -42,6 +42,15 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
 ];
 
+/// Single sites the scan allows, as (path under `os/`, needle, why).
+const EXEMPT_SITES: &[(&str, &str, &str)] = &[(
+    "cairn-mcp/src/mcp_gateway.rs",
+    "Client::builder()",
+    "the MCP gateway's client is the reqwest 0.13 one rmcp's streamable-HTTP transport takes; \
+     it verifies through rustls-platform-verifier, which loads no root store, by the decision \
+     recorded in cairn://p/cairn/5765",
+)];
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -90,6 +99,7 @@ fn only_cairn_tls_loads_the_platform_root_store() {
     );
 
     let mut findings = Vec::new();
+    let mut exempted = vec![false; EXEMPT_SITES.len()];
     for krate in &crates {
         let name = krate.file_name().unwrap().to_string_lossy();
         if EXEMPT.iter().any(|(exempt, _)| *exempt == name) {
@@ -100,22 +110,38 @@ fn only_cairn_tls_loads_the_platform_root_store() {
         files.sort();
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap();
+            let relative = file
+                .strip_prefix(os)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
             for (number, line) in text.lines().enumerate() {
                 if line.trim_start().starts_with("//") {
                     continue;
                 }
                 for (needle, instead) in FORBIDDEN {
-                    if contains_token(line, needle) {
-                        findings.push(format!(
-                            "{}:{}: `{needle}`: {instead}",
-                            file.strip_prefix(os).unwrap_or(&file).display(),
-                            number + 1
-                        ));
+                    if !contains_token(line, needle) {
+                        continue;
                     }
+                    if let Some(at) = EXEMPT_SITES
+                        .iter()
+                        .position(|(site, exempt, _)| *site == relative && exempt == needle)
+                    {
+                        exempted[at] = true;
+                        continue;
+                    }
+                    findings.push(format!("{relative}:{}: `{needle}`: {instead}", number + 1));
                 }
             }
         }
     }
+    let stale: Vec<_> = EXEMPT_SITES
+        .iter()
+        .zip(exempted)
+        .filter(|(_, used)| !used)
+        .map(|((site, needle, _), _)| format!("{site}: `{needle}`"))
+        .collect();
+    assert!(stale.is_empty(), "stale exempt sites: {stale:?}");
     assert!(
         findings.is_empty(),
         "TLS clients built outside cairn-tls:\n  {}",

@@ -2332,7 +2332,7 @@ mod tests {
             state,
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         db.execute_script(
@@ -2405,7 +2405,7 @@ mod tests {
             state,
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let ctx = GateContext::new(&rebooted, 2);

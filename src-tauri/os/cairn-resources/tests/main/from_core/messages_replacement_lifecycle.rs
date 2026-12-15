@@ -95,11 +95,11 @@ async fn an_answered_message_is_replaced_once_and_the_launch_adopts_the_installe
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn editing_an_opening_message_keeps_the_late_boundary_and_seed() {
-    use cairn_core::internal::mcp::handlers::read::batch::testing::read_batch_envelope;
     use cairn_core::runs::queries::restart_resume_tests::{seed_node_job, seed_turn};
     use cairn_core::runs::queries::{list_job_transcript_window, TranscriptWindow};
     use cairn_db::storage::events::job_history::{load_job_history, HistoryMode};
     use cairn_db::turso::params;
+    use cairn_mcp::handlers::read::batch::testing::read_batch_envelope;
 
     let job = "edit-inverted-opening";
     let run = "r-edit-inverted-opening";

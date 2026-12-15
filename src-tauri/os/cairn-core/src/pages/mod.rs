@@ -66,12 +66,12 @@ pub mod testing {
     use std::sync::Arc;
 
     pub async fn seeded() -> (Orchestrator, Arc<CapturingEmitter>) {
-        seeded_with(crate::resource_support::testing::port()).await
+        seeded_with(crate::surface_testing::surface_ports()).await
     }
 
     /// The seeded workspace, its orchestrator answering resources through `resources`.
     pub async fn seeded_with(
-        resources: Arc<dyn crate::resource_support::port::ResourcePort>,
+        resources: crate::surface_ports::SurfacePorts,
     ) -> (Orchestrator, Arc<CapturingEmitter>) {
         let local =
             LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("p.db"))

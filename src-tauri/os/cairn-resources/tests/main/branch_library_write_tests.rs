@@ -436,7 +436,7 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     assert_eq!(git(&["rev-parse", &format!("{}^", snapshot.sha())]), before);
-    let home = cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_by_run_id(
+    let home = cairn_core::internal::callback::run_context::lookup_home_uri_by_run_id(
         &repo.orch.db.local,
         "run-change",
     )

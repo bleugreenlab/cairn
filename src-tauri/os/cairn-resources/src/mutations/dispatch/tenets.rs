@@ -10,7 +10,7 @@
 
 use super::super::build_failure;
 use super::append_payload;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::tenets::{Amendment, Proposal, Proposer, TenetOrigin, TenetStatus};
@@ -45,7 +45,7 @@ async fn proposer(
     std::sync::Arc<cairn_core::internal::storage::LocalDb>,
     String,
 )> {
-    let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             build_failure(
@@ -61,10 +61,9 @@ async fn proposer(
     let proposer = Proposer::for_agent(&db, &agent, principal)
         .await
         .map_err(|error| build_failure(index, item, error))?;
-    let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-            .map_err(|error| build_failure(index, item, error))?;
+    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
     if proposer.project_id != project_id {
         return Err(build_failure(
             index,
@@ -303,10 +302,9 @@ async fn amend(
         ));
     }
     let db = orch.db.for_project(project).await;
-    let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-            .map_err(|error| build_failure(index, item, error))?;
+    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
     let number = tenet_number(&db, &project_id, key, index, item).await?;
     let (proposer, db, project_id) = match proposer(orch, request, project, index, item).await {
         Ok(found) => found,

@@ -202,7 +202,7 @@ pub struct EmbedSelection {
 /// takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum EmbedPurpose {
+pub enum EmbedPurpose {
     #[default]
     Document,
     Query,
@@ -212,7 +212,7 @@ pub(crate) enum EmbedPurpose {
 /// caller: no workspace default, no best offer.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct EmbedDoorRequest {
+pub struct EmbedDoorRequest {
     /// A catalog id or `provider/model`. Optional only so its absence is
     /// refused by name.
     #[serde(default)]
@@ -224,7 +224,7 @@ pub(crate) struct EmbedDoorRequest {
     #[serde(default)]
     pub width: Option<u32>,
     /// Whether the run door saves the reply into the caller's `$TMPDIR`
-    /// (`mcp/handlers/run/embed.rs`). Embedding ignores it.
+    /// (`cairn-mcp`'s `handlers/run/embed.rs`). Embedding ignores it.
     #[serde(default = "saved_by_default")]
     pub save: bool,
     /// What the deployment that embeds must keep to (zero data retention).
@@ -239,7 +239,7 @@ fn saved_by_default() -> bool {
 /// Input tokens, when the provider reported them.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct EmbedUsage {
+pub struct EmbedUsage {
     pub input_tokens: Option<u64>,
 }
 
@@ -247,7 +247,7 @@ pub(crate) struct EmbedUsage {
 /// exact `(model, dims)` the facet reports for them.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct EmbedOutcome {
+pub struct EmbedOutcome {
     pub vectors: Vec<Vec<f32>>,
     pub model: String,
     pub dims: u32,
@@ -767,7 +767,7 @@ impl Orchestrator {
     /// cannot return is refused by the facet's own selector, naming the widths
     /// it can. Usage is returned, not recorded, as it is for every embedding
     /// consumer.
-    pub(crate) async fn embed_named(
+    pub async fn embed_named(
         &self,
         project_id: Option<&str>,
         request: EmbedDoorRequest,
@@ -979,23 +979,18 @@ impl Orchestrator {
 
 /// The scripted hub these tests embed on, shared with the run handler's tests
 /// of the embed door and the read page's.
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     use cairn_models::interface::complete::{
         Complete, CompletionCall, CompletionError, CompletionReply,
     };
-    use cairn_models::interface::embed::{EmbedError, EmbedRequest, EmbedRoute, Purpose, Width};
-    use cairn_models::interface::{ModelScope, Models, SelectedOffer};
-    use cairn_models::types::catalog::{ServedVerb, Verb, VerbKind, Wire};
-    use cairn_models::types::embedding::{EmbeddingCapabilities, CAIRN_GATEWAY_KEY};
     use serde_json::{json, Value};
 
     use crate::credentials::{
-        ApiProvider, CustomEmbeddingModel, CustomModelPolicy, CustomProtocol, CustomSampling,
-        ProviderAuth,
+        CustomEmbeddingModel, CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth,
     };
     use crate::orchestrator::models::ModelRuntime;
     use crate::orchestrator::Orchestrator;
@@ -1006,8 +1001,7 @@ pub(crate) mod tests {
     /// a new route.
     #[test]
     fn a_query_route_is_resolved_again_when_its_endpoint_is_gone() {
-        use super::{route_lost, Once, Resolved};
-        use cairn_models::interface::complete::CompletionError;
+        use super::{route_lost, EmbedError, Once, Resolved};
         let routes: Resolved<String> = Resolved::new(std::time::Duration::from_secs(300));
         let endpoint = Mutex::new("sp1".to_string());
         let resolved = Mutex::new(0);
@@ -1055,14 +1049,14 @@ pub(crate) mod tests {
 
     /// An embeddings server that answers from a script and records requests.
     #[derive(Default)]
-    pub(crate) struct Scripted {
+    pub struct Scripted {
         replies: Mutex<VecDeque<Value>>,
-        requests: Mutex<Vec<(&'static str, Value)>>,
+        pub(super) requests: Mutex<Vec<(&'static str, Value)>>,
     }
 
     impl Scripted {
         /// A server that answers each request with the next of `replies`.
-        pub(crate) fn answering(replies: Vec<Value>) -> Self {
+        pub fn answering(replies: Vec<Value>) -> Self {
             Self {
                 replies: Mutex::new(replies.into()),
                 ..Self::default()
@@ -1070,7 +1064,7 @@ pub(crate) mod tests {
         }
 
         /// Every request body, in order.
-        pub(crate) fn bodies(&self) -> Vec<Value> {
+        pub fn bodies(&self) -> Vec<Value> {
             self.requests
                 .lock()
                 .unwrap()
@@ -1080,7 +1074,7 @@ pub(crate) mod tests {
         }
 
         /// How many texts each request carried, in order.
-        pub(crate) fn batch_sizes(&self) -> Vec<usize> {
+        pub fn batch_sizes(&self) -> Vec<usize> {
             self.requests
                 .lock()
                 .unwrap()
@@ -1092,7 +1086,7 @@ pub(crate) mod tests {
 
     /// An OpenAI-wire reply of `count` four-wide vectors, each starting with
     /// its in-batch index so order can be read back.
-    pub(crate) fn hub_reply(count: usize) -> Value {
+    pub fn hub_reply(count: usize) -> Value {
         let data: Vec<Value> = (0..count)
             .map(|index| json!({"index": index, "embedding": [index as f32, 0.5, 0.5, 0.5]}))
             .collect();
@@ -1117,45 +1111,14 @@ pub(crate) mod tests {
         }
     }
 
-    fn offer(provider: &str, model: &str) -> SelectedOffer {
-        SelectedOffer {
-            provider: provider.into(),
-            model: model.into(),
-            served: ServedVerb {
-                verb: Verb::Embed(EmbeddingCapabilities::cairn_gateway()),
-                wire: Wire::OpenAiEmbeddings,
-            },
-        }
-    }
-
-    fn header_names(route: &EmbedRoute) -> Vec<String> {
-        let EmbedRoute::OpenAi(endpoint) = route else {
-            panic!("an OpenAI route")
-        };
-        endpoint
-            .headers
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    fn url(route: &EmbedRoute) -> &str {
-        match route {
-            EmbedRoute::OpenAi(endpoint) => &endpoint.url,
-            EmbedRoute::Gateway(endpoint) => &endpoint.url,
-        }
-    }
-
     /// A workspace whose one provider is a chat hub declaring one embedding
     /// model, answering from `replies`.
-    pub(crate) async fn workspace_with_hub(
-        replies: Vec<Value>,
-    ) -> (Orchestrator, Arc<Scripted>, String) {
+    pub async fn workspace_with_hub(replies: Vec<Value>) -> (Orchestrator, Arc<Scripted>, String) {
         workspace_with_hub_of(4, replies).await
     }
 
     /// [`workspace_with_hub`] whose embedding model is `dims` wide.
-    pub(crate) async fn workspace_with_hub_of(
+    pub async fn workspace_with_hub_of(
         dims: u32,
         replies: Vec<Value>,
     ) -> (Orchestrator, Arc<Scripted>, String) {
@@ -1187,6 +1150,49 @@ pub(crate) mod tests {
         let key = cairn_models::types::catalog::custom_key(&account.id);
         orch.refresh_provider_model_catalog_blocking(&key);
         (orch, scripted, key)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::testing::*;
+    use std::sync::Arc;
+
+    use cairn_models::interface::embed::{EmbedError, EmbedRequest, EmbedRoute, Purpose, Width};
+    use cairn_models::interface::{ModelScope, Models, SelectedOffer};
+    use cairn_models::types::catalog::{ServedVerb, Verb, VerbKind, Wire};
+    use cairn_models::types::embedding::{EmbeddingCapabilities, CAIRN_GATEWAY_KEY};
+    use serde_json::json;
+
+    use crate::credentials::{ApiProvider, ProviderAuth};
+
+    fn offer(provider: &str, model: &str) -> SelectedOffer {
+        SelectedOffer {
+            provider: provider.into(),
+            model: model.into(),
+            served: ServedVerb {
+                verb: Verb::Embed(EmbeddingCapabilities::cairn_gateway()),
+                wire: Wire::OpenAiEmbeddings,
+            },
+        }
+    }
+
+    fn header_names(route: &EmbedRoute) -> Vec<String> {
+        let EmbedRoute::OpenAi(endpoint) = route else {
+            panic!("an OpenAI route")
+        };
+        endpoint
+            .headers
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn url(route: &EmbedRoute) -> &str {
+        match route {
+            EmbedRoute::OpenAi(endpoint) => &endpoint.url,
+            EmbedRoute::Gateway(endpoint) => &endpoint.url,
+        }
     }
 
     fn request(purpose: Purpose) -> EmbedRequest {
@@ -1662,7 +1668,7 @@ pub(crate) mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .subscriptions(Arc::new(cairn_models::subscription::Unsubscribed))
         .build();

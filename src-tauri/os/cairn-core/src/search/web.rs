@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use super::reads::{self, OutboundCall, StoredResult, WebAudit, STORED_DEPTH};
 use super::resource::Scrubber;
+use crate::callback::types::McpCallbackRequest;
 use crate::embeddings::turns::elapsed_ms;
-use crate::mcp::types::McpCallbackRequest;
 use crate::models::Excerpt;
 use crate::resource_support::paging::{record_end, RecordPage};
 
@@ -81,7 +81,7 @@ pub(super) async fn run(
         audit.refusal = Some("principal");
         return Err("Web search needs an authenticated agent run".into());
     }
-    let Ok(agent) = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await
+    let Ok(agent) = crate::callback::run_context::authenticated_agent(&orch.db, request).await
     else {
         audit.status = Some("refused");
         audit.refusal = Some("principal");
@@ -629,7 +629,7 @@ mod tests {
                 assert!(local < web);
                 assert!(automatic.body[web..].contains("From the web, via Fixture: "));
                 assert!(!automatic.body.contains("kept at"));
-                crate::mcp::handlers::read::batch::mark_opened_results(
+                crate::search::opened::mark_opened_results(
                     &orch,
                     &request,
                     "r",
@@ -663,7 +663,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert!(!local_only.body.contains("from the web"));
-                let external = crate::mcp::api_client::origin(
+                let external = crate::callback::api_client::origin(
                     &cairn_db::storage::served_api::ServedApiClient {
                         id: "cli_00aa".into(),
                         workspace_id: "default".into(),

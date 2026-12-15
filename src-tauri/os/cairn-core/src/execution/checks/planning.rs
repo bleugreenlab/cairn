@@ -1986,7 +1986,7 @@ pub(super) async fn settle_unrecordable_delivery(
 
 /// Why a branch's tip moved, as far as a review wave running on it is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BranchAdvance {
+pub enum BranchAdvance {
     /// A commit sealed onto the branch: the change the branch claims is a
     /// different change now.
     Commit,
@@ -2047,7 +2047,7 @@ impl BranchAdvance {
 /// Uses the same cancellation token as explicit cancellation, while recording
 /// evidence on every sharing wave's own attempt, including waves still planning.
 /// A captured token binds cancellation to that wave rather than its successor.
-pub(crate) async fn cancel_stale_review_on_branch_advance(
+pub async fn cancel_stale_review_on_branch_advance(
     orch: &Orchestrator,
     job_id: &str,
     advance: BranchAdvance,
@@ -2514,7 +2514,7 @@ where
             let mut pending_publication = None;
             loop {
                 board.transition(index, "running", None);
-                let stream_id = crate::mcp::handlers::run::check_stream_id(tool_use_id, index);
+                let stream_id = crate::runs::batches::checks::check_stream_id(tool_use_id, index);
                 let command = if uncached_retry {
                     uncached_retry_command(&plan.command)
                 } else {
@@ -3906,7 +3906,7 @@ pub(super) async fn submit_review_check(
 }
 
 #[derive(Debug)]
-pub(crate) enum ReviewTreeGateResult {
+pub enum ReviewTreeGateResult {
     Green,
     CheckFailed {
         name: String,
@@ -3955,7 +3955,7 @@ pub(super) fn key_review_tree_plans(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn verify_review_tree(
+pub async fn verify_review_tree(
     orch: &Orchestrator,
     result_db: std::sync::Arc<LocalDb>,
     project_id: &str,

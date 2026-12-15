@@ -886,7 +886,7 @@ note: function defined here
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let proof = |krate: &str| library_proof(&[host], &[krate]);
@@ -1090,7 +1090,7 @@ note: function defined here
                     move |index, _command, _stream| {
                         record.lock().unwrap().push(plans[index].0.name.clone());
                         async {
-                            Ok::<_, String>(crate::mcp::handlers::run::CheckExecResult {
+                            Ok::<_, String>(crate::runs::batches::checks::CheckExecResult {
                                 exit_code: Some(0),
                                 output: "ok".into(),
                                 timed_out: false,
@@ -1229,7 +1229,7 @@ note: function defined here
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .jj_binary_path(bin)
         .build();
@@ -1292,7 +1292,7 @@ note: function defined here
                     &[],
                     consumer != CheckConsumer::TurnEnd,
                     move |_, _, _| async move {
-                        Ok::<_, String>(crate::mcp::handlers::run::CheckExecResult {
+                        Ok::<_, String>(crate::runs::batches::checks::CheckExecResult {
                             exit_code: Some(101),
                             output: output.clone(),
                             timed_out: false,
@@ -1459,7 +1459,7 @@ note: function defined here
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .jj_binary_path(bin.clone())
         .build();
@@ -1800,7 +1800,7 @@ error: script \"test:rust:full\" exited with code 101
                 record.lock().unwrap().push(name);
                 let provenance = provenance(&platform);
                 async move {
-                    Ok::<_, String>(crate::mcp::handlers::run::CheckExecResult {
+                    Ok::<_, String>(crate::runs::batches::checks::CheckExecResult {
                         exit_code: Some(exit),
                         output,
                         timed_out: false,
@@ -1947,7 +1947,7 @@ error: script \"test:rust:full\" exited with code 101
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .jj_binary_path(bin.clone())
         .build();
@@ -2531,7 +2531,7 @@ error: script \"test:rust:full\" exited with code 101
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .jj_binary_path(bin.clone())
         .build();

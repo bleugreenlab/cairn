@@ -139,7 +139,7 @@ async fn an_opening_reaches_the_first_turn_once_across_a_replayed_birth() {
         db,
         Arc::new(TestServicesBuilder::new().build()),
         config,
-        Arc::new(crate::ResourcesHost),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
     let (replayed, _starts, _backend) = install_recording_backend(&orch);

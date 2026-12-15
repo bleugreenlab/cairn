@@ -615,8 +615,9 @@ async fn earlier_saves(
     orch: &Orchestrator,
     project: &ProjectSourceContext,
 ) -> Result<Earlier, String> {
-    use crate::pr_data::actions::{
-        discard_request_branch, request_publication_pending, retire_request_branch,
+    use crate::merge_requests::landing_journal::request_publication_pending;
+    use crate::orchestrator::landing::request_branch::{
+        discard_request_branch, retire_request_branch,
     };
     let Some(root) =
         git_text(&project.checkout, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
@@ -1174,7 +1175,7 @@ async fn left_behind(orch: &Orchestrator, project: &ProjectSourceContext) -> Opt
     }
     crate::orchestrator::stranded_checkout::because(
         &default,
-        &crate::pr_data::helpers::LeftBehind::Untracked(files),
+        &crate::merge_requests::helpers::LeftBehind::Untracked(files),
     )
 }
 
@@ -1718,9 +1719,12 @@ async fn land_on_default(
     files: &[RepoFile],
     message: &str,
 ) -> Result<OperatorSaveReceipt, String> {
-    use crate::pr_data::actions::{
-        discard_request_branch, land_request_commit, request_publication_pending,
-        retire_request_branch, RequestCheckout, RequestLandingError,
+    use crate::merge_requests::landing_journal::request_publication_pending;
+    use crate::orchestrator::landing::request_branch::{
+        discard_request_branch, retire_request_branch,
+    };
+    use crate::orchestrator::landing::transaction::{
+        land_request_commit, RequestCheckout, RequestLandingError,
     };
     // A tracked file with uncommitted edits is refused: landing it whole would
     // carry those edits onto the default branch behind the operator's back,
@@ -1800,7 +1804,7 @@ async fn land_on_default(
             });
         };
         create_request_branch(orch, &project.project_id, &store, &branch, &commit).await?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         before_landing::reached();
         let title = message.lines().next().unwrap_or(message);
         match land_request_commit(
@@ -1838,7 +1842,7 @@ async fn land_on_default(
                 // Published only once the landing's own journal says origin's
                 // acceptance is recorded; landing recovery settles one that
                 // is still pending.
-                let has_remote = crate::mcp::git::has_remote(&project.checkout);
+                let has_remote = crate::git::has_remote(&project.checkout);
                 // `Some(true)` pending, `Some(false)` recorded, `None` unreadable.
                 let pending = if has_remote {
                     match crate::execution::routing::owning_db_for_project(
@@ -2050,7 +2054,7 @@ async fn create_request_branch(
             store,
             &[branch],
             "place an operator settings save",
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+            crate::orchestrator::STORE_LOCK_TIMEOUT,
         )
         .await
         .map_err(unplaced)?;
@@ -2150,18 +2154,18 @@ fn switch_checkout(
 
 /// A test's hook between a save's commit and its landing, where a tip that
 /// moves sends the landing back as `BaseMoved`.
-#[cfg(test)]
-pub(crate) mod before_landing {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod before_landing {
     use std::sync::Mutex;
 
     type Hook = Box<dyn FnMut() + Send>;
     static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 
-    pub(crate) fn set(hook: impl FnMut() + Send + 'static) {
+    pub fn set(hook: impl FnMut() + Send + 'static) {
         *HOOK.lock().unwrap() = Some(Box::new(hook));
     }
 
-    pub(crate) fn clear() {
+    pub fn clear() {
         *HOOK.lock().unwrap() = None;
     }
 

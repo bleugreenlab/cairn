@@ -137,7 +137,7 @@ async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
                 .local
                 .write(|conn| {
                     Box::pin(async move {
-                        cairn_core::internal::mcp::handlers::run::detached::queue_notice(
+                        cairn_core::internal::runs::batches::detached::queue_notice(
                             conn,
                             "j",
                             "req-1",
@@ -1857,7 +1857,7 @@ async fn job_about_to_prepare(name: &str) -> Option<(tempfile::TempDir, Orchestr
             state,
             Arc::new(services),
             config_dir,
-            Arc::new(cairn_resources::ResourcesHost),
+            cairn_resources::testing::test_surface_ports(),
         )
         .build(),
     ))

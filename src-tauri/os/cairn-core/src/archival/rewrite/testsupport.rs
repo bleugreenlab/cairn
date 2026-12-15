@@ -1,18 +1,17 @@
 use super::*;
 use cairn_db::turso::params;
 
-pub(crate) use crate::storage::event_fixture::{
+pub use crate::storage::event_fixture::{
     assistant_read, assistant_run, assistant_text, assistant_thinking, assistant_tool,
-    assistant_write, assistant_write_dup_tool_input, render_targets as rendered, system_event,
-    system_init_claude, system_init_codex, system_prompt, tool_result as read_result, user_text,
-    write_result,
+    assistant_write, assistant_write_dup_tool_input, system_event, system_init_claude,
+    system_init_codex, system_prompt, tool_result as read_result, user_text, write_result,
 };
-pub(crate) use crate::storage::events::reconstruct::{reconstruct_events, STUB_PREFIX};
-pub(crate) use crate::storage::events::testutil::{commit_all, git, init_repo, write_file};
-pub(crate) use crate::storage::migrated_test_db;
+pub use crate::storage::events::reconstruct::{reconstruct_events, STUB_PREFIX};
+pub use crate::storage::events::testutil::{commit_all, git, init_repo, write_file};
+pub use crate::storage::migrated_test_db;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn insert_event(
+pub async fn insert_event(
     db: &LocalDb,
     id: &str,
     run_id: &str,
@@ -53,11 +52,7 @@ pub(crate) async fn insert_event(
 /// Seed the workspace → project → execution `exec` → job `job` → run `run`
 /// chain over `repo_path`. With `with_task`, a child task job and run share the
 /// execution.
-pub(crate) async fn seed_chain(db: &LocalDb, repo_path: &str, with_task: bool) {
-    // Every archival roundtrip test seeds this chain, so it is the shared setup
-    // point that registers the archived-file renderer reconstruction sources
-    // through the registry.
-    crate::mcp::handlers::read::register_archived_file_renderer();
+pub async fn seed_chain(db: &LocalDb, repo_path: &str, with_task: bool) {
     let repo_path = repo_path.to_string();
     db.write(move |conn| {
         let repo_path = repo_path.clone();
@@ -112,7 +107,7 @@ pub(crate) async fn seed_chain(db: &LocalDb, repo_path: &str, with_task: bool) {
     .unwrap();
 }
 
-pub(crate) async fn load_events(db: &LocalDb) -> Vec<Event> {
+pub async fn load_events(db: &LocalDb) -> Vec<Event> {
     db.query_all(
         format!(
             "SELECT {EVENT_COLUMNS} FROM events
@@ -129,21 +124,18 @@ pub(crate) async fn load_events(db: &LocalDb) -> Vec<Event> {
     .unwrap()
 }
 
-pub(crate) fn tool_result_of(event: &Event) -> String {
+pub fn tool_result_of(event: &Event) -> String {
     let value: Value = serde_json::from_str(&event.data).unwrap();
     value["toolResult"].as_str().unwrap().to_string()
 }
 
 /// Archive execution `exec`, with or without a range.
-pub(crate) async fn archive(
-    db: &LocalDb,
-    range: Option<ArchiveRange>,
-) -> Result<ArchiveSummary, String> {
+pub async fn archive(db: &LocalDb, range: Option<ArchiveRange>) -> Result<ArchiveSummary, String> {
     archive_ranges(db, range.into_iter().collect()).await
 }
 
 /// Archive execution `exec` across several branch ranges.
-pub(crate) async fn archive_ranges(
+pub async fn archive_ranges(
     db: &LocalDb,
     ranges: Vec<ArchiveRange>,
 ) -> Result<ArchiveSummary, String> {
@@ -159,7 +151,7 @@ pub(crate) async fn archive_ranges(
 
 /// The range a branch occupies against `main`, resolved with plain git exactly
 /// as `live_branch_range` resolves it from the jj store.
-pub(crate) fn branch_range(repo: &Path, branch: &str) -> ArchiveRange {
+pub fn branch_range(repo: &Path, branch: &str) -> ArchiveRange {
     let tip = git(repo, &["rev-parse", branch]).trim().to_string();
     let target_head = git(repo, &["rev-parse", "main"]).trim().to_string();
     let base = git(repo, &["merge-base", branch, "main"])
@@ -176,26 +168,26 @@ pub(crate) fn branch_range(repo: &Path, branch: &str) -> ArchiveRange {
     }
 }
 
-pub(crate) struct Fixture {
+pub struct Fixture {
     _dir: tempfile::TempDir,
-    pub(crate) repo: PathBuf,
+    pub repo: PathBuf,
     /// `main`, and the fork point of `work`.
-    pub(crate) anchor: String,
+    pub anchor: String,
     /// The work commit a write reports.
-    pub(crate) w1: String,
+    pub w1: String,
     /// An out-of-band commit on `work` after W1, reported by no event.
-    pub(crate) drift: String,
+    pub drift: String,
 }
 
 impl Fixture {
-    pub(crate) fn range(&self) -> ArchiveRange {
+    pub fn range(&self) -> ArchiveRange {
         branch_range(&self.repo, "work")
     }
 }
 
 /// One repository: `main` holds the anchor; `work` forks from it with the work
 /// commit W1 and then an out-of-band drift commit.
-pub(crate) fn build_fixture() -> Fixture {
+pub fn build_fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().to_path_buf();
     init_repo(&repo);
@@ -217,13 +209,13 @@ pub(crate) fn build_fixture() -> Fixture {
     }
 }
 
-pub(crate) fn short(repo: &Path, sha: &str) -> String {
+pub fn short(repo: &Path, sha: &str) -> String {
     git(repo, &["rev-parse", "--short", sha]).trim().to_string()
 }
 
 /// The file store a migrated test database carries (see
 /// `LocalDb::open_migrated_for_test`).
-pub(crate) fn archive_root(db: &LocalDb) -> PathBuf {
+pub fn archive_root(db: &LocalDb) -> PathBuf {
     db.path().with_extension("archive")
 }
 
@@ -240,13 +232,13 @@ fn archive_objects(db: &LocalDb) -> Vec<PathBuf> {
 
 /// Objects in this database's file store: segment blobs, plus a range pack for
 /// an archival that wrote one.
-pub(crate) async fn blob_count(db: &LocalDb) -> i64 {
+pub async fn blob_count(db: &LocalDb) -> i64 {
     archive_objects(db).len() as i64
 }
 
 /// Rows left in the private `archival_blobs` table, which archival no longer
 /// writes.
-pub(crate) async fn blob_row_count(db: &LocalDb) -> i64 {
+pub async fn blob_row_count(db: &LocalDb) -> i64 {
     db.query_one("SELECT COUNT(*) FROM archival_blobs", (), |row| row.i64(0))
         .await
         .unwrap()
@@ -254,19 +246,19 @@ pub(crate) async fn blob_row_count(db: &LocalDb) -> i64 {
 
 /// Remove one object from this database's file store, as a lost or collected
 /// object would be.
-pub(crate) fn drop_store_object(db: &LocalDb, hash: &str) {
+pub fn drop_store_object(db: &LocalDb, hash: &str) {
     let path = archive_root(db).join("objects").join(&hash[..2]).join(hash);
     std::fs::remove_file(&path).unwrap_or_else(|e| panic!("removing {}: {e}", path.display()));
 }
 
 /// Remove every object from this database's file store.
-pub(crate) fn drop_store_objects(db: &LocalDb) {
+pub fn drop_store_objects(db: &LocalDb) {
     for object in archive_objects(db) {
         std::fs::remove_file(object).unwrap();
     }
 }
 
-pub(crate) async fn storage_mode(db: &LocalDb, id: &str) -> Option<String> {
+pub async fn storage_mode(db: &LocalDb, id: &str) -> Option<String> {
     db.query_one(
         "SELECT storage_mode FROM events WHERE id = ?1",
         (id.to_string(),),
@@ -276,7 +268,7 @@ pub(crate) async fn storage_mode(db: &LocalDb, id: &str) -> Option<String> {
     .unwrap()
 }
 
-pub(crate) async fn content_commit(db: &LocalDb, id: &str) -> Option<String> {
+pub async fn content_commit(db: &LocalDb, id: &str) -> Option<String> {
     db.query_one(
         "SELECT content_commit FROM events WHERE id = ?1",
         (id.to_string(),),
@@ -286,7 +278,7 @@ pub(crate) async fn content_commit(db: &LocalDb, id: &str) -> Option<String> {
     .unwrap()
 }
 
-pub(crate) async fn has_history(db: &LocalDb) -> bool {
+pub async fn has_history(db: &LocalDb) -> bool {
     db.query_one(
         "SELECT COUNT(*) FROM execution_history WHERE execution_id = 'exec'",
         (),
@@ -295,4 +287,14 @@ pub(crate) async fn has_history(db: &LocalDb) -> bool {
     .await
     .unwrap()
         > 0
+}
+
+pub async fn event_columns(db: &LocalDb, id: &str) -> (Option<String>, Option<String>) {
+    db.query_one(
+        "SELECT storage_mode, content_commit FROM events WHERE id = ?1",
+        (id.to_string(),),
+        |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+    )
+    .await
+    .unwrap()
 }

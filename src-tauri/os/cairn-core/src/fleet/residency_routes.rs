@@ -554,7 +554,7 @@ impl DrainResidents {
 
 /// A job's environment that stays on a drained machine, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DrainedHome {
+pub struct DrainedHome {
     /// The drained machine, by public name.
     pub(crate) machine: String,
     /// The live work holding the environment there. Empty when nothing live
@@ -564,7 +564,7 @@ pub(crate) struct DrainedHome {
 
 impl DrainedHome {
     /// The sentence a batch placed there carries, beside its "Ran on" line.
-    pub(crate) fn sentence(&self) -> String {
+    pub fn sentence(&self) -> String {
         match self.held_by.as_slice() {
             [] => format!(
                 "**{}** is draining, and this batch was placed there because no other machine can take this job's environment.",
@@ -749,7 +749,7 @@ pub(super) fn persist_residency_routes(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MaterializationReadCandidate {
+pub struct MaterializationReadCandidate {
     pub executor_id: String,
     pub generation: u64,
     pub cell_id: String,
@@ -812,7 +812,7 @@ impl Fleet {
     /// sequence, so one snapshot routinely holds `slot-3` for two projects. A
     /// second lookup by ID can land on the other project's cell and fence the
     /// read against whoever holds that one.
-    pub(crate) fn select_materialization_read_candidate(
+    pub fn select_materialization_read_candidate(
         &self,
         run_id: &str,
         job_id: &str,
@@ -1114,7 +1114,7 @@ impl Fleet {
     /// holds or answers that it holds nothing), so time spent here is time
     /// spent behind another operation on that environment, and the phase
     /// names it when the machine knows.
-    pub(crate) fn home_reattachment(&self, holder: &ResidencyHolder) -> Option<HomeReattachment> {
+    pub fn home_reattachment(&self, holder: &ResidencyHolder) -> Option<HomeReattachment> {
         let Reattaching {
             executor_id,
             since_unix_ms,
@@ -2663,7 +2663,7 @@ impl Fleet {
     /// that ended beside the one it just acquired on, and the route map has no
     /// order, so reading the first match could pin a batch to a machine that is
     /// gone while its environment answers from another.
-    pub(crate) fn residency_route_executor(&self, holder: &ResidencyHolder) -> Option<String> {
+    pub fn residency_route_executor(&self, holder: &ResidencyHolder) -> Option<String> {
         self.live_residency_route_executor(holder).or_else(|| {
             self.residency_routes
                 .lock()
@@ -2703,7 +2703,7 @@ impl Fleet {
     /// to the colocated machine as a guess, and it says so, because no cell and
     /// therefore no live process exists yet. The guess decides whether a batch
     /// founds a home or leaves; it does not decide where a founded home lands.
-    pub(crate) fn predicted_job_home(&self, holder: &ResidencyHolder) -> Option<PredictedJobHome> {
+    pub fn predicted_job_home(&self, holder: &ResidencyHolder) -> Option<PredictedJobHome> {
         if let Some(executor_id) = self.residency_route_executor(holder) {
             return Some(PredictedJobHome {
                 executor_id,
@@ -3279,7 +3279,7 @@ impl Fleet {
     /// The answer is a pin, as for a home that cannot hold the batch's memory:
     /// the batch's request is not mobile, so without one it could only wait on
     /// the colocated machine, which may be the outdated home itself.
-    pub(crate) fn update_alternative(&self, home: &str, request: &CellRequest) -> Option<String> {
+    pub fn update_alternative(&self, home: &str, request: &CellRequest) -> Option<String> {
         self.machine_other_than(home, request.clone())
     }
 
@@ -3345,7 +3345,7 @@ impl Fleet {
     /// update is a wait, not a reason to discard the environment, so work it
     /// cannot run yet leaves it or waits for it
     /// ([`PlacementRejectionReason::PeerProtocol`]).
-    pub(crate) fn home_protocol_refusal(
+    pub fn home_protocol_refusal(
         &self,
         executor_id: &str,
         request: &CellRequest,
@@ -3759,7 +3759,7 @@ impl Fleet {
     /// The drained machine an owner's environment stays on, and what keeps it
     /// there, or `None` when its home is not drained. A batch that runs there
     /// says so rather than leaving `Draining: yes` to contradict where it ran.
-    pub(crate) fn drained_home_holding(&self, holder: &ResidencyHolder) -> Option<DrainedHome> {
+    pub fn drained_home_holding(&self, holder: &ResidencyHolder) -> Option<DrainedHome> {
         let executor_id = self.live_residency_route_executor(holder)?;
         let connections = self.lock_connections();
         let entry = connections
@@ -3910,7 +3910,7 @@ pub(crate) struct Reattaching {
 
 /// A reattachment waiting on the machine that holds its environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HomeReattachment {
+pub struct HomeReattachment {
     pub executor_name: String,
     pub since_unix_ms: u64,
     /// What that machine last said the reattachment is doing, when it said.
@@ -3956,7 +3956,7 @@ impl Drop for ReattachingGuard {
     }
 }
 
-pub(crate) fn residency_queue_entry_id(holder: &ResidencyHolder) -> String {
+pub fn residency_queue_entry_id(holder: &ResidencyHolder) -> String {
     format!("residency-acquire:{}", holder.storage_key())
 }
 

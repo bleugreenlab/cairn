@@ -20,7 +20,7 @@
 
 use cairn_common::authorization::AuthorityRequest;
 
-use crate::mcp::types::{ChangeItem, McpCallbackRequest};
+use crate::callback::types::{ChangeItem, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 
 /// One item's preparation outcome.

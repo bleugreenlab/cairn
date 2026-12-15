@@ -118,7 +118,7 @@ async fn a_task_delegates_a_grandchild_under_itself_on_its_branch() {
 
     // From the task's own run, `cairn:~/tasks` is the task's collection (the
     // address once refused as malformed), and reading it lists the child.
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         cwd: String::new(),
         run_id: Some("run-task".to_string()),
@@ -178,7 +178,7 @@ async fn blocking_write_envelope_preserves_journal_replay_without_spawning() {
         )
         .await
         .unwrap();
-        let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+        let request = cairn_core::internal::callback::types::McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
             cwd: "/tmp/p".to_string(),
@@ -195,8 +195,7 @@ async fn blocking_write_envelope_preserves_journal_replay_without_spawning() {
             origin: None,
             callback_id: None,
         };
-        let result =
-            cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await;
+        let result = cairn_mcp::handlers::write::handle_write(&orch, &request).await;
         let report: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert!(report.get("failures").is_none(), "{result}");
         let text = report["blocking"]["text"]
@@ -219,7 +218,7 @@ async fn write_tasks(
     tool_use_id: &str,
     task: serde_json::Value,
 ) -> serde_json::Value {
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),
@@ -236,7 +235,7 @@ async fn write_tasks(
         origin: None,
         callback_id: None,
     };
-    let result = cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await;
+    let result = cairn_mcp::handlers::write::handle_write(orch, &request).await;
     serde_json::Deserializer::from_str(&result)
         .into_iter::<serde_json::Value>()
         .next()

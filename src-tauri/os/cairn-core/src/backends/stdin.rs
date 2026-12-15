@@ -42,7 +42,8 @@ pub(crate) fn prepare_rewind(
     })
 }
 
-pub(crate) use super::codex::{GoalObservation, GoalPauseCause, GoalReactivationResult};
+pub use super::codex::GoalObservation;
+pub(crate) use super::codex::{GoalPauseCause, GoalReactivationResult};
 use crate::agent_process::process::{GoalPause, JobPauseState};
 use crate::execution::jobs::{GoalIntent, GoalReactivation, GoalReconciliation, JobRunnable};
 
@@ -80,7 +81,7 @@ pub(crate) fn pause_goal_for_durable_wait(
 /// claim is the one the boundary's own interrupt stakes, so the goal lifts when
 /// the job next runs. A failed pause is logged and left to the boundary, which
 /// pauses again before interrupting. `false` when the run has no process.
-pub(crate) fn arm_terminal_handoff(process_state: &AgentProcessState, run_id: &str) -> bool {
+pub fn arm_terminal_handoff(process_state: &AgentProcessState, run_id: &str) -> bool {
     if !process_state.arm_terminal_tool(run_id) {
         return false;
     }
@@ -201,7 +202,7 @@ pub(crate) fn provider_serves_turn(
 /// Separate an actual control send failure from failures before the send,
 /// such as a missing control or a failed goal inspection.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum InputDeliveryError {
+pub enum InputDeliveryError {
     #[error("{0}")]
     BeforeSend(String),
     #[error("{0}")]
@@ -217,7 +218,7 @@ impl From<InputDeliveryError> for String {
 }
 
 /// Send a user message to a running agent process, speaking for `author`.
-pub(crate) fn send_user_message(
+pub fn send_user_message(
     process_state: &AgentProcessState,
     run_id: &str,
     content: &crate::agent_process::stdin::MessageContent,
@@ -326,7 +327,7 @@ pub(crate) fn apply_goal_intent(
 
 /// Read a live session's goal status and pause claim, changing nothing. `None`
 /// when there is no live session, it is not a Codex thread, or it has no goal.
-pub(crate) fn inspect_goal(
+pub fn inspect_goal(
     process_state: &AgentProcessState,
     run_id: &str,
 ) -> Result<Option<GoalObservation>, String> {

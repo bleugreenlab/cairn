@@ -1433,7 +1433,7 @@ mod tests {
             db,
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             dir.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .browser_command_tx(Some(tx))
         .build();

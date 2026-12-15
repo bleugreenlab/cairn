@@ -18,7 +18,7 @@ use cairn_common::authorization::{
 };
 use serde_json::Value;
 
-use crate::mcp::types::ChangeItem;
+use crate::callback::types::ChangeItem;
 
 /// The one local workspace. Multi-workspace resolution, when it exists, belongs
 /// here rather than at each call site.
@@ -463,7 +463,7 @@ mod tests {
 
         let item = |payload: Value| ChangeItem {
             target: "cairn://inference".to_string(),
-            mode: crate::mcp::types::ChangeMode::Patch,
+            mode: crate::callback::types::ChangeMode::Patch,
             payload: Some(payload),
         };
         let records = |payload: Value| inference_records_write("default", &item(payload)).facts.act;
@@ -504,5 +504,32 @@ mod tests {
         assert_ne!(spend.scope, other.scope);
         assert_ne!(spend.scope, sign_in.scope);
         assert!(spend.summary.contains("acc_1"), "{}", spend.summary);
+    }
+}
+
+/// Normalize a command for matching: read through a whole-line shell launcher
+/// ([`cairn_common::shell_words::command_for_classification`]), then collapse whitespace.
+pub fn normalize_command(cmd: &str) -> String {
+    cairn_common::shell_words::command_for_classification(cmd)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod command_normalization_tests {
+    use super::normalize_command;
+
+    #[test]
+    fn normalize_command_reads_through_only_a_whole_line_launcher() {
+        assert_eq!(
+            normalize_command("bash -lc 'git status --short'"),
+            normalize_command("git status --short")
+        );
+        let chained = "bash -c 'echo a' && echo 'b   c'";
+        assert_eq!(
+            normalize_command(chained),
+            chained.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
     }
 }

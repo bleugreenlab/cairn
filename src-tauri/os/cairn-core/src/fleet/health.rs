@@ -402,7 +402,7 @@ impl Fleet {
     ///
     /// Crate-private so ingest cannot skip the accounting in
     /// [`Fleet::apply_executor_snapshot`]; tests use it to stage state.
-    pub(crate) fn set_executor_snapshot(
+    pub fn set_executor_snapshot(
         &self,
         executor_id: &str,
         generation: u64,
@@ -636,7 +636,7 @@ impl Fleet {
     }
 
     /// How many snapshots each connected executor's current link has delivered.
-    pub(crate) fn snapshot_receipts(&self) -> HashMap<String, SnapshotReceipt> {
+    pub fn snapshot_receipts(&self) -> HashMap<String, SnapshotReceipt> {
         self.lock_connections()
             .iter()
             .map(|(executor_id, connection)| {
@@ -829,7 +829,7 @@ impl Fleet {
     pub fn executing_command(
         &self,
         request_id: &str,
-    ) -> Option<crate::mcp::handlers::run::ledger::Execution> {
+    ) -> Option<crate::runs::batches::ledger::Execution> {
         let found = {
             let connections = self.lock_connections();
             connections.values().find_map(|entry| {
@@ -849,7 +849,7 @@ impl Fleet {
             })
         };
         let (generation, request) = found?;
-        Some(crate::mcp::handlers::run::ledger::Execution::of(
+        Some(crate::runs::batches::ledger::Execution::of(
             self.executor_name_for_text(&request.executor_id),
             generation,
             &request,

@@ -8,7 +8,7 @@
 use super::super::build_failure;
 use super::append_payload;
 use cairn_core::camps::ActingThread;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::models::{Camp, CampStatus, CampSubject};

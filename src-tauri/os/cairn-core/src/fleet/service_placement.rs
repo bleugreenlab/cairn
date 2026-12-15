@@ -32,7 +32,7 @@ const LOSS_CHECK_INTERVAL: Duration = if cfg!(test) {
 };
 
 #[derive(Debug, Error)]
-pub(crate) enum ServicePlacementError {
+pub enum ServicePlacementError {
     #[error("invalid service placement request: {0}")]
     InvalidRequest(String),
     #[error("service residency is unavailable: {0}")]
@@ -65,14 +65,14 @@ pub(crate) enum ServicePlacementError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OneShotOutput {
+pub struct OneShotOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ServicePlacementHealth {
+pub enum ServicePlacementHealth {
     Ready,
     ExecutorOffline,
     /// A start found the residency gone: its executor no longer holds it, or
@@ -84,7 +84,7 @@ pub(crate) enum ServicePlacementHealth {
     },
 }
 
-pub(crate) struct ResidentSubscription {
+pub struct ResidentSubscription {
     process_generation: u64,
     events: mpsc::UnboundedReceiver<ResidentProcessEvent>,
 }
@@ -98,7 +98,7 @@ pub(crate) struct ResidentSubscription {
 /// service is the one caller that sets the rest, and it always asks for
 /// [`ProcessSandboxMode::Confined`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResidentLaunch {
+pub struct ResidentLaunch {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -114,7 +114,7 @@ pub(crate) struct ResidentLaunch {
 }
 
 impl ResidentLaunch {
-    pub(crate) fn command(program: impl Into<String>, args: Vec<String>) -> Self {
+    pub fn command(program: impl Into<String>, args: Vec<String>) -> Self {
         Self::with_mode(program, args, ProcessSandboxMode::Unconfined)
     }
 
@@ -177,7 +177,7 @@ impl ResidentSubscription {
     /// The next event of this start, or `None` once its stream is closed —
     /// including when the lease reacquires its residency, because a process
     /// started under the old fence is not running under the new one.
-    pub(crate) async fn recv(&mut self) -> Option<ResidentProcessEvent> {
+    pub async fn recv(&mut self) -> Option<ResidentProcessEvent> {
         while let Some(event) = self.events.recv().await {
             if event.process_generation == self.process_generation {
                 return Some(event);
@@ -195,7 +195,7 @@ impl ResidentSubscription {
 /// for one another. `id` is addressing; `label` is identity. A panel handed the
 /// id has nothing to call the work but "ambient" (CAIRN-3435).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ServiceIdentity<'a> {
+pub struct ServiceIdentity<'a> {
     pub id: &'a str,
     pub label: &'a str,
 }
@@ -208,7 +208,7 @@ pub(crate) struct ServiceIdentity<'a> {
 /// its last owner for the whole outage — precisely the window in which an
 /// abandoned lease must stop contending for its holder rather than keep
 /// reacquiring on behalf of a caller that is gone.
-pub(crate) struct LeaseCore {
+pub struct LeaseCore {
     orch: Orchestrator,
     fence: Arc<RwLock<ResidencyFence>>,
     acquire_request: ResidencyAcquireRequest,
@@ -243,7 +243,7 @@ pub(crate) struct LeaseCore {
 ///
 /// Lifetime is the whole meaning of this type. Dropping the last handle ends the
 /// residency's renewal; every other capability is reached through [`LeaseCore`].
-pub(crate) struct ServiceLease {
+pub struct ServiceLease {
     core: Arc<LeaseCore>,
 }
 
@@ -275,14 +275,14 @@ impl std::ops::Deref for ServiceLease {
 
 /// The selector for a service pinned to one machine by its public name, which
 /// is how every helper service that predates project services is placed.
-pub(crate) fn named_executor(executor_name: &str) -> ExecutorSelector {
+pub fn named_executor(executor_name: &str) -> ExecutorSelector {
     ExecutorSelector {
         name: Some(executor_name.to_string()),
         ..ExecutorSelector::default()
     }
 }
 
-pub(crate) async fn acquire_service_lease(
+pub async fn acquire_service_lease(
     orch: &Orchestrator,
     service: ServiceIdentity<'_>,
     selector: ExecutorSelector,
@@ -429,7 +429,7 @@ impl ServiceLease {
     /// Dropping the last handle therefore stops renewal from two directions at
     /// once: the `released` flag this loop checks before every step, and the
     /// notification that wakes it out of an otherwise unbounded recovery wait.
-    pub(crate) fn spawn_renewal(&self) {
+    pub fn spawn_renewal(&self) {
         let core = Arc::clone(&self.core);
         cairn_common::task::spawn(async move {
             let mut interval = tokio::time::interval(RENEW_INTERVAL);
@@ -466,7 +466,7 @@ impl ServiceLease {
 }
 
 impl LeaseCore {
-    pub(crate) fn executor_name(&self) -> String {
+    pub fn executor_name(&self) -> String {
         self.executor_name.lock().unwrap().clone()
     }
 
@@ -477,11 +477,11 @@ impl LeaseCore {
             .residency_route_executor(&self.current_fence().holder)
     }
 
-    pub(crate) fn health(&self) -> ServicePlacementHealth {
+    pub fn health(&self) -> ServicePlacementHealth {
         self.health.lock().unwrap().clone()
     }
 
-    pub(crate) fn mark_process_down(&self, process_key: &str, exit_code: Option<i32>) {
+    pub fn mark_process_down(&self, process_key: &str, exit_code: Option<i32>) {
         *self.health.lock().unwrap() = ServicePlacementHealth::ProcessDown {
             process_key: process_key.to_string(),
             exit_code,
@@ -638,7 +638,7 @@ impl LeaseCore {
         self.recover().await.map(|_| ())
     }
 
-    pub(crate) async fn release(&self) -> Result<(), ServicePlacementError> {
+    pub async fn release(&self) -> Result<(), ServicePlacementError> {
         self.released.store(true, Ordering::Release);
         self.release_notify.notify_waiters();
         let _recovery = self.recovery.lock().await;
@@ -647,7 +647,7 @@ impl LeaseCore {
             .map_err(ServicePlacementError::Operation)
     }
 
-    pub(crate) async fn run_one_shot(
+    pub async fn run_one_shot(
         &self,
         program: &str,
         args: Vec<String>,
@@ -729,7 +729,7 @@ impl LeaseCore {
     /// Starts a long-lived process under this lease. `role` is what the process
     /// does in words — "watch" — which is what a running list shows; `key` is
     /// the lease-internal handle it is stopped and restarted by.
-    pub(crate) async fn start_resident(
+    pub async fn start_resident(
         &self,
         key: &str,
         role: &str,
@@ -907,7 +907,7 @@ impl LeaseCore {
         }
     }
 
-    pub(crate) async fn stop_resident(&self, key: &str) -> Result<(), ServicePlacementError> {
+    pub async fn stop_resident(&self, key: &str) -> Result<(), ServicePlacementError> {
         super::residency::stop(&self.orch, &self.current_fence(), key)
             .await
             .map_err(ServicePlacementError::Operation)
@@ -1593,7 +1593,7 @@ pub(crate) mod tests {
             db_state,
             services,
             config.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let link = attach_executor_runtime(&orch, config.path().join("executor-home")).await;

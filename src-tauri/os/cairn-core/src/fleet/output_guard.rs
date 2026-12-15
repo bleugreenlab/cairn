@@ -268,7 +268,7 @@ pub(crate) const RELEASED_TAIL_SEQUENCES: u64 = 16;
 
 /// Whether an `Output` sequence names a tail the runner released at exit
 /// rather than a chunk the executor sent.
-pub(crate) fn is_released_tail(sequence: u64) -> bool {
+pub fn is_released_tail(sequence: u64) -> bool {
     sequence > u64::MAX - RELEASED_TAIL_SEQUENCES
 }
 
@@ -309,7 +309,7 @@ pub(crate) fn finish_resident_process(
 pub(crate) fn flush_batch_output(
     orch: &crate::orchestrator::Orchestrator,
     output: &SharedRelayedOutput,
-    run_context: Option<&crate::mcp::handlers::RunContext>,
+    run_context: Option<&crate::callback::run_context::RunContext>,
 ) {
     let residue = output.lock().unwrap().finish_all_text();
     let Some(run_context) = run_context else {

@@ -31,7 +31,7 @@ use std::path::Path;
 use super::machine_services::MachineServiceSnapshot;
 use super::project_source::ProjectConfigSource;
 
-pub(crate) trait McpServerConfigExt {
+pub trait McpServerConfigExt {
     fn brokered(
         &self,
         credential_key: &str,
@@ -106,7 +106,7 @@ impl McpServerConfigExt for McpServerConfig {
         }
 
         if self.oauth.is_some() {
-            let status = crate::mcp::oauth::store::status(credential_key);
+            let status = crate::security::mcp_oauth::store::status(credential_key);
             match status.state.as_str() {
                 "needs_auth" => return Some(NotReady::NeedsAuth),
                 "error" => {
@@ -270,7 +270,7 @@ pub struct ResolvedMcpServer {
     /// The entry as written, which is what identifies the server. Catalog and
     /// grant fingerprints read this, so a fleet service's pin bump (which moves
     /// its managed path) does not change who the server is.
-    pub(crate) authored: McpServerConfig,
+    pub authored: McpServerConfig,
     pub(crate) pack_id: Option<String>,
     /// See [`AuthoredMcpServer::service_pack`].
     service_pack: Option<String>,
@@ -279,7 +279,7 @@ pub struct ResolvedMcpServer {
 impl ResolvedMcpServer {
     /// The instance set a `machine-service` entry reaches; `None` for any other
     /// entry, which the gateway connects to by its config.
-    pub(crate) fn service_key(&self) -> Option<MachineServiceKey> {
+    pub fn service_key(&self) -> Option<MachineServiceKey> {
         if self.config.transport != MACHINE_SERVICE_TRANSPORT {
             return None;
         }
@@ -477,7 +477,7 @@ pub(crate) fn offering_pack(config_dir: &Path, name: &str) -> Option<(String, St
 /// The refusal for a call or read naming a server nothing configures:
 /// `configured` lists what is, and a bundled pack that offers `server` is named
 /// with where the operator installs it.
-pub(crate) fn unknown_server_refusal<'a>(
+pub fn unknown_server_refusal<'a>(
     config_dir: &Path,
     server: &str,
     configured: impl IntoIterator<Item = &'a str>,
@@ -860,8 +860,138 @@ fn write_settings_mapping(
     std::fs::write(path, content).map_err(|e| format!("Failed to write settings file: {e}"))
 }
 
+/// Render locally authored server identity and discovery pointers in the trusted
+/// orientation prompt. Remote tool names, descriptions and schemas are untrusted
+/// resource content, not instructions, even after credential redaction. This
+/// renderer deliberately accepts no catalog and performs no I/O.
+pub(crate) fn render_mcp_affordance_block(
+    servers: &HashMap<String, McpServerConfig>,
+) -> Option<String> {
+    if servers.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&String> = servers.keys().collect();
+    names.sort();
+
+    let mut out = String::from(
+        "## MCP Servers\n\n\
+         External MCP servers reachable through the `cairn://mcp` gateway. Invoke a tool with \
+         run {target:\"cairn://mcp/<server>/<tool>\", payload:{args_json:{...}}}; read \
+         `cairn://mcp/<server>` for tools and argument schemas. Readiness is not checked \
+         here; that read connects and reports it.\n\n",
+    );
+    for name in names {
+        let transport = &servers[name].transport;
+        if transport == crate::config::mcp_servers::MACHINE_SERVICE_TRANSPORT {
+            out.push_str(&format!(
+                "- **{name}** (machine service) — read `cairn://mcp/{name}` for the machines that \
+                 serve it and their tools; choose one with run's executor selector\n"
+            ));
+            continue;
+        }
+        out.push_str(&format!(
+            "- **{name}** ({transport}) — read `cairn://mcp/{name}` for its tools\n"
+        ));
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn affordance_block_renders_only_local_identity_and_pointers() {
+        // None of these configuration fields belong in the trusted orientation.
+        // The renderer's function type also excludes a remote catalog input.
+        let render: fn(&HashMap<String, McpServerConfig>) -> Option<String> =
+            render_mcp_affordance_block;
+        let config = McpServerConfig {
+            transport: "stdio".to_string(),
+            command: Some("COMMAND_MUST_NOT_RENDER".to_string()),
+            args: vec!["ARG_MUST_NOT_RENDER".to_string()],
+            env: HashMap::from([("TOKEN".to_string(), "ENV_MUST_NOT_RENDER".to_string())]),
+            url: Some("https://ENDPOINT_MUST_NOT_RENDER.test".to_string()),
+            headers: HashMap::from([(
+                "Authorization".to_string(),
+                "HEADER_MUST_NOT_RENDER".to_string(),
+            )]),
+            enabled: true,
+            oauth: None,
+            secrets: Vec::new(),
+            cwd: None,
+            service: None,
+            agent_plugin_runtime: None,
+            fleet_launch: None,
+        };
+        // Reverse insertion order must not affect the rendered order.
+        let servers = HashMap::from([
+            ("zeta".to_string(), config.clone()),
+            ("alpha".to_string(), config),
+        ]);
+        assert_eq!(
+            render(&servers).unwrap(),
+            concat!(
+                "## MCP Servers\n\n",
+                "External MCP servers reachable through the `cairn://mcp` gateway. Invoke a tool with ",
+                "run {target:\"cairn://mcp/<server>/<tool>\", payload:{args_json:{...}}}; read ",
+                "`cairn://mcp/<server>` for tools and argument schemas. Readiness is not checked ",
+                "here; that read connects and reports it.\n\n",
+                "- **alpha** (stdio) — read `cairn://mcp/alpha` for its tools\n",
+                "- **zeta** (stdio) — read `cairn://mcp/zeta` for its tools\n",
+            )
+        );
+    }
+
+    /// Supplementary textual guard, not a behavioral proof: aliases and refactors
+    /// can bypass it. Full prompt integration tests remain necessary; this catches
+    /// accidental direct dependency revival alongside the renderer's input type.
+    #[test]
+    /// Prompt assembly may capture the machine-service snapshot, which is why
+    /// `MachineServiceSnapshot` is not forbidden here: it holds instance states,
+    /// no catalog and no credential.
+    fn affordance_prompt_source_has_no_catalog_or_credential_witness() {
+        let session = include_str!("../orchestrator/session.rs");
+        let production = session.split("#[cfg(test)]").next().unwrap();
+        for forbidden in [
+            "resolve_mcp_servers(",
+            "config::mcp_tools",
+            "McpToolDef",
+            "cached_or_refresh_tools",
+            "verify_catalog",
+            "credential_witness",
+            "oauth::store",
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "trusted prompt assembly must not depend on {forbidden}"
+            );
+        }
+
+        let source = include_str!("mcp_servers.rs");
+        let renderer = source
+            .split("pub(crate) fn render_mcp_affordance_block(")
+            .nth(1)
+            .unwrap()
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap();
+        for forbidden in [
+            "McpToolDef",
+            "tools_by_server",
+            "mcp_tools",
+            ".list_tools(",
+            "list_tools_fresh",
+            ".readiness(",
+            ".brokered(",
+            "oauth::store",
+            "std::fs",
+        ] {
+            assert!(
+                !renderer.contains(forbidden),
+                "renderer depends on {forbidden}"
+            );
+        }
+    }
+
     use super::*;
     use crate::config::secrets::mock_keychain;
     use tempfile::TempDir;
@@ -898,7 +1028,7 @@ mod tests {
         );
         assert!(before.contains_key("missing"));
         assert!(before.contains_key("auth"));
-        let render = crate::mcp::handlers::mcp_resources::render_mcp_affordance_block;
+        let render = render_mcp_affordance_block;
         let before_prompt = render(&before).unwrap();
         // Arbitrary remote content on disk cannot influence a trusted segment.
         std::fs::write(
@@ -1671,7 +1801,7 @@ mod tests {
 
         // Readiness follows token USABILITY, not mere presence: an expired token
         // with no refresh is still needs-auth.
-        let mut auth = crate::mcp::oauth::store::StoredAuth {
+        let mut auth = crate::security::mcp_oauth::store::StoredAuth {
             issuer: Some("https://auth.example.test".into()),
             resource: "https://mcp.example.test/mcp".into(),
             authorization_endpoint: "https://auth.example.test/authorize".into(),
@@ -1687,7 +1817,7 @@ mod tests {
             needs_scopes: vec![],
             rejected_at: None,
         };
-        crate::mcp::oauth::store::save("readiness-linear", &auth).unwrap();
+        crate::security::mcp_oauth::store::save("readiness-linear", &auth).unwrap();
         assert!(!resolve_mcp_servers(
             ws.path(),
             None,
@@ -1697,7 +1827,7 @@ mod tests {
 
         // A live token promotes it, with no other state to change.
         auth.expires_at = Some(chrono::Utc::now().timestamp() + 3600);
-        crate::mcp::oauth::store::save("readiness-linear", &auth).unwrap();
+        crate::security::mcp_oauth::store::save("readiness-linear", &auth).unwrap();
         assert!(resolve_mcp_servers(
             ws.path(),
             None,
@@ -1717,7 +1847,7 @@ mod tests {
     /// what withdraws the server, and authorizing again is what restores it.
     #[tokio::test]
     async fn a_revoked_credential_withdraws_an_oauth_pack_server_until_reauthorized() {
-        use crate::mcp::oauth::store::{self, Rejection, StoredAuth};
+        use crate::security::mcp_oauth::store::{self, Rejection, StoredAuth};
         mock_keychain::install();
         let ws = TempDir::new().unwrap();
         install_pack_with_servers(

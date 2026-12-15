@@ -22,6 +22,14 @@ impl Default for ApiConfig {
 }
 
 impl ApiConfig {
+    /// The endpoints below `base_url`, for a test standing up its own service.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn at(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+        }
+    }
+
     /// The relay every install's channel lives on.
     pub fn relay_url(&self) -> String {
         format!("{}/relay", self.base_url.trim_end_matches('/'))
@@ -84,7 +92,7 @@ impl ApiConfig {
     }
 
     /// Bug report submission endpoint.
-    pub(crate) fn bug_report_url(&self) -> String {
+    pub fn bug_report_url(&self) -> String {
         format!("{}/bugs/reports", self.base_url)
     }
 }

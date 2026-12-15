@@ -67,7 +67,7 @@ impl UpstreamRepo {
 
 /// A project's origin repository on GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OriginRepo {
+pub struct OriginRepo {
     owner: String,
     name: String,
 }
@@ -76,7 +76,7 @@ impl OriginRepo {
     /// Origin's repository, read from the checkout's `origin` remote. There is
     /// no fallback: a checkout whose origin cannot be named gets no `gh` call,
     /// because `gh`'s own resolution is exactly what must not decide.
-    pub(crate) fn of_checkout(checkout: &Path) -> Result<Self, String> {
+    pub fn of_checkout(checkout: &Path) -> Result<Self, String> {
         let resolved =
             super::credentials::get_owner_repo(&checkout.to_string_lossy()).map_err(|error| {
                 format!(
@@ -124,7 +124,7 @@ impl OriginRepo {
     /// `gh pr create` from `branch`. The head names origin's owner, so even a
     /// base resolved anywhere but origin could only ever receive origin's
     /// branch, never a same-named branch of another owner.
-    pub(crate) fn pr_create(
+    pub fn pr_create(
         &self,
         checkout: &Path,
         title: &str,
@@ -142,20 +142,14 @@ impl OriginRepo {
     }
 
     /// `gh pr view` of the pull request whose head is `branch`.
-    pub(crate) fn pr_view_for_head(&self, checkout: &Path, branch: &str) -> Command {
+    pub fn pr_view_for_head(&self, checkout: &Path, branch: &str) -> Command {
         let mut command = self.gh(checkout);
         command.args(["pr", "view", branch, "--json", "number,url,state"]);
         command
     }
 
     /// `gh pr edit` of a pull request's title and body.
-    pub(crate) fn pr_edit_prose(
-        &self,
-        checkout: &Path,
-        number: i64,
-        title: &str,
-        body: &str,
-    ) -> Command {
+    pub fn pr_edit_prose(&self, checkout: &Path, number: i64, title: &str, body: &str) -> Command {
         let mut command = self.gh(checkout);
         command.args([
             "pr",
@@ -170,7 +164,7 @@ impl OriginRepo {
     }
 
     /// `gh pr edit` of a pull request's base branch.
-    pub(crate) fn pr_edit_base(&self, checkout: &Path, number: i64, base: &str) -> Command {
+    pub fn pr_edit_base(&self, checkout: &Path, number: i64, base: &str) -> Command {
         let mut command = self.gh(checkout);
         command.args(["pr", "edit", &number.to_string(), "--base", base]);
         command
@@ -179,7 +173,7 @@ impl OriginRepo {
     /// `gh pr list` of every pull request, in any state, whose head is
     /// `branch`. `--state all` on purpose: a merged or closed pull request is
     /// still the right answer for "what happened to this change".
-    pub(crate) fn pr_list_for_head(&self, checkout: &Path, branch: &str) -> Command {
+    pub fn pr_list_for_head(&self, checkout: &Path, branch: &str) -> Command {
         let mut command = self.gh(checkout);
         command.args([
             "pr",

@@ -30,7 +30,7 @@ pub async fn record_read(
     version: i64,
 ) -> Result<(), String> {
     let reader =
-        crate::mcp::handlers::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
+        crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;

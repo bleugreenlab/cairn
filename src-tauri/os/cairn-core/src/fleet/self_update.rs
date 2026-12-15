@@ -335,7 +335,7 @@ pub(crate) async fn deliver_owner_notice(
     };
     let (message, transcript) = notice_text(notice, owner.uri.as_deref());
     if let (Some(session), Some(line)) = (&owner.session_id, &transcript) {
-        crate::mcp::handlers::terminal::announce_in_terminal(orch, session, line);
+        crate::terminal_output::announce_in_terminal(orch, session, line);
     }
     let run = match &owner.job_id {
         Some(job) => {
@@ -359,12 +359,12 @@ pub(crate) async fn deliver_owner_notice(
         owner.job_id.as_deref(),
     ) {
         let result = terminal_wait_cycling_result(notice, slug, &message);
-        let terminal = crate::mcp::handlers::durable_suspend::CyclingTerminal {
+        let terminal = crate::runs::durable_suspend::CyclingTerminal {
             uri: owner.uri.as_deref(),
             job_id,
             slug,
         };
-        match crate::mcp::handlers::durable_suspend::supersede_terminal_waits(
+        match crate::runs::durable_suspend::supersede_terminal_waits(
             orch,
             &orch.db.local,
             job_id,
@@ -661,7 +661,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         (orch, db)
@@ -670,14 +670,14 @@ mod tests {
     /// Park the owner on `waitFor: terminal lab output` (or, with `batch`, a
     /// run batch beside it) as wait row `id`.
     async fn park(db: &crate::storage::LocalDb, id: &str, batch: Option<&str>) {
-        use crate::mcp::handlers::durable_suspend::Condition;
+        use crate::runs::durable_suspend::Condition;
         let condition = Condition::Terminal {
             uri: "cairn://p/proj/thread/terminal/lab".into(),
             slug: "lab".into(),
-            owner: Some(crate::mcp::handlers::terminal_ref::TerminalOwner::Job {
+            owner: Some(crate::execution::terminal_refs::TerminalOwner::Job {
                 job_id: "job-thread".into(),
             }),
-            on: crate::mcp::handlers::run::TerminalWaitEvent::Output,
+            on: crate::runs::batches::types::TerminalWaitEvent::Output,
             phrase: Some("PROVED".into()),
         };
         let insert = |id: String, json: String, kind: &'static str| async move {
@@ -834,7 +834,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let terminal = ResidentProcessKind::Terminal { slug: "lab".into() };
@@ -946,7 +946,7 @@ mod tests {
             Arc::new(DbState::new(db, search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         // Fixtures otherwise start initialized; emulate the untouched startup
@@ -983,7 +983,7 @@ mod tests {
             Arc::new(DbState::new(db, search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let settings = temp.path().join("settings.yaml");

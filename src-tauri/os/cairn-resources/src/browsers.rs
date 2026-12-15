@@ -1596,7 +1596,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             worktree.path().to_path_buf(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         (orch, dir)
@@ -1907,7 +1907,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             worktree.path().to_path_buf(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .browser_command_tx(Some(tx))
         .build();

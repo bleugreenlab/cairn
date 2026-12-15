@@ -49,7 +49,7 @@ use cairn_core::internal::orchestrator::replay_base::{
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core::internal::storage::RowExt;
-use cairn_core::pr_data::actions::{immutable_store_read, StoreView};
+use cairn_core::merge_requests::conflict::{immutable_store_read, StoreView};
 
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 

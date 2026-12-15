@@ -42,8 +42,7 @@ pub(crate) async fn addressed(dbs: &crate::db::DbState, uri: &str) -> Result<Add
         }),
         CairnResource::ProjectCamp { project, slug } => {
             let db = dbs.for_project(project).await;
-            let project_id =
-                crate::mcp::handlers::run_context::project_id_by_key(&db, project).await?;
+            let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
             let slug = slug.clone();
             let camp = db
                 .read(move |conn| {

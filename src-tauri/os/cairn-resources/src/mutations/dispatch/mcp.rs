@@ -4,7 +4,7 @@ use super::super::build_failure;
 use super::super::mcp::{
     apply_mcp_action, apply_mcp_create, apply_mcp_delete, apply_mcp_patch, is_connection_action,
 };
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;

@@ -5,21 +5,18 @@
 
 use crate::common;
 use cairn_common::identity::AppearanceTransport;
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::handlers::host_wait_successor::{
-    HostWaitContinuation, HostWaitSuccessor,
-};
-use cairn_core::internal::mcp::handlers::permission::record_permission_response;
-use cairn_core::internal::mcp::handlers::planning::{answer_prompt_id, PromptAnswerOutcome};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::authorization::permission::record_permission_response;
+use cairn_core::internal::authorization::prompts::{answer_prompt_id, PromptAnswerOutcome};
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::runs::host_wait_successor::{HostWaitContinuation, HostWaitSuccessor};
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::messages::delivery::nudge_job_for_urgency;
 use cairn_core::messages::queued::Delivery;
 use cairn_core::models::question::{PromptAnswers, QuestionAnswer};
 use cairn_core::turns::queries::ResolutionProvenance;
 use cairn_db::turso::params;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// How the asking turn stands when the answer arrives.
 pub struct Asked {
@@ -147,7 +144,9 @@ pub fn model_call(run_id: Option<&str>, paths: &[&str]) -> McpCallbackRequest {
 
 /// How many of this tool boundary's reminders carry q-1's answer.
 pub async fn answers_at_boundary(orch: &Orchestrator) -> usize {
-    let output = dispatch_tool(orch, &model_call(Some("run-1"), &[]))
+    let output = orch
+        .callbacks()
+        .dispatch_tool(orch, &model_call(Some("run-1"), &[]))
         .await
         .into_inner();
     output
@@ -172,4 +171,57 @@ pub async fn pending_answer_rows(db: &LocalDb) -> i64 {
          WHERE id = 'prompt-1' AND delivery = 'steer' AND delivered_at IS NULL",
     )
     .await
+}
+
+/// A non-blocking ask whose turn has since yielded: a background ask never
+/// yields, so another wait holds it.
+pub const BACKGROUND_HELD: Asked = Asked {
+    turn_state: "yielded",
+    tool_use_id: None,
+    background: true,
+};
+
+/// The orchestrator over a seeded database, with the job's warm process
+/// parked: the asking call outlived its inline budget and durably suspended.
+pub fn late_answer_host(
+    temp: &tempfile::TempDir,
+    db: Arc<LocalDb>,
+) -> (Orchestrator, Arc<Mutex<Vec<u8>>>) {
+    let orch = common::orchestrator(temp, db);
+    let delivered = common::register_recording_process(&orch, "run-1", "session-1");
+    orch.process_state.transition_to_warm("run-1");
+    (orch, delivered)
+}
+
+pub fn delivered_text(delivered: &Arc<Mutex<Vec<u8>>>) -> String {
+    String::from_utf8_lossy(&delivered.lock().unwrap()).into_owned()
+}
+
+/// `(id, state, run_id, end_reason)` of every `prompt_response` turn.
+pub async fn prompt_response_turns(
+    db: &LocalDb,
+) -> Vec<(String, String, Option<String>, Option<String>)> {
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT id, state, run_id, end_reason FROM turns
+                     WHERE start_reason = 'prompt_response' ORDER BY sequence",
+                    (),
+                )
+                .await?;
+            let mut turns = Vec::new();
+            while let Some(row) = rows.next().await? {
+                turns.push((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.opt_text(2)?,
+                    row.opt_text(3)?,
+                ));
+            }
+            Ok(turns)
+        })
+    })
+    .await
+    .unwrap()
 }

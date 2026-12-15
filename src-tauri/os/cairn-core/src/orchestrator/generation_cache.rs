@@ -117,13 +117,13 @@ const STORED_ROW_ANNOUNCEMENTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The channel router's three gate sources (`channels::router::shared_gates`).
+/// The channel router's three gate sources (`cairn_mcp::channels::router::shared_gates`).
 ///
 /// Each is a fact about the workspace that every enabled provider reads, so
 /// each is computed once for the process and invalidated by its own input
 /// tables, listed below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GateKind {
+pub enum GateKind {
     Question,
     Permission,
     Review,
@@ -132,7 +132,7 @@ pub(crate) enum GateKind {
 impl GateKind {
     pub(crate) const ALL: [GateKind; 3] = [Self::Question, Self::Permission, Self::Review];
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Question => "question",
             Self::Permission => "permission",
@@ -231,7 +231,7 @@ const REVIEW_GATE_INPUT_TABLES: &[&str] = &[
 /// An advance also wakes every channel router through [`Self::subscribe`]:
 /// the routers sleep until something they read moves, and these counters are
 /// how a gate source's inputs say they did.
-pub(crate) struct GateInputGenerations {
+pub struct GateInputGenerations {
     generations: [AtomicU64; 3],
     advanced: tokio::sync::watch::Sender<()>,
     tally: Mutex<GateInputTally>,
@@ -262,17 +262,17 @@ impl Default for GateInputGenerations {
 }
 
 impl GateInputGenerations {
-    pub(crate) fn generation(&self, kind: GateKind) -> u64 {
+    pub fn generation(&self, kind: GateKind) -> u64 {
         self.generations[kind.index()].load(Ordering::Acquire)
     }
 
     /// A receiver that is marked changed by every advance after this call.
-    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
         self.advanced.subscribe()
     }
 
     /// A committed write to `table` moves every kind that reads it.
-    pub(crate) fn note_table(&self, table: &str) {
+    pub fn note_table(&self, table: &str) {
         let mut moved = false;
         for kind in GateKind::ALL {
             if kind.input_tables().contains(&table) {
@@ -559,9 +559,9 @@ enum Freshness {
 }
 
 /// Observable behavior of one cache, for tests and for before/after reporting.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GenerationCacheCounters {
+pub struct GenerationCacheCounters {
     /// Reads served from an already-materialized cell.
     pub hits: u64,
     /// Reads that performed the computation themselves.
@@ -705,7 +705,7 @@ impl<V> GenerationCacheState<V> {
 ///
 /// `label` names the projection in this cache's logs so several caches sharing
 /// the primitive stay distinguishable in one log stream.
-pub(crate) struct GenerationCache<V> {
+pub struct GenerationCache<V> {
     label: &'static str,
     state: Mutex<GenerationCacheState<V>>,
     hits: AtomicU64,
@@ -715,7 +715,7 @@ pub(crate) struct GenerationCache<V> {
 }
 
 impl<V: Clone> GenerationCache<V> {
-    pub(crate) fn new(label: &'static str) -> Self {
+    pub fn new(label: &'static str) -> Self {
         Self {
             label,
             state: Mutex::new(GenerationCacheState::default()),
@@ -726,8 +726,8 @@ impl<V: Clone> GenerationCache<V> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn counters(&self) -> GenerationCacheCounters {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn counters(&self) -> GenerationCacheCounters {
         GenerationCacheCounters {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
@@ -816,7 +816,7 @@ impl<V: Clone> GenerationCache<V> {
     /// exists to remove. Returns whether this caller advanced it; after the
     /// first does, the new generation has no published value yet, so the rest
     /// find nothing to replace and join.
-    pub(crate) fn invalidate_stale(
+    pub fn invalidate_stale(
         &self,
         key: &str,
         reason: &'static str,
@@ -829,7 +829,7 @@ impl<V: Clone> GenerationCache<V> {
     /// [`Self::invalidate_stale`] for a policy with more than one reason to
     /// replace a value: `stale` names the reason, or returns `None` to keep it.
     /// Returns the reason this caller advanced the generation for.
-    pub(crate) fn invalidate_stale_because(
+    pub fn invalidate_stale_because(
         &self,
         key: &str,
         stale: impl Fn(&V) -> Option<&'static str>,
@@ -848,7 +848,7 @@ impl<V: Clone> GenerationCache<V> {
     ///
     /// `compute` is `Fn`, not `FnOnce`, because a computation invalidated while
     /// it was in flight is retried at the new generation rather than published.
-    pub(crate) async fn get_or_compute<F, Fut>(&self, key: &str, compute: F) -> Option<V>
+    pub async fn get_or_compute<F, Fut>(&self, key: &str, compute: F) -> Option<V>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = Option<V>>,
@@ -896,7 +896,7 @@ impl<V: Clone> GenerationCache<V> {
     /// The generation advance and the new single-flight cell are installed
     /// under one lock, so concurrent members cannot observe the gap between
     /// them and each decide independently that the replacement is theirs.
-    pub(crate) async fn refresh_or_compute<F, Fut>(
+    pub async fn refresh_or_compute<F, Fut>(
         &self,
         key: &str,
         demanded_at: Instant,

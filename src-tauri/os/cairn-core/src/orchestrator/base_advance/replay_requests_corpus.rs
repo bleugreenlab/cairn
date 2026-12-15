@@ -199,7 +199,7 @@ async fn replay_harness(bin: &str, name: &str, base_files: &[(&str, &str)]) -> R
         )),
         Arc::new(TestServicesBuilder::new().build()),
         fx.home.clone(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin)

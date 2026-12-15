@@ -1,9 +1,9 @@
 //! Moved from cairn-core `tenets/gate_tests.rs`.
 
 use cairn_common::identity::PrincipalRef;
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::db::DbState;
 use cairn_core::internal::execution::gates::sweep::sweep_at;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core::internal::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
 use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
@@ -96,7 +96,7 @@ async fn env(name: &str) -> Env {
         Arc::new(DbState::new(db.clone(), search)),
         services,
         config_dir,
-        std::sync::Arc::new(cairn_resources::ResourcesHost),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
     Env {
@@ -274,7 +274,7 @@ async fn a_top_level_after_beside_execution_files_the_issue_held() {
         "mode": "append",
         "payload": {"title": "Held plan", "execution": {"recipe": RECIPE}, "after": on_tenet(tenet)}
     }]});
-    let report = cairn_core::internal::mcp::handlers::write::handle_write(&env.orch, &call).await;
+    let report = cairn_mcp::handlers::write::handle_write(&env.orch, &call).await;
     let parsed: Value = serde_json::from_str(&report).unwrap();
     assert_eq!(parsed["applied"].as_array().unwrap().len(), 1, "{report}");
     assert!(
@@ -290,7 +290,7 @@ async fn a_top_level_after_beside_execution_files_the_issue_held() {
 async fn filing_refusal(env: &Env, payload: Value) -> String {
     let mut call = request(Some(THREAD_RUN));
     call.payload = json!({"changes": [{"target": "cairn://p/prj/issues", "mode": "append", "payload": payload}]});
-    let report = cairn_core::internal::mcp::handlers::write::handle_write(&env.orch, &call).await;
+    let report = cairn_mcp::handlers::write::handle_write(&env.orch, &call).await;
     let parsed: Value = serde_json::from_str(&report).unwrap();
     assert!(
         parsed["applied"].as_array().is_none_or(Vec::is_empty),

@@ -97,7 +97,7 @@ use crate::execution::wire::{
     declared_check_reservation, CheckResourceIdentityInput, ReviewCheckWireInput,
 };
 use crate::fleet::{CellOutcome, CellPriority, CellRequest, MutationPolicy};
-use crate::mcp::handlers::branch::{CapturedRevision, TypedRevision};
+use crate::runs::branch::{CapturedRevision, TypedRevision};
 #[cfg(test)]
 use cairn_common::executor_protocol::CellCommandClass;
 use cairn_common::executor_protocol::{
@@ -108,7 +108,7 @@ use cairn_vcs::PublicationIdentity;
 
 mod board;
 mod failure;
-pub(crate) mod handoff;
+pub mod handoff;
 mod manual;
 mod planning;
 mod render;
@@ -164,19 +164,29 @@ pub use manual::{
 use manual::{uncached_retry_command, UNCACHED_RETRY_PREFIX};
 #[cfg(test)]
 pub(crate) use manual::{AdoptedAttempt, BaseRelativeChange, NO_VERDICT_LEFT_RUNNING};
+pub use planning::cancel_stale_review_on_branch_advance;
+pub(crate) use planning::cancel_stale_review_on_branch_advance_except;
+pub(crate) use planning::execute_job_verdict;
+pub(crate) use planning::head_infra_scopes;
+pub(crate) use planning::jobs_sharing_branch;
+pub(crate) use planning::plan_infra_scopes;
+pub(crate) use planning::record_suppressed_check;
+pub(crate) use planning::review_placement_occupancy;
+pub(crate) use planning::run_planned_checks_selected;
+pub(crate) use planning::run_planned_checks_with_board;
+pub(crate) use planning::submit_planned_check;
+pub(crate) use planning::submit_planned_fix;
+pub(crate) use planning::submit_regeneration_lease;
+pub(crate) use planning::submit_turn_end_check_with_compile_gate;
+pub use planning::BranchAdvance;
+pub(crate) use planning::CheckPlacementQuestion;
+pub(crate) use planning::CheckRunCommit;
+pub(crate) use planning::InfraScopeInputs;
 #[cfg(test)]
 use planning::{
     attribute_capacity_wait, capacity_retry_decision, key_review_tree_plans, merge_batch_avoid,
     merge_batch_executor, record_cancelled_check, review_tree_gate_result,
     run_planned_checks_at_commit, run_planned_checks_at_commit_with_env, CapacityRetry,
-};
-pub(crate) use planning::{
-    cancel_stale_review_on_branch_advance, cancel_stale_review_on_branch_advance_except,
-    execute_job_verdict, head_infra_scopes, jobs_sharing_branch, plan_infra_scopes,
-    record_suppressed_check, review_placement_occupancy, run_planned_checks_selected,
-    run_planned_checks_with_board, submit_planned_check, submit_planned_fix,
-    submit_regeneration_lease, submit_turn_end_check_with_compile_gate, verify_review_tree,
-    BranchAdvance, CheckPlacementQuestion, CheckRunCommit, InfraScopeInputs, ReviewTreeGateResult,
 };
 #[cfg(test)]
 pub(crate) use planning::{
@@ -187,6 +197,7 @@ use planning::{
     effective_verdict_environment_hash, holds_no_verdict, needs_execution, sealed_coordinates,
     slot_check_env, unmet_placement, GroupWait,
 };
+pub use planning::{verify_review_tree, ReviewTreeGateResult};
 pub(crate) use render::room_wait_clause;
 use render::{
     check_dispatch, clock_utc, describe_ms, live_node_base, narrate_dispatch, summary_annotation,
@@ -196,6 +207,8 @@ pub use render::{
     describe_decline, describe_machine_standing, describe_queued_hold, format_check_summary,
     lane_breaker_sentence, suppressed_check_message,
 };
+pub use write_wave::run_write_checks_after_seal;
+pub use write_wave::WriteCheckTarget;
 #[cfg(test)]
 use write_wave::{
     await_write_check_wave, fix_is_attributed_to_declared_fixers, hand_off_wave_outcome, lane_key,
@@ -204,7 +217,6 @@ use write_wave::{
     InlineWaitBounds, LaneAt, LateWave, OfferedOutcome, WriteChecksInFlightGuard,
     WriteWavePlanning, WriteWaveRequests, WriteWaveSplit, WRITE_CHECK_INLINE_WAIT,
 };
-pub(crate) use write_wave::{run_write_checks_after_seal, WriteCheckTarget};
 use write_wave::{split_write_check_batch_outcome, stamp_substrate_elapsed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1471,6 +1483,7 @@ impl PlannedCheckBatchOutcome {
     }
 }
 
+use crate::callback::run_context::RunContext;
 use crate::execution::check_parsers::{
     extract_running_tests, format_failure_excerpt, format_failure_names, is_lint_parser,
     parse_check_output, reported_test, stream_tail, ParsedCheckResult, ReportedTest,
@@ -1483,9 +1496,9 @@ use crate::execution::selection::{
 use crate::jj::{
     logical_changed_files, logical_tree_hash, read_blobs, tree_entries, GraphFileChange, JjEnv,
 };
-use crate::mcp::handlers::run::{CheckExecResult, CheckStatusEntry, CheckStatusPayload};
-use crate::mcp::handlers::RunContext;
 use crate::orchestrator::Orchestrator;
+use crate::runs::batches::checks::CheckExecResult;
+use crate::runs::batches::types::{CheckStatusEntry, CheckStatusPayload};
 use crate::storage::{LocalDb, RowExt};
 
 /// Legacy configured duration value for the mid-turn `when:write` cadence.

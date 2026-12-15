@@ -1,5 +1,5 @@
 use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::{FactRegistry, RouteDefinition};
 use std::path::PathBuf;
@@ -95,10 +95,7 @@ pub(super) async fn refuse_unanswerable(
     let project_id = match project_key {
         Some(key) => {
             let db = o.db.for_project(key).await;
-            Some(
-                cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, key)
-                    .await?,
-            )
+            Some(cairn_core::internal::callback::run_context::project_id_by_key(&db, key).await?)
         }
         None => None,
     };

@@ -1,7 +1,7 @@
 //! Run-relative addressing: joining a `cairn:~` or `cairn:@` shorthand onto the
 //! home URI it is relative to.
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 
 pub use cairn_uri::{home_relative_suffix, project_relative_suffix};
 
@@ -53,7 +53,7 @@ pub async fn resolve_home_relative_resource_uri(
 
     // Route the run lookup across every open database so deictic targets resolve
     // from the live job row in whichever DB the run lives (CAIRN-2132).
-    let home_uri = crate::mcp::handlers::run_context::deictic_home_uri(dbs, request).await?;
+    let home_uri = crate::callback::run_context::deictic_home_uri(dbs, request).await?;
     Ok(resolve_home_relative_against(&home_uri, uri)
         .expect("a deictic URI resolves from a canonical home URI"))
 }

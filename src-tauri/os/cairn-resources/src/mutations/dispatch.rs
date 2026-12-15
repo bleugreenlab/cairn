@@ -95,7 +95,7 @@ mod thread_opening_tests;
 
 use super::{build_failure, mode_name, target_resource_for_request};
 use cairn_common::contract::{contract_for, MutationSpec};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::payload_keys::{
     candidate_specs, normalize_payload_keys, retired_noop_keys,
@@ -134,8 +134,7 @@ pub(super) async fn writer(
         return Err("This write requires the desktop operator or an authenticated run".into());
     }
     let agent =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await?;
+        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
     Ok(Writer::Run {
         job_id: agent.job_id,
         home: agent.home,
@@ -149,8 +148,8 @@ pub(super) async fn writer(
 pub(super) async fn resolution_attribution(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-) -> Option<cairn_core::pr_data::actions::PrResolutionAttribution> {
-    use cairn_core::pr_data::actions::PrResolutionAttribution;
+) -> Option<cairn_core::merge_requests::resolution::PrResolutionAttribution> {
+    use cairn_core::merge_requests::resolution::PrResolutionAttribution;
     match writer(orch, request).await.ok()? {
         Writer::Operator => Some(PrResolutionAttribution::operator_ui()),
         Writer::Run { home, .. } => Some(PrResolutionAttribution::agent(home)),
@@ -494,7 +493,7 @@ fn retired_model_keys_refusal(
 ) -> Option<String> {
     let payload = payload?;
     if ALLOTMENT_KINDS.contains(&kind) {
-        return cairn_core::internal::mcp::types::model_keys_problem(payload);
+        return cairn_core::internal::callback::types::model_keys_problem(payload);
     }
     match kind {
         ResourceKind::IssueExecutions => payload

@@ -2,7 +2,7 @@
 //! it was called by.
 //!
 //! A batch's life is written across tables keyed by different ids: the
-//! request ledger (`run_batch_requests`, [`cairn_core::internal::mcp::handlers::run::ledger`])
+//! request ledger (`run_batch_requests`, [`cairn_core::internal::runs::batches::ledger`])
 //! by request id, tool call id and run id; the wait a parked call took
 //! (`agent_waits`) by wait id and tool call id; the detached batch
 //! (`run_batch_detached`) and adopted results (`run_batch_adopted_outcomes`)
@@ -24,8 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use cairn_db::turso::params;
 use serde::Serialize;
 
-use cairn_core::internal::mcp::handlers::run::detached;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::runs::batches::detached;
 use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
 
 /// Every id kind this resolves, with the shape each takes.
@@ -138,9 +138,7 @@ pub async fn read_request(
 ) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
     let project_id =
-        match cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-        {
+        match cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await {
             Ok(project_id) => project_id,
             Err(error) => return Err(error),
         };
@@ -1049,11 +1047,9 @@ impl Context {
             .or_else(|| facts.wait.as_ref().map(|row| row.run_id.clone()));
         let node = match run_id {
             Some(run_id) => {
-                cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_by_run_id(
-                    db, &run_id,
-                )
-                .await
-                .ok()
+                cairn_core::internal::callback::run_context::lookup_home_uri_by_run_id(db, &run_id)
+                    .await
+                    .ok()
             }
             None => None,
         };
@@ -2181,8 +2177,7 @@ fn render(lifecycle: &RequestLifecycle) -> String {
 
     if let Some(row) = &lifecycle.detached {
         heading(&mut lines, "Delivery (`run_batch_detached`)");
-        let inline =
-            row.reason == cairn_core::internal::mcp::handlers::run::detached::INLINE_CAPTURE;
+        let inline = row.reason == cairn_core::internal::runs::batches::detached::INLINE_CAPTURE;
         lines.push(if inline {
             "- The call owns its inline answer.".to_string()
         } else {

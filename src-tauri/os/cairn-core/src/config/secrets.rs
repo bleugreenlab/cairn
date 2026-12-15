@@ -401,8 +401,8 @@ fn mutate_values(server: &str, change: impl FnOnce() -> Result<(), String>) -> R
 }
 
 /// Leave `server`'s witness as a crashed mutation would: `Updating`.
-#[cfg(test)]
-pub(crate) fn interrupt_mutation_for_test(server: &str) {
+#[cfg(any(test, feature = "test-utils"))]
+pub fn interrupt_mutation_for_test(server: &str) {
     assert!(mutate_values(server, || Err("interrupted".into())).is_err());
 }
 

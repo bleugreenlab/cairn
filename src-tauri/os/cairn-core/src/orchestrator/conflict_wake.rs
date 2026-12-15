@@ -234,7 +234,7 @@ async fn mark(db: &LocalDb, id: &str, delivery: &str, reason: Option<&str>) -> R
     Ok(())
 }
 
-pub(crate) async fn resolved(db: &LocalDb, project_id: &str, branch: &str) -> Result<(), String> {
+pub async fn resolved(db: &LocalDb, project_id: &str, branch: &str) -> Result<(), String> {
     let ticket = begin(db, project_id, branch).await?;
     db.write({
         let (project, branch) = (project_id.to_string(), branch.to_string());
@@ -330,7 +330,7 @@ async fn clean_inner(
 }
 
 /// Allocate before capturing coordinates, even when their probe is cached.
-pub(crate) async fn begin(db: &LocalDb, project_id: &str, branch: &str) -> Result<i64, String> {
+pub async fn begin(db: &LocalDb, project_id: &str, branch: &str) -> Result<i64, String> {
     db.write({
         let (project, branch) = (project_id.to_string(), branch.to_string());
         move |conn| {
@@ -406,7 +406,7 @@ pub(crate) async fn owner_notice(
     .map_err(|e| e.to_string())
 }
 
-pub(crate) async fn status(
+pub async fn status(
     db: &LocalDb,
     project_id: &str,
     branch: &str,

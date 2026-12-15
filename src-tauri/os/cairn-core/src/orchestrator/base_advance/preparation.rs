@@ -102,10 +102,10 @@ use crate::storage::{LocalDb, RowExt};
 
 /// How many snapshot/compute/install rounds one preparation may take before a
 /// branch or base that keeps moving is reported instead of chased.
-pub(crate) const PREPARATION_ATTEMPTS: u32 = 3;
+pub const PREPARATION_ATTEMPTS: u32 = 3;
 
 /// How long one phase waits for the store writer lock before refusing as busy.
-pub(crate) const DEFAULT_LOCK_WAIT: Duration = crate::mcp::vcs::STORE_LOCK_TIMEOUT;
+pub(crate) const DEFAULT_LOCK_WAIT: Duration = crate::orchestrator::STORE_LOCK_TIMEOUT;
 
 /// The bound on a check request's detached computation: the owner's explicit
 /// replay budget. A check request is a background act (its requester ends its
@@ -181,8 +181,24 @@ impl PreparationRequest {
 }
 
 /// One demand for a managed branch's current base.
+/// What a cross-crate test reads back from a request it had built.
+#[cfg(any(test, feature = "test-utils"))]
+impl PreparationRequest {
+    pub fn compute_budget(&self) -> Option<Duration> {
+        self.compute_budget
+    }
+
+    pub fn purpose(&self) -> PreparationPurpose {
+        self.purpose
+    }
+
+    pub fn target_override(&self) -> Option<&str> {
+        self.target_override.as_deref()
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct PreparationRequest {
+pub struct PreparationRequest {
     pub(crate) project_id: String,
     pub(crate) branch: String,
     /// The job whose commit, merge or capture asks for this preparation; its
@@ -198,7 +214,7 @@ pub(crate) struct PreparationRequest {
     /// preparation; minted only by the run module from its proofs, and exempt
     /// only on the project, store and branch it was sealed for. Every other
     /// batch still does.
-    pub(crate) sealed: Option<crate::mcp::handlers::run::SealedPublication>,
+    pub(crate) sealed: Option<crate::runs::publication::SealedPublication>,
     pub(crate) purpose: PreparationPurpose,
     /// The compute bound this preparation sizes for itself (an explicit
     /// replay's). `None` keeps the orchestrator's automatic bound
@@ -252,7 +268,7 @@ pub(crate) struct PreparationRequest {
     /// The write whose replay this preparation serves. Checked under every
     /// mutating guard before any mutation: an already-published write
     /// installs, exports and repairs nothing.
-    pub(crate) write_replay: Option<crate::mcp::handlers::write::replay::WriteReplayProbe>,
+    pub write_replay: Option<crate::callback::write_replay::WriteReplayProbe>,
     /// An absolute bound on the whole preparation. Every reservation wait,
     /// store-lock wait and compute phase takes the smaller of its own bound
     /// and the time left; it bounds acquisition and the cooperative compute
@@ -271,7 +287,7 @@ pub(crate) struct PreparationRequest {
     /// whatever head it finds when it publishes. The base advance itself still
     /// never runs under the batch; it is deferred (`advance_pending`) at the
     /// snapshot, and a hold that appears before install restarts the attempt.
-    pub(crate) beside_run_batches: bool,
+    pub beside_run_batches: bool,
     /// Whether a carry this preparation computes is installed whatever it
     /// shows. A handed-off node's turn-end wave asks for
     /// [`CarryPolicy::WhenPatchChanges`].
@@ -310,7 +326,7 @@ fn within_deadline(request: &PreparationRequest, bound: Duration) -> Duration {
 }
 
 impl PreparationRequest {
-    pub(crate) fn new(
+    pub fn new(
         project_id: impl Into<String>,
         branch: impl Into<String>,
         owner_job_id: Option<String>,
@@ -434,17 +450,17 @@ pub(crate) enum PreparedExport {
 /// An immutable prepared coordinate.
 #[derive(Debug, Clone)]
 pub struct PreparedBranch {
-    pub(crate) project_id: String,
-    pub(crate) store: PathBuf,
-    pub(crate) branch: String,
-    pub(crate) head_before: String,
-    pub(crate) head_after: String,
+    pub project_id: String,
+    pub store: PathBuf,
+    pub branch: String,
+    pub head_before: String,
+    pub head_after: String,
     /// The jj/Git tree object id of `head_after`.
     pub(crate) tree: String,
     /// How this coordinate came to be: carried by the canonical preparer
     /// along a declared relationship, or taken exactly as it stands.
     pub(crate) provenance: Provenance,
-    pub(crate) base_commit: String,
+    pub base_commit: String,
     /// `base_commit` is an open session's recorded base, deliberately behind
     /// the live base: revalidation then compares only the branch, since a
     /// newer base does not change what this coordinate was prepared against.
@@ -462,7 +478,7 @@ pub struct PreparedBranch {
     /// The base advance an owner's commit was published without (see
     /// [`Context::with_advance_pending`]): what was deferred, why, and how to
     /// run it now. `None` when nothing is owed.
-    pub(crate) advance_pending: Option<String>,
+    pub advance_pending: Option<String>,
     /// The carry this preparation computed and declined to install. Then
     /// `head_after` is the unmoved head, `base_commit` is the base that head
     /// contains, behind the live base, and `pinned_base` is set.
@@ -495,7 +511,7 @@ impl PreparedBranch {
 
     /// The branch this coordinate is based on: the prepared base, or an exact
     /// coordinate's target.
-    pub(crate) fn base_branch(&self) -> &str {
+    pub fn base_branch(&self) -> &str {
         match &self.provenance {
             Provenance::Prepared { relationship } => &relationship.base_branch,
             Provenance::Exact { target, .. } => target,
@@ -563,7 +579,7 @@ impl PreparedBranch {
     /// Compare this coordinate with the store and database under the caller's
     /// own writer guard: the final check before a seal, publication or landing
     /// that was interpreted against it.
-    pub(crate) async fn revalidate(
+    pub async fn revalidate(
         &self,
         db: &LocalDb,
         guard: &JjStoreGuard,
@@ -577,7 +593,7 @@ impl PreparedBranch {
     /// exact head that writer produced, not permission to follow a moving name.
     /// Callers must revalidate the original capture before the first mutation
     /// and retain their guard through the sequence of delta publications.
-    pub(crate) async fn revalidate_for_publication(
+    pub async fn revalidate_for_publication(
         &self,
         db: &LocalDb,
         guard: &JjStoreGuard,
@@ -835,7 +851,7 @@ pub enum PreparationRefusal {
 
 impl PreparationRefusal {
     /// A short, stable name for the outcome, for result rows and logs.
-    pub(crate) fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             Self::Unmanaged { .. } => "unmanaged",
             Self::RequestBranch { .. } => "request branch",
@@ -1120,7 +1136,7 @@ pub async fn held_by_parent_conflict(
 /// Prepare one managed branch onto its current base. See the module docs.
 ///
 /// Every preparation is reported to the merge attempt whose task it runs on,
-/// if any (`pr_data::actions::merge_metrics`); elsewhere the report is a no-op.
+/// if any (`merge_requests::merge_metrics`); elsewhere the report is a no-op.
 ///
 /// A carry this installs is published when an open remote pull request needs
 /// the branch on origin ([`super::publish_carried_branch`]), once every guard
@@ -1128,11 +1144,11 @@ pub async fn held_by_parent_conflict(
 /// its own reservation (a landing) publishes what it lands itself. A failed
 /// publication is a warning on the prepared branch, never a refusal of the
 /// carry, which is already installed.
-pub(crate) async fn prepare_branch(
+pub async fn prepare_branch(
     orch: &Orchestrator,
     request: PreparationRequest,
 ) -> Result<PreparedBranch, PreparationRefusal> {
-    use crate::pr_data::actions::merge_metrics::{note_preparation, PreparationNote};
+    use crate::merge_requests::merge_metrics::{note_preparation, PreparationNote};
     let branch = request.branch.clone();
     let caller_reserved = request.reservation.is_some();
     // The publication this preparation serves still holds the branch with its
@@ -1908,7 +1924,7 @@ pub async fn outstanding_acceptances(
 /// the newest accepted row its starting head descends from, so the newest row
 /// carries the chain. A branch rewound behind it finds no anchor and its proof
 /// refuses; nothing passes on a partial set.
-pub(crate) async fn accepted_drop_claims(
+pub async fn accepted_drop_claims(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -4733,7 +4749,7 @@ impl Context<'_> {
                 Some(within_deadline(self.request, self.request.lock_wait)),
             )
             .await
-            .map_err(|()| {
+            .map_err(|crate::orchestrator::StoreLockTimedOut| {
                 PreparationRefusal::Busy(BusyReason::StoreLock {
                     holder: self
                         .orch
@@ -6503,7 +6519,7 @@ fn relationship_change(before: &BaseRelationship, after: &BaseRelationship) -> S
 /// The live job that owns `branch`, by the same predicate preparation uses to
 /// pick an owner when none is named. `None` means the name is not a managed
 /// branch for preparation: at most an exact, unmanaged snapshot.
-pub(crate) async fn live_branch_owner(
+pub async fn live_branch_owner(
     db: &LocalDb,
     project_id: &str,
     branch: &str,
@@ -7337,7 +7353,7 @@ pub mod testing {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin)

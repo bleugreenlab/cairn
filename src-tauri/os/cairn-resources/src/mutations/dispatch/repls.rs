@@ -8,10 +8,11 @@
 //! no Append (see `NODE_REPL_CONTRACT`).
 
 use super::super::{build_failure, payload_trimmed_non_empty_str};
-use cairn_core::internal::mcp::handlers::repl::{self, ReplLang};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::repl_lang::ReplLang;
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_mcp::repl;
 use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(
@@ -155,7 +156,7 @@ async fn create_repl(
     // A REPL is created by (and keyed to) the node's own agent. Its controller
     // uses the job scratch residence while the interpreter runs in an executor
     // held cell at the resolved logical coordinate.
-    let ctx = cairn_core::internal::mcp::handlers::run_context::lookup_run(&orch.db.local, request)
+    let ctx = cairn_core::internal::callback::run_context::lookup_run(&orch.db.local, request)
         .await
         .map_err(|_| {
             "A REPL can only be created by the node's own agent (no run context found).".to_string()
@@ -184,7 +185,7 @@ async fn create_repl(
             selector.cloned(),
             || job_default,
         );
-    let opened = cairn_core::repl_host::open_repl(
+    let opened = cairn_mcp::repl_host::open_repl(
         orch,
         &ctx.job_id,
         &ctx.project_id,
@@ -214,5 +215,5 @@ async fn delete_repl(
             .ok_or_else(|| {
                 format!("No node found for cairn://p/{project}/{number}/{exec_seq}/{node_id}")
             })?;
-    cairn_core::repl_host::close_job_repl(orch, target_job, slug.to_string()).await
+    cairn_mcp::repl_host::close_job_repl(orch, target_job, slug.to_string()).await
 }

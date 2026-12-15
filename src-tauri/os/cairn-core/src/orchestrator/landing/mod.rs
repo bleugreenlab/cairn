@@ -7,9 +7,19 @@
 //! workspace-held project it is the config store's current HEAD. Never the
 //! branch being landed, so no branch can change the rules it lands by.
 
-pub(crate) mod bind;
+pub mod bind;
+pub mod checkout;
+pub mod config_preflight;
+pub mod file_history;
+pub mod record;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod repair;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod repair;
+pub mod request_branch;
+pub mod store_merge;
 pub(crate) mod structural_merge;
+pub mod transaction;
 
 use std::path::Path;
 

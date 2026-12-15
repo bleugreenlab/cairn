@@ -343,9 +343,10 @@ pub(super) fn question_entry(
         .map(|question| format!(": {question}"))
         .unwrap_or_default();
     let home = place.uri(&project.key);
-    let uri = row.segment.as_deref().and_then(|segment| {
-        crate::mcp::handlers::planning::question_uri_under_home(&home, segment)
-    });
+    let uri = row
+        .segment
+        .as_deref()
+        .and_then(|segment| crate::authorization::prompts::question_uri_under_home(&home, segment));
     entry(
         project,
         format!("question:{}", row.id),

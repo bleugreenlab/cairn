@@ -41,7 +41,7 @@ use cairn_common::executor_protocol_ledger as ledger;
 use crate::config::project_settings::IdentifierRule;
 
 /// The subject every bind commit opens with.
-pub(crate) const BIND_SUBJECT: &str = "Bind landing identifiers";
+pub const BIND_SUBJECT: &str = "Bind landing identifiers";
 
 /// The provisional prefix of a numbered file the landing has not numbered.
 const PROVISIONAL: &str = "NEXT";
@@ -52,7 +52,7 @@ const REWRITE_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
 /// One file mutation planned for a detached landing tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FileEdit {
+pub enum FileEdit {
     /// Move a file, carrying its content untouched.
     Rename { from: String, to: String },
     /// Replace a file's whole content.
@@ -77,7 +77,7 @@ impl FileEdit {
 
 /// One value a landing allocated.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Allocation {
+pub struct Allocation {
     /// The `landing.identifiers` name that allocated it.
     pub kind: String,
     pub value: u64,
@@ -91,7 +91,7 @@ pub(crate) struct Allocation {
 
 /// Everything one landing binds, and the commit that records it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BindPlan {
+pub struct BindPlan {
     pub edits: Vec<FileEdit>,
     pub allocations: Vec<Allocation>,
     /// Lines for the commit body: each move, and each site that still spells a
@@ -102,7 +102,7 @@ pub(crate) struct BindPlan {
 impl BindPlan {
     /// `migration 0284_x, executor-protocol 158`; empty when nothing was
     /// allocated.
-    pub(crate) fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         self.allocations
             .iter()
             .map(
@@ -822,7 +822,7 @@ pub(crate) fn plan_repair(
 /// landing changes still parses where it parsed on the destination, and every
 /// declared identifier holds its invariant. Read-only over immutable commits,
 /// so the lock is held only for the recheck that the tips have not moved.
-pub(crate) fn validate_landing(
+pub fn validate_landing(
     jj: &crate::jj::JjEnv,
     store: &Path,
     head: &str,

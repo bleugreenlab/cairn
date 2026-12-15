@@ -132,7 +132,7 @@ pub(crate) fn terminal_exit_event_for_test(
 
 /// Route a terminal-exit wake (sync, from the PTY/promoted exit threads).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn route_terminal_exit(
+pub fn route_terminal_exit(
     orch: &Orchestrator,
     slug: &str,
     terminal_uri: &str,
@@ -189,7 +189,7 @@ pub async fn route_terminal_exit_async(
 /// exit that is already stale passively: recorded where its subscriber reads,
 /// consuming the one-shot, and waking nothing.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn route_terminal_exit_at(
+pub async fn route_terminal_exit_at(
     orch: &Orchestrator,
     slug: &str,
     terminal_uri: &str,
@@ -289,7 +289,7 @@ fn route_terminal_output(
 
 /// Route a terminal-output phrase wake from an async context (the immediate-fire
 /// path when the phrase is already in the buffer at subscribe time).
-pub(crate) async fn route_terminal_output_async(
+pub async fn route_terminal_output_async(
     orch: &Orchestrator,
     subscriber_job_id: &str,
     subscription_id: &str,

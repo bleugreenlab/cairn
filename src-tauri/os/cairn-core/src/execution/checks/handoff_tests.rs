@@ -309,7 +309,7 @@ async fn fixture(bin: &str) -> Fixture {
         Arc::new(crate::db::DbState::new(local.clone(), search)),
         Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
         config_dir,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())

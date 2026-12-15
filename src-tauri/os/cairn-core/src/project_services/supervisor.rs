@@ -771,7 +771,7 @@ async fn lifecycle(orch: &Orchestrator, cell: &Cell, generation: u64, text: &str
 /// Mint a bearer for `run_id` acting as `home`, presentable at the callback.
 ///
 /// Returned as the lease, never its value: the value is taken through
-/// [`crate::mcp::run_bearer::service_credential`] only where it is written to
+/// [`crate::callback::run_bearer::service_credential`] only where it is written to
 /// the service.
 fn mint_bearer(
     orch: &Orchestrator,
@@ -779,7 +779,7 @@ fn mint_bearer(
     home: &str,
     lifetime: Option<Duration>,
     audience: &crate::security::LeaseAudience,
-) -> Result<crate::mcp::run_bearer::RunBearer, CallError> {
+) -> Result<crate::callback::run_bearer::RunBearer, CallError> {
     let minted = match lifetime {
         Some(lifetime) => orch
             .run_bearers
@@ -1104,7 +1104,7 @@ async fn standing_run(
     };
     // Presented here because it is written into the launch environment below.
     let token = match mint_bearer(orch, &run_id, &home, None, &audience).and_then(|bearer| {
-        crate::mcp::run_bearer::service_credential(&bearer, &audience)
+        crate::callback::run_bearer::service_credential(&bearer, &audience)
             .map_err(|error| CallError::new("start_failed", error))
     }) {
         Ok(token) => token,
@@ -3151,7 +3151,7 @@ impl Drop for InFlight {
 /// held as a lease until [`send_call`] writes it into a call frame.
 struct Delegation {
     run_id: String,
-    bearer: crate::mcp::run_bearer::RunBearer,
+    bearer: crate::callback::run_bearer::RunBearer,
     audience: crate::security::LeaseAudience,
 }
 
@@ -3268,7 +3268,7 @@ async fn send_call(
     }
     // Presented as the frame that carries it is built, once per frame sent.
     let token =
-        crate::mcp::run_bearer::service_credential(&delegation.bearer, &delegation.audience)
+        crate::callback::run_bearer::service_credential(&delegation.bearer, &delegation.audience)
             .map_err(|error| CallError::new("service_unavailable", error))?;
     let run_id = delegation.run_id.clone();
     let id = format!("c-{}", uuid::Uuid::new_v4().simple());
@@ -3428,6 +3428,10 @@ pub(crate) mod tests;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
+
+    pub async fn apply_machine_services_for_test(orch: &Orchestrator, reason: &str) {
+        machine::apply_machine_services(orch, reason).await;
+    }
 
     use crate::project_services::declaration::{package_from_files, ServiceListing};
 
@@ -3901,6 +3905,100 @@ pub mod testing {
             |_| {},
         )
         .unwrap();
+    }
+
+    /// The harness on core's own attached orchestrator.
+    #[cfg(test)]
+    pub async fn harness() -> Harness {
+        let (orch, config) = crate::fleet::service_placement::tests::attached_orchestrator().await;
+        harness_on(orch, config).await
+    }
+
+    /// The scripted host and source installed on `orch`, an orchestrator with
+    /// an executor attached, whose config directory `config` holds.
+    pub async fn harness_on(orch: Orchestrator, config: tempfile::TempDir) -> Harness {
+        crate::project_services::testing::seed_project(&orch.db.local).await;
+        let host = Arc::new(FakeHost::default());
+        let source = Arc::new(FakeSource::default());
+        source.put("echo", ECHO, "serve({})");
+        orch.project_services.supervisor.install_for_test(
+            Arc::new(host.clone()),
+            Arc::new(FakeProvider(source.clone())),
+        );
+        Harness {
+            orch,
+            host,
+            source,
+            _config: config,
+        }
+    }
+
+    pub fn status(h: &Harness, service: &str) -> ServiceStatus {
+        h.orch
+            .project_services
+            .supervisor
+            .status("p", &ServiceOwner::Project, service)
+            .expect("the service has a cell")
+    }
+
+    pub fn local() -> crate::security::lease::LeaseAudience {
+        crate::callback::run_bearer::audience_for_host("127.0.0.1")
+    }
+
+    pub const PROBE_SHA: &str = "eb5765e715747caccda94ba30266d6d8616861bc9893ca152700546db938df54";
+
+    pub fn native_manifest(transport: &str) -> String {
+        format!(
+            "name: Probe\nruntime: native\nplacement: per-machine\ntransport: {transport}\nargs: [serve]\nartifacts:\n  version: 1.0.0\n  prove: [--version]\n  targets:\n    x86_64-unknown-linux-gnu:\n      url: https://example.invalid/probe\n      sha256: {PROBE_SHA}\n      size: 10\n      executable: probe\nprobe:\n  args: [status]\n  every: 5m\n  ready: /ready\n  reason: [/reason]\n  waitingForOperator: [permission-denied]\n"
+        )
+    }
+
+    pub struct MachineHarness {
+        pub h: Harness,
+        pub _pack: tempfile::TempDir,
+    }
+
+    pub fn view(name: &str) -> machine::MachineView {
+        machine::MachineView {
+            floors_service_residents: true,
+            name: name.to_string(),
+            target: Some("x86_64-unknown-linux-gnu".to_string()),
+            installed: Vec::new(),
+        }
+    }
+
+    /// A pack `kit` declaring the native service `probe` (with `transport`), and
+    /// the fake host seeing `machines` attached.
+    #[cfg(test)]
+    pub async fn machine_harness(transport: &str, machines: &[&str]) -> MachineHarness {
+        machine_harness_on(harness().await, transport, machines)
+    }
+
+    /// `h` serving the probe pack's native service on `machines`.
+    pub fn machine_harness_on(h: Harness, transport: &str, machines: &[&str]) -> MachineHarness {
+        let pack = tempfile::tempdir().unwrap();
+        let dir = pack.path().join("services/probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("service.yaml"), native_manifest(transport)).unwrap();
+        h.source.packs.lock().unwrap().push((
+            "kit".to_string(),
+            Arc::new(
+                crate::project_services::pack_source::PackServiceSource::at_root(
+                    "kit",
+                    pack.path().to_path_buf(),
+                ),
+            ),
+        ));
+        *h.host.machines.lock().unwrap() = Some(machines.iter().map(|name| view(name)).collect());
+        MachineHarness { h, _pack: pack }
+    }
+
+    pub fn instance_state(h: &Harness, machine: &str) -> machine::InstanceState {
+        machine::instances(&h.orch, &probe_key())
+            .into_iter()
+            .find(|instance| instance.machine == machine)
+            .expect("the machine is selected")
+            .state
     }
 }
 

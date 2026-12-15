@@ -210,7 +210,7 @@ async fn fixture(filing: Filing) -> (tempfile::TempDir, Arc<LocalDb>, Orchestrat
 }
 
 async fn confirm_as(orch: &Orchestrator, run_id: Option<&str>) -> String {
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         orch,
         json!([{"target": PLAN_URI, "mode": "patch", "payload": {"confirmed": true}}]),
         run_id,
@@ -273,7 +273,7 @@ async fn assert_confirms(orch: &Orchestrator, db: &LocalDb, run_id: &str) {
 }
 
 async fn read_plan_as(orch: &Orchestrator, run_id: &str) {
-    let read = common::read_resource_as_run(orch, PLAN_URI, Some(run_id)).await;
+    let read = crate::callback_fixtures::read_resource_as_run(orch, PLAN_URI, Some(run_id)).await;
     assert!(read.contains("# Plan"), "{run_id}: {read}");
 }
 
@@ -303,7 +303,7 @@ async fn confirmed_version(db: &LocalDb) -> Option<i64> {
 }
 
 async fn confirm_version_as(orch: &Orchestrator, run_id: &str, version: i64) -> String {
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         orch,
         json!([{"target": PLAN_URI, "mode": "patch", "payload": {"confirmed": true, "version": version}}]),
         Some(run_id),
@@ -459,7 +459,7 @@ async fn an_unrelated_thread_a_sibling_node_and_an_unrun_caller_cannot_confirm()
     assert_refused(&orch, &db, None, DESIGN_OR_OPERATOR).await;
     // Forging a confirmer in the payload changes nothing.
     let before = refusals(&db).await;
-    let forged = common::change_resource_as_run(
+    let forged = crate::callback_fixtures::change_resource_as_run(
         &orch,
         json!([{"target": PLAN_URI, "mode": "patch", "payload": {
             "confirmed": true,
@@ -476,9 +476,9 @@ async fn an_unrelated_thread_a_sibling_node_and_an_unrun_caller_cannot_confirm()
 #[tokio::test]
 async fn a_dry_run_reports_the_refusal_without_journaling_it() {
     let (_temp, db, orch) = fixture(THREAD_FILED).await;
-    let preview = cairn_core::internal::mcp::handlers::write::handle_write(
+    let preview = cairn_mcp::handlers::write::handle_write(
         &orch,
-        &cairn_core::internal::mcp::types::McpCallbackRequest {
+        &cairn_core::internal::callback::types::McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
             cwd: String::new(),

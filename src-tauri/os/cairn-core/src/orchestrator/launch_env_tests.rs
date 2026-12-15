@@ -135,14 +135,18 @@ async fn launch(orch: &Orchestrator, backend: &'static str, ephemeral: bool) -> 
         launch_config.model = Some(crate::models::Model::new("gpt-coverage"));
     }
     launch_config.mcp = crate::config::mcp_setup::runner_stdio_attachment(orch, Some(HOME_URI));
-    let bearer =
-        crate::mcp::run_bearer::bearer_for_attachment(orch, &launch_config.mcp, &run_id, HOME_URI)
-            .unwrap();
-    let audience = crate::mcp::run_bearer::audience_for_url(
+    let bearer = crate::callback::run_bearer::bearer_for_attachment(
+        orch,
+        &launch_config.mcp,
+        &run_id,
+        HOME_URI,
+    )
+    .unwrap();
+    let audience = crate::callback::run_bearer::audience_for_url(
         &crate::fleet::residency::runner_callback_url(orch),
     )
     .unwrap();
-    let bearer_value = crate::mcp::run_bearer::service_credential(&bearer, &audience).unwrap();
+    let bearer_value = crate::callback::run_bearer::service_credential(&bearer, &audience).unwrap();
     launch_config.mcp_bearer = Some(bearer);
     let launch_orch = orch.clone();
     // The stand-in exits at once, so the launch may well report a failure;
@@ -179,7 +183,7 @@ async fn recorded(dir: &Path) -> (String, String) {
 }
 
 fn socket(orch: &Orchestrator) -> String {
-    crate::mcp::run_bearer::callback_socket_path(&orch.config_dir)
+    crate::callback::run_bearer::callback_socket_path(&orch.config_dir)
         .display()
         .to_string()
 }
@@ -251,7 +255,7 @@ async fn the_pooled_codex_server_and_its_shim_carry_no_callback_credential() {
         env.lines().any(|line| line
             == format!(
                 "CAIRN_RUN_ID={}",
-                crate::mcp::run_bearer::POOLED_CODEX_RUN_SENTINEL
+                crate::callback::run_bearer::POOLED_CODEX_RUN_SENTINEL
             )),
         "the pooled server was the one launched:\n{env}"
     );

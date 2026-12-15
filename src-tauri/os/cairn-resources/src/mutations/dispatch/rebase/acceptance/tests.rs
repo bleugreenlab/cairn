@@ -1,6 +1,6 @@
 use super::*;
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::db::DbState;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::base_advance::preparation::held_by_parent_conflict;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::services::testing::TestServicesBuilder;
@@ -134,7 +134,7 @@ impl Fixture {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .jj_binary_path(&bin)
         .build();

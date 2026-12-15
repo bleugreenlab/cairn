@@ -26,16 +26,16 @@ use cairn_db::turso::params;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use crate::mcp::handlers::durable_suspend::{self, Condition, Record};
-use crate::mcp::handlers::tool_use_correlation::{claim_tool_use_id, Claim};
-use crate::mcp::types::{ChangeItem, ChangeMode};
+use crate::callback::types::{ChangeItem, ChangeMode};
 use crate::orchestrator::Orchestrator;
+use crate::runs::durable_suspend::{self, Condition, Record};
+use crate::runs::tool_use_correlation::{claim_tool_use_id, Claim};
 use crate::storage::{LocalDb, RowExt};
 
 /// What a producer's `write` reads when its resume gate parks. The transcript
 /// mirrors this phrase (`suspensionHandoff.ts`) to keep the call in flight until
 /// the gate owner's answer lands on the same tool-use id.
-pub(crate) const RESUME_GATE_SUSPENDED_MARKER: &str =
+pub const RESUME_GATE_SUSPENDED_MARKER: &str =
     "Resume gate suspended; the same write call will resume with its gate owner's answer.";
 
 /// How often a parked gate's resolver re-reads its row without a signal, to
@@ -125,7 +125,7 @@ pub async fn writes_resume_gate(orch: &Orchestrator, item: &ChangeItem) -> bool 
     else {
         return false;
     };
-    crate::mcp::handlers::comments_artifacts::resolve_artifact_contract(
+    crate::artifacts::contract::resolve_artifact_contract(
         orch,
         &job_id,
         task_name.as_deref(),
@@ -141,7 +141,7 @@ pub async fn writes_resume_gate(orch: &Orchestrator, item: &ChangeItem) -> bool 
 /// the published version always finds something to answer, a competing write
 /// is refused before anything is stored (a job has one pending wait), and a
 /// crash between the two leaves a wait that reconciliation closes.
-pub(crate) struct Admitted {
+pub struct Admitted {
     record: Record,
     handoff: durable_suspend::ParkHandoff,
     db: std::sync::Arc<LocalDb>,
@@ -149,7 +149,7 @@ pub(crate) struct Admitted {
 
 impl Admitted {
     /// The version the wait names, which the write must store.
-    pub(crate) fn version(&self) -> i64 {
+    pub fn version(&self) -> i64 {
         match &self.record.condition {
             Condition::ArtifactGate { version, .. } => *version,
             _ => 0,
@@ -158,7 +158,7 @@ impl Admitted {
 
     /// The version is stored: arm the resolver once the park lands. Feedback
     /// that arrived while the park was handing off is answered first.
-    pub(crate) fn start(self, orch: &Orchestrator) {
+    pub fn start(self, orch: &Orchestrator) {
         let orch = orch.clone();
         let Admitted {
             record,
@@ -182,7 +182,7 @@ impl Admitted {
 
     /// The version could not be stored: the parked call answers with `error`
     /// once its park lands, and its turn resumes.
-    pub(crate) fn fail(self, orch: &Orchestrator, error: String) {
+    pub fn fail(self, orch: &Orchestrator, error: String) {
         let orch = orch.clone();
         let Admitted {
             record,
@@ -211,7 +211,7 @@ impl Admitted {
 /// write will store, and the turn yields. Refused, with nothing stored, when
 /// the write is not its producer's own run, another write of this job is
 /// already parked (a competing write), or the call cannot park.
-pub(crate) async fn admit(
+pub async fn admit(
     orch: &Orchestrator,
     request: &CallbackRequest,
     job_id: &str,
@@ -221,7 +221,7 @@ pub(crate) async fn admit(
     let refuse = |why: &str| {
         format!("`{output_name}` is a resume gate, and this write could not wait for its gate owner: {why}. Nothing was stored.")
     };
-    let (ctx, db) = crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
+    let (ctx, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request)
         .await
         .map_err(|_| refuse("a resume gate is written by its producer's own run"))?;
     if ctx.job_id != job_id {
@@ -1051,10 +1051,10 @@ mod tests {
 
     mod parked_path {
         use super::super::*;
-        use crate::mcp::handlers::durable_suspend::testing::{
+        use crate::messages::delivery::MessageRef;
+        use crate::runs::durable_suspend::testing::{
             await_wait_state, durable_env, register_warm, tool_results, wait_resolved_turns,
         };
-        use crate::messages::delivery::MessageRef;
 
         /// `durable_env`'s builder parked on resume gate `proposal` v1 through
         /// the real establishing write (the turn yields), with the version stored.

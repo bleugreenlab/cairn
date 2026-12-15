@@ -1,5 +1,5 @@
 use super::*;
-use cairn_core::internal::mcp::handlers::run::ledger::{self, testing as seed, Description, End};
+use cairn_core::internal::runs::batches::ledger::{self, testing as seed, Description, End};
 
 const REQUEST: &str = "472b219b-3852-4a74-867a-df41db86dfa2";
 
@@ -173,7 +173,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
         ),
         tempfile::tempdir().unwrap().keep(),
-        std::sync::Arc::new(crate::ResourcesHost),
+        crate::test_support::test_surface_ports(),
     )
     .build();
     // The batch page names the batch by its number, so reading it by its
@@ -325,14 +325,14 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         );
     }
     let cancel = |segment: &str| {
-        let item = cairn_core::internal::mcp::types::ChangeItem {
+        let item = cairn_core::internal::callback::types::ChangeItem {
             target: format!("{home}/batches/{segment}"),
-            mode: cairn_core::internal::mcp::types::ChangeMode::Patch,
+            mode: cairn_core::internal::callback::types::ChangeMode::Patch,
             payload: Some(serde_json::json!({"action": "cancel"})),
         };
         let orch = orch.clone();
         async move {
-            let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+            let request = cairn_core::internal::callback::types::McpCallbackRequest {
                 tool: "write".into(),
                 origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
                 ..Default::default()
@@ -364,9 +364,9 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     .unwrap();
     {
         let live =
-            cairn_core::internal::mcp::handlers::run::detached::LiveBatch::claim_for_test(REQUEST);
+            cairn_core::internal::runs::batches::detached::LiveBatch::claim_for_test(REQUEST);
         live.begin_settling_for_test();
-        cairn_core::internal::mcp::handlers::run::detached::note_publishing(
+        cairn_core::internal::runs::batches::detached::note_publishing(
             REQUEST,
             &cairn_core::internal::fleet::ObservedPublication {
                 attempt_id: "attempt-1".into(),

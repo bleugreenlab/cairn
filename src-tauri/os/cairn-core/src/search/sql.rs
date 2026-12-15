@@ -32,7 +32,7 @@ use super::grant::{self, SearchGrant};
 use super::resource::{
     index_filters, parse_limit, parse_offset, sql_literal, FilterArgs, Names, Scope, Scrubber,
 };
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use crate::resource_support::sql_policy::validate_read_only_sql;
@@ -1779,7 +1779,7 @@ mod tests {
         use cairn_common::wire_vocabulary::ResidentRelayId;
         use cairn_db::storage::served_api::ServedApiClient;
 
-        use crate::mcp::{api_client, run_bearer};
+        use crate::callback::{api_client, run_bearer};
 
         let read_request = || McpCallbackRequest {
             tool: "read_batch".into(),
@@ -2044,9 +2044,7 @@ mod tests {
             (&enrolled, false),
             (&agent_request, true),
         ] {
-            assert!(crate::mcp::handlers::read::batch::is_run_less_readable(
-                row_uri
-            ));
+            assert!(crate::callback::read_policy::is_run_less_readable(row_uri));
             assert_eq!(
                 api_client::read_target_refusal(request, row_uri).as_deref(),
                 if may_read_row {

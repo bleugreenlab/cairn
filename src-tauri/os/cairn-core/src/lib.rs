@@ -46,7 +46,6 @@ pub mod operator;
 pub mod operator_requests;
 pub mod pages;
 pub mod posts;
-pub mod pr_data;
 pub mod pressure;
 pub mod previews;
 pub mod projects;
@@ -55,7 +54,6 @@ pub mod publications;
 // Unix builds keep the reader available for fixture tests, never dispatch it.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub mod rebuilds;
-pub mod repl_host;
 pub mod runs;
 pub mod runtime;
 pub mod scratch;
@@ -64,7 +62,6 @@ pub mod sessions;
 pub mod standing_grants;
 pub use cairn_symbols::symbols;
 pub mod tenets;
-pub mod terminal_host;
 pub mod terminal_output;
 pub mod threads;
 pub mod todos;
@@ -81,12 +78,14 @@ pub use resource_support::paging::ReadLimits;
 
 pub mod condition;
 pub mod deadline;
-pub mod dispatch;
 pub mod security;
 pub mod transitions;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod log_capture;
 
 #[cfg(any(test, feature = "test-utils"))]
 mod stack_headroom;
@@ -119,6 +118,7 @@ pub mod routes;
 pub mod runtime_admission;
 pub mod skills;
 pub mod system_prompt;
+mod text_edits;
 pub(crate) mod text_template;
 pub mod transcripts;
 pub mod upstream_contributions;
@@ -127,12 +127,14 @@ pub mod upstream_contributions;
 mod agent_process;
 mod backends;
 mod build_center;
+mod callback;
 mod clock;
 mod db;
 mod dev_instances;
 mod durable_content;
 mod duration;
 pub(crate) mod fleet;
+mod gateway;
 mod repeat_report;
 mod row_writes;
 pub use cairn_db::db_records;
@@ -144,7 +146,6 @@ mod git;
 mod jj;
 mod library;
 mod markdown_frontmatter;
-mod mcp;
 mod node_scratch;
 mod node_segments;
 mod notify;
@@ -155,6 +156,9 @@ mod resource_support;
 mod resume_timing;
 mod services;
 mod storage;
+mod surface_ports;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod surface_testing;
 mod vcs_maintenance;
 mod voice;
 mod workspace;

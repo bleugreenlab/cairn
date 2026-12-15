@@ -12,7 +12,7 @@ use cairn_config::library::{self, LibraryKind, Listed};
 use crate::library_scope::LibraryScope;
 use cairn_core::config::recipes::{self as config_recipes, FileRecipe};
 use cairn_core::config::ConfigResult;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::library_listing::{
     links, origin_lines, render_collection,

@@ -408,7 +408,7 @@ pub struct PullRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PrHead {
-    pub(crate) sha: String,
+    pub sha: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -510,7 +510,7 @@ pub struct RepositoryIdentity {
 
 /// Read a repository's identity. A renamed repository answers with a redirect,
 /// which is an error here: the name the caller holds no longer names it.
-pub(crate) async fn fetch_repository(
+pub async fn fetch_repository(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -527,7 +527,7 @@ pub struct CommitShape {
     pub tree: String,
 }
 
-pub(crate) async fn fetch_commit_shape(
+pub async fn fetch_commit_shape(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -571,7 +571,7 @@ pub struct PullRequestMergeState {
     pub head: PrHead,
 }
 
-pub(crate) async fn fetch_pr_merge_state(
+pub async fn fetch_pr_merge_state(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -606,12 +606,12 @@ pub(crate) async fn fetch_pr(
 /// requests worth reading in full.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ListedPull {
-    pub(crate) number: i32,
+    pub number: i32,
 }
 
 /// The 30 most recently updated closed pull requests (merged or not) into
 /// `base`, newest first.
-pub(crate) async fn list_closed_pulls(
+pub async fn list_closed_pulls(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -666,7 +666,7 @@ pub struct PrCommitDetails {
 }
 
 /// Close a PR via REST API.
-pub(crate) async fn close_pr(
+pub async fn close_pr(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -694,7 +694,7 @@ pub(crate) async fn close_pr(
 }
 
 /// The commit a branch on GitHub points at.
-pub(crate) async fn fetch_branch_head(
+pub async fn fetch_branch_head(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -717,7 +717,7 @@ pub(crate) async fn fetch_branch_head(
 /// Every comment body on an issue or pull request, oldest first, reading at
 /// most `max_pages` pages of 100. More comments than that is an error rather
 /// than a silently partial answer.
-pub(crate) async fn list_issue_comment_bodies(
+pub async fn list_issue_comment_bodies(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -750,7 +750,7 @@ pub(crate) async fn list_issue_comment_bodies(
 }
 
 /// Comment on an issue or pull request.
-pub(crate) async fn create_issue_comment(
+pub async fn create_issue_comment(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,

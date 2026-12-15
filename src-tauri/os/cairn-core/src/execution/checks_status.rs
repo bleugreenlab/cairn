@@ -23,9 +23,9 @@ use crate::execution::inputs::{
 };
 use crate::execution::selection::plan_checks;
 use crate::jj::{logical_changed_files, logical_tree_hash};
-use crate::mcp::handlers::run::CheckStatusEntry;
 use crate::orchestrator::generation_cache::GenerationCache;
 use crate::orchestrator::Orchestrator;
+use crate::runs::batches::types::CheckStatusEntry;
 use crate::storage::{LocalDb, RowExt};
 use cairn_config::project_source::ConfigRevision;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -225,7 +225,7 @@ const SLOW_STATUS_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 /// precondition all classify through [`verdict_evidence`], so a lane can never
 /// count as passed on one surface and unverified on another.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum VerdictEvidence {
+pub enum VerdictEvidence {
     Failed,
     Verified,
     Unverified(UnverifiedReason),
@@ -233,7 +233,7 @@ pub(crate) enum VerdictEvidence {
 
 /// Why a successful exit vouches for nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UnverifiedReason {
+pub enum UnverifiedReason {
     /// The lint never ran to completion (nothing selected, cargo missing,
     /// clippy died without a verdict).
     IncompleteLint,
@@ -269,10 +269,7 @@ impl std::fmt::Display for UnverifiedReason {
 /// enumeration, or no canonical artifact at all establishes no verified green,
 /// and neither does a run whose own result declares it unverified. A non-test
 /// parse (tsc, a complete lint) vouches for itself.
-pub(crate) fn verdict_evidence(
-    passed: bool,
-    parsed: Option<&ParsedCheckResult>,
-) -> VerdictEvidence {
+pub fn verdict_evidence(passed: bool, parsed: Option<&ParsedCheckResult>) -> VerdictEvidence {
     verdict_evidence_from_facts(
         passed,
         parsed.map(ParsedCheckResult::verdict_facts).as_ref(),
@@ -281,7 +278,7 @@ pub(crate) fn verdict_evidence(
 
 /// [`verdict_evidence`] over only the fields it reads, for a reader that
 /// projected them from storage instead of parsing the whole result.
-pub(crate) fn verdict_evidence_from_facts(
+pub fn verdict_evidence_from_facts(
     passed: bool,
     parsed: Option<&VerdictFacts<'_>>,
 ) -> VerdictEvidence {
@@ -819,10 +816,7 @@ impl OwnedRecordedObservation {
     }
 }
 
-pub(crate) fn check_state_from_facts(
-    passed: bool,
-    parsed: Option<&VerdictFacts<'_>>,
-) -> NodeCheckState {
+pub fn check_state_from_facts(passed: bool, parsed: Option<&VerdictFacts<'_>>) -> NodeCheckState {
     match verdict_evidence_from_facts(passed, parsed) {
         VerdictEvidence::Failed => NodeCheckState::Failed,
         VerdictEvidence::Verified => NodeCheckState::Passed,
@@ -852,7 +846,7 @@ pub(crate) fn check_state_from_facts(
 /// defect (impact names files the selection maps to no test), and stays
 /// `Empty`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LaneExistence {
+pub enum LaneExistence {
     /// A red, or a green its own output does not contradict.
     Complete,
     /// No row at this head, and no wave in flight that would produce one.
@@ -900,12 +894,12 @@ impl LaneExistence {
     /// verdict, or a static check with nothing in its domain. Every other state
     /// is an attempt that ended without an answer, and such an attempt never
     /// displaces an answer recorded for the same inputs ([`select_lane_row`]).
-    pub(crate) fn answers_the_lane(&self) -> bool {
+    pub fn answers_the_lane(&self) -> bool {
         matches!(self, Self::Complete | Self::NoSelectableWork)
     }
 
     /// The state in a few words, carrying its cause where it has one.
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             Self::Died { kind } => format!("died: {}", kind.replace('_', " ")),
             Self::Breaker { after } => {
@@ -922,7 +916,7 @@ impl LaneExistence {
 /// [`LaneExistence`] of one recorded row: whether it exited zero, its stored
 /// failure kind, the infrastructure streak when the breaker tripped on it, and
 /// its structured result's facts.
-pub(crate) fn row_existence(
+pub fn row_existence(
     passed: bool,
     failure_kind: Option<&str>,
     breaker_after: Option<i64>,
@@ -1087,10 +1081,7 @@ pub(crate) fn newer_attempt_note(lane: &LaneRow) -> Option<String> {
 ///
 /// A lane with no row is `Pending` only while a wave of its own cadence is in
 /// flight; with nothing in flight, nothing is coming, and it is `Absent`.
-pub(crate) fn lane_existence(
-    status: &NodeCheckStatus,
-    cadence: WaveCadence,
-) -> Option<LaneExistence> {
+pub fn lane_existence(status: &NodeCheckStatus, cadence: WaveCadence) -> Option<LaneExistence> {
     if status.is_compile_held() {
         return Some(LaneExistence::Unverified(UnverifiedReason::Declared(
             "held by a main compile break".to_string(),
@@ -1283,7 +1274,7 @@ impl NodeCheckStatusCache {
 
 /// Which cadences have a wave in flight for a job.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct WaveCadence {
+pub struct WaveCadence {
     review: bool,
     write: bool,
 }
@@ -1326,13 +1317,8 @@ impl WaveCadence {
 
 /// A lane with nothing but its identity and state, for tests that build the
 /// projection's output directly.
-#[cfg(test)]
-pub(crate) fn test_status(
-    name: &str,
-    policy: &str,
-    when: &str,
-    state: NodeCheckState,
-) -> NodeCheckStatus {
+#[cfg(any(test, feature = "test-utils"))]
+pub fn test_status(name: &str, policy: &str, when: &str, state: NodeCheckState) -> NodeCheckStatus {
     NodeCheckStatus {
         observation_id: None,
         citation: None,
@@ -1444,7 +1430,7 @@ pub struct NodeCheckStatus {
     /// The immutable observation the lane's verdict row projects, when it has
     /// one: the evidence a citation of this lane names.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) observation_id: Option<String>,
+    pub observation_id: Option<String>,
     /// That observation's citation in the form its own page prints,
     /// `[rust-tests@060f1aee6d16](cairn://p/cairn/check-observations/269246)`.
     /// Every lane line that reports the verdict ends with it
@@ -1452,39 +1438,39 @@ pub struct NodeCheckStatus {
     /// once the projection is read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) citation: Option<String>,
-    pub(crate) name: String,
-    pub(crate) state: NodeCheckState,
-    pub(crate) policy: String,
+    pub name: String,
+    pub state: NodeCheckState,
+    pub policy: String,
     pub(crate) when: String,
     pub(crate) cached: Option<bool>,
     pub(crate) duration_ms: Option<i64>,
-    pub(crate) ran_at: Option<i64>,
-    pub(crate) passed: Option<usize>,
-    pub(crate) failed: Option<usize>,
-    pub(crate) skipped: Option<usize>,
+    pub ran_at: Option<i64>,
+    pub passed: Option<usize>,
+    pub failed: Option<usize>,
+    pub skipped: Option<usize>,
     /// Tests a fast-tier lane terminated at its per-test budget. Never part of
     /// `passed`; rendered beside it so a fast green is never a bare one.
     pub(crate) deferred: Option<usize>,
     /// Structured runner coverage metadata. Absence means the command supplied no
     /// canonical evidence that its successful exit verified anything.
-    pub(crate) parser: Option<String>,
-    pub(crate) complete: Option<bool>,
-    pub(crate) selection: Option<String>,
+    pub parser: Option<String>,
+    pub complete: Option<bool>,
+    pub selection: Option<String>,
     /// Files that failed as a whole without any test in them failing — a vitest
     /// file that could not be COLLECTED. Such a file runs no test, so folding it
     /// into `failed` renders "0 of 881 failed": a red check pointing at nothing.
     /// `None` for legacy rows and runners with no separate collection phase.
     pub(crate) suite_failures: Option<usize>,
-    pub(crate) failure_names: Vec<String>,
+    pub failure_names: Vec<String>,
     /// Why the lane's plan audit did not judge the run, when it did not. The
     /// lane's own verdict stands; this says the audit half has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) plan_audit_note: Option<String>,
-    pub(crate) output_tail: Option<String>,
+    pub output_tail: Option<String>,
     /// Terminal classification of a FAILING check, so a surface renders the real
     /// death or evidence domain rather than an opaque red. `None` for a pass, an
     /// ordinary non-zero exit, and legacy rows.
-    pub(crate) failure_kind: Option<String>,
+    pub failure_kind: Option<String>,
     /// When set, Cairn has STOPPED executing this check for these inputs after
     /// this many consecutive infrastructure failures. The row it is rendered from
     /// is the last real attempt, so without this a suppressed check would read as
@@ -1499,7 +1485,7 @@ pub struct NodeCheckStatus {
     /// by a base advance that kept its own patch. The verdict is about the same
     /// change, on the base that head was on.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) verified_on: Option<VerifiedHead>,
+    pub verified_on: Option<VerifiedHead>,
     /// A sentence every surface shows beside the lane: why an
     /// [`NodeCheckState::Unsupported`] lane does not run, or that a newer
     /// attempt at this lane's inputs ended without a verdict and the answer
@@ -1509,7 +1495,7 @@ pub struct NodeCheckStatus {
     /// The run's own reason for disowning its green
     /// ([`ParsedCheckResult::unverified`]), worded as every surface shows it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) declared_unverified: Option<String>,
+    pub declared_unverified: Option<String>,
     /// What this lane of an in-flight review wave is doing, read from the
     /// wave's own status board. `None` outside a running wave, and once the
     /// lane holds a verdict.
@@ -1785,7 +1771,7 @@ pub(crate) fn grouped_lane_progress(
 }
 
 /// A duration as a reader wants it: `42s`, `4m 12s`, `15h 41m`.
-pub(crate) fn human_duration(ms: u64) -> String {
+pub fn human_duration(ms: u64) -> String {
     let seconds = ms / 1_000;
     match seconds {
         0..=59 => format!("{seconds}s"),
@@ -1799,8 +1785,8 @@ pub(crate) fn human_duration(ms: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifiedHead {
-    pub(crate) head: String,
-    pub(crate) base: String,
+    pub head: String,
+    pub base: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -1950,7 +1936,7 @@ pub async fn node_check_statuses(
     Some(statuses)
 }
 
-pub(crate) async fn current_base_conflict(orch: &Orchestrator, job_id: &str) -> Option<String> {
+pub async fn current_base_conflict(orch: &Orchestrator, job_id: &str) -> Option<String> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
@@ -2849,7 +2835,7 @@ async fn settled_statuses(
 /// planned against or, with no wave at that head, from its fork point on the
 /// target. A head the target already contains has no change left to measure,
 /// and then no lane is declared not applicable.
-pub(crate) async fn node_check_statuses_at_head(
+pub async fn node_check_statuses_at_head(
     orch: &Orchestrator,
     job_id: &str,
     head: &str,
@@ -6170,74 +6156,23 @@ mod tests {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+pub mod projection_testing;
+
 #[cfg(test)]
 pub(crate) mod complete_input_projection_tests {
+    use super::projection_testing::{Fixture, TOOLS};
     use super::*;
-    use crate::db::DbState;
-    use crate::execution::cache::{
-        record_fresh_check_observation, FreshCheckObservationWrite, SealedCheckCoordinate,
-    };
     use crate::execution::checks_settlement::{classify, owes_a_review_wave, ChecksSnapshot};
     use crate::execution::gates::vocabulary::{
         check_verdict_evidence, CheckVerdictCoordinate, CheckVerdictScope, GateOutcome,
     };
     use crate::execution::inputs::fixtures::TreeFixture;
     use crate::messages::delivery::HeadTurn;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
 
-    const TOOLS: &str = "rustc=fixture;bun=fixture";
     const ADDED: &str = "src-tauri/turso_migrations/0292_branch.sql";
 
-    pub(crate) struct Fixture {
-        pub(crate) root: tempfile::TempDir,
-        pub(crate) orch: Orchestrator,
-        pub(crate) db: Arc<LocalDb>,
-        pub(crate) checks: HashMap<String, CheckCommand>,
-        pub(crate) tools: String,
-        pub(super) observation_platform: String,
-        pub(crate) name: String,
-    }
-
     impl Fixture {
-        pub(crate) async fn new(name: &str) -> Self {
-            let root = tempfile::tempdir().unwrap();
-            let db = Arc::new(
-                LocalDb::open_migrated_for_test(root.path().join("checks.db"))
-                    .await
-                    .unwrap(),
-            );
-            db.execute_script(
-                "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-                 VALUES('project-a','default','P','P','/tmp/project-a',1,1);",
-            )
-            .await
-            .unwrap();
-            let state = Arc::new(DbState::new(
-                db.clone(),
-                Arc::new(SearchIndex::open_or_create(root.path().join("search")).unwrap()),
-            ));
-            let orch = Orchestrator::builder(
-                state,
-                Arc::new(TestServicesBuilder::new().build()),
-                root.path().to_path_buf(),
-                crate::resource_support::testing::port(),
-            )
-            .build();
-            let check = serde_yaml::from_str(
-                "command: bun run check:migrations\nwhen: review\npolicy: gate\nbaseRelative: true\nimpact: [src-tauri/**]\nexecutor: {requiredToolchains: [bun]}\n"
-            ).unwrap();
-            Self {
-                root,
-                orch,
-                db,
-                checks: HashMap::from([(name.into(), check)]),
-                tools: TOOLS.into(),
-                observation_platform: crate::execution::check_identity::gating_platform().into(),
-                name: name.into(),
-            }
-        }
-
         fn keys(
             &self,
             tree: &TreeFixture,
@@ -6310,138 +6245,6 @@ pub(crate) mod complete_input_projection_tests {
                 },
                 build,
             )
-        }
-
-        fn environment(&self) -> String {
-            let check = &self.checks[&self.name];
-            cairn_checkenv::verdict_environment_with_runtime(
-                &cairn_checkenv::verdict_environment_hash(
-                    crate::execution::check_identity::verdict_environment_names(check),
-                    |name| std::env::var(name).ok(),
-                ),
-                &crate::execution::check_identity::expected_verdict_runtime(
-                    &crate::execution::check_identity::verdict_runtime(check),
-                    &self.tools,
-                ),
-            )
-        }
-
-        pub(crate) fn observe(&self, head: &OwnedHeadVerdictKeys, passed: bool, id: &str) {
-            self.observe_at_cadence(head, passed, id, "review");
-        }
-
-        pub(super) fn observe_at_cadence(
-            &self,
-            head: &OwnedHeadVerdictKeys,
-            passed: bool,
-            id: &str,
-            cadence: &str,
-        ) {
-            self.observe_recorded(
-                head,
-                passed,
-                id,
-                cadence,
-                cairn_checkenv::check_semantics_identity(),
-            );
-        }
-
-        /// Record a verdict as a build with check-semantics identity `build`
-        /// recorded it.
-        fn observe_recorded(
-            &self,
-            head: &OwnedHeadVerdictKeys,
-            passed: bool,
-            id: &str,
-            cadence: &str,
-            build: &str,
-        ) {
-            self.observe_recorded_as(
-                head,
-                passed,
-                id,
-                cadence,
-                &format!("runner-{build}"),
-                Some(build),
-            );
-        }
-
-        /// Record a verdict with explicit provenance: `semantics` `None` is a
-        /// row recorded before observations carried the identity.
-        fn observe_recorded_as(
-            &self,
-            head: &OwnedHeadVerdictKeys,
-            passed: bool,
-            id: &str,
-            cadence: &str,
-            runner_build: &str,
-            semantics: Option<&str>,
-        ) {
-            let input = &head.input_hashes[&self.name];
-            record_fresh_check_observation(self.db.clone(), FreshCheckObservationWrite {
-                executor_protocol_version: None,
-                manual_handle: None,
-                publication_id: None,
-                sealed_coordinate: SealedCheckCoordinate::new(
-                    &head.commit_sha,
-                    head.governing_revision.clone(),
-                    &head.tree_hash,
-                    input,
-                ),
-                id: id.into(),
-                public_handle: format!("{id:0<24}"),
-                nested_sandbox_lane: None,
-                project_id: "project-a".into(),
-                commit_sha: head.commit_sha.clone(),
-                governing_revision: head.governing_revision.clone(),
-                tree_hash: head.tree_hash.clone(),
-                check_name: self.name.clone(),
-                input_hash: input.clone(),
-                environment_fingerprint: "fixture-environment".into(),
-                verdict_platform: Some(self.observation_platform.clone()),
-                verdict_arch: Some(std::env::consts::ARCH.into()),
-                verdict_environment_hash: Some(self.environment()),
-                exit_code: if passed { 0 } else { 1 },
-                verdict: if passed { "passed" } else { "failed" }.into(),
-                failure_kind: None,
-                complete: true,
-                reusable: true,
-                non_reusable_reason: None,
-                parser_version: crate::execution::check_identity::CHECK_PARSER_VERSION as i64,
-                result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
-                ran_at: 100,
-                duration_ms: 10,
-                job_id: Some("job-a".into()),
-                run_id: None,
-                cadence: cadence.into(),
-                executor_id: None,
-                executor_device_id: None,
-                executor_connection_generation: None,
-                executor_cell_id: None,
-                executor_lease_epoch: None,
-                executor_started_at_unix_ms: None,
-                executor_finished_at_unix_ms: None,
-                runner_build_id: Some(runner_build.into()),
-                check_semantics_id: semantics.map(str::to_string),
-                toolchain_fingerprint: Some(self.tools.clone()),
-                output_tail: format!("original evidence on {}", head.commit_sha),
-                target_results_json: Some(r#"{"parser":"tsc","complete":true,"passed":0,"failed":0,"skipped":0,"failures":[]}"#.into()),
-                selection: None,
-                deferred_count: 0,
-                plan_audit_state: None,
-                plan_audit_note: None,
-                audit_findings: vec![],
-                phases: None,
-                execution_warmth: None,
-                cell_origin: None,
-                build_jobs: None,
-                tests: vec![],
-                infra_reset_scopes: vec![],
-                compile_diagnostic_json: None,
-                failure_signature: None,
-                placement_facts: None,
-                substrate_shape: None,
-            }).unwrap();
         }
 
         pub(crate) fn snapshot(
@@ -7168,9 +6971,9 @@ pub(crate) mod complete_input_projection_tests {
         passing: &[&str],
     ) -> (Fixture, OwnedHeadVerdictKeys, OwnedHeadVerdictKeys) {
         let config = "checks:\n\
-            \x20 rust-fmt:\n    command: bun run fmt:check\n    when: write\n    policy: advisory\n\
-            \x20 typecheck:\n    command: bunx tsc --noEmit\n    when: review\n    policy: advisory\n\
-            \x20 lint:\n    command: bun run check:lint\n    when: review\n    policy: advisory\n";
+            \x20 rust-fmt:\n    command: bun run fmt:check\n    executor: {requiredToolchains: [bun]}\n    when: write\n    policy: advisory\n\
+            \x20 typecheck:\n    command: bunx tsc --noEmit\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n\
+            \x20 lint:\n    command: bun run check:lint\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n";
         let mut f = Fixture::new("rust-fmt").await;
         f.checks = crate::config::project_settings::parse_project_settings(config)
             .unwrap()
@@ -7418,10 +7221,9 @@ pub(crate) mod complete_input_projection_tests {
 
 #[cfg(test)]
 mod moved_wave_projection_tests {
-    use super::complete_input_projection_tests::Fixture;
+    use super::projection_testing::{captured_keys, Fixture};
     use super::*;
 
-    use crate::execution::checks::check_input_hashes;
     use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
 
     // Use real store bookmarks and the live/settled selector. A completed
@@ -7639,7 +7441,7 @@ mod moved_wave_projection_tests {
                 crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
                     .await
                     .unwrap();
-            let snapshot = crate::pr_data::actions::resolution::lane_snapshot_for_test(
+            let snapshot = crate::merge_requests::lane_snapshot::lane_snapshot_for_test(
                 &f.orch, &f.db, "job-a", &head, &landed,
             )
             .await;
@@ -7668,7 +7470,7 @@ mod moved_wave_projection_tests {
             .unwrap();
         assert_eq!(status[0].state, NodeCheckState::Pending);
         assert!(status[0].observation_id.is_none());
-        let snapshot = crate::pr_data::actions::resolution::lane_snapshot_for_test(
+        let snapshot = crate::merge_requests::lane_snapshot::lane_snapshot_for_test(
             &f.orch, &f.db, "job-a", &head, &landed,
         )
         .await;
@@ -7695,238 +7497,6 @@ mod moved_wave_projection_tests {
             assert_eq!(status[0].state, NodeCheckState::Pending);
             assert!(status[0].observation_id.is_none());
         }
-    }
-
-    /// The order cairn/6681 resolved in. A review wave is submitted at the
-    /// judged head; one lane passes and one is still running; the target
-    /// advances; the merge lands and moves the node's branch onto the commit it
-    /// landed, which the target already contains; only then does the resolution
-    /// record its lanes and, through the issue's cascade, cancel the wave.
-    ///
-    /// Read from the branch, that record measured an empty change against the
-    /// landed tree: every lane without a verdict at that tree, the passed one
-    /// included, read "not applicable". It is read at the judged head instead.
-    #[tokio::test]
-    async fn a_resolution_records_its_lanes_at_the_judged_head_after_the_landing_moved_the_branch()
-    {
-        let Some(bin) = jj_bin() else { return };
-        let check = |command: &str, impact: &str| -> CheckCommand {
-            serde_yaml::from_str(&format!(
-                "command: {command}\nwhen: review\npolicy: advisory\nimpact: [{impact}]\nexecutor: {{requiredToolchains: [bun]}}\n"
-            ))
-            .unwrap()
-        };
-        let mut f = Fixture::new("lint-a").await;
-        f.orch.jj_binary_path = bin.clone();
-        f.checks = HashMap::from([
-            ("lint-a".to_string(), check("bun run lint-a", "src/**")),
-            ("tests-b".to_string(), check("bun run tests-b", "src/**")),
-            ("docs-c".to_string(), check("bun run docs-c", "docs/**")),
-        ]);
-        let mut write_check = check("bun run write-d", "src/**");
-        write_check.when = CheckWhen::Write;
-        f.checks.insert("write-d".into(), write_check);
-        let repo = f.root.path().join("repo");
-        for dir in [".cairn", "src", "docs"] {
-            std::fs::create_dir_all(repo.join(dir)).unwrap();
-        }
-        init_project(&repo);
-        let mut config = "checks:\n".to_string();
-        for (name, command, impact) in [
-            ("lint-a", "bun run lint-a", "src/**"),
-            ("tests-b", "bun run tests-b", "src/**"),
-            ("docs-c", "bun run docs-c", "docs/**"),
-        ] {
-            config.push_str(&format!(
-                "  {name}:\n    command: {command}\n    when: review\n    policy: advisory\n    executor: {{requiredToolchains: [bun]}}\n    impact: [{impact}]\n"
-            ));
-        }
-        config.push_str(
-            "  write-d:\n    command: bun run write-d\n    executor: {requiredToolchains: [bun]}\n    when: write\n    policy: advisory\n    impact: ['src/**']\n",
-        );
-        std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
-        std::fs::write(repo.join("src/lib.txt"), "one").unwrap();
-        std::fs::write(repo.join("docs/guide.txt"), "guide").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "contract"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "-qb", "review-branch"]);
-        std::fs::write(repo.join("src/lib.txt"), "two").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "the judged change"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-
-        let recipe = serde_json::json!({
-            "recipe": {
-                "id": "r", "name": "Recipe", "description": null, "trigger": "manual",
-                "nodes": [
-                    {"id": "builder", "nodeType": "agent", "name": "Builder", "position": {"x": 0.0, "y": 0.0}},
-                    {"id": "pr", "nodeType": "pr", "name": "PR", "position": {"x": 1.0, "y": 0.0}}
-                ],
-                "edges": [
-                    {"id": "edge-1", "edgeType": "context", "sourceNodeId": "builder", "sourceHandle": "create-pr", "targetNodeId": "pr", "targetHandle": "create-pr"}
-                ]
-            },
-            "agents": {}, "skills": {},
-            "triggerContext": {"issueId": "issue-a", "projectId": "project-a", "triggerType": "manual"},
-            "createdAt": 1
-        })
-        .to_string();
-        f.db.execute(
-            "UPDATE projects SET repo_path=?1 WHERE id='project-a'",
-            (repo.to_string_lossy().into_owned(),),
-        )
-        .await
-        .unwrap();
-        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        f.db.execute(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('issue-a','project-a',1,'I','active',1,1)",
-            (),
-        )
-        .await
-        .unwrap();
-        f.db.execute(
-            "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,snapshot,started_at,seq)
-               VALUES('exec-a','r','issue-a','project-a','running',?1,1,1)",
-            (recipe,),
-        )
-        .await
-        .unwrap();
-        f.db.execute_script(
-            "INSERT INTO jobs(id,project_id,issue_id,execution_id,recipe_node_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
-               VALUES('job-a','project-a','issue-a','exec-a','builder','complete','builder','builder','review-branch','main',1,1);
-             INSERT INTO action_runs(id,execution_id,recipe_node_id,action_config_id,issue_id,project_id,status,created_at,parent_job_id)
-               VALUES('pr-run','exec-a','pr','builtin:pr','issue-a','project-a','blocked',2,'job-a');",
-        )
-        .await
-        .unwrap();
-        f.db.execute(
-            "INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,body,source_branch,target_branch,status,opened_at,updated_at,head_sha)
-               VALUES('mr-a','job-a','project-a','issue-a','T','B','review-branch','main','open',1,1,?1)",
-            (head.clone(),),
-        )
-        .await
-        .unwrap();
-
-        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
-        let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let judged = captured_keys(&f, &jj, &store, &head, &base);
-        let plan = Arc::new(WavePlan {
-            base_lint: None,
-            capture: None,
-            governing_revision: None,
-            head: head.clone(),
-            base: base.clone(),
-            tree_hash: judged.tree_hash.clone(),
-            checks: f.checks.clone(),
-            applicable_names: HashSet::from(["lint-a".into(), "tests-b".into()]),
-            input_hashes: judged.input_hashes.clone(),
-            expected_toolchain: judged.expected_toolchain.clone(),
-            unsupported: BTreeMap::new(),
-        });
-        let slot = f.orch.try_begin_turn_end_checks("job-a", "wave-1").unwrap();
-        f.db.execute(
-            "INSERT INTO turn_end_check_attempts(id,job_id,state,sealed_commit,plan_json,created_at,updated_at)
-               VALUES('wave-1','job-a','submitted',?1,?2,1,1)",
-            (head.clone(), serde_json::to_string(plan.as_ref()).unwrap()),
-        )
-        .await
-        .unwrap();
-        f.db.execute(
-            "UPDATE jobs SET turn_end_check_attempt_id='wave-1' WHERE id='job-a'",
-            (),
-        )
-        .await
-        .unwrap();
-        slot.cancel().set_runtime_status("wave-1", plan.clone());
-        // One lane of the wave passes; the other is still running.
-        f.name = "lint-a".into();
-        f.observe(&judged, true, "lint-a-pass");
-
-        // The target advances under the wave, and the merge lands: the branch
-        // is replayed onto it and both bookmarks point at the landed commit.
-        git(&repo, &["checkout", "-q", "main"]);
-        std::fs::write(repo.join("src/other.txt"), "main advanced").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(
-            &repo,
-            &["commit", "-qm", "main advanced while the wave ran"],
-        );
-        git(&repo, &["checkout", "-q", "review-branch"]);
-        git(&repo, &["rebase", "-q", "main"]);
-        let landed = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["update-ref", "refs/heads/main", &landed]);
-        crate::jj::import_git(&jj, &store).unwrap();
-        assert_ne!(landed, head);
-        assert_eq!(
-            cairn_vcs::resolve_coordinate(&store, "review-branch")
-                .await
-                .unwrap(),
-            landed,
-            "the landing moved the node's branch"
-        );
-        f.name = "write-d".into();
-        let landed_keys = captured_keys(&f, &jj, &store, &landed, &base);
-        f.observe(&landed_keys, false, "write-d-fail");
-        f.orch.invalidate_node_check_status("job-a", "test-landing");
-
-        crate::pr_data::actions::resolve_pr_node_landed(
-            &f.orch,
-            "job-a",
-            Some(crate::pr_data::actions::PrResolutionAttribution::operator_ui()),
-            crate::pr_data::actions::Landed {
-                commit: Some(&landed),
-                source: Some(&landed),
-                consumed_source: Some(&landed),
-                resolved_at: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            slot.is_cancelled(),
-            "the resolution's cascade cancels the wave"
-        );
-
-        let attribution = crate::pr_data::actions::latest_resolution_attribution(&f.db, "mr-a")
-            .await
-            .expect("the resolution journals its lanes");
-        let snapshot = serde_json::to_value(&attribution.lane_snapshot).unwrap();
-        assert_eq!(snapshot["head"], landed.as_str());
-        let lane = |name: &str| {
-            snapshot["systematicChecks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|lane| lane["name"] == name)
-                .unwrap_or_else(|| panic!("{name} is recorded: {snapshot}"))
-                .clone()
-        };
-        let passed = lane("lint-a");
-        assert_eq!(passed["verifiedOn"]["head"], head.as_str(), "{snapshot}");
-        assert_eq!(passed["state"], "passed", "{snapshot}");
-        assert_eq!(passed["observation"]["kind"], "cited", "{snapshot}");
-        assert_eq!(passed["observation"]["id"], "lint-a-pass", "{snapshot}");
-        let write = lane("write-d");
-        assert_eq!(write["state"], "failed", "{snapshot}");
-        assert_eq!(write["observation"]["id"], "write-d-fail", "{snapshot}");
-        assert!(write.get("verifiedOn").is_none(), "{snapshot}");
-        let running = lane("tests-b");
-        assert!(
-            matches!(running["state"].as_str(), Some("pending" | "running")),
-            "{snapshot}"
-        );
-        assert_eq!(running["cancelledBy"], "wave-1", "{snapshot}");
-        let out_of_scope = lane("docs-c");
-        assert!(
-            matches!(out_of_scope["state"].as_str(), Some("pending" | "running")),
-            "exclusion at the older wave head cannot prove exclusion after the fast-forward consumed the source range: {snapshot}"
-        );
-        assert!(out_of_scope.get("verifiedOn").is_none(), "{snapshot}");
-        assert!(out_of_scope.get("cancelledBy").is_none(), "{snapshot}");
-        drop(slot);
     }
 
     /// cairn/8266, the squash-merge case of cairn/8067. A wave planned and ran
@@ -8105,10 +7675,10 @@ mod moved_wave_projection_tests {
     async fn a_retired_reading_lists_only_the_lanes_its_last_wave_planned() {
         let Some(bin) = jj_bin() else { return };
         let config = "checks:\n\
-            \x20 rust-lint:\n    command: bun run check:rust\n    when: review\n    policy: advisory\n    impact: ['src-tauri/**/*.rs']\n\
-            \x20 rust-fmt:\n    command: bun run fmt:check\n    when: write\n    policy: advisory\n    impact: ['src-tauri/**/*.rs']\n\
-            \x20 docs-lint:\n    command: bun run docs:lint\n    when: write\n    policy: advisory\n    impact: ['docs/**']\n\
-            \x20 docs-fmt:\n    command: bun run docs:fmt\n    when: write\n    policy: advisory\n    impact: ['docs/**']\n";
+            \x20 rust-lint:\n    command: bun run check:rust\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n    impact: ['src-tauri/**/*.rs']\n\
+            \x20 rust-fmt:\n    command: bun run fmt:check\n    executor: {requiredToolchains: [bun]}\n    when: write\n    policy: advisory\n    impact: ['src-tauri/**/*.rs']\n\
+            \x20 docs-lint:\n    command: bun run docs:lint\n    executor: {requiredToolchains: [bun]}\n    when: write\n    policy: advisory\n    impact: ['docs/**']\n\
+            \x20 docs-fmt:\n    command: bun run docs:fmt\n    executor: {requiredToolchains: [bun]}\n    when: write\n    policy: advisory\n    impact: ['docs/**']\n";
         let mut f = Fixture::new("rust-lint").await;
         f.orch.jj_binary_path = bin.clone();
         f.checks = crate::config::project_settings::parse_project_settings(config)
@@ -8271,7 +7841,7 @@ mod moved_wave_projection_tests {
     /// A base-relative check, so the projection lists the tree and diffs the
     /// range, and two base-subtracting ones, so it keys a lint baseline per
     /// lane.
-    const RANGE_CONFIG: &str = "checks:\n  migrations:\n    command: bun run check:migrations\n    when: review\n    policy: gate\n    baseRelative: true\n    impact: [src-tauri/**]\n  lint:\n    command: bun run check:lint\n    when: review\n    policy: advisory\n    impact: [src/**]\n  rust-lint:\n    command: bun run check:rust\n    when: review\n    policy: advisory\n    impact: [src-tauri/**]\n";
+    const RANGE_CONFIG: &str = "checks:\n  migrations:\n    command: bun run check:migrations\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: gate\n    baseRelative: true\n    impact: [src-tauri/**]\n  lint:\n    command: bun run check:lint\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n    impact: [src/**]\n  rust-lint:\n    command: bun run check:rust\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n    impact: [src-tauri/**]\n";
 
     struct RangeFixture {
         f: Fixture,
@@ -8587,46 +8157,6 @@ mod moved_wave_projection_tests {
             .node_check_status_cache
             .remembered_ranges()
             .is_empty());
-    }
-
-    fn captured_keys(
-        f: &Fixture,
-        jj: &crate::jj::JjEnv,
-        store: &Path,
-        head: &str,
-        base: &str,
-    ) -> OwnedHeadVerdictKeys {
-        let entries = crate::jj::tree_entries(jj, store, head).unwrap();
-        let blobs = TreeBlobs {
-            jj,
-            repository: store,
-        };
-        let snapshot = TreeSnapshot::new(Some(&entries), &blobs);
-        let inputs = ResolvedInputs::resolve(&f.checks, &HashMap::new(), &snapshot);
-        let changed = logical_changed_files(jj, store, base, head).unwrap();
-        let tree_hash = logical_tree_hash(jj, store, head).unwrap();
-        let input_hashes = check_input_hashes(
-            &f.checks,
-            &inputs,
-            Some(&entries),
-            &tree_hash,
-            ChangeBasis::Against {
-                changed: &changed,
-                base_entries: None,
-                base_findings: None,
-            },
-        );
-        OwnedHeadVerdictKeys {
-            base_lint: None,
-            tree_hash,
-            input_hashes,
-            job_id: "job-a".into(),
-            commit_sha: head.into(),
-            base_commit: Some(base.into()),
-            earlier_builds: Vec::new(),
-            governing_revision: ConfigRevision::InTreeCommit(head.into()),
-            expected_toolchain: f.tools.clone(),
-        }
     }
 }
 

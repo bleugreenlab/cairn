@@ -141,7 +141,7 @@ fn orchestrator(temp: &TempDir, db: Arc<LocalDb>, quiet: Duration) -> Orchestrat
         db_state,
         services,
         temp.path().join("config"),
-        crate::resource_port(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .boot_at(0)
     .artifact_revision_quiet(quiet)
@@ -149,13 +149,13 @@ fn orchestrator(temp: &TempDir, db: Arc<LocalDb>, quiet: Duration) -> Orchestrat
 }
 
 async fn write(orch: &Orchestrator, changes: serde_json::Value) -> String {
-    common::change_resource(orch, changes).await
+    crate::callback_fixtures::change_resource(orch, changes).await
 }
 
 /// A write made by thread `lead`, the issue's filing parent: the one agent
 /// that may confirm the plan.
 async fn write_as_lead(orch: &Orchestrator, changes: serde_json::Value) -> String {
-    common::change_resource_as_run(orch, changes, Some("run-lead")).await
+    crate::callback_fixtures::change_resource_as_run(orch, changes, Some("run-lead")).await
 }
 
 fn plan(content: &str) -> serde_json::Value {
@@ -177,7 +177,7 @@ async fn planner_writes_and_confirms(orch: &Orchestrator, content: &str) {
         json!([{"target": PLAN_URI, "mode": "create", "payload": plan(content)}]),
     )
     .await;
-    common::read_resource_as_run(orch, PLAN_URI, Some("run-lead")).await;
+    crate::callback_fixtures::read_resource_as_run(orch, PLAN_URI, Some("run-lead")).await;
     write_as_lead(
         orch,
         json!([{"target": PLAN_URI, "mode": "patch", "payload": {"confirmed": true}}]),

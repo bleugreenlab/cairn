@@ -1,13 +1,15 @@
-//! The pr_actions tests that reach the resource surface; the rest stay in
-//! cairn-core's `tests/main/pr_actions.rs`.
+//! The pr_actions tests that need more than the PR host: those that reach the
+//! resource surface, and those whose resolution cascade stops a live terminal
+//! through the callback surface. The rest stay in cairn-pr's
+//! `tests/main/pr_actions.rs`.
 
 use crate::common;
 use crate::pr_actions_fixtures::*;
 use cairn_core::internal::jj;
 use cairn_core::internal::services::testing::{MockGitClient, MockHttpClient};
 use cairn_core::internal::storage::RowExt;
-use cairn_core::pr_data::actions;
 use cairn_db::turso::params;
+use cairn_pr::actions;
 use std::process::Command;
 
 /// The composed public merge: the PR artifact's `action:merge` patch, through
@@ -45,9 +47,9 @@ async fn public_merge_artifact_control_detects_a_disabled_check_request_cancella
 
 #[cfg(unix)]
 async fn composed_public_merge(disable_cancel: bool) {
-    use cairn_core::internal::mcp::handlers::write::handle_write;
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core::internal::orchestrator::AttentionFact;
+    use cairn_mcp::handlers::write::handle_write;
     use std::os::unix::fs::PermissionsExt;
 
     let Some(bin) = common::jj_bin() else {
@@ -414,7 +416,7 @@ async fn assert_landing_patch(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     expected: &str,
 ) {
-    use cairn_core::internal::mcp::handlers::read::batch::testing::read_batch_text;
+    use cairn_mcp::handlers::read::batch::testing::read_batch_text;
 
     let read = read_batch_text(orch, serde_json::json!([ARCHIVE_DIFF])).await;
     let start = read
@@ -714,7 +716,7 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
         orch.db.local.clone(),
         ctx,
         None,
-        actions::CheckoutReconciliation::RepairLocalFold,
+        cairn_core::internal::orchestrator::landing::checkout::CheckoutReconciliation::RepairLocalFold,
         generation,
     )
     .await;
@@ -747,4 +749,352 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
     let live_patch = git_patch(repo.path(), &base, &new_tip);
     assert!(live_patch.contains("\n+new feature work\n"), "{live_patch}");
     assert_landing_patch(&orch, &live_patch).await;
+}
+
+/// A merged pull request as GitHub reports it, carrying the merge commit.
+fn merged_pr_response(merge_commit: &str) -> cairn_core::internal::services::HttpResponse {
+    cairn_core::internal::services::HttpResponse::new(
+        200,
+        serde_json::to_vec(&serde_json::json!({
+            "title": "My PR",
+            "body": "A description",
+            "state": "closed",
+            "draft": false,
+            "mergeable": null,
+            "mergeable_state": "unknown",
+            "additions": 12,
+            "deletions": 3,
+            "merged": true,
+            "merge_commit_sha": merge_commit,
+            "head": { "sha": "abc123" }
+        }))
+        .unwrap(),
+    )
+}
+
+/// A merge made in GitHub's web UI resolves the merge request the first time a
+/// refresh sees it, exactly as a Cairn merge would: the row with GitHub's merge
+/// commit, the issue, and the `pr` node's blocked action run. The first reader
+/// here is the `pr` node itself, addressed by its action run, which owns no
+/// row and used to fail with "No merge request found". A second refresh changes
+/// nothing.
+#[tokio::test]
+async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
+    let (_temp, db) = common::migrated_db().await;
+    let repo = temp_git_repo();
+    insert_github_app(&db).await;
+    let project = create_project(&db, "gh", repo.path().to_str().unwrap()).await;
+    let issue = create_issue(&db, &project, 1).await;
+    insert_execution(&db, "exec-gh", &project, &issue).await;
+    let job = create_job_with_execution(&db, &project, &issue, Some("exec-gh")).await;
+    let action_run = create_action_run(&db, &project, "exec-gh", &job).await;
+    db.execute(
+        "UPDATE action_runs SET status = 'blocked' WHERE id = ?1",
+        params![action_run.as_str()],
+    )
+    .await
+    .unwrap();
+    let mr = create_merge_request(&db, &job, &project, &issue, 43).await;
+    let (task, queued) = attach_merge_live_work(&db, &project, &issue, &job).await;
+
+    let http = MockHttpClient::new()
+        .respond_to("access_tokens", token_response())
+        .respond_to("/pulls/43/reviews", empty_array_response())
+        .respond_to("/check-runs", check_runs_response())
+        .respond_to("/pulls/43", merged_pr_response("b77e76577b"));
+    let (_cfg, orch) = orchestrator_with_http_and_git(db, http, MockGitClient::new()).await;
+    let db = &orch.db.local;
+
+    let section =
+        actions::render_live_pr_section(&orch, &action_run, "cairn://p/gh/1/1/pr", false, None)
+            .await
+            .expect("the pr node renders its pull request");
+    assert!(!section.contains("failed to refresh"), "{section}");
+    assert!(section.contains("State: MERGED"), "{section}");
+    assert!(
+        section.contains("Merged by someone outside Cairn (observed on GitHub)"),
+        "{section}"
+    );
+    // The provenance is a short summary that links to the execution, never the
+    // execution's snapshot pasted in as JSON.
+    let provenance = section
+        .split("<details><summary>Resolution provenance</summary>")
+        .nth(1)
+        .and_then(|rest| rest.split("</details>").next())
+        .expect("the resolution renders its provenance");
+    assert!(provenance.len() < 2_048, "{provenance}");
+    assert!(
+        provenance.contains("Surface: `github-refresh-observation`"),
+        "{provenance}"
+    );
+    assert!(
+        provenance.contains("execution: cairn://p/gh/1/executions/1"),
+        "{provenance}"
+    );
+    assert!(!provenance.contains("Lane snapshot"), "{provenance}");
+    assert!(!provenance.contains('{'), "{provenance}");
+    let stored = text_column(
+        db,
+        "SELECT lane_snapshot FROM pr_resolution_attributions WHERE merge_request_id = ?1",
+        &mr,
+    )
+    .await
+    .expect("the observation journals a lane snapshot");
+    assert!(
+        !stored.contains("executionSnapshot") && !stored.contains("PR test"),
+        "the execution's snapshot is not copied: {stored}"
+    );
+
+    assert_eq!(mr_status(db, &mr).await, "merged");
+    assert_eq!(
+        text_column(
+            db,
+            "SELECT merged_commit FROM merge_requests WHERE id = ?1",
+            &mr
+        )
+        .await
+        .as_deref(),
+        Some("b77e76577b")
+    );
+    let merged_at = text_column(
+        db,
+        "SELECT CAST(merged_at AS TEXT) FROM merge_requests WHERE id = ?1",
+        &mr,
+    )
+    .await;
+    assert!(merged_at.is_some());
+    assert_eq!(issue_status(db, &issue).await, "merged");
+    assert_merge_live_work_settled(db, &job, &task, &queued).await;
+    assert_eq!(
+        text_column(
+            db,
+            "SELECT status FROM action_runs WHERE id = ?1",
+            &action_run
+        )
+        .await
+        .as_deref(),
+        Some("complete")
+    );
+    let observations = "SELECT CAST(COUNT(*) AS TEXT) FROM pr_resolution_attributions
+                         WHERE merge_request_id = ?1 AND actor_kind = 'unjournaled'
+                           AND surface = 'github-refresh-observation'";
+    assert_eq!(
+        text_column(db, observations, &mr).await.as_deref(),
+        Some("1")
+    );
+
+    let cache = actions::refresh_pr_for_job(&orch, &job).await.unwrap();
+    assert_eq!(cache.state.to_string(), "MERGED");
+    assert_eq!(
+        text_column(db, observations, &mr).await.as_deref(),
+        Some("1"),
+        "a second refresh journals nothing"
+    );
+    assert_eq!(
+        text_column(
+            db,
+            "SELECT CAST(merged_at AS TEXT) FROM merge_requests WHERE id = ?1",
+            &mr
+        )
+        .await,
+        merged_at,
+        "a second refresh moves nothing"
+    );
+}
+
+/// A real remote PR landing on the default branch lands by the store fold,
+/// published to origin by a leased fast-forward of `main`; GitHub's merge API is
+/// not a landing route, so it is not mocked here and a call to it would fail
+/// the merge. Origin and the store's `main` both name the landing, and Cairn
+/// marks the merge request merged and resolves the issue.
+///
+/// It runs within the shared stack budget (`stack_headroom`): from the public
+/// merge through the landing, the resolution and the issue's settlement
+/// cascade, the PR-action merge path is held to half of a tokio worker's
+/// stack, so growth along it fails here by name instead of aborting whichever
+/// test runs it deepest.
+#[test]
+fn merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin() {
+    cairn_core::internal::stack_headroom::within_budget(
+        "a GitHub-backed public merge",
+        remote_default_branch_merge,
+    );
+}
+
+async fn remote_default_branch_merge() {
+    let Some(bin) = common::jj_bin() else {
+        eprintln!(
+            "skipping merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin: \
+             jj not resolvable"
+        );
+        return;
+    };
+    let (_temp, db) = common::migrated_db().await;
+    let repo = temp_jj_project();
+    let (_origin_dir, origin) = add_fetchable_github_origin(repo.path());
+    insert_github_app(&db).await;
+    let project = create_project(&db, "gh", repo.path().to_str().unwrap()).await;
+    let issue = create_issue(&db, &project, 1).await;
+    // A recipe-backed producing job: standalone (execution-less) jobs were
+    // retired, so resolving the PR recomputes through the job's execution sweep.
+    insert_execution(&db, "exec-gh", &project, &issue).await;
+    let job = create_job_with_execution(&db, &project, &issue, Some("exec-gh")).await;
+    let mr = create_merge_request(&db, &job, &project, &issue, 5).await;
+    let (task, queued) = attach_merge_live_work(&db, &project, &issue, &job).await;
+
+    let http = MockHttpClient::new()
+        .respond_to("access_tokens", token_response())
+        // Best-effort source-branch delete + background reconcile endpoints.
+        .respond_to("/git/refs/heads/feature", merge_response(200))
+        .respond_to("/pulls/5/reviews", empty_array_response())
+        .respond_to("/check-runs", check_runs_response())
+        .respond_to("/pulls/5", pr_response("closed", true));
+    let (cfg, orch) = orchestrator_with_http_and_git(db, http, MockGitClient::new()).await;
+    let config_dir = cfg.path().join("config");
+    provision_jj_merge(&config_dir, repo.path());
+    let base_before = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
+
+    actions::merge_pr_for_job(&orch, &job, None, None, None)
+        .await
+        .expect("live work must not refuse a GitHub-backed public landing");
+    assert_merge_live_work_settled(&orch.db.local, &job, &task, &queued).await;
+    assert_eq!(mr_status(&orch.db.local, &mr).await, "merged");
+    assert_eq!(issue_status(&orch.db.local, &issue).await, "merged");
+    let landed = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
+    assert_ne!(
+        landed, base_before,
+        "the landing advanced the store's `main`"
+    );
+    assert_eq!(
+        git_rev_parse(&origin, "main"),
+        landed,
+        "origin's `main` took the store's landing"
+    );
+    let cache = actions::refresh_pr_for_job(&orch, &job).await.unwrap();
+    assert_eq!(cache.state.to_string(), "MERGED");
+    assert_eq!(
+        jj_bookmark_commit(&bin, &config_dir, repo.path(), "main"),
+        landed,
+        "refresh retries cleanup without landing a second time",
+    );
+}
+
+/// Durable admitted work must not turn a public merge into a live-work refusal.
+/// The missing executor deliberately supplies no exit proof: landing succeeds,
+/// cancellation is requested, and the response must still report cleanup pending.
+#[tokio::test]
+async fn public_local_merge_lands_before_settling_an_admitted_mutating_batch() {
+    let Some(bin) = common::jj_bin() else {
+        eprintln!("skipping public_local_merge_lands_before_settling_an_admitted_mutating_batch: jj not resolvable");
+        return;
+    };
+    let (_temp, db) = common::migrated_db().await;
+    let repo = temp_jj_project();
+    let project = create_project(&db, "live-merge", repo.path().to_str().unwrap()).await;
+    let issue = create_issue(&db, &project, 1).await;
+    insert_execution(&db, "exec-live-merge", &project, &issue).await;
+    let producer = create_job_with_execution(&db, &project, &issue, Some("exec-live-merge")).await;
+    let task = create_job_with_execution(&db, &project, &issue, Some("exec-live-merge")).await;
+    let queued = create_job_with_execution(&db, &project, &issue, Some("exec-live-merge")).await;
+    let mr = create_local_merge_request(&db, &producer, &project, &issue).await;
+    db.execute(
+        "UPDATE jobs SET status='running', parent_job_id=?1, uri_segment='mutator'
+         WHERE id=?2",
+        params![producer.as_str(), task.as_str()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET status='pending', parent_job_id=?1, uri_segment='queued'
+         WHERE id=?2",
+        params![task.as_str(), queued.as_str()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET uri_segment='builder' WHERE id=?1",
+        params![producer.as_str()],
+    )
+    .await
+    .unwrap();
+    // The runner may have restarted while its admitted executor still works.
+    // This durable row, not a fabricated held-publication row, owns the branch.
+    db.execute(
+        "INSERT INTO run_batch_detached
+         (request_id,job_id,run_id,commits,holds_branch,state,reason,created_ms)
+         VALUES ('public-merge-mutating',?1,'old-run',1,1,'running','runner restarted',1)",
+        params![task.as_str()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO job_terminals
+         (id,job_id,project_id,session_id,command,status,created_at,slug)
+         VALUES ('public-merge-terminal',?1,?2,'unconfirmed-terminal','watch','running',1,'watch')",
+        params![producer.as_str(), project.as_str()],
+    )
+    .await
+    .unwrap();
+
+    let (cfg, orch) =
+        orchestrator_with_http_and_git(db, MockHttpClient::new(), MockGitClient::new()).await;
+    let config_dir = cfg.path().join("config");
+    provision_jj_merge(&config_dir, repo.path());
+    let before = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
+
+    actions::merge_pr_for_job(&orch, &producer, None, None, None)
+        .await
+        .expect(
+            "admitted mutating work must be settled after landing, not refuse the public merge",
+        );
+    let landed = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
+    assert_ne!(landed, before, "the public command actually advanced main");
+    assert_eq!(mr_status(&orch.db.local, &mr).await, "merged");
+    assert_eq!(issue_status(&orch.db.local, &issue).await, "merged");
+    assert_eq!(
+        text_column(
+            &orch.db.local,
+            "SELECT merged_commit FROM merge_requests WHERE id=?1",
+            &mr
+        )
+        .await,
+        Some(landed),
+    );
+    for job in [&task, &queued] {
+        assert_eq!(
+            text_column(&orch.db.local, "SELECT status FROM jobs WHERE id=?1", job).await,
+            Some("cancelled".to_string()),
+        );
+    }
+    assert_eq!(
+        text_column(
+            &orch.db.local,
+            "SELECT status FROM jobs WHERE id=?1",
+            &producer
+        )
+        .await,
+        Some("complete".to_string()),
+        "settling the producer's terminal does not rewrite its completed work",
+    );
+    assert_eq!(
+        text_column(
+            &orch.db.local,
+            "SELECT state FROM run_batch_detached WHERE request_id=?1",
+            "public-merge-mutating",
+        )
+        .await,
+        Some("running".to_string()),
+        "cancellation without an executor report is not proof the mutating work exited",
+    );
+    assert_eq!(
+        text_column(
+            &orch.db.local,
+            "SELECT status || ':' || restart_policy || ':' || exit_reason
+             FROM job_terminals WHERE id=?1",
+            "public-merge-terminal",
+        )
+        .await,
+        Some("running:never:issue resolved: merged".to_string()),
+        "the resolution cause is retained without inventing terminal exit evidence",
+    );
 }

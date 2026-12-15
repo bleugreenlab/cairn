@@ -1,7 +1,8 @@
 use crate::common;
 use std::sync::Arc;
 
-use crate::common::{change_resource_as_run as change_as_run, read_resource};
+use crate::callback_fixtures::change_resource_as_run as change_as_run;
+use crate::callback_fixtures::read_resource;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -241,8 +242,8 @@ async fn node_and_task_resources_resolve_by_stored_uri_segment() {
 async fn a_char_offset_continuation_advances_through_a_markdown_artifact_line() {
     use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
     use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
-    use cairn_core::internal::dispatch::dispatch_tool;
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
+    use cairn_mcp::dispatch::dispatch_tool;
 
     let fixture = issue_project_fixture("mcp").await;
     let issue_id = fixture

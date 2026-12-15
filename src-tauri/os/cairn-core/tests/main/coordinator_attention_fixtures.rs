@@ -7,9 +7,8 @@ use crate::common;
 use cairn_core::credentials::{ClaudeAuth, CredentialStore};
 use cairn_core::identity::{CredentialStoreExt, UserIdentity};
 use cairn_core::internal::agent_process::process::AgentProcessState;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::db::DbState;
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::attention_push::list_pending;
 use cairn_core::internal::orchestrator::lifecycle::{evaluate_review_readiness, finalize_run};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -90,11 +89,16 @@ pub fn orchestrator_with_credential(
     });
 
     (
-        Orchestrator::builder(db_state, services, config_dir, crate::resource_port())
-            .process_state(process_state)
-            .managed_tools(managed)
-            .credential_store(credential_store)
-            .build(),
+        Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            cairn_core::surface_testing::surface_ports(),
+        )
+        .process_state(process_state)
+        .managed_tools(managed)
+        .credential_store(credential_store)
+        .build(),
         recorder,
     )
 }

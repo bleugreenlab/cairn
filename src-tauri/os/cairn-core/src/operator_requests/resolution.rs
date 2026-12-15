@@ -314,11 +314,8 @@ async fn reconcile_candidate(
             {
                 return Ok(());
             }
-            let repo = crate::mcp::handlers::branch::project_repository_path(
-                orch,
-                &accepted.act.project_id,
-            )
-            .await?;
+            let repo = crate::runs::branch::project_repository_path(orch, &accepted.act.project_id)
+                .await?;
             let _pin = super::fenced_command::commit_pin::stage(
                 &repo,
                 &attempt.acceptance.request_ids[0],

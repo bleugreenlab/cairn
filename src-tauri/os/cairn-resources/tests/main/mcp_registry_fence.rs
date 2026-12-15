@@ -10,14 +10,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::common::orchestrator;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, LegacyOnEscape, LegacySandbox, RecipeSnapshot,
     RecipeTrigger, TriggerContext, TriggerType,
 };
 use cairn_db::turso::params;
+use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;
 use tempfile::TempDir;
 

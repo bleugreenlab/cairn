@@ -2,6 +2,8 @@ use cairn_db::turso::{params, Row};
 
 use crate::storage::{DbResult, LocalDb, RowExt};
 
+pub const MAX_ATTEMPTS: i64 = 6;
+
 const OUTBOUND_COLUMNS: &str = "id, channel, kind, binding_ref, conversation, job_id, rendered_text, rendering, options_json, status, provider_guid, caption_guid, created_at, sent_at, resolved_at, last_error, attempts, next_attempt_at, last_attempt_at, reply_to, reply_to_guid";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -584,8 +586,21 @@ fn current_failure() -> String {
     )
 }
 
-/// The error of the channel's most recent current failure (see
-/// [`current_failure`]).
+/// A provider's outbound side of its status: its current send error and its
+/// undelivered counts, both bounded by its latest successful send so a failure
+/// it has since sent past reads as history rather than as status.
+pub async fn outbound_status(
+    db: &LocalDb,
+    provider_id: &str,
+) -> (Option<String>, UndeliveredCounts) {
+    let last_send_error = latest_send_error(db, provider_id).await.unwrap_or_default();
+    let undelivered = undelivered_counts(db, provider_id)
+        .await
+        .unwrap_or_default();
+    (last_send_error, undelivered)
+}
+
+/// The error of the channel's most recent current failure (see [`current_failure`]).
 pub async fn latest_send_error(db: &LocalDb, channel: &str) -> Result<Option<String>, String> {
     db.query_opt(
         format!(

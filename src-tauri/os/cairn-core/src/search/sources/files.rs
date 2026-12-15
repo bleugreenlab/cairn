@@ -27,7 +27,7 @@ use cairn_db::storage::{
     queue_external_at, ExternalDoc, ExternalEntry, ExternalOp, ExternalSource,
 };
 
-use crate::mcp::handlers::read::object_read::{visible_entries, ContentEntry};
+use crate::git::object_read::{visible_entries, ContentEntry};
 use crate::models::SearchContentType;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
@@ -147,7 +147,7 @@ pub(crate) fn indexed_text(bytes: &[u8]) -> Option<(String, bool)> {
 pub(crate) fn refused(config_dir: &Path, deny: &[PathBuf], repo: &Path, path: &str) -> bool {
     let full = repo.join(path);
     crate::authorization::protected::read_refusal(config_dir, &full).is_some()
-        || crate::mcp::file_targets::path_within_any(&full, deny)
+        || crate::git::file_targets::path_within_any(&full, deny)
 }
 
 fn store_error(error: impl std::fmt::Display) -> DbError {

@@ -103,7 +103,7 @@ pub(in crate::backends) async fn orchestrator(
         db_state,
         services,
         config_dir,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .models_runtime(runtime)
     .build();

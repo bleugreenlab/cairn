@@ -126,21 +126,7 @@ async fn a_superseded_builder_cannot_resume_and_inserts_no_run() {
         "the refusal must cost no run row -- the absence of the effect is the whole point"
     );
 }
-/// Acceptance 4. Every file write, artifact publication and check trigger is a
-/// tool call, so refusing at `dispatch_tool` refuses all of them.
-#[tokio::test]
-async fn a_superseded_runs_tool_call_is_refused_and_changes_nothing() {
-    let (_temp, db, orch) = fixture().await;
-    start_successor(&db).await;
 
-    dispatch(&orch, &commenting_write("run-b1")).await;
-
-    assert_eq!(
-        count(&db, "SELECT COUNT(*) FROM comments").await,
-        0,
-        "a fenced write must not reach the handler"
-    );
-}
 /// A run with no job, and a job with no execution, are the thread and chat
 /// runs. Fencing them would have fenced the entire thread system on migration
 /// day, so the predicate must answer Clear for both.

@@ -84,7 +84,7 @@ fn returned() -> Returned {
     Returned {
         results: HashMap::from([(
             0,
-            Ok(crate::mcp::handlers::run::CheckExecResult {
+            Ok(crate::runs::batches::checks::CheckExecResult {
                 exit_code: Some(0),
                 output: "ok".into(),
                 timed_out: false,
@@ -326,7 +326,7 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
             .state,
         "accepted"
     );
-    let fold = Ok(crate::mcp::handlers::run::PublishedSlotDelta {
+    let fold = Ok(crate::runs::publication::PublishedSlotDelta {
         commit: "folded".into(),
         patch: "patch".into(),
         paths: vec!["file.rs".into()],

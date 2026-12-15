@@ -76,9 +76,9 @@ use serde_json::{json, Value};
 
 use super::log::{record, PageCall, PageCallOutcome, PageCallVerb};
 use super::store::{load_page, PageAddress, PageOwner, PageRow};
-use crate::mcp::api_client;
-use crate::mcp::handlers::read::batch::{is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL};
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::api_client;
+use crate::callback::read_policy::{is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL};
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::sql_policy::{referenced_tables, CatalogEntry};
 use crate::storage::{LocalDb, RowExt};
@@ -220,7 +220,7 @@ impl PageReader {
         let Some(run_id) = request.run_id.as_deref().filter(|run| !run.is_empty()) else {
             return Self::Unattributed(UnattributedReader::NoOrigin);
         };
-        match crate::mcp::handlers::run_context::authenticated_agent_for_run(&orch.db, run_id).await
+        match crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id).await
         {
             Ok(agent) => Self::Agent(AgentReader {
                 run_id: agent.run_id,
@@ -338,10 +338,9 @@ pub(super) async fn resolve(
 ) -> Result<ResolvedPage, PageCallError> {
     let address = PageAddress::parse(page).map_err(PageCallError::BadRequest)?;
     let db = orch.db.for_project(&address.project).await;
-    let owning_project =
-        crate::mcp::handlers::run_context::project_id_by_key(&db, &address.project)
-            .await
-            .map_err(PageCallError::BadRequest)?;
+    let owning_project = crate::callback::run_context::project_id_by_key(&db, &address.project)
+        .await
+        .map_err(PageCallError::BadRequest)?;
     if owning_project != project_id {
         return Err(PageCallError::BadRequest(format!(
             "{page} belongs to project `{}`, not to the project this call names",
@@ -651,12 +650,7 @@ pub async fn dispatch_as_owner(
         origin: None,
         callback_id: None,
     };
-    crate::mcp::handlers::read::read_batch(
-        orch,
-        &request,
-        crate::storage::render::ReadBudget::Whole,
-    )
-    .await
+    orch.callbacks().read_for_page_owner(orch, &request).await
 }
 
 /// The read's envelope, or why there is none. A read that would have waited

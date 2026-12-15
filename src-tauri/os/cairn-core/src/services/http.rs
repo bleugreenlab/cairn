@@ -563,11 +563,18 @@ impl MockHttpClient {
 
     /// Add a response for any request to URLs containing the pattern.
     pub fn respond_to(self, url_contains: &str, response: HttpResponse) -> Self {
+        self.add_response(url_contains, response);
+        self
+    }
+
+    /// [`Self::respond_to`] through a shared handle, for a response that names
+    /// something the test only learns after the client is installed (a commit
+    /// the run has since made). Patterns added earlier still match first.
+    pub fn add_response(&self, url_contains: &str, response: HttpResponse) {
         self.responses
             .lock()
             .unwrap()
             .push((url_contains.to_string(), response));
-        self
     }
 
     /// Add an ordered sequence of responses for URLs containing the pattern.

@@ -1,10 +1,16 @@
 //! Moved from cairn-core `mcp/handlers/run/mod.rs` (`slot_publication_tests`).
 
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::jj::tests::git_stdout;
-use cairn_core::internal::mcp::handlers::run::output::run_envelope;
-use cairn_core::internal::mcp::handlers::run::slot_publication_testing::*;
-use cairn_core::internal::mcp::handlers::run::*;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::runs::batches::output::run_envelope;
+use cairn_core::internal::runs::batches::settlement::{BatchAnswer, RunFailure};
+use cairn_core::internal::runs::batches::{detached, BatchControl};
+use cairn_core::internal::runs::publication::testing::*;
+use cairn_core::internal::runs::publication::{
+    delta_barrier, prepare_slot_publication, SlotPublicationError,
+};
+use cairn_mcp::handlers::run::slot_publication_testing::verify_queued_grant_binding;
+use cairn_mcp::handlers::run::*;
 
 /// A committing batch's provisional record before grace holds nothing, so an
 /// actual sibling writer lands while it waits for a machine. Its grant binds
@@ -92,7 +98,7 @@ async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
         });
         writer
     };
-    cairn_core::internal::mcp::handlers::write::handle_write(
+    cairn_mcp::handlers::write::handle_write(
         &orch,
         &writer("writer-before-grant", "before-grant.txt"),
     )
@@ -121,7 +127,7 @@ async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
         granted_request.base_commit, granted_head,
         "the grant binds the head the sibling left"
     );
-    cairn_core::internal::mcp::handlers::write::handle_write(
+    cairn_mcp::handlers::write::handle_write(
         &orch,
         &writer("writer-after-grant", "after-grant.txt"),
     )
@@ -281,7 +287,7 @@ async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
         .await
         .expect("commitless resolution");
     assert!(commitless.recorded_db().is_none());
-    cairn_core::internal::mcp::handlers::write::handle_write(
+    cairn_mcp::handlers::write::handle_write(
         &orch,
         &writer("writer-after-inline", "after-inline.txt"),
     )

@@ -9,7 +9,7 @@ use serde_json::json;
 /// `chat/raw?format=json` did, and the turn read as having nothing to say.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_turns_cause_reads_in_the_digest_the_turn_and_markdown_raw() {
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_resources::testing::produce_cairn_resource;
 
     const NODE: &str = "cairn://p/p/1/1/planner";

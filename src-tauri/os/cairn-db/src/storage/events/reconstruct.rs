@@ -275,7 +275,9 @@ async fn load_coords(
         })
         .await
         .unwrap_or_default();
-    rows.resolve(store, private_route_db).await
+    let mut coords = rows.resolve(store, private_route_db).await;
+    coords.renderer = db.archived_file_renderer();
+    coords
 }
 
 /// Apply the disclosure quarantine (CAIRN-3828) to fully reconstructed events.
@@ -388,6 +390,7 @@ pub fn segment_hashes(data: &str) -> Vec<String> {
 /// context.
 #[derive(Default)]
 struct Coords {
+    renderer: Option<&'static dyn ArchivedFileRenderer>,
     /// run_id -> (execution_id, project repo path)
     run_meta: HashMap<String, RunMeta>,
     /// execution_id -> repo path + optional range pack bytes
@@ -415,6 +418,7 @@ struct ExecPack {
 /// Events in one batch may span many executions; each execution's store is built
 /// once. `zstd` events need none of this.
 struct ReconstructCtx {
+    renderer: Option<&'static dyn ArchivedFileRenderer>,
     run_meta: HashMap<String, RunMeta>,
     /// execution_id -> layered store (None when the store could not be built;
     /// gitcoord events for it then degrade to stubs)
@@ -540,6 +544,7 @@ impl CoordRows {
         }
 
         Coords {
+            renderer: None,
             run_meta,
             packs,
             blobs,
@@ -557,6 +562,7 @@ impl Coords {
             .map(|(exec_id, ep)| (exec_id, ObjectStore::new(&ep.repo_path, ep.pack).ok()))
             .collect();
         ReconstructCtx {
+            renderer: self.renderer,
             run_meta: self.run_meta,
             stores,
             blobs: self.blobs,
@@ -745,13 +751,13 @@ fn reconstruct_one(event: &mut Event, ctx: &ReconstructCtx) -> Reconstruction {
         ArchivedShape::Full { .. } => Reconstruction::Stored,
         ArchivedShape::Zstd { .. } => reconstruct_zstd(event),
         ArchivedShape::GitcoordRead { commit, .. } => {
-            reconstruct_gitcoord_read(event, &commit, ctx.store_for(&event.run_id))
+            reconstruct_gitcoord_read(ctx.renderer, event, &commit, ctx.store_for(&event.run_id))
         }
         ArchivedShape::GitcoordWrite { commit, .. } => {
             reconstruct_gitcoord_write(event, &commit, ctx.store_for(&event.run_id))
         }
         ArchivedShape::HybridRead { commit, .. } => {
-            reconstruct_hybrid_read(event, &commit, ctx.store_for(&event.run_id))
+            reconstruct_hybrid_read(ctx.renderer, event, &commit, ctx.store_for(&event.run_id))
         }
         ArchivedShape::Blobbed { ref data, .. } => {
             // The `archived` marker inside the stub selects which reassembly the
@@ -980,6 +986,7 @@ fn reconstruct_zstd(event: &mut Event) -> Reconstruction {
 }
 
 fn reconstruct_gitcoord_read(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     event: &mut Event,
     commit_hex: &str,
     store: Option<&ObjectStore>,
@@ -1009,7 +1016,7 @@ fn reconstruct_gitcoord_read(
             &event.id,
             event.content_render_sha.as_deref(),
             |composition, report| {
-                reconstruct_read_resolving(commit_hex, &paths, store, report, composition)
+                reconstruct_read_resolving(renderer, commit_hex, &paths, store, report, composition)
             },
         ),
         None => {
@@ -1104,6 +1111,7 @@ fn render_sha(text: &str) -> String {
 /// over the full original bytes (skipped when a section degraded to a stub, which
 /// legitimately differs).
 fn reconstruct_hybrid_read(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     event: &mut Event,
     commit_hex: &str,
     store: Option<&ObjectStore>,
@@ -1165,10 +1173,13 @@ fn reconstruct_hybrid_read(
         event.content_render_sha.as_deref(),
         |composition, report| {
             splice_hybrid_skeleton_resolving(
+                renderer,
                 &skeleton,
                 commit_hex,
-                &paths,
-                &sections,
+                HybridSections {
+                    paths: &paths,
+                    indices: &sections,
+                },
                 store,
                 report,
                 composition,
@@ -1377,24 +1388,33 @@ fn split_diff_by_path(diff: &str) -> HashMap<String, String> {
 /// `STUB_PREFIX` guard in [`reconstruct_gitcoord_read`] explicitly exempts it from
 /// the recorded-render SHA comparison (as does the equivalent hybrid-read guard).
 pub fn reconstruct_read(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     commit_hex: &str,
     paths: &[String],
     store: Option<&ObjectStore>,
     report: &mut StubReport<'_>,
 ) -> String {
-    reconstruct_read_resolving(commit_hex, paths, store, report, ReadComposition::Current).0
+    reconstruct_read_resolving(
+        renderer,
+        commit_hex,
+        paths,
+        store,
+        report,
+        ReadComposition::Current,
+    )
+    .0
 }
 
 /// [`reconstruct_read`] under `composition`, also reporting whether every
 /// target resolved.
 fn reconstruct_read_resolving(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     commit_hex: &str,
     paths: &[String],
     store: Option<&ObjectStore>,
     report: &mut StubReport<'_>,
     composition: ReadComposition,
 ) -> (String, bool) {
-    let renderer = crate::storage::render::archived_file_renderer();
     let mut resolved = true;
     let segments: Vec<ReadSegment> = paths
         .iter()
@@ -1420,12 +1440,14 @@ fn reconstruct_read_resolving(
 /// an `Error` segment carrying a `STUB_PREFIX` body. Shared by the hybrid-read
 /// write (its verbatim needle) and reconstruction (its skeleton fill).
 pub fn render_archived_file_section(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     commit_hex: &str,
     target: &str,
     store: Option<&ObjectStore>,
     report: &mut StubReport<'_>,
 ) -> String {
     render_archived_file_section_resolving(
+        renderer,
         commit_hex,
         target,
         store,
@@ -1439,13 +1461,13 @@ pub fn render_archived_file_section(
 /// the target resolved. The section renders at an unbounded budget, so only the
 /// segment's production differs between compositions.
 fn render_archived_file_section_resolving(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     commit_hex: &str,
     target: &str,
     store: Option<&ObjectStore>,
     report: &mut StubReport<'_>,
     composition: ReadComposition,
 ) -> (String, bool) {
-    let renderer = crate::storage::render::archived_file_renderer();
     let (seg, resolved) =
         match build_archived_segment(commit_hex, target, store, renderer, report, composition) {
             Ok(segment) => (segment, true),
@@ -1471,6 +1493,7 @@ pub fn section_placeholder(index: usize) -> String {
 /// rendered section can never contain a placeholder (NUL-free), so substitutions
 /// never cascade and order is irrelevant.
 pub fn splice_hybrid_skeleton(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     skeleton: &str,
     commit_hex: &str,
     paths: &[String],
@@ -1479,10 +1502,13 @@ pub fn splice_hybrid_skeleton(
     report: &mut StubReport<'_>,
 ) -> String {
     splice_hybrid_skeleton_resolving(
+        renderer,
         skeleton,
         commit_hex,
-        paths,
-        sections,
+        HybridSections {
+            paths,
+            indices: sections,
+        },
         store,
         report,
         ReadComposition::Current,
@@ -1490,27 +1516,38 @@ pub fn splice_hybrid_skeleton(
     .0
 }
 
+struct HybridSections<'a> {
+    paths: &'a [String],
+    indices: &'a [usize],
+}
+
 /// [`splice_hybrid_skeleton`], also reporting whether every excised section
 /// resolved. A section index with no target is a placeholder left unfilled, so
 /// it counts as unresolved too.
 fn splice_hybrid_skeleton_resolving(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     skeleton: &str,
     commit_hex: &str,
-    paths: &[String],
-    sections: &[usize],
+    sections: HybridSections<'_>,
     store: Option<&ObjectStore>,
     report: &mut StubReport<'_>,
     composition: ReadComposition,
 ) -> (String, bool) {
     let mut out = skeleton.to_string();
     let mut resolved = true;
-    for &index in sections {
-        let Some(target) = paths.get(index) else {
+    for &index in sections.indices {
+        let Some(target) = sections.paths.get(index) else {
             resolved = false;
             continue;
         };
-        let (section, section_resolved) =
-            render_archived_file_section_resolving(commit_hex, target, store, report, composition);
+        let (section, section_resolved) = render_archived_file_section_resolving(
+            renderer,
+            commit_hex,
+            target,
+            store,
+            report,
+            composition,
+        );
         resolved &= section_resolved;
         out = out.replace(&section_placeholder(index), &section);
     }
@@ -1597,10 +1634,12 @@ fn render_archived_bytes(
 /// accepts. Decided from the target alone, so the archival writer can send a
 /// read with no eligible target straight to zstd without resolving a
 /// coordinate or attempting a render.
-pub fn read_target_is_coordinate_eligible(target: &str) -> bool {
+pub fn read_target_is_coordinate_eligible(
+    renderer: Option<&dyn ArchivedFileRenderer>,
+    target: &str,
+) -> bool {
     repo_relative_path(target).is_some()
-        && crate::storage::render::archived_file_renderer()
-            .is_some_and(|renderer| renderer.archived_target_support(target).is_ok())
+        && renderer.is_some_and(|renderer| renderer.archived_target_support(target).is_ok())
 }
 
 pub fn repo_relative_path(target: &str) -> Option<String> {

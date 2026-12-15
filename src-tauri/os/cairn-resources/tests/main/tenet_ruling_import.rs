@@ -249,6 +249,7 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
 
     // The old slug still addresses the renamed tenet.
     let orch = orchestrator(&fx.temp, fx.db.clone());
-    let entity = common::read_resource(&orch, "cairn://p/imp/tenets/shared-slug-2").await;
+    let entity =
+        crate::callback_fixtures::read_resource(&orch, "cairn://p/imp/tenets/shared-slug-2").await;
     assert!(entity.contains("Packs resolve by name"), "{entity}");
 }

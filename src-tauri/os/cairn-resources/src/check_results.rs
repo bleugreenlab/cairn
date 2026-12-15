@@ -4,6 +4,8 @@
 //! code owns only coordinate/query validation and presentation.
 
 use cairn_common::query::{encode_query_params, QueryParam};
+use cairn_core::internal::callback::run_context::project_id_by_key;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::cache::{
     get_check_result_observation_at_revision, get_check_result_observation_by_handle,
     get_check_result_observation_by_id, CheckResultObservationProjection,
@@ -12,10 +14,8 @@ use cairn_core::internal::execution::checks::requests;
 use cairn_core::internal::execution::checks_status::{
     declared_observation_verdict, observation_verdict, ObservationVerdict,
 };
-use cairn_core::internal::mcp::handlers::branch::resolve_for_read;
-use cairn_core::internal::mcp::handlers::run_context::project_id_by_key;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::runs::branch::resolve_for_read;
 
 use cairn_core::internal::execution::check_evidence::{
     reconcile_evidence, EvidenceClass, EvidenceInputs, EvidenceReconciliation,
@@ -1515,7 +1515,7 @@ mod tests {
                 cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
             ),
             root.path().to_path_buf(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         (root, orch)

@@ -14,7 +14,7 @@ use cairn_uri::{build_agent_uri, build_project_agent_uri};
 use cairn_core::agents::{agent_to_markdown, parse_agent_markdown, AgentExportData};
 use cairn_core::config::agents::{self as config_agents, FileAgent};
 use cairn_core::config::slugify;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{Fence, LegacyOnEscape, LegacySandbox};
 

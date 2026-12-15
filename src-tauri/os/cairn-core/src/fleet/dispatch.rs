@@ -24,8 +24,8 @@ use super::{
     UnboundResult, RESIDENCY_RESPONSE_FLOOR_MS,
 };
 use crate::execution::cache::CheckResultIdentity;
-use crate::mcp::handlers::run::{ResolvedRunBatch, RunSpec};
 use crate::orchestrator::Orchestrator;
+use crate::runs::batches::types::{ResolvedRunBatch, RunSpec};
 use cairn_common::executor_protocol::{
     CellOutcome, CellRequest, CellUnavailableReason, ClaimedAttemptAccount, ExecutorConfig,
     ExecutorMessage, ExecutorSubstrateEvidence, ExecutorSubstrateState, FleetSnapshot,
@@ -2542,7 +2542,7 @@ impl Fleet {
         orch: &Orchestrator,
         request: CellRequest,
         item: PureVerdictBatchItem,
-        run_context: Option<crate::mcp::handlers::RunContext>,
+        run_context: Option<crate::callback::run_context::RunContext>,
         check_status_board: Option<crate::execution::checks::CheckStatusBoard>,
         seat: super::seat::CheckSeat,
     ) -> CoalescedDelivery {
@@ -3038,7 +3038,7 @@ impl Fleet {
         }
     }
 
-    pub(crate) async fn submit_run_batch(
+    pub async fn submit_run_batch(
         &self,
         orch: &Orchestrator,
         mut request: CellRequest,
@@ -3086,7 +3086,7 @@ impl Fleet {
             ProcessSandboxMode::PageCall
         } else {
             let resolved = stop
-                .until(crate::mcp::handlers::fence::resolve_run_fence(
+                .until(crate::authorization::fence::resolve_run_fence(
                     orch,
                     &batch.request,
                 ))
@@ -3096,9 +3096,9 @@ impl Fleet {
                 return cancelled().into();
             };
             let resolved_fence = match resolved {
-                crate::mcp::handlers::fence::RunFenceResolution::Resolved(_, fence) => Some(fence),
-                crate::mcp::handlers::fence::RunFenceResolution::Ambient => None,
-                crate::mcp::handlers::fence::RunFenceResolution::Unavailable(diagnostic) => {
+                crate::authorization::fence::RunFenceResolution::Resolved(_, fence) => Some(fence),
+                crate::authorization::fence::RunFenceResolution::Ambient => None,
+                crate::authorization::fence::RunFenceResolution::Unavailable(diagnostic) => {
                     self.end_runner_context(&runner_context_id);
                     return CellOutcome::Unavailable {
                         reason: CellUnavailableReason::RunnerContext,
@@ -3116,7 +3116,7 @@ impl Fleet {
         // a page call, whose policy is its whole regime.
         let declared_checks = match batch.run_context.as_ref() {
             Some(run_context) if !page_call && !runs_in_live_checkout(&request.repository) => Some(
-                crate::mcp::handlers::run::DeclaredChecks::load(
+                crate::runs::batches::sandbox_policy::DeclaredChecks::load(
                     orch,
                     &run_context.project_id,
                     &batch.request.cwd,
@@ -3131,7 +3131,7 @@ impl Fleet {
         // proved narrow.
         let narrow_declaration = declared_checks
             .as_ref()
-            .and_then(crate::mcp::handlers::run::DeclaredChecks::narrow_memory_class);
+            .and_then(crate::runs::batches::sandbox_policy::DeclaredChecks::narrow_memory_class);
         let node_scratch = batch.node_scratch.clone();
         let mut batch = match serialize_process_batch(
             batch,
@@ -3200,7 +3200,7 @@ impl Fleet {
         orch: &Orchestrator,
         request: CellRequest,
         items: Vec<ProcessBatchItem>,
-        run_context: Option<crate::mcp::handlers::RunContext>,
+        run_context: Option<crate::callback::run_context::RunContext>,
         check_status_board: Option<crate::execution::checks::CheckStatusBoard>,
     ) -> ExecutedRequest {
         if request.mutation_policy != MutationPolicy::AllowDelta {
@@ -3385,7 +3385,7 @@ impl Fleet {
                     }
                 } else if let Some(request_id) = context.run_batch_request_id.as_deref() {
                     if let Some(index) = run_item_index_from_stream_id(&stream_id) {
-                        crate::mcp::handlers::run::detached::note_item_started(request_id, index);
+                        crate::runs::batches::detached::note_item_started(request_id, index);
                     }
                 }
                 RunnerCallbackResult::Completed
@@ -3418,7 +3418,7 @@ impl Fleet {
                     }
                 } else if let Some(request_id) = context.run_batch_request_id.as_deref() {
                     if let Some(index) = run_item_index_from_stream_id(&stream_id) {
-                        crate::mcp::handlers::run::detached::note_item_finished(
+                        crate::runs::batches::detached::note_item_finished(
                             request_id, index, succeeded,
                         );
                     }
@@ -3448,11 +3448,12 @@ impl Fleet {
                 }
                 if context.live_checkout {
                     return RunnerCallbackResult::Rejected {
-                        diagnostic: crate::mcp::handlers::run::READ_ONLY_CHECKOUT_DENIAL.into(),
+                        diagnostic: crate::runs::batches::sandbox_policy::READ_ONLY_CHECKOUT_DENIAL
+                            .into(),
                     };
                 }
-                use crate::mcp::handlers::fence::{self, FenceDecision};
-                use crate::mcp::handlers::permission::Handoff;
+                use crate::authorization::fence::{self, FenceDecision};
+                use crate::authorization::handoff::Handoff;
                 let Some(request) = context.request.as_ref() else {
                     return RunnerCallbackResult::Rejected {
                         diagnostic:
@@ -3485,7 +3486,7 @@ impl Fleet {
                 if let Some(binding) = context.executor_binding.as_ref() {
                     let declared_check = match (denied_path, context.run_context.as_ref()) {
                         (None, Some(run_context)) => {
-                            crate::mcp::handlers::run::is_declared_check(
+                            crate::runs::batches::sandbox_policy::is_declared_check(
                                 orch,
                                 &run_context.project_id,
                                 &request.cwd,
@@ -3521,7 +3522,7 @@ impl Fleet {
                 command, exit_code, ..
             } => {
                 if let Some(run_context) = context.run_context {
-                    crate::mcp::handlers::run::record_cache_checkpoint(
+                    crate::execution::cache::record_cache_checkpoint(
                         orch,
                         &run_context.job_id,
                         &command,
@@ -3910,7 +3911,7 @@ impl Fleet {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) async fn submit_bound_for_test(
+    pub async fn submit_bound_for_test(
         &self,
         orch: &Orchestrator,
         mut request: CellRequest,
@@ -4188,7 +4189,7 @@ impl Fleet {
                             () = control.grant_binding_budget() => {
                                 Err(grant_binding_failure(GrantBindingError::Retry(format!(
                                     "binding the branch at grant exceeded {} seconds",
-                                    crate::mcp::handlers::run::GRANT_BINDING_BUDGET.as_secs(),
+                                    crate::runs::batches::control::GRANT_BINDING_BUDGET.as_secs(),
                                 ))))
                             }
                             result = &mut bind => {
@@ -5223,7 +5224,7 @@ impl Fleet {
     }
 
     /// The generation of the link a machine is attached on now.
-    pub(crate) fn link_generation(&self, executor_id: &str) -> Option<u64> {
+    pub fn link_generation(&self, executor_id: &str) -> Option<u64> {
         self.lock_connections()
             .get(executor_id)
             .map(|entry| entry.generation)
@@ -5288,7 +5289,7 @@ impl Fleet {
 
     /// Acknowledge this run batch's results only when the returned guard is
     /// dropped, rather than when they settle into its waiter.
-    pub(crate) fn defer_result_ack(&self, request_id: &str) -> DeferredResultAck {
+    pub fn defer_result_ack(&self, request_id: &str) -> DeferredResultAck {
         self.deferred_acks
             .lock()
             .unwrap()
@@ -5840,7 +5841,7 @@ pub(super) fn serialize_process_batch(
     env: &[(String, String)],
     runner_context_id: String,
     sandbox_mode: ProcessSandboxMode,
-    declared_checks: Option<&crate::mcp::handlers::run::DeclaredChecks>,
+    declared_checks: Option<&crate::runs::batches::sandbox_policy::DeclaredChecks>,
     containment: Option<cairn_common::executor_protocol::WorkloadEnvelope>,
 ) -> Result<ProcessBatch, String> {
     let declared_check_mode = super::Fleet::CHECK_CADENCE_SANDBOX_MODE;
@@ -5909,7 +5910,7 @@ pub(super) fn serialize_process_batch(
             stop_grace_ms: None,
             stated_admission,
             header,
-            stream_id: crate::mcp::handlers::run::run_item_stream_id(&batch.tool_use_id, index),
+            stream_id: crate::runs::batches::checks::run_item_stream_id(&batch.tool_use_id, index),
             execution,
             program,
             args,
@@ -5919,7 +5920,7 @@ pub(super) fn serialize_process_batch(
             // ceiling, an explicit one is honored up to it. This layer used to
             // apply no bound of its own while the socket above it applied a
             // smaller one, which is how a suite's output was lost.
-            timeout_ms: crate::mcp::handlers::run::clamp_run_item_timeout_ms(timeout).into(),
+            timeout_ms: crate::runs::batches::bounds::clamp_run_item_timeout_ms(timeout).into(),
             // An agent's batch is stopped by cancellation alone: its owner is
             // present to end it, and a quiet interactive command is normal.
             silence_bound_ms: 0,
@@ -6185,7 +6186,7 @@ pub(super) fn account_of_claimed_attempt(
 /// gone with the claim on it, or a refusal the executor sent) cannot say
 /// nothing ran. This is what can be said in its place.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct GrantWithoutResult {
+pub struct GrantWithoutResult {
     pub(crate) executor_name: String,
     pub(crate) granted_at_unix_ms: u64,
     /// How many times that machine's connection ended while it held the claim.
@@ -6195,7 +6196,7 @@ pub(crate) struct GrantWithoutResult {
 }
 
 /// Runner-side authority that binds a run batch's base before execution.
-pub(crate) type GrantBinding = Arc<crate::mcp::handlers::run::BatchControl>;
+pub(crate) type GrantBinding = Arc<crate::runs::batches::BatchControl>;
 
 #[derive(Debug)]
 pub(crate) enum GrantBindingError {
@@ -6219,12 +6220,12 @@ fn grant_binding_failure(error: GrantBindingError) -> ExecutedRequest {
 
 /// A request's outcome, and whether the runner rather than the executor
 /// answered a grant it had delivered.
-pub(crate) struct ExecutedRequest {
+pub struct ExecutedRequest {
     /// Nothing was granted; retry placement under the original wait horizon
     /// and seniority rather than classifying this as a machine failure.
-    pub(crate) grant_binding_retry: Option<String>,
-    pub(crate) outcome: CellOutcome,
-    pub(crate) grant_without_result: Option<GrantWithoutResult>,
+    pub grant_binding_retry: Option<String>,
+    pub outcome: CellOutcome,
+    pub grant_without_result: Option<GrantWithoutResult>,
     /// Why the runner stopped waiting on a grant it had delivered without the
     /// machine answering: a silent machine, a closed result channel, or this
     /// runner shutting down. The work may still be running, so this is never
@@ -6232,22 +6233,22 @@ pub(crate) struct ExecutedRequest {
     pub(crate) abandoned_grant: Option<String>,
     /// Set when a machine claimed this work above its memory ceiling, because
     /// no usable machine could hold it.
-    pub(crate) above_ceiling: Option<AboveMemoryCeiling>,
+    pub above_ceiling: Option<AboveMemoryCeiling>,
     /// What the runner knows about how the request ended beyond its outcome.
-    pub(crate) account: CellAccount,
+    pub account: CellAccount,
     /// For a completed batch, how its items stood against what their machine
     /// had learned to expect of them.
-    pub(crate) pace: Option<BatchPace>,
+    pub pace: Option<BatchPace>,
     /// For a completed batch, what its result says about the admission it
     /// ran under ([`super::selection::admission_feedback`]).
-    pub(crate) admission_note: Option<String>,
+    pub admission_note: Option<String>,
 }
 
 /// What a machine had learned to expect of a completed batch's items, read
 /// before the batch was learned from, so its result can say when an item ran
 /// far past it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BatchPace {
+pub struct BatchPace {
     /// The machine ran the batch at lowered priority behind its own
     /// default-priority work, as a colocated executor runs everything it
     /// spawns for a request.
@@ -6350,9 +6351,7 @@ impl PlacementStop {
         *self.stopped.borrow()
     }
 
-    pub(crate) fn stopped(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+    pub fn stopped(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             let mut observed = self.stopped.subscribe();
             let _ = observed.wait_for(|stopped| *stopped).await;
@@ -6362,7 +6361,7 @@ impl PlacementStop {
     /// Only for waits whose drop guards can end them. Dropping a residency
     /// acquisition releases its own queue and route guards, not another caller's.
     /// A granted command batch must instead await its machine's terminal report.
-    pub(crate) async fn until<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+    pub async fn until<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
             () = self.stopped() => None,

@@ -17,8 +17,8 @@ use cairn_db::storage::requests as store;
 
 use crate::execution::checks::requests::NOT_PLACED_BOUND_MS;
 use crate::fleet::OperatorActStanding;
-use crate::mcp::handlers::durable_suspend;
 use crate::orchestrator::Orchestrator;
+use crate::runs::durable_suspend;
 
 /// How often an act its machine has claimed but not yet reported preparing
 /// or running is looked at again once the bound has passed.
@@ -158,7 +158,7 @@ pub(crate) async fn tell(
         let Some(guard) = durable_suspend::claim_resolver(orch, &record.id) else {
             continue;
         };
-        let handed = match crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(
+        let handed = match crate::callback::run_context::lookup_home_uri_by_run_id(
             &orch.db.local,
             &record.run_id,
         )

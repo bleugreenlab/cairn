@@ -488,7 +488,7 @@ mod tests {
                     .build(),
             ),
             temp.join("config"),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         (orch, db)
@@ -640,6 +640,9 @@ mod tests {
         git.expect_fetch_origin_branch()
             .returning(|_, _| Err("git fetch origin failed: offline".into()));
         let temp = tempfile::tempdir().unwrap().keep();
+        let outside_reads = Arc::new(
+            crate::orchestrator::base_branch_sync::tests::OutsideResolutionReads::default(),
+        );
         let orch = Orchestrator::builder(
             Arc::new(crate::db::DbState::new(
                 db.clone(),
@@ -651,7 +654,7 @@ mod tests {
                     .build(),
             ),
             temp.join("config"),
-            crate::resource_support::testing::port(),
+            outside_reads.surface_ports(),
         )
         .build();
 
@@ -670,6 +673,9 @@ mod tests {
             state.remote_tip_source,
             Some(crate::orchestrator::base_branch_sync::Source::Push)
         );
+        // The store has not taken the pushed tip, so a pull request may have
+        // merged outside Cairn: the sync asks the pull-request host to read it.
+        outside_reads.expect_read("proj", "main").await;
 
         let unmapped = branch_push("push", &push("refs/heads/main", "other/repo")).unwrap();
         assert_eq!(
@@ -711,6 +717,7 @@ mod tests {
                 .as_deref(),
             Some("9e77a2750000000000000000000000000000000b")
         );
+        outside_reads.expect_read("proj", "agent/parent").await;
     }
 
     /// A default-branch push through the App's endpoint reaches the

@@ -1930,7 +1930,7 @@ pub mod fixture {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(services.build()),
             config,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .boot_at(0)
         .build();
@@ -1970,10 +1970,10 @@ pub mod fixture {
         )
         .await
         .unwrap();
-        crate::mcp::handlers::write::file_mutations::spawn_file_changed_mint(
+        crate::git::file_changes::spawn_file_changed_mint(
             orch,
             db.clone(),
-            crate::mcp::handlers::write::file_mutations::RecordedFileChange {
+            crate::git::file_changes::RecordedFileChange {
                 id: id.clone(),
                 job_id: job.to_string(),
                 path: path.to_string(),

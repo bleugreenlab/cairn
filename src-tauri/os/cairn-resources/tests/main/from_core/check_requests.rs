@@ -113,7 +113,7 @@ async fn checks_write(
     payload: serde_json::Value,
     preview: bool,
 ) -> String {
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
@@ -126,11 +126,11 @@ async fn checks_write(
         origin: None,
         callback_id: None,
     };
-    cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await
+    cairn_mcp::handlers::write::handle_write(orch, &request).await
 }
 
 async fn read_uri(orch: &Orchestrator, uri: &str) -> String {
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
@@ -141,8 +141,7 @@ async fn read_uri(orch: &Orchestrator, uri: &str) -> String {
         origin: None,
         callback_id: None,
     };
-    cairn_core::internal::mcp::handlers::issue_resources::handle_read_issue_resource(orch, &request)
-        .await
+    cairn_mcp::handlers::issue_resources::handle_read_issue_resource(orch, &request).await
 }
 
 /// A thread files a check request through its own `cairn:~/checks` exactly as
@@ -207,7 +206,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
                     cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
                 ),
                 config_dir.clone(),
-                std::sync::Arc::new(cairn_resources::ResourcesHost),
+                cairn_core::surface_testing::surface_ports(),
             )
             .jj_binary_path(bin.clone())
             .build();
@@ -310,7 +309,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
 /// Another job's open request is in neither.
 #[tokio::test]
 async fn the_open_requests_read_and_the_settled_wait_agree() {
-    use cairn_core::internal::mcp::handlers::durable_suspend::Condition;
+    use cairn_core::internal::runs::durable_suspend::Condition;
     let (_root, orch) = row_fixture().await;
     orch.db
         .local
@@ -344,11 +343,7 @@ async fn the_open_requests_read_and_the_settled_wait_agree() {
     let uri = format!("{NODE_URI}/checks/requests");
 
     async fn waited(orch: &Orchestrator, uri: &str) -> Vec<String> {
-        match cairn_core::internal::mcp::handlers::owned_wait::check_requests_condition(
-            orch, uri, None, None,
-        )
-        .await
-        {
+        match cairn_core::runs::owned_wait::check_requests_condition(orch, uri, None, None).await {
             Ok(Some(Condition::CheckRequests {
                 mut ids,
                 uri: armed,
@@ -462,7 +457,7 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
                     cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
                 ),
                 config,
-                std::sync::Arc::new(cairn_resources::ResourcesHost),
+                cairn_core::surface_testing::surface_ports(),
             )
             .jj_binary_path(bin)
             .build();

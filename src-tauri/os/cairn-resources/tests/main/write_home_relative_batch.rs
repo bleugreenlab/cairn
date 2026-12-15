@@ -47,7 +47,7 @@ async fn authenticated_resource_only_thread_creation_completes() {
     common::seed_authenticated_thread_run(&db, &format!("project-{PROJECT}"), PLACEHOLDER, RUN)
         .await;
 
-    let result = common::change_resource_as_run(
+    let result = crate::callback_fixtures::change_resource_as_run(
         &orch,
         json!([{
             "target": format!("cairn://p/{PROJECT}/threads"),
@@ -110,7 +110,7 @@ fn patch_intent(intent: &str) -> serde_json::Value {
 async fn a_thread_renames_itself_and_writes_its_intent_in_one_batch() {
     let (_temp, db, orch, run) = fixture().await;
 
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         json!([
             rename_to("execution"),
@@ -136,7 +136,7 @@ async fn an_item_that_resolves_through_a_failed_rename_names_the_rename() {
 
     // A name the thread-name contract refuses, so item 0 fails on its own terms
     // and item 1's resolution is left hanging off a rename that never happened.
-    common::change_resource_as_run(
+    crate::callback_fixtures::change_resource_as_run(
         &orch,
         json!([rename_to("Execution_Thread"), patch_intent("Placing work.")]),
         Some(&run),
@@ -158,7 +158,7 @@ async fn an_item_that_resolves_through_a_failed_rename_names_the_rename() {
 #[tokio::test]
 async fn blocking_envelope_keeps_successes_and_failures_in_the_same_report() {
     let (_temp, _db, orch, run) = fixture().await;
-    let result = common::change_resource_as_run(
+    let result = crate::callback_fixtures::change_resource_as_run(
         &orch,
         json!([
             {

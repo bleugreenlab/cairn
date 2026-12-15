@@ -88,7 +88,7 @@ pub(crate) fn extract_change_signal_text(data_json: &str) -> Option<String> {
         let is_write = tool
             .get("name")
             .and_then(|n| n.as_str())
-            .is_some_and(crate::mcp::handlers::write::is_change_tool_name);
+            .is_some_and(crate::callback::types::is_change_tool_name);
         if !is_write {
             continue;
         }

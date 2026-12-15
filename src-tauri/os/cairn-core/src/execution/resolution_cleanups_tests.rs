@@ -1,26 +1,17 @@
+use super::testing::{fixture, orchestrator, record, schedule, NOW};
 use super::*;
-use crate::db::DbState;
-use crate::execution::teardown::{
-    reconcile_resolved_resources, reconcile_resolved_resources_at, settle_issue_resources,
+use crate::callback::{
+    dispatch_types::DispatchOutput, port::CallbackPort, types::McpCallbackRequest,
 };
+use crate::execution::teardown::reconcile_resolved_resources_at;
+use crate::execution::teardown::{reconcile_resolved_resources, settle_issue_resources};
+use crate::execution::terminal_refs::StopOutcome;
 use crate::orchestrator::Orchestrator;
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::SearchIndex;
+use crate::security::ObservedSafe;
+use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-const FIXTURE: &str = "
-    INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-    INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-      VALUES('p','w','P','p','',1,1);
-    INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-      VALUES('open','p',1,'O','active',1,1),('done','p',2,'D','merged',1,1);
-    INSERT INTO jobs(id,project_id,issue_id,parent_job_id,branch,base_branch,status,created_at,updated_at)
-      VALUES('open-job','p','open',NULL,'agent/open','main','running',1,1),
-            ('done-job','p','done',NULL,'agent/done','main','complete',1,1),
-            ('child','p',NULL,'done-job',NULL,NULL,'running',1,1),
-            ('dependent','p','open',NULL,'agent/dependent','agent/done','running',1,1);";
 
 type Entry = (String, String, Option<String>, String, Option<i64>);
 
@@ -61,35 +52,6 @@ fn calls_entry(turn: &str, run: &str, resolution: &str) -> Entry {
         resolution.into(),
         None,
     )
-}
-
-async fn fixture(name: &str) -> LocalDb {
-    let db = crate::storage::migrated_test_db(name).await;
-    db.execute_script(FIXTURE).await.unwrap();
-    db
-}
-
-fn orchestrator(db: LocalDb, root: &Path) -> Orchestrator {
-    let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
-    Orchestrator::builder(
-        Arc::new(DbState::new(Arc::new(db), search)),
-        Arc::new(TestServicesBuilder::new().build()),
-        root.to_path_buf(),
-        crate::resource_support::testing::port(),
-    )
-    .build()
-}
-
-/// Enrol an issue the fixture resolved by raw SQL as owing its resources: the
-/// shape of a resolution whose tail and teardown already ran.
-async fn record(db: &LocalDb, issue: &str) {
-    let issue = issue.to_string();
-    db.write(|conn| {
-        let issue = issue.clone();
-        Box::pin(async move { record_acquisition(conn, &issue, Resolution::Merged).await })
-    })
-    .await
-    .unwrap();
 }
 
 #[tokio::test]
@@ -336,23 +298,106 @@ async fn an_idle_sweep_is_one_read_per_database() {
     assert_eq!(reads.statements, 1);
 }
 
-/// An entry's retry schedule: (attempts, retry_at_ms, pending_reason).
-async fn schedule(db: &LocalDb, kind: &str, subject: &str) -> (i64, Option<i64>, Option<String>) {
-    db.query_opt(
-        "SELECT attempts, retry_at_ms, pending_reason FROM resolution_cleanups
-         WHERE kind=?1 AND subject_id=?2",
-        (kind.to_string(), subject.to_string()),
-        |row| Ok((row.i64(0)?, row.opt_i64(1)?, row.opt_text(2)?)),
-    )
-    .await
-    .unwrap()
-    .expect("the entry is still owed")
+/// The callback host's terminal settlement as a machine with no executor
+/// answering for the terminal sees it: a stop is never confirmed, and an exited
+/// terminal's capture finalizes with nothing to report. Every other callback
+/// method is the tripwire's.
+struct UnansweredTerminals(Arc<dyn CallbackPort>);
+
+impl CallbackPort for UnansweredTerminals {
+    fn dispatch_tool<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        request: &'a McpCallbackRequest,
+    ) -> BoxFuture<'a, ObservedSafe<DispatchOutput>> {
+        self.0.dispatch_tool(orch, request)
+    }
+
+    fn replay_approved_callback<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        verb: &'a str,
+        request: &'a McpCallbackRequest,
+    ) -> BoxFuture<'a, String> {
+        self.0.replay_approved_callback(orch, verb, request)
+    }
+
+    fn read_for_page_owner<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        request: &'a McpCallbackRequest,
+    ) -> BoxFuture<'a, String> {
+        self.0.read_for_page_owner(orch, request)
+    }
+
+    fn write_gated_rows<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        request: &'a McpCallbackRequest,
+    ) -> BoxFuture<'a, String> {
+        self.0.write_gated_rows(orch, request)
+    }
+
+    fn stop_terminal_for_resolution<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: Resolution,
+    ) -> BoxFuture<'a, Result<StopOutcome, String>> {
+        Box::pin(async { Err("no executor answers for the terminal".to_string()) })
+    }
+
+    fn finalize_exited_terminal_capture<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn ensure_discord_thread_surface<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        guild_id: u64,
+        project_id: &'a str,
+        thread_name: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.0
+            .ensure_discord_thread_surface(db, guild_id, project_id, thread_name)
+    }
+
+    fn stop_terminal_by_session<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<StopOutcome, String>> {
+        self.0.stop_terminal_by_session(orch, session_id)
+    }
 }
 
-/// A resolved issue holding a running terminal that no executor answers for,
-/// so its stop is never confirmed: an owed cleanup no pass can finish.
-async fn stuck_orchestrator(name: &str, root: &Path) -> Orchestrator {
-    let db = fixture(name).await;
+/// [`orchestrator`], with terminal settlement answered by [`UnansweredTerminals`].
+fn terminal_orchestrator(db: LocalDb, root: &Path) -> Orchestrator {
+    let tripwires = crate::surface_testing::tripwires();
+    let search =
+        Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap());
+    Orchestrator::builder(
+        Arc::new(crate::db::DbState::new(Arc::new(db), search)),
+        Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+        root.to_path_buf(),
+        crate::surface_ports::SurfacePorts {
+            callbacks: Arc::new(UnansweredTerminals(tripwires.callbacks.clone())),
+            ..tripwires
+        },
+    )
+    .build()
+}
+
+/// While someone holds an issue's resolution guard, the pass leaves its entry
+/// alone: no step settles anything, and its schedule does not move.
+#[tokio::test]
+async fn the_reconcile_pass_skips_an_issue_under_its_resolution_guard() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture("cleanups-guard.db").await;
     db.execute(
         "INSERT INTO job_terminals(id,job_id,project_id,session_id,command,status,created_at,slug)
          VALUES('terminal','done-job','p','session','sleep 100','running',1,'watch')",
@@ -361,72 +406,7 @@ async fn stuck_orchestrator(name: &str, root: &Path) -> Orchestrator {
     .await
     .unwrap();
     record(&db, "done").await;
-    orchestrator(db, root)
-}
-
-const NOW: i64 = 1_800_000_000_000;
-
-#[tokio::test]
-async fn an_owed_cleanup_that_cannot_finish_is_not_retried_every_tick() {
-    let root = tempfile::tempdir().unwrap();
-    let orch = stuck_orchestrator("cleanups-backoff.db", root.path()).await;
-    let db = &orch.db.local;
-    let ((), first) = db
-        .own_reads(reconcile_resolved_resources_at(&orch, NOW))
-        .await;
-    assert!(first.statements > 1, "the due entry is settled");
-    let (attempts, retry_at, reason) = schedule(db, "issue", "done").await;
-    assert_eq!((attempts, retry_at), (1, Some(NOW + RETRY_BASE_MS)));
-    assert!(
-        reason
-            .as_deref()
-            .is_some_and(|reason| reason.starts_with("cairn://p/p/2")),
-        "the pending step is named: {reason:?}"
-    );
-
-    let ((), second) = db
-        .own_reads(reconcile_resolved_resources_at(&orch, NOW + 1_000))
-        .await;
-    assert_eq!(second.statements, 1, "a deferred entry is not re-settled");
-    assert_eq!(schedule(db, "issue", "done").await.0, 1);
-
-    let due = NOW + RETRY_BASE_MS;
-    reconcile_resolved_resources_at(&orch, due).await;
-    let (attempts, retry_at, _) = schedule(db, "issue", "done").await;
-    assert_eq!(
-        (attempts, retry_at),
-        (2, Some(due + 2 * RETRY_BASE_MS)),
-        "once due it is settled again, and waits twice as long"
-    );
-    assert_eq!(retry_delay_ms(30), RETRY_CAP_MS);
-}
-
-#[tokio::test]
-async fn an_acquisition_makes_a_deferred_cleanup_due_again() {
-    let root = tempfile::tempdir().unwrap();
-    let orch = stuck_orchestrator("cleanups-rearm.db", root.path()).await;
-    let db = &orch.db.local;
-    reconcile_resolved_resources_at(&orch, NOW).await;
-    assert_eq!(schedule(db, "issue", "done").await.0, 1);
-    assert_eq!(note_acquisition(db, "child").await.unwrap(), 1);
-    assert_eq!(schedule(db, "issue", "done").await, (0, None, None));
-    let ((), pass) = db
-        .own_reads(reconcile_resolved_resources_at(&orch, NOW + 1_000))
-        .await;
-    assert!(pass.statements > 1, "the re-armed entry is settled at once");
-    assert_eq!(
-        schedule(db, "issue", "done").await.1,
-        Some(NOW + 1_000 + RETRY_BASE_MS),
-        "its backoff starts over"
-    );
-}
-
-/// While someone holds an issue's resolution guard, the pass leaves its entry
-/// alone: no step settles anything, and its schedule does not move.
-#[tokio::test]
-async fn the_reconcile_pass_skips_an_issue_under_its_resolution_guard() {
-    let root = tempfile::tempdir().unwrap();
-    let orch = stuck_orchestrator("cleanups-guard.db", root.path()).await;
+    let orch = terminal_orchestrator(db, root.path());
     let db = &orch.db.local;
     let guard = crate::issues::crud::lock_resolution(db, "done").await;
     reconcile_resolved_resources_at(&orch, NOW).await;
@@ -585,7 +565,7 @@ async fn scratch_left_by_a_teardown_is_removed_once_resources_settle() {
     .unwrap();
     enrol_resolution(&db, "done").await;
     mark_tail_settled(&db, "done", 0).await.unwrap();
-    let orch = orchestrator(db, root.path());
+    let orch = terminal_orchestrator(db, root.path());
     let db = orch.db.local.clone();
     let residence = crate::scratch::ensure_job_scratch_dir("done-job", None);
     crate::execution::teardown::cleanup_issue_jobs(
@@ -926,17 +906,17 @@ const SITES: &[Site] = &[
         noted: Noted::Here,
     },
     Site {
-        file: "cairn-core/src/mcp/handlers/run/detached.rs",
+        file: "cairn-core/src/runs/batches/detached.rs",
         function: "insert",
         noted: Noted::Here,
     },
     Site {
-        file: "cairn-core/src/mcp/handlers/run/detached.rs",
+        file: "cairn-core/src/runs/batches/detached.rs",
         function: "insert_converted_as",
         noted: Noted::Here,
     },
     Site {
-        file: "cairn-core/src/mcp/handlers/terminal.rs",
+        file: "cairn-mcp/src/terminal.rs",
         function: "insert_terminal_resource",
         noted: Noted::By("spawn_terminal_session"),
     },

@@ -1,6 +1,6 @@
 //! Write-payload key normalization against the resource contract.
 
-use crate::mcp::types::{ChangeItem, ChangeMode};
+use crate::callback::types::{ChangeItem, ChangeMode};
 use cairn_common::adjustment::Adjustment;
 use cairn_common::contract::{contract_for, describe_value, KeySpec, KeyType, MutationSpec};
 use cairn_uri::ResourceKind;

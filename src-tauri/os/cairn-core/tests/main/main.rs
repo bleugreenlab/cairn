@@ -13,13 +13,6 @@ compile_error!(
 
 mod common;
 
-/// What this binary's fixtures answer resources through: nothing. A cairn-core
-/// test that reaches the resource surface panics naming where it belongs.
-pub fn resource_port(
-) -> std::sync::Arc<dyn cairn_core::internal::resource_support::port::ResourcePort> {
-    cairn_core::internal::resource_support::testing::port()
-}
-
 /// The tests `test_litter` runs in a child: this one serves the executor
 /// callback socket.
 #[cfg(unix)]
@@ -46,8 +39,6 @@ mod account;
 mod accumulator;
 mod action_runs;
 mod artifact_seen;
-#[cfg(unix)]
-mod batch_relay_reconnect;
 mod concurrent_job_launch;
 mod condition;
 mod config_scope;
@@ -70,22 +61,16 @@ mod issue_outcome;
 mod issue_status_resolution;
 mod issues;
 mod job_continue_recovery;
-mod repeat_reads;
 // Linux-only: it pins the feature choice behind the Linux Secret Service
 // backend, and no other platform's keychain has a runtime to nest inside.
 #[cfg(target_os = "linux")]
 mod keychain_runtime;
 mod lane_capabilities;
-#[cfg(unix)]
-mod launch_credentials;
 mod lifecycle_stop;
 mod mcp_node_question_answer;
 mod mcp_node_question_answer_fixtures;
 mod mcp_run_execution;
 mod mcp_run_execution_fixtures;
-mod node_scratch_acceptance_fixtures;
-mod pr_actions;
-mod pr_actions_fixtures;
 mod project_prs;
 mod projects;
 mod prompt_resume_event;
@@ -94,8 +79,6 @@ mod question_late_answer_resume;
 mod question_late_answer_resume_fixtures;
 mod queued_direct_messages;
 mod queued_direct_messages_fixtures;
-mod read_fence_grep_parity;
-mod run_fence_suspend_resume;
 mod runs;
 mod runtime;
 mod secret_crossings;
@@ -111,3 +94,4 @@ mod thread_dormancy;
 mod todos;
 mod transitions;
 mod watch_attention;
+mod watch_attention_fixtures;

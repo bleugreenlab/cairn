@@ -1,39 +1,18 @@
 //! Unstable host-facing runtime surface for Cairn's first-party apps.
 //!
 //! This module is gated behind the non-default `internal-api` feature and is not
-//! part of the intended semver contract for third-party consumers. The host
-//! crates (the Tauri app in `src-tauri/src` and `cairn-server`) reach the
-//! crate's implementation modules through `cairn_core::internal::<module>::...`.
+//! part of the intended semver contract for third-party consumers. The
+//! resource, callback, and pull-request hosts and the transport composition
+//! root use it to call engine-owned operations.
 //!
-//! ## Maintenance: this list must stay complete
+//! Preserve the engine's module names here so ownership is visible at each
+//! call site. Export only what host crates use. Keep values and state that
+//! belong exclusively to a host in that host, and expose private engine
+//! state through narrowly scoped operations rather than fields.
 //!
-//! Each entry re-exports an entire top-level crate module wholesale via
-//! `pub mod <name> { pub use crate::<name>::*; }`. The glob re-export carries
-//! every public item and every public submodule along with it, so the host
-//! crates can reach the full public depth of a module
-//! (`internal::workspace::bundle::...`, `internal::mcp::handlers::...`) without
-//! any per-item edit here. Adding a function to `jobs/queries.rs`, or an
-//! entirely new submodule under one of these modules, needs no change to this
-//! file.
-//!
-//! The wrapper module is required, not stylistic: the implementation modules are
-//! declared `mod <name>;` (private) in `lib.rs`, and Rust forbids re-exporting a
-//! private module by name (`pub use crate::<name>;` fails with E0365). Wrapping
-//! the glob in a fresh `pub mod` is the legal way to surface a private module's
-//! public contents to another crate.
-//!
-//! The one change that DOES require an edit here is introducing a brand-new
-//! top-level module in `lib.rs` that a host crate needs to call. A top-level
-//! module absent from this list is invisible to the host crates, and the symptom
-//! is a confusing unresolved-path error at the call site rather than anything
-//! pointing back here. When a host crate cannot resolve
-//! `cairn_core::internal::<module>`, add a matching wrapper entry below.
-//! Over-exposing is harmless: this whole surface is unstable and feature-gated,
-//! so the safe default is to add the module.
-//!
-//! Only modules the host crates actually consume belong here. Modules that are
-//! purely internal to `cairn-core` (their submodules are private, with no host
-//! caller) are intentionally omitted.
+//! Rust does not let a private module be re-exported by name. Each wrapper
+//! exposes that module's public items without publishing the implementation
+//! module itself as part of the default interface.
 
 /// Build the real host adapter for integration tests of workflow reduction.
 #[cfg(feature = "test-utils")]
@@ -135,10 +114,6 @@ pub mod db_records {
     pub use crate::db_records::*;
 }
 
-pub mod dispatch {
-    pub use crate::dispatch::*;
-}
-
 pub mod dev_instances {
     pub use crate::dev_instances::*;
 }
@@ -157,6 +132,53 @@ pub mod env {
 
 pub mod execution {
     pub use crate::execution::*;
+
+    /// Rejudge a cached verdict for a reader with no head of its own.
+    /// Non-lint lanes and observations no longer in the cache use the caller's compact verdict.
+    pub async fn observed_lint_verdict_conn(
+        conn: &crate::storage::TrackedConnection,
+        project_id: &str,
+        check_name: &str,
+        input_hash: &str,
+        observation: &str,
+    ) -> crate::storage::DbResult<Option<checks_status::VerdictState>> {
+        if !lint_baseline::subtracts_base_findings(check_name) {
+            return Ok(None);
+        }
+        let Some(entry) = cache::check_result_for_observation_conn(
+            conn,
+            project_id,
+            check_name,
+            input_hash,
+            observation,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let workspace = matches!(
+            entry.governing_revision,
+            Some(cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. })
+        );
+        let platforms = vec![check_identity::gating_platform().to_string()];
+        Ok(checks_status::judged_row_verdict_conn(
+            conn, project_id, check_name, &platforms, entry, None, workspace,
+        )
+        .await?
+        .map(|(_, evidence)| evidence.state()))
+    }
+}
+
+pub mod issues {
+    pub use crate::issues::*;
+}
+
+pub mod text_edits {
+    pub use crate::text_edits::*;
+}
+
+pub mod messages {
+    pub use crate::messages::{client_inbox, send, side_channel, transcript};
 }
 
 pub mod git {
@@ -175,8 +197,12 @@ pub mod jobs {
     pub use crate::jobs::*;
 }
 
-pub mod mcp {
-    pub use crate::mcp::*;
+pub mod callback {
+    pub use crate::callback::*;
+}
+
+pub mod gateway {
+    pub use crate::gateway::*;
 }
 
 pub mod node_segments {
@@ -190,6 +216,10 @@ pub mod notify {
 pub mod orchestrator {
     pub use crate::orchestrator::*;
 }
+
+pub use crate::surface_ports::SurfacePorts;
+#[cfg(any(test, feature = "test-utils"))]
+pub use crate::surface_testing;
 
 pub mod resource_support {
     pub use crate::resource_support::*;
@@ -237,14 +267,6 @@ pub mod services {
 
 pub mod storage {
     pub use crate::storage::*;
-}
-
-pub mod repl_host {
-    pub use crate::repl_host::*;
-}
-
-pub mod terminal_host {
-    pub use crate::terminal_host::*;
 }
 
 pub mod voice {

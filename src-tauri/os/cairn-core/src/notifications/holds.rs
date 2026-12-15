@@ -79,7 +79,7 @@ impl HoldRegistry {
     }
 
     /// Every hold any source reports for the project, with its source's name.
-    pub(crate) fn holds_for(&self, project_id: &str) -> Vec<(&'static str, Hold)> {
+    pub fn holds_for(&self, project_id: &str) -> Vec<(&'static str, Hold)> {
         let Ok(sources) = self.sources.read() else {
             return Vec::new();
         };

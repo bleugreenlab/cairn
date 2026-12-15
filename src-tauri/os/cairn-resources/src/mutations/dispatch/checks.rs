@@ -18,9 +18,9 @@
 use super::super::{build_failure, payload_non_empty_str};
 use super::Writer;
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::execution::check_placement::CheckPlacementOverride;
 use cairn_core::internal::execution::checks::requests::{self, CheckRequestSpec};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::internal::storage::LocalDb;
@@ -174,10 +174,9 @@ async fn file(
     let suites = payload.suites().map_err(fail)?;
     let placement = payload.placement().map_err(fail)?;
     let db = orch.db.for_project(project).await;
-    let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-            .map_err(fail)?;
+    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+        .await
+        .map_err(fail)?;
     let subject =
         cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
             &db, project, number, exec_seq, node_id, task_name,
@@ -394,10 +393,9 @@ async fn cancel(
         }
     }
     let db = orch.db.for_project(project).await;
-    let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-            .map_err(fail)?;
+    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+        .await
+        .map_err(fail)?;
     let request_db = requests::request_db(orch, &project_id)
         .await
         .map_err(fail)?;

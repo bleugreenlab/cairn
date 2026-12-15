@@ -54,7 +54,7 @@ impl Proposer {
     /// when a thread filed the issue: it is not the thread.
     pub async fn for_agent(
         db: &LocalDb,
-        agent: &crate::mcp::handlers::run_context::AuthenticatedAgent,
+        agent: &crate::callback::run_context::AuthenticatedAgent,
         principal: PrincipalRef,
     ) -> Result<Self, String> {
         let job_id = agent.job_id.clone();

@@ -4,12 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::common::orchestrator;
-use cairn_core::internal::mcp::handlers::fence::{raise_fence, Crossing, FenceDecision};
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::authorization::fence::{raise_fence, Crossing, FenceDecision};
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{ExecutionSnapshot, Fence};
 use cairn_db::turso::params;
+use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;
 
 /// A fence-crossing `tool_input` an agent may answer. `descriptor` is the

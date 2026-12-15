@@ -1213,10 +1213,7 @@ pub async fn run_paced_origin(orch: &Orchestrator, run_id: &str) -> Result<bool,
 /// Refuse a publication act (a create-pr version, a merge) when its actor is
 /// a run serving a paced turn. An act with no run is the operator's or the
 /// system's own and is never refused here; a read that fails refuses.
-pub(crate) async fn refuse_paced_actor(
-    orch: &Orchestrator,
-    run_id: Option<&str>,
-) -> Result<(), String> {
+pub async fn refuse_paced_actor(orch: &Orchestrator, run_id: Option<&str>) -> Result<(), String> {
     let Some(run_id) = run_id else {
         return Ok(());
     };

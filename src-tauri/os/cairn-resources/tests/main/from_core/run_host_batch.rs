@@ -1,9 +1,11 @@
 //! Moved from cairn-core `mcp/handlers/run/mod.rs` (`host_batch_tests`).
 
-use cairn_core::internal::mcp::handlers::run::host_batch_testing::*;
-use cairn_core::internal::mcp::handlers::run::*;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::runs::batches::testing::{carried_by_codex, env};
+use cairn_core::internal::runs::batches::{detached, BatchControl};
+use cairn_mcp::handlers::run::host_batch_testing::*;
+use cairn_mcp::handlers::run::*;
 use serde_json::json;
 use std::time::Duration;
 
@@ -28,7 +30,7 @@ async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_pred
     );
     let control = BatchControl::new(true);
     let waiting = home_wait_sentence(
-        &cairn_core::internal::mcp::handlers::run::testing::busy_home(),
+        &cairn_mcp::handlers::run::testing::busy_home(),
         Some("bgsrv-mac"),
     );
     assert_eq!(
@@ -99,9 +101,9 @@ async fn cancel_through_write_with_reason(
     if let Some(reason) = reason {
         payload["reason"] = json!(reason);
     }
-    let item = cairn_core::internal::mcp::types::ChangeItem {
+    let item = cairn_core::internal::callback::types::ChangeItem {
         target: target.to_string(),
-        mode: cairn_core::internal::mcp::types::ChangeMode::Patch,
+        mode: cairn_core::internal::callback::types::ChangeMode::Patch,
         payload: Some(payload),
     };
     cairn_resources::testing::mutations::dispatch_resource_change(
@@ -440,7 +442,7 @@ async fn a_service_calls_batch_links_its_own_lifecycle_not_the_callers() {
     .await
     .unwrap();
     const THREAD_BATCH: &str = "0d1a4f61-0000-4000-8000-0000000000bb";
-    cairn_core::internal::mcp::handlers::run::ledger::testing::seed(
+    cairn_core::internal::runs::batches::ledger::testing::seed(
         db,
         THREAD_BATCH,
         "toolu_thread",
@@ -464,7 +466,7 @@ async fn a_service_calls_batch_links_its_own_lifecycle_not_the_callers() {
     let control = BatchControl::new(false);
     control.set_owner(detached::BatchOwner {
         job_id: job.clone(),
-        home: cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_routed(
+        home: cairn_core::internal::callback::run_context::lookup_home_uri_routed(
             &orch.db, &request,
         )
         .await

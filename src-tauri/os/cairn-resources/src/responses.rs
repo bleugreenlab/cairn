@@ -1,6 +1,6 @@
 use crate::library_scope::LibraryScope;
 use cairn_core::config::{responses as cfg, ConfigResult};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_uri::*;
 use std::collections::BTreeMap;
@@ -269,7 +269,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.join("config"),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         let error = "response backend is unavailable: connect one in Settings → Providers";

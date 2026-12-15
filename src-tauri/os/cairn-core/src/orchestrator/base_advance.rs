@@ -219,6 +219,22 @@ pub(crate) async fn managed_publication_claims(
     }
 }
 
+/// Publish a managed branch on behalf of an ordinary host operation.
+/// Answers the head origin now holds, as [`publish_managed_branch_head`] does.
+pub async fn publish_managed_branch_from_host(
+    orch: &Orchestrator,
+    store: &Path,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    publish_managed_branch_head(
+        orch,
+        store,
+        branch,
+        crate::orchestrator::BatchAdmission::None,
+    )
+    .await
+}
+
 /// Publish a managed branch's store head to origin: one push, leased on exactly
 /// the copy of origin the store recorded, so origin moves only from that copy.
 ///
@@ -255,7 +271,7 @@ pub(crate) async fn managed_publication_claims(
 /// any. The push runs after that batch landed its commit but before its call
 /// answers, so its own durable row still holds the branch; naming it here lets
 /// the push go ahead while every other batch on the branch still refuses it.
-pub(crate) async fn publish_managed_branch(
+pub async fn publish_managed_branch(
     orch: &Orchestrator,
     store: &Path,
     branch: &str,
@@ -283,7 +299,7 @@ pub(crate) async fn publish_managed_branch_head(
             store,
             &[branch],
             "publish managed branch",
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+            crate::orchestrator::STORE_LOCK_TIMEOUT,
         )
         .await?;
     let owner = branch_owner(orch, store, branch).await?.ok_or_else(|| {
@@ -295,15 +311,11 @@ pub(crate) async fn publish_managed_branch_head(
     })?;
     let has_origin = load_project_repo_path(&orch.db, &owner.project_id)
         .await?
-        .is_some_and(|repo| crate::mcp::git::has_remote(Path::new(&repo)));
+        .is_some_and(|repo| crate::git::has_remote(Path::new(&repo)));
     if !has_origin {
         log::info!("publish `{branch}`: no `origin` remote; nothing to publish");
-        crate::mcp::handlers::run::held::settle_unpublished(
-            &orch.db.local,
-            &owner.project_id,
-            branch,
-        )
-        .await;
+        crate::runs::batches::held::settle_unpublished(&orch.db.local, &owner.project_id, branch)
+            .await;
         return Ok(None);
     }
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
@@ -319,8 +331,7 @@ pub(crate) async fn publish_managed_branch_head(
     let published = publisher.publish().await?;
     // Still under the reservation, so no drain marked a row `unpublished`
     // after the head this push carried was read.
-    crate::mcp::handlers::run::held::settle_unpublished(&orch.db.local, &owner.project_id, branch)
-        .await;
+    crate::runs::batches::held::settle_unpublished(&orch.db.local, &owner.project_id, branch).await;
     let observation = orch.base_branch_sync.observe();
     crate::orchestrator::base_branch_sync::record_publication(
         orch,
@@ -373,7 +384,7 @@ pub(crate) async fn publish_carried_branch(
 
 /// The database holding `store`'s recovery fences: the one whose transaction
 /// recorded them, the database owning the project the store serves.
-pub(crate) async fn recovery_fence_db(orch: &Orchestrator, store: &Path) -> Arc<LocalDb> {
+pub async fn recovery_fence_db(orch: &Orchestrator, store: &Path) -> Arc<LocalDb> {
     let path = store.to_string_lossy().into_owned();
     for db in orch.db.all_dbs().await {
         if db
@@ -1041,7 +1052,7 @@ fn branch_fork_point(
 /// Evidence about a replay's own patch, not about equality of its trees.
 /// Unknown evidence keeps existing work but never authorizes verdict reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReplayComparison {
+pub enum ReplayComparison {
     Unchanged,
     Changed,
     Unreadable { reason: String },
@@ -1477,7 +1488,7 @@ pub struct InflightRunBatch {
     /// running and for how long, or what it queues for. `None` for a batch
     /// this runner does not hold, and wherever the reader has no fleet to ask
     /// ([`Self::with_live_progress`]).
-    pub progress: Option<crate::mcp::handlers::run::detached::BatchProgress>,
+    pub progress: Option<crate::runs::batches::detached::BatchProgress>,
 }
 
 impl InflightRunBatch {
@@ -1502,7 +1513,7 @@ impl InflightRunBatch {
         };
         let parked = crate::clock::stamp_millis(self.parked_at_ms)
             .map(|stamp| match self.detached_because.as_deref() {
-                Some(crate::mcp::handlers::run::detached::INLINE_CAPTURE) => {
+                Some(crate::runs::batches::detached::INLINE_CAPTURE) => {
                     format!(", granted a machine at {stamp}; its call is waiting inline")
                 }
                 Some(reason) => format!(
@@ -1522,7 +1533,7 @@ impl InflightRunBatch {
     /// Its handle segment: its number, or its request id for a batch received
     /// before the ledger numbered batches.
     fn segment(&self) -> String {
-        crate::mcp::handlers::run::detached::batch_segment(self.number, &self.request_id)
+        crate::runs::batches::detached::batch_segment(self.number, &self.request_id)
     }
 
     /// The capability behind every branch refusal, with its direct release.
@@ -1538,17 +1549,12 @@ impl InflightRunBatch {
     /// `action:"cancel"` patch ends it.
     pub(crate) fn cancel_uri(&self) -> Option<String> {
         self.holder.as_deref().map(|holder| {
-            crate::mcp::handlers::run::detached::batch_uri_under(
-                holder,
-                self.number,
-                &self.request_id,
-            )
+            crate::runs::batches::detached::batch_uri_under(holder, self.number, &self.request_id)
         })
     }
-
     /// Fill in where the batch stands now, when this runner holds its task.
     pub fn with_live_progress(mut self, orch: &crate::orchestrator::Orchestrator) -> Self {
-        self.progress = crate::mcp::handlers::run::detached::live_progress(orch, &self.request_id);
+        self.progress = crate::runs::batches::detached::live_progress(orch, &self.request_id);
         self
     }
 
@@ -1574,19 +1580,19 @@ impl InflightRunBatch {
 /// the boundary: deferring a rebase for minutes behind a model call would
 /// protect nothing.
 ///
-/// [`Condition::holds_branch`]: crate::mcp::handlers::durable_suspend::Condition::holds_branch
+/// [`Condition::holds_branch`]: crate::runs::durable_suspend::Condition::holds_branch
 fn run_batch_from_wait(
     job_id: String,
     condition_json: &str,
     created_at: i64,
 ) -> Option<InflightRunBatch> {
-    let condition: crate::mcp::handlers::durable_suspend::Condition =
+    let condition: crate::runs::durable_suspend::Condition =
         serde_json::from_str(condition_json).ok()?;
     if !condition.holds_branch() {
         return None;
     }
     match condition {
-        crate::mcp::handlers::durable_suspend::Condition::RunBatch {
+        crate::runs::durable_suspend::Condition::RunBatch {
             request_id, label, ..
         } => Some(InflightRunBatch {
             job_id,
@@ -1606,7 +1612,7 @@ fn run_batch_from_wait(
 fn run_batch_from_detached(
     row: &cairn_db::turso::Row,
 ) -> Result<Option<InflightRunBatch>, crate::storage::DbError> {
-    if !crate::mcp::handlers::durable_suspend::run_batch_holds_branch(row.i64(5)? != 0, false) {
+    if !crate::runs::durable_suspend::run_batch_holds_branch(row.i64(5)? != 0, false) {
         return Ok(None);
     }
     Ok(Some(InflightRunBatch {
@@ -2181,7 +2187,7 @@ pub(crate) struct DefaultReconcileProject {
 
 /// Queue non-waking notifications for in-flight siblings whose changes overlap
 /// a merged job that advanced their shared base branch.
-pub(crate) async fn notify_downstream_of_base_advance(
+pub async fn notify_downstream_of_base_advance(
     orch: &Orchestrator,
     merged_job_id: &str,
 ) -> Result<(), String> {
@@ -2526,7 +2532,7 @@ async fn release_terminal_checkout_hold(
         short_commit(head)
     );
     for session in live_terminal_sessions(db, holder_key).await {
-        crate::mcp::handlers::terminal::announce_in_terminal(orch, &session, &marker);
+        crate::terminal_output::announce_in_terminal(orch, &session, &marker);
     }
     if let Some(run_id) = latest_run_for_job(db, &hold.job_id) {
         let why = match hold.cause {
@@ -2559,7 +2565,7 @@ async fn release_terminal_checkout_hold(
 /// their output. Only the grant counts: a batch still queued, cancelled or
 /// refused has moved nothing. Holds only the parts it needs, never the
 /// orchestrator, which owns the fleet this is subscribed to.
-pub(crate) fn observe_home_grants(orch: &Orchestrator) {
+pub fn observe_home_grants(orch: &Orchestrator) {
     let pty_state = orch.pty_state.clone();
     let services = orch.services.clone();
     let dbs = orch.db.clone();
@@ -2569,7 +2575,7 @@ pub(crate) fn observe_home_grants(orch: &Orchestrator) {
             if taken.is_empty() {
                 return;
             }
-            let batch = crate::mcp::handlers::run::occupancy::occupant(job_id)
+            let batch = crate::runs::batches::occupancy::occupant(job_id)
                 .filter(|occupant| occupant.request_id == request_id && !occupant.handle.is_empty())
                 .map_or_else(
                     || "a run batch".to_string(),
@@ -2611,7 +2617,7 @@ async fn announce_batch_moved_checkout(
                 hold.branch
             );
             for session in live_terminal_sessions(&db, &key).await {
-                crate::mcp::handlers::terminal::announce_in_terminal_on(
+                crate::terminal_output::announce_in_terminal_on(
                     pty_state,
                     &*services.emitter,
                     &session,
@@ -2711,7 +2717,7 @@ enum LeaseRefresh {
 
 /// A vacancy refresh deliberately resolves the job's branch again. Multiple
 /// advances can have happened while its batch held the executor operation lock.
-pub(crate) fn refresh_vacated_job_terminals(orch: Orchestrator, job_id: String) {
+pub fn refresh_vacated_job_terminals(orch: Orchestrator, job_id: String) {
     cairn_common::task::spawn(async move {
         let result: Result<(), String> = async {
             let Some((db, project_id, branch, _)) = vacated_job_head(&orch, &job_id).await? else {
@@ -2861,7 +2867,7 @@ async fn refresh_terminal_residencies(
         let ordered = order.lock_owned().await;
         let reservation =
             if let cairn_common::executor_protocol::ResidencyHolder::Job { job_id } = &holder {
-                match crate::mcp::handlers::run::occupancy::reserve_terminal_refresh(job_id) {
+                match crate::runs::batches::occupancy::reserve_terminal_refresh(job_id) {
                     Ok(reservation) => Some(reservation),
                     Err(occupant) => {
                         refresh.deferred.push((job_id.clone(), occupant.request_id));
@@ -3144,7 +3150,7 @@ pub(crate) async fn follow_base_advance(
         merged_branch,
         label,
     } = *advance;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     follow_probe::record(repo_path, base_branch);
     // The store owns the LOCAL fold, but it does not own what origin did with the
     // pull request. An operator squash-merging on GitHub mints a commit id the
@@ -3221,7 +3227,7 @@ pub(crate) async fn follow_base_advance(
                 &store,
                 &[merged_branch],
                 "retarget children after an observed merge",
-                crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+                crate::orchestrator::STORE_LOCK_TIMEOUT,
             )
             .await?;
         let guard = orch
@@ -3229,10 +3235,10 @@ pub(crate) async fn follow_base_advance(
                 &store,
                 crate::orchestrator::StoreLockClass::Foreground,
                 format!("repoint children of merged branch {merged_branch}"),
-                Some(crate::mcp::vcs::STORE_LOCK_TIMEOUT),
+                Some(crate::orchestrator::STORE_LOCK_TIMEOUT),
             )
             .await
-            .map_err(|()| format!("store busy while repointing children of `{merged_branch}`; no relationship was changed"))?;
+            .map_err(|crate::orchestrator::StoreLockTimedOut| format!("store busy while repointing children of `{merged_branch}`; no relationship was changed"))?;
         if let Err(error) =
             repoint_children_of_merged_branch(db, &guard, project_id, merged_branch, base_branch)
                 .await
@@ -3249,8 +3255,8 @@ pub(crate) async fn follow_base_advance(
 
 /// Which bases [`follow_base_advance`] was run for, by checkout, so a test can
 /// see a landing's follow-ups ran without racing the other tests.
-#[cfg(test)]
-pub(crate) mod follow_probe {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod follow_probe {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
 
@@ -3266,7 +3272,7 @@ pub(crate) mod follow_probe {
             .insert((repo_path.to_string(), base_branch.to_string()));
     }
 
-    pub(crate) fn ran(repo_path: &str, base_branch: &str) -> bool {
+    pub fn ran(repo_path: &str, base_branch: &str) -> bool {
         seen()
             .lock()
             .unwrap()
@@ -3337,7 +3343,7 @@ async fn reconcile_store_default_bookmark_with_budget(
             &store,
             &[branch],
             "default bookmark reconcile",
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+            crate::orchestrator::STORE_LOCK_TIMEOUT,
         )
         .await?;
     let guard = orch
@@ -3496,7 +3502,7 @@ async fn reconcile_default_advance_with_budget(
                 &store,
                 &[default_branch],
                 "external base import",
-                crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+                crate::orchestrator::STORE_LOCK_TIMEOUT,
             )
             .await?;
         let store_guard = orch
@@ -3631,7 +3637,7 @@ pub(crate) async fn reconcile_base_branch_advance(
             &store,
             &[branch],
             "origin fast-forward",
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+            crate::orchestrator::STORE_LOCK_TIMEOUT,
         )
         .await?;
     let outcome =
@@ -3837,7 +3843,7 @@ pub async fn merge_origin_into_branch(
             &store,
             &[branch],
             "merge origin's copy",
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+            crate::orchestrator::STORE_LOCK_TIMEOUT,
         )
         .await?;
     let plan = {
@@ -4837,7 +4843,7 @@ const OWNS_BRANCH: &str = "(delegator.id IS NULL)";
 /// branch. Cairn landings invoke this while still reserving the merged branch,
 /// before another child can bind a landing onto it. Observed external merges
 /// use the same operation on recovery. No child bookmark is replayed or moved.
-pub(crate) async fn repoint_children_of_merged_branch(
+pub async fn repoint_children_of_merged_branch(
     db: &LocalDb,
     _guard: &crate::orchestrator::JjStoreGuard,
     project_id: &str,
@@ -5270,7 +5276,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -5354,7 +5360,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -5521,7 +5527,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
@@ -5569,7 +5575,7 @@ mod tests {
     /// turn does not release it.
     #[test]
     fn the_hold_names_the_running_item_and_offers_the_batch_cancel() {
-        use crate::mcp::handlers::run::detached::BatchProgress;
+        use crate::runs::batches::detached::BatchProgress;
         let started = 1_760_788_078_000;
         let mut batch = held().unwrap().unwrap();
         batch.progress = Some(BatchProgress::Running {
@@ -5605,7 +5611,7 @@ mod tests {
         assert!(!said.contains("or is stopped"), "{said}");
 
         let mut inline = held().unwrap().unwrap();
-        inline.detached_because = Some(crate::mcp::handlers::run::detached::INLINE_CAPTURE.into());
+        inline.detached_because = Some(crate::runs::batches::detached::INLINE_CAPTURE.into());
         let inline = inline.describe_at(started);
         assert!(inline.contains("granted a machine at"), "{inline}");
         assert!(!inline.contains("captured since"), "{inline}");
@@ -6092,7 +6098,7 @@ mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -6610,7 +6616,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn tenancy_release_resolves_the_current_head_not_the_deferred_head() {
         use super::preparation::tests::{harness_or_skip, BRANCH, JOB};
-        use crate::mcp::handlers::run::occupancy::{claim, HomeClaim};
+        use crate::runs::batches::occupancy::{claim, HomeClaim};
         let h = harness_or_skip!("vacated-job-current-head.db");
         let job = "job-vacancy-head";
         h.db.execute(
@@ -6834,8 +6840,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let transcript =
-            crate::mcp::handlers::terminal::transcript_session_for_test(&h.orch, &session);
+        let transcript = crate::services::testing::transcript_session_for_test(&h.orch, &session);
         (executor, generation, cell, transcript)
     }
 
@@ -7156,7 +7161,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn occupied_terminal_refresh_is_deferred_without_contacting_the_executor() {
-        use crate::mcp::handlers::run::occupancy::{claim, HomeClaim};
+        use crate::runs::batches::occupancy::{claim, HomeClaim};
         let db = migrated_db().await;
         seed_base_advance_fixture(&db).await;
         db.execute_script(
@@ -7520,7 +7525,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().with_git(git_client).build()),
             root.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin.clone())

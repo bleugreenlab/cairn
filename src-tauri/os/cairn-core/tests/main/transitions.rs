@@ -49,7 +49,7 @@ async fn transition_context() -> TransitionContext {
         db_state,
         services,
         temp.path().join("config"),
-        crate::resource_port(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
 

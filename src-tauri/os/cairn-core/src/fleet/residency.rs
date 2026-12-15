@@ -21,6 +21,9 @@ use crate::storage::{LocalDb, RowExt};
 const JOB_EXECUTION_HEARTBEAT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 const JOB_EXECUTION_RECLAIM_GRACE_MS: u64 = 5 * 60 * 1000;
 
+pub const TERMINAL_HEARTBEAT_TIMEOUT_MS: u64 = 5 * 60 * 1000;
+pub const TERMINAL_RECLAIM_GRACE_MS: u64 = 5 * 60 * 1000;
+
 /// Build the one request every surface of a job presents to acquire its
 /// execution environment.
 ///
@@ -35,7 +38,7 @@ const JOB_EXECUTION_RECLAIM_GRACE_MS: u64 = 5 * 60 * 1000;
 /// Identity is the holder and the repository, and nothing else, so the owner
 /// reference read from the job row below is free to drift between callers
 /// without splitting them across two cells.
-pub(crate) async fn job_residency_request(
+pub async fn job_residency_request(
     db: &LocalDb,
     job_id: &str,
     base_commit: &str,
@@ -90,12 +93,12 @@ pub(crate) async fn job_residency_request(
 /// One read answers both, so every surface that acquires on a job's behalf
 /// attributes the cell identically whether the job runs on a branch of its own
 /// or in the project's live checkout.
-pub(crate) struct JobResidence {
+pub struct JobResidence {
     pub owner_ref: CellOwnerRef,
     pub repo_path: String,
 }
 
-pub(crate) async fn job_residence(db: &LocalDb, job_id: &str) -> Result<JobResidence, String> {
+pub async fn job_residence(db: &LocalDb, job_id: &str) -> Result<JobResidence, String> {
     let owned_job_id = job_id.to_string();
     let (project_id, project_key, repo_path, node_name, issue_number, exec_seq) = db
         .read(move |conn| {
@@ -159,7 +162,7 @@ pub(crate) async fn job_residence(db: &LocalDb, job_id: &str) -> Result<JobResid
 /// moves it, which is why this resolves the head with plain `git` rather than a
 /// logical bookmark, and why a caller must not follow this acquisition with a
 /// checkout refresh.
-pub(crate) async fn live_checkout_residency_request(
+pub async fn live_checkout_residency_request(
     owner_id: &str,
     project_id: &str,
     repo_path: &str,
@@ -208,8 +211,8 @@ pub(crate) async fn live_checkout_residency_request(
         // exact constants and a thread's REPL shares the holder its terminals
         // hold. One owner cannot have two answers for when it is considered dead.
         death_policy: OwnerDeathPolicy {
-            heartbeat_timeout_ms: crate::terminal_host::TERMINAL_HEARTBEAT_TIMEOUT_MS,
-            reclaim_grace_ms: crate::terminal_host::TERMINAL_RECLAIM_GRACE_MS,
+            heartbeat_timeout_ms: TERMINAL_HEARTBEAT_TIMEOUT_MS,
+            reclaim_grace_ms: TERMINAL_RECLAIM_GRACE_MS,
         },
         priority: CellPriority::AgentInteractive,
         wait_horizon_unix_ms,
@@ -234,7 +237,7 @@ pub(crate) async fn live_checkout_residency_request(
 /// such price: its branch work should keep spreading (tenet 1257). `scratch_sync`
 /// prices warmth for any job's fresh home.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn acquire_job_residency(
+pub async fn acquire_job_residency(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,
@@ -359,7 +362,7 @@ pub async fn materialize_attachment(
     }
 }
 
-pub(crate) async fn resolve_logical_commit(
+pub async fn resolve_logical_commit(
     orch: &Orchestrator,
     repository_path: &Path,
     branch: &str,
@@ -503,7 +506,7 @@ async fn operation(
     }
 }
 
-pub(crate) async fn refresh(
+pub async fn refresh(
     orch: &Orchestrator,
     fence: &ResidencyFence,
     commit: &str,
@@ -539,7 +542,7 @@ pub(crate) async fn refreshed_cell(
     }
 }
 
-pub(crate) async fn renew(orch: &Orchestrator, fence: &ResidencyFence) -> Result<(), String> {
+pub async fn renew(orch: &Orchestrator, fence: &ResidencyFence) -> Result<(), String> {
     operation(
         orch,
         ResidencyOperation::Renew {
@@ -578,7 +581,7 @@ async fn teardown(
     }
 }
 
-pub(crate) async fn stop(
+pub async fn stop(
     orch: &Orchestrator,
     fence: &ResidencyFence,
     process_key: &str,
@@ -594,7 +597,7 @@ pub(crate) async fn stop(
     .await
 }
 
-pub(crate) async fn release(orch: &Orchestrator, fence: &ResidencyFence) -> Result<(), String> {
+pub async fn release(orch: &Orchestrator, fence: &ResidencyFence) -> Result<(), String> {
     teardown(
         orch,
         ResidencyOperation::Release {
@@ -623,7 +626,7 @@ pub(crate) async fn rollback(orch: &Orchestrator, fence: &ResidencyFence, proces
 /// The sentence an acquisition refusal carries to the agent: where acquisition
 /// stopped, and the placement reason underneath it naming the machines. `None`
 /// for a reply that is not a refusal.
-pub(crate) fn acquisition_refusal_text(result: &ResidencyResult) -> Option<String> {
+pub fn acquisition_refusal_text(result: &ResidencyResult) -> Option<String> {
     let ResidencyResult::Failed {
         diagnostic,
         cell_outcome,
@@ -722,7 +725,7 @@ fn selector_destination(selector: &ExecutorSelector) -> String {
 /// starts. With no selector there is nothing to settle. Returns the machine the
 /// environment was moved off, when [`ResidentPlacement::Rehome`] moved it, so
 /// the create can say so.
-pub(crate) async fn place_for_resident_process(
+pub async fn place_for_resident_process(
     orch: &Orchestrator,
     db: &LocalDb,
     holder: &ResidencyHolder,
@@ -774,7 +777,7 @@ pub(crate) async fn place_for_resident_process(
 /// it does not satisfy the create's selector. Acquisition rejoins an existing
 /// environment wherever it is, so this is what makes a selector binding even
 /// when a batch re-created the environment between the decision and now.
-pub(crate) fn verify_resident_landing(
+pub fn verify_resident_landing(
     orch: &Orchestrator,
     holder: &ResidencyHolder,
     selector: Option<&ExecutorSelector>,
@@ -801,7 +804,7 @@ pub(crate) fn verify_resident_landing(
 
 /// Where a terminal or REPL came up, for the create's own reply.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ResidentLanding {
+pub struct ResidentLanding {
     /// The machine its environment is on.
     pub machine: Option<String>,
     /// The machine the environment was moved off to honour the selector.
@@ -811,7 +814,7 @@ pub(crate) struct ResidentLanding {
 impl ResidentLanding {
     /// " on **X**", plus what moving the environment cost, appended to a
     /// create's "Started ..." line.
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         let mut text = match &self.machine {
             Some(machine) => format!(" on **{machine}**"),
             None => String::new(),
@@ -839,9 +842,9 @@ impl ResidentCallback {
     /// this way.
     pub(crate) fn audience(&self) -> Result<crate::security::LeaseAudience, String> {
         match self {
-            Self::Direct { url } => crate::mcp::run_bearer::audience_for_url(url),
+            Self::Direct { url } => crate::callback::run_bearer::audience_for_url(url),
             Self::Relayed { executor_id } => {
-                Ok(crate::mcp::run_bearer::relay_audience(executor_id))
+                Ok(crate::callback::run_bearer::relay_audience(executor_id))
             }
         }
     }
@@ -898,7 +901,7 @@ const MCP_SECRET_ENV: &str = "CAIRN_MCP_SECRET";
 /// Every placement is relayed, this runner's own colocated executor included.
 /// A resident process never carries the machine MCP secret, which speaks for no
 /// run: its capability is what binds its calls to its job.
-pub(crate) fn route_resident_callbacks(
+pub fn route_resident_callbacks(
     orch: &Orchestrator,
     holder: &ResidencyHolder,
     process_key: &str,
@@ -919,7 +922,7 @@ pub(crate) fn route_resident_callbacks(
 
 /// Who a terminal's or REPL's calls speak for: its owning job when it has one,
 /// else the run it names, or none.
-fn resident_authority(
+pub fn resident_authority(
     owner_job: Option<&str>,
     run_id: Option<&str>,
 ) -> crate::fleet::resident_relay::RegisteredAuthority {
@@ -974,7 +977,7 @@ pub(crate) fn route_resident_callbacks_on(
 
 /// A resident process's environment once its callbacks are routed, and the
 /// relay grant its start carries.
-pub(crate) struct RoutedResidentEnv {
+pub struct RoutedResidentEnv {
     pub env: Vec<(String, String)>,
     pub relay: cairn_common::executor_protocol::ResidentRelayGrant,
 }
@@ -1049,7 +1052,7 @@ pub fn parse_resident_selector(value: &serde_json::Value) -> Result<ExecutorSele
 /// it: the JSON `executor` takes, or nothing when the create named no machine.
 /// Recovery reads it back through [`resident_selector_from_row`] so a terminal
 /// that comes back is placed by the rule its create was.
-pub(crate) fn persisted_resident_selector(selector: Option<&ExecutorSelector>) -> Option<String> {
+pub fn persisted_resident_selector(selector: Option<&ExecutorSelector>) -> Option<String> {
     selector
         .filter(|selector| !selector.is_empty())
         .and_then(|selector| serde_json::to_string(selector).ok())
@@ -1058,7 +1061,7 @@ pub(crate) fn persisted_resident_selector(selector: Option<&ExecutorSelector>) -
 /// Read back what [`persisted_resident_selector`] wrote. A column that does not
 /// parse is an error, not "no selector": recovering without it could place the
 /// terminal on a machine its create would have refused.
-pub(crate) fn resident_selector_from_row(
+pub fn resident_selector_from_row(
     column: Option<&str>,
 ) -> Result<Option<ExecutorSelector>, String> {
     match column {
@@ -1071,10 +1074,7 @@ pub(crate) fn resident_selector_from_row(
 
 /// The machine a residency is on, by the name an operator uses, for a page that
 /// must say where its process runs.
-pub(crate) fn residency_machine_name(
-    orch: &Orchestrator,
-    holder: &ResidencyHolder,
-) -> Option<String> {
+pub fn residency_machine_name(orch: &Orchestrator, holder: &ResidencyHolder) -> Option<String> {
     orch.fleet
         .residency_route_executor(holder)
         .map(|executor_id| orch.fleet.executor_name_for_text(&executor_id))
@@ -1160,8 +1160,11 @@ pub(crate) async fn job_live_processes(
         .collect()
 }
 
-#[cfg(test)]
-mod resident_callback_tests {
+/// A runner with a colocated executor and seeded jobs, and the relayed calls
+/// their resident processes make: shared with the callback dispatcher's tests
+/// in cairn-mcp, which send those calls through the real door.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod resident_callback_testing {
     use super::*;
     use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
@@ -1173,7 +1176,7 @@ mod resident_callback_tests {
     };
     use std::sync::Arc;
 
-    async fn orchestrator() -> Orchestrator {
+    pub async fn orchestrator() -> Orchestrator {
         let db = crate::storage::migrated_test_db("resident-callback.db").await;
         let root = tempfile::tempdir().unwrap().keep();
         let config_dir = root.join("config");
@@ -1184,12 +1187,12 @@ mod resident_callback_tests {
             db_state,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
 
-    fn attach(orch: &Orchestrator, executor_id: &str, colocated: bool) {
+    pub fn attach(orch: &Orchestrator, executor_id: &str, colocated: bool) {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         std::mem::forget(receiver);
         orch.fleet
@@ -1236,18 +1239,18 @@ mod resident_callback_tests {
             .unwrap();
     }
 
-    fn holder() -> ResidencyHolder {
+    pub fn holder() -> ResidencyHolder {
         ResidencyHolder::Job {
             job_id: "job-1".into(),
         }
     }
 
-    fn secret(orch: &Orchestrator) -> String {
+    pub fn secret(orch: &Orchestrator) -> String {
         orch.mcp_auth.get_secret_for_mcp().unwrap()
     }
 
     /// What a terminal or REPL launch composes for this machine.
-    fn runner_env(orch: &Orchestrator) -> Vec<(String, String)> {
+    pub fn runner_env(orch: &Orchestrator) -> Vec<(String, String)> {
         vec![
             ("CAIRN_RUN_ID".into(), "r-1".into()),
             (CALLBACK_URL_ENV.into(), runner_callback_url(orch)),
@@ -1255,7 +1258,7 @@ mod resident_callback_tests {
         ]
     }
 
-    fn spec(env: Vec<(String, String)>) -> ResidentProcessSpec {
+    pub fn spec(env: Vec<(String, String)>) -> ResidentProcessSpec {
         ResidentProcessSpec {
             preview: None,
             stdout_framing: cairn_common::executor_protocol::ResidentStreamFraming::Bytes,
@@ -1278,7 +1281,7 @@ mod resident_callback_tests {
     /// Seed one project with `thread-job` and `node-job`, each of which last
     /// ran under a finalized run (`r-1`, `r-2`), and `fresh-job`, which has
     /// never run.
-    async fn seed_jobs(orch: &Orchestrator) {
+    pub async fn seed_jobs(orch: &Orchestrator) {
         orch.db
             .local
             .execute_script(
@@ -1297,13 +1300,13 @@ mod resident_callback_tests {
     /// Route a process's callbacks under `authority`, bind its relay as the
     /// executor would on start, and authorize one `read` it makes with the
     /// credential it was handed, claiming `claimed_run` as `CAIRN_RUN_ID`.
-    fn relayed_call(
+    pub fn relayed_call(
         orch: &Orchestrator,
         holder: &ResidencyHolder,
         key: &str,
         authority: crate::fleet::resident_relay::RegisteredAuthority,
         claimed_run: Option<&str>,
-    ) -> Result<crate::mcp::types::McpCallbackRequest, String> {
+    ) -> Result<crate::callback::types::McpCallbackRequest, String> {
         let placed = orch.fleet.residency_route_executor(holder);
         let routed = route_resident_callbacks_on(
             orch,
@@ -1327,7 +1330,7 @@ mod resident_callback_tests {
             .unwrap();
         let mut payload = serde_json::json!({ "paths": ["cairn:~/todos"] });
         cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
-        let mut request = crate::mcp::types::McpCallbackRequest {
+        let mut request = crate::callback::types::McpCallbackRequest {
             cwd: "/tmp".into(),
             run_id: claimed_run.map(str::to_string),
             tool: "read_batch".into(),
@@ -1351,130 +1354,13 @@ mod resident_callback_tests {
         )
         .map(|()| request)
     }
+}
 
-    async fn dispatched(
-        orch: &Orchestrator,
-        request: &crate::mcp::types::McpCallbackRequest,
-    ) -> crate::dispatch::DispatchOutput {
-        crate::dispatch::dispatch_tool(orch, request)
-            .await
-            .into_inner()
-    }
-
-    /// cairn/6113 review: a thread session's terminal lives in the live
-    /// checkout under a `ProjectTerminals` holder, yet speaks for its job.
-    /// Through the real door, relay authorization and dispatch, its call
-    /// between turns is marked as the job's and served past the finalized
-    /// fence. The control is the old mechanism in the same composition: a
-    /// capability bound to the finalized run that created the terminal is
-    /// refused as a run no longer served. A project terminal stays run-less.
-    #[tokio::test]
-    async fn a_branchless_jobs_terminal_speaks_for_its_job_between_turns() {
-        let orch = orchestrator().await;
-        attach(&orch, "local", true);
-        seed_jobs(&orch).await;
-        let holder = ResidencyHolder::ProjectTerminals {
-            project_id: "thread-job".into(),
-        };
-
-        let thread_terminal = relayed_call(
-            &orch,
-            &holder,
-            "shell",
-            resident_authority(Some("thread-job"), Some("r-1")),
-            Some("r-1"),
-        )
-        .unwrap();
-        assert_eq!(
-            thread_terminal
-                .relayed_job_process()
-                .map(|process| process.job_id.as_str()),
-            Some("thread-job")
-        );
-        let output = dispatched(&orch, &thread_terminal).await;
-        assert_eq!(output.refusal, None, "{}", output.content);
-
-        let run_bound = relayed_call(
-            &orch,
-            &holder,
-            "old-shell",
-            crate::fleet::resident_relay::RegisteredAuthority::Run {
-                run_id: Some("r-1".into()),
-            },
-            Some("r-1"),
-        )
-        .unwrap();
-        assert!(run_bound.relayed_job_process().is_none());
-        let output = dispatched(&orch, &run_bound).await;
-        assert_eq!(
-            output.refusal,
-            Some(cairn_common::protocol::RefusalClass::RunNotServed),
-            "{}",
-            output.content
-        );
-
-        let project_terminal = relayed_call(
-            &orch,
-            &holder,
-            "project-shell",
-            resident_authority(None, None),
-            None,
-        )
-        .unwrap();
-        assert!(project_terminal.relayed_job_process().is_none());
-        assert!(project_terminal.relayed_run_less_process().is_some());
-    }
-
-    /// cairn/6113 review: a REPL the UI opens or resumes has no caller run,
-    /// yet speaks for its job. Through the real door, relay authorization and
-    /// dispatch, its call is served as the job's last run; a job that has
-    /// never run has no run to act as and is refused as such.
-    #[tokio::test]
-    async fn a_ui_opened_repl_with_no_caller_run_speaks_for_its_job() {
-        let orch = orchestrator().await;
-        attach(&orch, "local", true);
-        seed_jobs(&orch).await;
-
-        let holder = ResidencyHolder::Job {
-            job_id: "node-job".into(),
-        };
-        let ui_repl = relayed_call(
-            &orch,
-            &holder,
-            "repl:ui",
-            resident_authority(Some("node-job"), None),
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            ui_repl
-                .relayed_job_process()
-                .map(|process| process.job_id.as_str()),
-            Some("node-job")
-        );
-        assert!(ui_repl.relayed_run_less_process().is_none());
-        let output = dispatched(&orch, &ui_repl).await;
-        assert_eq!(output.refusal, None, "{}", output.content);
-
-        let holder = ResidencyHolder::Job {
-            job_id: "fresh-job".into(),
-        };
-        let never_run = relayed_call(
-            &orch,
-            &holder,
-            "repl:ui",
-            resident_authority(Some("fresh-job"), None),
-            None,
-        )
-        .unwrap();
-        let output = dispatched(&orch, &never_run).await;
-        assert_eq!(
-            output.refusal,
-            Some(cairn_common::protocol::RefusalClass::RunNotServed),
-            "{}",
-            output.content
-        );
-    }
+#[cfg(test)]
+mod resident_callback_tests {
+    use super::resident_callback_testing::*;
+    use super::*;
+    use cairn_common::executor_protocol::ResidentProcessSpec;
 
     /// With no executor connected at all there is no relay to give, so the
     /// start is refused rather than handed the machine secret.

@@ -80,7 +80,7 @@ fn orchestrator(
         db_state,
         services,
         config.path().to_path_buf(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .browser_command_tx(browser)

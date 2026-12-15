@@ -4,7 +4,7 @@ use crate::channels::{
     admit_reached, check_send_length, reach_conversation, set_purpose, ChannelReader,
 };
 use cairn_core::channels::{agent_message, provider_notify_fit};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
@@ -137,16 +137,15 @@ async fn send(
             ))
         }
     };
-    let agent =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await
-            .map_err(|error| {
-                build_failure(
-                    index,
-                    item,
-                    format!("Only a live agent node may send a channel message: {error}"),
-                )
-            })?;
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+        .await
+        .map_err(|error| {
+            build_failure(
+                index,
+                item,
+                format!("Only a live agent node may send a channel message: {error}"),
+            )
+        })?;
     let reader = ChannelReader::from_home(&agent.home, &agent.job_id)
         .map_err(|error| build_failure(index, item, error))?;
     let reached = reach_conversation(orch, &reader, provider, path)
@@ -218,8 +217,8 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::super::dispatch_resource_change;
+    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
     use cairn_core::internal::db::DbState;
-    use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
     use cairn_core::internal::services::testing::TestServicesBuilder;
     use cairn_core::internal::storage::{LocalDb, SearchIndex};
@@ -301,7 +300,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build()
     }
@@ -377,7 +376,7 @@ mod tests {
             None
         );
 
-        cairn_core::channels::write_as_operator(
+        cairn_mcp::channels::write_as_operator(
             &orch,
             "cairn://channels",
             "patch",
@@ -395,7 +394,7 @@ mod tests {
             "the rest of the document survives"
         );
 
-        cairn_core::channels::write_as_operator(
+        cairn_mcp::channels::write_as_operator(
             &orch,
             "cairn://channels",
             "patch",
@@ -410,7 +409,7 @@ mod tests {
                 .purpose,
             None
         );
-        cairn_core::channels::write_as_operator(
+        cairn_mcp::channels::write_as_operator(
             &orch,
             "cairn://p/prj/general/messages",
             "append",
@@ -444,7 +443,7 @@ mod tests {
         assert_eq!(default_project(), None);
 
         let operator = |key: &str| {
-            cairn_core::channels::write_as_operator(
+            cairn_mcp::channels::write_as_operator(
                 &orch,
                 "cairn://channels",
                 "patch",
@@ -479,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn the_verified_operator_lists_every_binding_and_narrows_by_project() {
         let orch = orchestrator().await;
-        let listing = cairn_core::channels::read_as_operator(&orch, "cairn://channels/discord")
+        let listing = cairn_mcp::channels::read_as_operator(&orch, "cairn://channels/discord")
             .await
             .unwrap();
         #[allow(clippy::single_element_loop)]
@@ -487,7 +486,7 @@ mod tests {
             assert!(listing.contains(label), "{label}: {listing}");
         }
         assert!(
-            cairn_core::channels::read_as_operator(&orch, "cairn://p/prj")
+            cairn_mcp::channels::read_as_operator(&orch, "cairn://p/prj")
                 .await
                 .unwrap_err()
                 .contains("not a channels resource")

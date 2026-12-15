@@ -320,7 +320,7 @@ pub fn delete_credential(config_dir: &Path, pack: &str, credential: &str) -> Res
 /// The value a provider's credential holds right now, brokered so it is a
 /// scrub target before it reaches a header: page content and error bodies flow
 /// straight to the agent. `None` when nothing usable is stored.
-pub(crate) async fn credential_value(
+pub async fn credential_value(
     pack: &str,
     credential: &CredentialDecl,
     purpose: &str,
@@ -570,7 +570,7 @@ fn may_reach(hosts: &[String], url: &url::Url) -> bool {
 }
 
 #[derive(Debug)]
-pub(crate) enum SendError {
+pub enum SendError {
     HostRefused(String),
     Request(String),
     Timeout,
@@ -607,7 +607,7 @@ impl std::fmt::Display for RefusedRedirect {
 /// reqwest drops `Authorization` on a cross-host redirect but keeps custom
 /// headers such as `x-api-key`, so following redirects freely would hand a
 /// key to whatever host a provider pointed at.
-pub(crate) async fn send(
+pub async fn send(
     pack: &str,
     credential: &CredentialDecl,
     prepared: &PreparedRequest,
@@ -663,7 +663,7 @@ pub(crate) async fn send(
 }
 
 /// What an MCP-bound provider's call produced.
-pub(crate) enum McpOutcome {
+pub enum McpOutcome {
     /// The tool's text result.
     Text(String),
     /// The bound server cannot be connected: it is not ready, or is gone.
@@ -673,7 +673,7 @@ pub(crate) enum McpOutcome {
 /// Call an MCP-bound provider's tool. The server is resolved through the
 /// readiness-gated MCP layer, so a pack server that is not ready is never
 /// connected and a settings server of the same name shadows the pack's.
-pub(crate) async fn mcp_call(
+pub async fn mcp_call(
     orch: &crate::orchestrator::Orchestrator,
     provider: &PackProvider,
     binding: &McpBinding,
@@ -706,7 +706,7 @@ pub(crate) async fn mcp_call(
 /// The gateway call for a binding, split out so it is testable against a mock
 /// gateway.
 async fn call_binding(
-    gateway: &dyn crate::mcp::gateway::McpGateway,
+    gateway: &dyn crate::gateway::McpGateway,
     config: &crate::security::BrokeredMcpConfig,
     key: &str,
     provider: &PackProvider,
@@ -735,6 +735,9 @@ mod tests;
 /// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
+    use super::*;
+    use cairn_packs::provider::http::PreparedRequest;
+    use std::path::PathBuf;
 
     use crate::services::{RealFileSystem, RealGitClient};
 
@@ -790,13 +793,13 @@ pub mod testing {
             Arc::new(crate::db::DbState::new(Arc::new(local), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             config.to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
 
-    pub fn read_request() -> crate::mcp::types::McpCallbackRequest {
-        crate::mcp::types::McpCallbackRequest {
+    pub fn read_request() -> crate::callback::types::McpCallbackRequest {
+        crate::callback::types::McpCallbackRequest {
             callback_id: None,
             answer_bound_ms: None,
             thread_id: None,
@@ -807,5 +810,75 @@ pub mod testing {
             tool_use_id: None,
             origin: None,
         }
+    }
+
+    /// The app's real resource directory: `src-tauri`, holding `packs/`.
+    pub fn app_resources() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    pub fn provider_of(resolved: Resolved) -> Box<Active> {
+        match resolved {
+            Resolved::Provider(active) => active,
+            other => panic!("expected a provider, got {other:?}"),
+        }
+    }
+
+    /// A resource dir holding one fetch provider pack named `id` whose required
+    /// `account` is a select fetched with its secret credential (var `var`) from
+    /// `api.<id>.test`, which cannot resolve.
+    pub fn choices_pack(resources: &Path, id: &str, var: &str) {
+        let root = resources.join("packs").join(id);
+        write(
+            &root.join("cairn-pack.yaml"),
+            &format!("cairnVersion: 1\nid: {id}\nname: Fixture {id}\nversion: 1.0.0\ndescription: d\ndefault: false\n"),
+        );
+        write(
+            &root.join("credentials/api-key.yaml"),
+            &format!("label: Key\nkind: secret\nvar: {var}\nhosts: [api.{id}.test]\naccessors: [provider:web-fetch]\n"),
+        );
+        write(
+            &root.join("providers/web-fetch.yaml"),
+            &r#"label: Fixture
+provides: web-fetch
+credential: api-key
+options:
+  - key: account
+    label: Account
+    required: true
+    select:
+      from:
+        request: { method: GET, url: "https://api.ID.test/accounts", headers: { X-Key: "${credential}" } }
+        items: result
+        value: id
+        label: name
+  - { key: mode, label: Mode, select: [[a, A], [b, B]], default: a }
+adapter:
+  http:
+    request:
+      method: GET
+      url: https://api.ID.test/accounts/${options.account|query}/render?u=${target|query}&m=${options.mode|query}
+      headers: { X-Key: "${credential}" }
+    response:
+      markdown: body
+"#
+            .replace("ID", id),
+        );
+    }
+
+    pub fn accounts(items: &str) -> String {
+        format!(r#"{{"success":true,"result":[{items}]}}"#)
+    }
+
+    /// A listing stand-in that records each request and answers with `answer`.
+    pub fn listing(
+        seen: &std::sync::Arc<std::sync::Mutex<Vec<PreparedRequest>>>,
+        answer: impl Fn() -> choices::test_listing::Answer + Send + Sync + 'static,
+    ) -> choices::test_listing::StandIn {
+        let seen = seen.clone();
+        std::sync::Arc::new(move |request| {
+            seen.lock().unwrap().push(request);
+            answer()
+        })
     }
 }

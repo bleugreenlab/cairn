@@ -454,7 +454,7 @@ async fn a_verdict_on_the_filers_later_head_tells_it_once() {
         0,
         "no notice to a parked filer"
     );
-    use crate::mcp::handlers::durable_suspend::{Condition, Record};
+    use crate::runs::durable_suspend::{Condition, Record};
     let record = Record {
         id: "wait-1".into(),
         job_id: "j".into(),
@@ -472,7 +472,7 @@ async fn a_verdict_on_the_filers_later_head_tells_it_once() {
     };
     let answer = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        crate::mcp::handlers::owned_wait::trigger(orch.clone(), orch.db.local.clone(), record),
+        crate::runs::owned_wait::trigger(orch.clone(), orch.db.local.clone(), record),
     )
     .await
     .expect("the wait resumes on the note")

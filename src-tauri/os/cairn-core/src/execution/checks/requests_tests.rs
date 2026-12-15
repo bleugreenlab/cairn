@@ -89,7 +89,7 @@ async fn branch_fixture_with(
         Arc::new(crate::db::DbState::new(Arc::new(db), search)),
         Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
         config_dir,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
@@ -111,18 +111,18 @@ async fn branch_fixture_with(
 async fn captured(
     orch: &Orchestrator,
     requested: &str,
-) -> Result<crate::mcp::handlers::branch::CapturedRevision, String> {
+) -> Result<crate::runs::branch::CapturedRevision, String> {
     match crate::execution::checks::classify_manual_check_revision(orch, SUBJECT_JOB, requested)
         .await?
     {
         ManualCheckRevision::Captured(captured) => Ok(*captured),
         ManualCheckRevision::Managed(revision) => {
             let store = crate::jj::project_store_dir(&orch.config_dir, &revision.project_path);
-            crate::mcp::handlers::branch::capture_revision(
+            crate::runs::branch::capture_revision(
                 orch,
                 *revision,
                 store,
-                crate::mcp::handlers::branch::CapturePurpose::Check,
+                crate::runs::branch::CapturePurpose::Check,
             )
             .await
             .map_err(|error| error.to_string())
@@ -157,7 +157,7 @@ async fn branch_takes_a_branch_name_a_commit_id_and_a_node_uri() {
 /// of the exact forms touches the store's branches.
 #[tokio::test]
 async fn only_a_managed_name_or_node_authorizes_preparation() {
-    use crate::mcp::handlers::branch::{ExactRevisionKind, RevisionAuthority};
+    use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
     let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
@@ -1414,7 +1414,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
                 Arc::new(crate::db::DbState::new(local.clone(), search)),
                 Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
                 config_dir.clone(),
-                crate::resource_support::testing::port(),
+                crate::surface_testing::surface_ports(),
             )
             .fixture_compute_budgets()
             .jj_binary_path(bin.clone())
@@ -1841,7 +1841,7 @@ async fn wait_on_requests(
     armed_ago_ms: i64,
     patience: std::time::Duration,
 ) -> Option<serde_json::Value> {
-    use crate::mcp::handlers::durable_suspend::{Condition, Record};
+    use crate::runs::durable_suspend::{Condition, Record};
     let record = Record {
         id: "wait-1".into(),
         job_id: "j".into(),
@@ -1859,7 +1859,7 @@ async fn wait_on_requests(
     };
     let answer = tokio::time::timeout(
         patience,
-        crate::mcp::handlers::owned_wait::trigger(orch.clone(), orch.db.local.clone(), record),
+        crate::runs::owned_wait::trigger(orch.clone(), orch.db.local.clone(), record),
     )
     .await
     .ok()?;
@@ -2360,7 +2360,7 @@ fn request_against_recorded(recorded: Recorded) {
             Arc::new(crate::db::DbState::new(local.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
@@ -2526,7 +2526,7 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
                 Arc::new(crate::db::DbState::new(local.clone(), search)),
                 Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
                 config_dir.clone(),
-                crate::resource_support::testing::port(),
+                crate::surface_testing::surface_ports(),
             )
             .fixture_compute_budgets()
             .jj_binary_path(bin.clone())

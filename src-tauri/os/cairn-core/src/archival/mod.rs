@@ -49,5 +49,7 @@ pub(crate) mod rewrite;
 pub mod sweep;
 
 pub use pacing::switch_enabled;
+#[cfg(any(test, feature = "test-utils"))]
+pub use rewrite::testsupport as testing;
 pub use rewrite::{archive_execution, ArchiveRange, ArchiveSummary, ArchiveTarget};
 pub use sweep::{run_archival_sweep, SweepSummary};

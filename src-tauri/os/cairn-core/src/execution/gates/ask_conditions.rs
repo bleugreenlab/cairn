@@ -584,8 +584,7 @@ async fn sweep_question_condition(
                     }),
                 },
             );
-            match crate::mcp::handlers::planning::resolve_prompt(orch, &row.ask_id, moot, None)
-                .await
+            match crate::authorization::prompts::resolve_prompt(orch, &row.ask_id, moot, None).await
             {
                 Ok(outcome) if outcome.withdrawn.is_none() && !outcome.duplicate => "satisfied",
                 // Answered or withdrawn first: the condition had nothing left to do.
@@ -675,7 +674,7 @@ async fn deliver_question_foreclosure(
                 let address = crate::jobs::queries::home_uri_for_job_conn(conn, &asker)
                     .await?
                     .and_then(|home| {
-                        crate::mcp::handlers::planning::question_uri_under_home(&home, &segment)
+                        crate::authorization::prompts::question_uri_under_home(&home, &segment)
                     })
                     .unwrap_or(segment);
                 let content = format!(

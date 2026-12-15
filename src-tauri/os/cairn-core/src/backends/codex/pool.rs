@@ -48,8 +48,8 @@ impl PoolHost for CorePoolHost {
 }
 
 /// A live pooled server for a test to attribute calls to.
-#[cfg(test)]
-pub(crate) mod testing {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
 
     struct QuietPoolHost;
@@ -64,7 +64,7 @@ pub(crate) mod testing {
 
     /// A server on `pools`. Its notification stream stays open, and the server
     /// with it, while the returned sender lives.
-    pub(crate) fn live_server(
+    pub fn live_server(
         pools: &Arc<CodexAppServerPool>,
     ) -> (Arc<PooledAppServer>, crossbeam_channel::Sender<Value>) {
         let (server, stream, _requests) = recording_server(pools);
@@ -74,7 +74,7 @@ pub(crate) mod testing {
     /// [`live_server`], with every request sent to it recorded. It answers
     /// `thread/unsubscribe` and `thread/goal/get` (no goal) as Codex does and
     /// every other request with `{}`.
-    pub(crate) fn recording_server(
+    pub fn recording_server(
         pools: &Arc<CodexAppServerPool>,
     ) -> (
         Arc<PooledAppServer>,

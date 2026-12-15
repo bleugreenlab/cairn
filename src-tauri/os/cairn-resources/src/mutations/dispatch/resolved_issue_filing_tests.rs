@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 use serde_json::json;
 
 use super::thread_adoption_tests::{add_issue, request};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 use cairn_core::internal::execution::gates::sweep::testing::{count, env, execution, Env};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
 
 async fn file(env: &Env, number: i32, dry_run: bool) -> Result<String, String> {
     filed(env, number, dry_run)
@@ -213,12 +213,10 @@ async fn filing_and_release_agree_on_which_issues_are_resolved() {
         .collect();
     let mut fileable = BTreeSet::new();
     for (number, _) in states {
-        if cairn_core::internal::mcp::handlers::executions::resolved_filing(
-            &env.orch, "prj", number,
-        )
-        .await
-        .unwrap()
-        .is_none()
+        if cairn_core::internal::execution::filing::resolved_filing(&env.orch, "prj", number)
+            .await
+            .unwrap()
+            .is_none()
         {
             fileable.insert(i64::from(number));
         }

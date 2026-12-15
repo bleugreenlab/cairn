@@ -20,10 +20,12 @@
 //! call answered once.
 
 use crate::agent_process::stream::TranscriptEvent;
-use crate::mcp::handlers::run::{run_batch_lost_to_restart_text, run_batch_lost_with_process_text};
-use crate::mcp::handlers::tool_use_correlation::answered_or_actively_owned_ids;
-use crate::mcp::handlers::write::replay;
+use crate::callback::write_replay;
 use crate::orchestrator::Orchestrator;
+use crate::runs::batches::settlement::{
+    run_batch_lost_to_restart_text, run_batch_lost_with_process_text,
+};
+use crate::runs::tool_use_correlation::answered_or_actively_owned_ids;
 use crate::storage::{run_db_blocking, DbResult, LocalDb, RowExt};
 use crate::transcripts::stream_store::{self, EventInsert};
 use cairn_common::ids;
@@ -50,11 +52,11 @@ pub(crate) enum InterruptCause {
     /// The turn ended cleanly while calls of its own were still open on
     /// Cairn: its provider closed it without taking their answers, and its
     /// process lives on. Each was first set aside where it could be
-    /// ([`crate::mcp::handlers::run::set_aside_open_calls`]), so a wait is kept
+    /// ([`crate::runs::batches::open_calls::set_aside_open_calls`]), so a wait is kept
     /// and a batch runs on; the answer says so, or what was lost. A call
     /// `still_open` in the live registry is still deciding and is skipped.
     TurnEnded {
-        still_open: crate::mcp::handlers::run::StillOpen,
+        still_open: crate::runs::batches::open_calls::StillOpen,
         /// Each `run` call asked to detach, as `(tool_use_id, request_id)`.
         detaching: std::collections::BTreeMap<String, String>,
     },
@@ -215,8 +217,8 @@ async fn stopped_write_result(
         else {
             return Ok(None);
         };
-        if !replay::is_pending(&row) {
-            return Ok(Some(if replay::report_was_stopped(&row) {
+        if !write_replay::is_pending(&row) {
+            return Ok(Some(if write_replay::report_was_stopped(&row) {
                 annotate_stopped_write_report(&row)
             } else {
                 annotate_write_report(
@@ -230,7 +232,7 @@ async fn stopped_write_result(
             || tokio::time::Instant::now() >= deadline
         {
             return Ok(Some(annotate_stopped_write_report(
-                &replay::unsettled_write_report(&row, input),
+                &write_replay::unsettled_write_report(&row, input),
             )));
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -243,7 +245,7 @@ pub(crate) struct LedgerRow {
     pub(crate) report: String,
     /// False only for a sealed commit whose delivery was interrupted before its
     /// row settled. A pending resource claim reads as finalized here: it is told
-    /// apart by [`replay::is_pending`].
+    /// apart by [`write_replay::is_pending`].
     pub(crate) finalized: bool,
     /// The id `cairn:~/writes/<id>` reads this row at, if it has a valid one.
     pub(crate) outcome_id: Option<String>,
@@ -427,8 +429,8 @@ fn lost_write_answer(
         Some(id) => format!("{text} Its outcome record is at `cairn:~/writes/{id}`."),
         None => text.to_string(),
     };
-    if replay::is_pending(&row.report) {
-        let report = replay::restart_write_report(&row.report, input);
+    if write_replay::is_pending(&row.report) {
+        let report = write_replay::restart_write_report(&row.report, input);
         return answer_with_report(
             loss,
             &detail(RESTART_WRITE_PARTIAL),
@@ -446,7 +448,7 @@ fn lost_write_answer(
             None,
         );
     }
-    if replay::report_was_stopped(&row.report) {
+    if write_replay::report_was_stopped(&row.report) {
         return answer_with_report(
             loss,
             &detail(RESTART_WRITE_PARTIAL),
@@ -779,7 +781,7 @@ async fn user_stop_results(
 }
 
 /// Wait, bounded by [`PROCESS_END_DRAIN`], for every open write of `run_id` to
-/// leave [`replay::WriteStops`]: each was asked to stop at its next boundary,
+/// leave [`write_replay::WriteStops`]: each was asked to stop at its next boundary,
 /// or is finishing the publication it had begun, or was aborted before it took
 /// any effect.
 async fn drain_open_writes(orch: &Orchestrator, run_id: &str, open: &[RecordedCall]) {
@@ -809,11 +811,9 @@ async fn set_aside_waits(
     Ok(rows
         .into_iter()
         .map(|(tool_use_id, condition, deadline)| {
-            let label = serde_json::from_str::<crate::mcp::handlers::durable_suspend::Condition>(
-                &condition,
-            )
-            .map(|condition| condition.label())
-            .unwrap_or_else(|_| "waitFor".to_string());
+            let label = serde_json::from_str::<crate::runs::durable_suspend::Condition>(&condition)
+                .map(|condition| condition.label())
+                .unwrap_or_else(|_| "waitFor".to_string());
             (tool_use_id, (label, deadline))
         })
         .collect())
@@ -852,8 +852,8 @@ async fn turn_ended_answer(
     kept: Option<&(String, Option<i64>)>,
     detaching: Option<&str>,
 ) -> DbResult<Option<(String, CallEffect, bool)>> {
-    use crate::mcp::handlers::durable_suspend::{kept_wait_answer, SET_ASIDE_UNAVAILABLE};
-    use crate::mcp::handlers::run::detached;
+    use crate::runs::batches::detached;
+    use crate::runs::durable_suspend::{kept_wait_answer, SET_ASIDE_UNAVAILABLE};
     if let Some((label, deadline)) = kept {
         return Ok(Some((
             kept_wait_answer(label, *deadline),
@@ -1300,7 +1300,7 @@ pub(crate) fn settle_unanswered_calls_unpublished(
             let local = orch.db.local.clone();
             let (run_id, tool_use_id) = (run_id.to_string(), pending_result.tool_use_id);
             run_db_blocking(move || async move {
-                replay::seal_if_pending(&local, &run_id, &tool_use_id, &report).await;
+                write_replay::seal_if_pending(&local, &run_id, &tool_use_id, &report).await;
                 Ok::<_, String>(())
             })?;
         }
@@ -1346,7 +1346,7 @@ const TURN_END_SET_ASIDE_DRAIN: std::time::Duration = std::time::Duration::from_
 /// already answered is not answered again, and calls still deciding are left
 /// to their own handlers. Returns once the answers are persisted, so the
 /// caller arms the call's result only after its answer exists.
-pub(crate) async fn settle_late_set_aside(
+pub async fn settle_late_set_aside(
     orch: &Orchestrator,
     run_id: &str,
     turn_id: &str,
@@ -1398,10 +1398,10 @@ pub(crate) fn set_aside_calls_open_at_turn_end(orch: &Orchestrator, run_id: &str
     let registered = orch.steerable_calls.has_open(run_id);
     let mut detaching = std::collections::BTreeMap::new();
     if registered {
-        let steering = crate::mcp::handlers::run::set_aside_open_calls(
+        let steering = crate::runs::batches::open_calls::set_aside_open_calls(
             orch,
             run_id,
-            &crate::mcp::handlers::run::SetAside::TurnEnded,
+            &crate::runs::batches::open_calls::SetAside::TurnEnded,
         );
         log::info!(
             "Turn {turn_id} of run {run_id} ended with calls still open: {} batch(es) detached, {} wait(s) and {} task(s) set aside, {} left",

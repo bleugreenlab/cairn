@@ -351,7 +351,7 @@ pub(crate) struct LintFindings {
 /// be re-read with its baseline named.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LintBaselineRecord {
+pub struct LintBaselineRecord {
     pub(crate) base: String,
     pub(crate) commit: String,
     pub(crate) tree: String,
@@ -513,7 +513,7 @@ fn unknown_selection() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CheckTestResult {
+pub struct CheckTestResult {
     pub(crate) id: String,
     pub(crate) status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -613,7 +613,7 @@ impl ParsedCheckResult {
     }
 
     /// The fields of this result that decide whether its green is verified.
-    pub(crate) fn verdict_facts(&self) -> VerdictFacts<'_> {
+    pub fn verdict_facts(&self) -> VerdictFacts<'_> {
         VerdictFacts {
             parser: Cow::Borrowed(&self.parser),
             selection: Cow::Borrowed(&self.selection),
@@ -650,7 +650,7 @@ impl ParsedCheckResult {
 /// only the verdict projects these fields out in SQL with
 /// [`VERDICT_FACTS_SQL`] instead of copying and parsing the whole document.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerdictFacts<'a> {
+pub struct VerdictFacts<'a> {
     pub(crate) parser: Cow<'a, str>,
     pub(crate) selection: Cow<'a, str>,
     pub(crate) complete: bool,
@@ -665,7 +665,7 @@ pub(crate) struct VerdictFacts<'a> {
 /// JSON array, parsed once inside the database. Malformed JSON projects to
 /// NULL, which reads as no structured result exactly as a failed full parse
 /// does, instead of failing the whole query.
-pub(crate) const VERDICT_FACTS_SQL: &str = "CASE WHEN json_valid(target_results_json) \
+pub const VERDICT_FACTS_SQL: &str = "CASE WHEN json_valid(target_results_json) \
      THEN json_extract(target_results_json,'$.parser','$.selection','$.complete',\
      '$.passed','$.failed','$.skipped','$.unverified') END";
 
@@ -702,7 +702,7 @@ impl VerdictFacts<'static> {
     /// [`ParsedCheckResult`] deserializes with: `parser` and the three counts
     /// are required (a document missing one has no structured result),
     /// `selection` defaults to `unknown`, and `complete` to false.
-    pub(crate) fn from_projection(projection: &str) -> Option<Self> {
+    pub fn from_projection(projection: &str) -> Option<Self> {
         type Projection = (
             Option<String>,
             Option<String>,
@@ -2692,6 +2692,54 @@ fn first_error_span(s: &str) -> Option<(usize, usize)> {
 /// `head_chars` with a distinct name for message-length capping intent.
 fn cap_chars(s: &str, max: usize) -> String {
     head_chars(s, max)
+}
+
+/// Serialize a fixture through the same result contract as a real check.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn parsed_passing_result_for_test(
+    parser: &str,
+    selection: &str,
+    complete: bool,
+    passed: usize,
+    skipped: usize,
+) -> Option<String> {
+    let parsed = ParsedCheckResult {
+        schema_version: 1,
+        complete,
+        selection: selection.into(),
+        tests: (0..passed)
+            .map(|i| CheckTestResult {
+                id: format!("cairn-core::module::tests::test_number_{i}"),
+                status: "passed".into(),
+                duration_ms: Some(12),
+                attempts: 1,
+                retried: false,
+                flaky: false,
+                failure_message: None,
+                skip_reason: None,
+                skip_declaration: None,
+                skip_declaration_source: None,
+                started_offset_ms: None,
+            })
+            .collect(),
+        undeclared_skips: 0,
+        parser: parser.into(),
+        passed,
+        failed: 0,
+        suite_failures: 0,
+        phases: None,
+        deferred: 0,
+        report: None,
+        skipped,
+        failures: vec![],
+        unverified: None,
+        lint_findings: None,
+        compile_diagnostics: Vec::new(),
+        plan_audit: None,
+        accounting: None,
+        ingestion: None,
+    };
+    Some(serde_json::to_string(&parsed).unwrap())
 }
 
 #[cfg(test)]

@@ -244,7 +244,7 @@ async fn orchestrator_over(root: &Path, local: Arc<LocalDb>) -> Orchestrator {
         Arc::new(DbState::new(local, search)),
         Arc::new(TestServicesBuilder::new().build()),
         root.join("home"),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build()
 }

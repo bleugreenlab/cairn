@@ -335,7 +335,7 @@ mod tests {
     use super::*;
 
     fn agent() -> (PrincipalRef, AppearanceSnapshot) {
-        crate::mcp::handlers::run_context::AuthenticatedAgent {
+        crate::callback::run_context::AuthenticatedAgent {
             home: "cairn://p/cairn/1/1/builder".to_string(),
             run_id: "run-1".to_string(),
             job_id: "job-1".to_string(),

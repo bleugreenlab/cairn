@@ -28,8 +28,8 @@ pub const MAX_TARGETS_PER_SINK: usize = 8;
 
 /// A response whose backend never answers, for proving that a hung route
 /// delays nothing but its own row.
-#[cfg(test)]
-pub(crate) const HANGING_RESPONSE: &str = "test-hang";
+#[cfg(any(test, feature = "test-utils"))]
+pub const HANGING_RESPONSE: &str = "test-hang";
 
 #[derive(Debug, Clone)]
 pub struct RouteContext<'a> {
@@ -130,9 +130,9 @@ async fn deliver_message(
 ) -> Result<(), String> {
     match target {
         MessageTarget::Stream { project, number } => {
-            crate::mcp::handlers::messages::append_project_or_issue_message(
+            crate::messages::send::append_project_or_issue_message(
                 orch,
-                crate::mcp::handlers::messages::MessageAuthor::Route(route_id),
+                crate::messages::send::MessageAuthor::Route(route_id),
                 project,
                 *number,
                 text,
@@ -1117,7 +1117,7 @@ async fn fire_issue_sink(
         .or_else(|| fields.get("description"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let outcome = crate::mcp::handlers::issues::create_issue_in_project(
+    let outcome = crate::issues::mutations::create_issue_in_project(
         orch,
         project,
         title.to_owned(),
@@ -1130,7 +1130,7 @@ async fn fire_issue_sink(
     )
     .await?;
     if let Some(recipe) = recipe {
-        let filing = crate::mcp::handlers::executions::resolve_filing(
+        let filing = crate::execution::filing::resolve_filing(
             orch,
             project,
             outcome.number,
@@ -1140,7 +1140,7 @@ async fn fire_issue_sink(
         );
         let started = match filing.await {
             Ok(filing) => {
-                crate::mcp::handlers::executions::start_execution_from_collection(
+                crate::execution::filing::start_execution_from_collection(
                     orch,
                     project,
                     outcome.number,
@@ -1352,7 +1352,7 @@ async fn dispatch_into(
                 format!("route:{route_id}"),
             );
             Box::pin(async move {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-utils"))]
                 if response == HANGING_RESPONSE {
                     std::future::pending::<()>().await;
                 }
@@ -2315,7 +2315,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         (orch, db)

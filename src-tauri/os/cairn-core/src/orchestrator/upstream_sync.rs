@@ -113,7 +113,7 @@ struct Entry {
 
 /// Per-process registry behind [`Orchestrator::upstream_sync`].
 #[derive(Default)]
-pub(crate) struct UpstreamSyncRegistry {
+pub struct UpstreamSyncRegistry {
     entries: Mutex<HashMap<String, Entry>>,
     in_flight: Mutex<HashSet<String>>,
     /// Projects whose switch was turned on while a check was already running;
@@ -198,25 +198,25 @@ impl UpstreamSyncRegistry {
     }
 
     /// Change the project's generation, as a switch change does.
-    #[cfg(test)]
-    pub(crate) fn bump_generation_for_test(&self, project_id: &str) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn bump_generation_for_test(&self, project_id: &str) {
         self.bump_generation(project_id);
     }
 
-    #[cfg(test)]
-    pub(crate) fn generation_for_test(&self, project_id: &str) -> u64 {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn generation_for_test(&self, project_id: &str) -> u64 {
         self.generation(project_id)
     }
 
     /// Record a failed check, as `check` does when upstream cannot be read.
-    #[cfg(test)]
-    pub(crate) fn fail_for_test(&self, project_id: &str) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn fail_for_test(&self, project_id: &str) {
         self.fail(project_id, UpstreamPhase::Check, "no upstream remote");
     }
 
     /// Record `tip` as a successful check's import, as `check` does.
-    #[cfg(test)]
-    pub(crate) fn observe_for_test(&self, project_id: &str, tip: &str) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn observe_for_test(&self, project_id: &str, tip: &str) {
         self.with_entry(project_id, |entry| {
             entry.imported_tip = Some(tip.to_string());
             entry.state = UpstreamState::Current;
@@ -1097,7 +1097,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let tracking = |id: &'static str| {
@@ -1199,7 +1199,7 @@ mod tests {
                     .build(),
             ),
             home.to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .jj_binary_path(jj)
         .build()

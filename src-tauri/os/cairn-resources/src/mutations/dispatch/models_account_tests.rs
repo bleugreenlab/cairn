@@ -548,7 +548,7 @@ async fn only_a_sign_in_start_crosses_the_accounts_boundary() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_can_set_the_agy_plan_choice_without_a_grant() {
     use cairn_core::authorization::prepare::{prepare_batch, Prepared};
-    use cairn_core::internal::mcp::handlers::authority::{raise_authority, AuthorityGate};
+    use cairn_core::internal::authorization::authority_prompt::{raise_authority, AuthorityGate};
 
     let f = fixture().await;
     cairn_core::config::settings::observe_agy_subscription_tier(
@@ -593,7 +593,7 @@ async fn an_agent_can_set_the_agy_plan_choice_without_a_grant() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deny_run_is_refused_with_the_scope_named() {
-    use cairn_core::internal::mcp::handlers::authority::{raise_authority, AuthorityGate};
+    use cairn_core::internal::authorization::authority_prompt::{raise_authority, AuthorityGate};
     let f = fixture().await;
     let actor = resolve_actor(&f.orch, &as_run(&f.run_id)).await.unwrap();
     let request = normalize::provider_sign_in(WORKSPACE_ID, RoutedProvider::Claude, None);
@@ -721,7 +721,7 @@ async fn no_account_action_or_read_reveals_a_secret() {
 async fn no_prompt_grant_or_listing_holds_an_unsalted_act_digest() {
     use cairn_common::authorization::AuthorityReason;
     use cairn_core::authorization::authorize;
-    use cairn_core::internal::mcp::handlers::authority::{
+    use cairn_core::internal::authorization::authority_prompt::{
         parse_authority_detail, AuthorityPromptDetail,
     };
     const DUMMY_KEY: &str = "sk-ant-dummy-6010-0123456789abcdef0123456789";

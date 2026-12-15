@@ -2463,7 +2463,7 @@ pub(crate) fn render_session(facet: &dyn Models, id: &str) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use crate::test_support::seeded_orchestrator;
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core::internal::orchestrator::Orchestrator;
 
     fn request() -> McpCallbackRequest {

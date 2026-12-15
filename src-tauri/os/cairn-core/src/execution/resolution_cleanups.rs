@@ -85,14 +85,14 @@ pub(crate) enum Cleanup {
 }
 
 /// The first retry of an entry a pass left owed.
-pub(crate) const RETRY_BASE_MS: i64 = 5_000;
+pub const RETRY_BASE_MS: i64 = 5_000;
 /// The longest an owed entry waits between passes.
-pub(crate) const RETRY_CAP_MS: i64 = 60_000;
+pub const RETRY_CAP_MS: i64 = 60_000;
 
 /// How long an entry that `attempts` earlier passes already left owed waits
 /// before the next: doubling from [`RETRY_BASE_MS`], capped at
 /// [`RETRY_CAP_MS`].
-pub(crate) fn retry_delay_ms(attempts: i64) -> i64 {
+pub fn retry_delay_ms(attempts: i64) -> i64 {
     let doublings = attempts.clamp(0, 16) as u32;
     RETRY_BASE_MS
         .saturating_mul(1_i64 << doublings)
@@ -117,7 +117,7 @@ pub(crate) fn parse_resolution(status: &str) -> Option<Resolution> {
 /// same statement, and the row is written only while the issue reads
 /// resolved. Every write mints a new token, so a settlement already under way
 /// cannot delete or defer this enrolment, and makes the entry due now.
-pub(crate) async fn record_issue(
+pub async fn record_issue(
     conn: &TrackedConnection,
     issue_id: &str,
     resolution: Resolution,
@@ -477,7 +477,7 @@ pub(crate) async fn pending(db: &LocalDb, now_ms: i64) -> DbResult<Vec<Cleanup>>
 /// `db` is the job's own database. Call after the acquisition commits: a
 /// resolution that commits in between records its own entry, and one that
 /// commits before is seen here.
-pub(crate) async fn note_acquisition(db: &LocalDb, job_id: &str) -> Result<usize, String> {
+pub async fn note_acquisition(db: &LocalDb, job_id: &str) -> Result<usize, String> {
     let found = crate::execution::teardown::resolved_resource_issues(db, job_id).await?;
     if found.is_empty() {
         return Ok(0);
@@ -524,7 +524,7 @@ pub(crate) async fn note_acquisition_conn(conn: &TrackedConnection, job_id: &str
 /// [`note_acquisition`] for a site that holds the orchestrator's databases but
 /// not the job's own: the job's database is routed to first. A failure is
 /// logged and never fails the acquisition it follows.
-pub(crate) async fn note_job_acquisition(dbs: &crate::db::DbState, job_id: &str) {
+pub async fn note_job_acquisition(dbs: &crate::db::DbState, job_id: &str) {
     let result = match crate::execution::routing::owning_db_for_job(dbs, job_id).await {
         Ok(db) => note_acquisition(&db, job_id).await,
         Err(error) => Err(error.to_string()),
@@ -546,7 +546,7 @@ pub(crate) async fn note_acquisition_logged(db: &LocalDb, job_id: &str) {
 /// Record an entry whenever an executor is first seen holding a job's
 /// residency: a placement for a resolved owner, or an executor re-advertising
 /// an environment after this runner restarted. Installed once per runner.
-pub(crate) fn observe_job_residencies(orch: &crate::orchestrator::Orchestrator) {
+pub fn observe_job_residencies(orch: &crate::orchestrator::Orchestrator) {
     let dbs = orch.db.clone();
     orch.fleet.subscribe_job_residency_observed(move |job_id| {
         let dbs = dbs.clone();
@@ -555,6 +555,10 @@ pub(crate) fn observe_job_residencies(orch: &crate::orchestrator::Orchestrator) 
         });
     });
 }
+
+#[cfg(any(test, feature = "test-utils"))]
+#[path = "resolution_cleanups_testing.rs"]
+pub mod testing;
 
 #[cfg(test)]
 #[path = "resolution_cleanups_tests.rs"]

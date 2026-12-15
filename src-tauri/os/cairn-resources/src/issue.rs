@@ -736,7 +736,7 @@ async fn render_issue_parts(
             ("merged", Some("merge")) | ("closed", Some("close"))
         );
         if action_matches_state {
-            let actor = cairn_core::pr_data::actions::resolution_actor_label(
+            let actor = cairn_core::merge_requests::resolution::resolution_actor_label(
                 actor_kind.as_deref(),
                 actor_identity.as_deref(),
                 surface.as_deref(),

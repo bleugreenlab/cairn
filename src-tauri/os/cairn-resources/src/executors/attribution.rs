@@ -258,7 +258,7 @@ mod tests {
                     cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
                 ),
                 root.path().to_path_buf(),
-                std::sync::Arc::new(crate::ResourcesHost),
+                crate::test_support::test_surface_ports(),
             )
             .build();
             let mut executor = super::super::tests::inspection("fedora", false);

@@ -1,6 +1,6 @@
 //! Moved from cairn-core `project_services/mod.rs` (`thread_db_tests`).
 
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::*;
 use serde_json::json;
@@ -281,7 +281,7 @@ mod attached {
             db_state,
             services,
             config.path().to_path_buf(),
-            std::sync::Arc::new(cairn_resources::ResourcesHost),
+            cairn_core::surface_testing::surface_ports(),
         )
         .build();
         let link = attach_executor_runtime(&orch, config.path().join("executor-home")).await;

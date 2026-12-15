@@ -4,13 +4,13 @@ use cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job
 use cairn_core::internal::resource_support::values::QuestionRef;
 use std::collections::{HashMap, HashSet};
 
-use cairn_core::authorization::normalize::join_and;
-use cairn_core::internal::mcp::handlers::comments_artifacts::{
+use cairn_core::artifacts::contract::{
     resolve_artifact_contract, AddressedArtifact, ResolvedArtifactContract,
 };
-use cairn_core::internal::mcp::handlers::durable_suspend::{
-    stuck_resolutions, StuckPhase, StuckResolution,
-};
+use cairn_core::authorization::normalize::join_and;
+use cairn_core::internal::runs::durable_suspend::{stuck_resolutions, StuckPhase, StuckResolution};
+
+use cairn_core::merge_requests::conflict as pr_conflict;
 
 use super::common::{
     find_action_run_by_node_name, find_job_by_node_name, find_node_job, find_task_job,
@@ -28,8 +28,9 @@ use super::transcript::{
 /// The job's primary session: its first run's (`runs.run_seq = 1`), the one
 /// `chat/turn/{n}` numbers within.
 const FIRST_JOB_SESSION: &str = "SELECT session_id FROM runs WHERE job_id = ?1 AND run_seq = 1";
-use cairn_core::internal::mcp::handlers::search::{GrepPayload, GrepWindow};
 use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core::internal::resource_support::values::GrepWindow;
+use cairn_mcp::handlers::search::GrepPayload;
 use cairn_models::continuation::DigestOptions;
 use futures_util::future::BoxFuture;
 
@@ -916,7 +917,7 @@ pub(super) async fn read_node_batches(
     task_name: Option<&str>,
     request_id: Option<&str>,
 ) -> Result<String, String> {
-    use cairn_core::internal::mcp::handlers::run::detached;
+    use cairn_core::internal::runs::batches::detached;
     let job_id = match resolve_node_or_task_job_id_for_read(
         db,
         project_key,
@@ -1036,7 +1037,7 @@ pub(super) async fn read_job_write(
     task_name: Option<&str>,
     write_id: &str,
 ) -> Result<String, String> {
-    use cairn_core::internal::mcp::handlers::write::replay;
+    use cairn_core::internal::callback::write_replay as replay;
     let job_id = resolve_node_or_task_job_id_for_read(
         db,
         project_key,
@@ -1187,7 +1188,7 @@ async fn batch_page(
     in_ledger: bool,
     in_flight: &[OpenBatchWait],
 ) -> Result<String, String> {
-    use cairn_core::internal::mcp::handlers::run::detached;
+    use cairn_core::internal::runs::batches::detached;
     match detached::load(db, request_id).await {
         Ok(Some(batch)) if batch.job_id == job_id => {
             let cancellable = matches!(
@@ -2216,7 +2217,7 @@ async fn load_question_rows(
             fallback_ordinal += 1;
             let segment = segment.unwrap_or_else(|| format!("q-{}", fallback_ordinal));
             let uri = home.as_deref().and_then(|home| {
-                cairn_core::internal::mcp::handlers::planning::question_uri_under_home(
+                cairn_core::internal::authorization::prompts::question_uri_under_home(
                     home, &segment,
                 )
             });
@@ -2448,7 +2449,7 @@ impl NodeQuestionRow {
                 cause
                     .as_deref()
                     .and_then(|cause| {
-                        serde_json::from_value::<cairn_core::internal::mcp::handlers::permission::WithdrawalCause>(
+                        serde_json::from_value::<cairn_core::internal::authorization::handoff::WithdrawalCause>(
                             serde_json::Value::String(cause.to_string()),
                         )
                         .ok()
@@ -2699,7 +2700,7 @@ pub(super) async fn read_question(
                     .as_deref()
                     .and_then(|cause| {
                         serde_json::from_value::<
-                            cairn_core::internal::mcp::handlers::permission::WithdrawalCause,
+                            cairn_core::internal::authorization::handoff::WithdrawalCause,
                         >(serde_json::Value::String(cause.to_string()))
                         .ok()
                     })
@@ -2955,7 +2956,7 @@ fn pending_permission_notice(
     if request.status != "pending" {
         return None;
     }
-    cairn_core::internal::mcp::handlers::permission::operator_only_approval_notice(
+    cairn_core::internal::authorization::permission::operator_only_approval_notice(
         &request.tool_input,
         deny_read,
     )
@@ -3091,7 +3092,7 @@ pub(super) async fn read_node_permission(
 /// why, since it was never answered and never will be.
 fn permission_status_text(status: &str, response: Option<&str>) -> String {
     if status == "withdrawn" {
-        let cause = cairn_core::internal::mcp::handlers::permission::withdrawn_cause(response)
+        let cause = cairn_core::internal::authorization::permission::withdrawn_cause(response)
             .map(|cause| cause.sentence())
             .unwrap_or("its recorded cause could not be read");
         format!("withdrawn unanswered: {cause}")
@@ -3488,7 +3489,7 @@ pub(super) async fn read_node(
     // A call that settled but whose result never made it back reads like a
     // healthy `running` node with an outstanding call unless the summary says
     // otherwise.
-    let live = cairn_core::internal::mcp::handlers::durable_suspend::live_resolvers(orch);
+    let live = cairn_core::internal::runs::durable_suspend::live_resolvers(orch);
     for stuck in load_stuck_resolutions(db, std::slice::from_ref(&job.id), &live).await {
         output.push_str(&describe_stuck_resolution(&stuck));
         output.push_str("\n\n");
@@ -3595,18 +3596,14 @@ pub(super) async fn read_node(
             // The store is read through one pinned view, so this read never
             // settles a split operation log; an unreadable store says so rather
             // than passing the cached GitHub bit off as a verdict.
-            let source_conflict: Option<cairn_core::pr_data::actions::SourceConflicts> =
+            let source_conflict: Option<pr_conflict::SourceConflicts> =
                 (pr_status == "open").then(|| {
-                    let view = cairn_core::pr_data::actions::StoreView::capture(
+                    let view = pr_conflict::StoreView::capture(
                         &orch.jj_binary_path,
                         &orch.config_dir,
                         &repo_path,
                     );
-                    cairn_core::pr_data::actions::source_conflict_report(
-                        &view,
-                        &source_branch,
-                        Some(&target_branch),
-                    )
+                    pr_conflict::source_conflict_report(&view, &source_branch, Some(&target_branch))
                 });
             let conflicted = source_conflict.as_ref().and_then(|c| c.report());
             let unknown = source_conflict.as_ref().and_then(|c| c.unknown());
@@ -3644,16 +3641,14 @@ pub(super) async fn read_node(
             }
             if let Some(reason) = unknown {
                 output.push('\n');
-                output.push_str(&cairn_core::pr_data::actions::unknown_conflict_note(reason));
+                output.push_str(&pr_conflict::unknown_conflict_note(reason));
                 output.push('\n');
             }
             if let Some(report) = conflicted {
                 output.push_str("\n⛔ Conflicted history — cannot merge:\n");
-                output.push_str(&cairn_core::pr_data::actions::format_conflicted_commits(
-                    &report.commits,
-                ));
+                output.push_str(&pr_conflict::format_conflicted_commits(&report.commits));
                 output.push('\n');
-                output.push_str(&cairn_core::pr_data::actions::conflict_recovery_hint(
+                output.push_str(&pr_conflict::conflict_recovery_hint(
                     &source_branch,
                     Some(&target_branch),
                 ));
@@ -3768,7 +3763,7 @@ async fn render_action_node(
     // mergeable / CI / file stats) plus a merge/close/refresh actions block
     // while the PR is open. Owner-generic: keyed on the action_run id, the same
     // owner key the write path uses (CAIRN-1220).
-    match cairn_core::pr_data::actions::render_live_pr_section(
+    match cairn_pr::actions::render_live_pr_section(
         orch,
         &action_run.id,
         &node_uri,
@@ -3793,7 +3788,7 @@ async fn render_pr_publish_history(
     action_run_id: &str,
     node_uri: &str,
 ) -> Result<Option<String>, String> {
-    use cairn_core::pr_data::publish_attempts::{
+    use cairn_workflow::pr_publish_attempts::{
         is_pr_publish_retry_eligible, list_publish_attempts, PR_PUBLISH_MAX_ATTEMPTS,
     };
 
@@ -3814,7 +3809,10 @@ async fn render_pr_publish_history(
     if node.node_type != cairn_core::models::RecipeNodeType::Pr {
         return Ok(None);
     }
-    let attempts = list_publish_attempts(orch, action_run_id).await?;
+    let db =
+        cairn_core::internal::execution::routing::owning_db_for_action_run(&orch.db, action_run_id)
+            .await?;
+    let attempts = list_publish_attempts(&db, action_run_id).await?;
     let mut output = String::from("## Publication attempts\n\n");
     for attempt in &attempts {
         output.push_str(&format!(
@@ -3835,16 +3833,14 @@ async fn render_pr_publish_history(
         if let Some(error) = &action.error_message {
             output.push_str(&format!("\nLast publication error: {error}\n"));
         }
-        let current =
-            cairn_core::internal::execution::actions::pr_publish_input_revision(orch, &action)
-                .await?;
+        let current = orch.pr().pr_publish_input_revision(orch, &action).await?;
         let last = attempts
             .iter()
             .max_by_key(|attempt| (attempt.cycle, attempt.attempt));
         let last_revision = last.and_then(|attempt| attempt.input_revision.as_deref());
         let count = last.map_or(0, |attempt| attempt.attempt);
-        let forge_retry = cairn_core::pr_data::actions::forge_wait::forge_retry_for(&attempts)
-            .map(|retry| retry.line());
+        let forge_retry =
+            cairn_pr::actions::forge_wait::forge_retry_for(&attempts).map(|retry| retry.line());
         let reason = if let Some(line) = forge_retry.as_deref() {
             line
         } else if attempts.is_empty() {
@@ -4782,7 +4778,7 @@ pub(super) async fn read_node_artifact(
     }
     // A read already answered without this text (its deadline passed, its
     // connection closed) is seen by nobody, so it vouches for no version.
-    let seen = !cairn_core::internal::dispatch::answered_elsewhere();
+    let seen = !cairn_core::internal::callback::delivery::answered_elsewhere();
     if let (Some(run_id), Some(shown), true) = (reader, artifact.as_ref(), seen) {
         if let Err(error) = cairn_core::internal::execution::artifact_reads::record_read(
             orch,
@@ -4858,9 +4854,7 @@ pub(super) async fn read_node_artifact(
     // A create-pr version saved while GitHub could not be reached says that
     // the pull request does not show it yet, and since when.
     if resolved_name == Some("create-pr") {
-        if let Some(line) =
-            cairn_core::pr_data::actions::forge_wait::prose_hold_line(orch, &job.id).await
-        {
+        if let Some(line) = cairn_pr::actions::forge_wait::prose_hold_line(orch, &job.id).await {
             output = with_review_line(&output, &line);
         }
     }
@@ -4876,7 +4870,7 @@ pub(super) async fn read_node_artifact(
         .as_ref()
         .and_then(|data| data.get("body"))
         .and_then(serde_json::Value::as_str);
-    if let Some(section) = cairn_core::pr_data::actions::render_live_pr_section(
+    if let Some(section) = cairn_pr::actions::render_live_pr_section(
         orch,
         &job.id,
         &artifact_uri,
@@ -5937,7 +5931,7 @@ mod wait_artifact_tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         (orch, local)

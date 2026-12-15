@@ -1799,12 +1799,12 @@ pub fn interrupt_context_durable_markers() -> CaseResult {
     let c = Check("interrupt_context_probe");
     for (source, name, expected) in [
         (
-            include_str!("../../../cairn-core/src/mcp/handlers/owned_wait.rs"),
+            include_str!("../../../cairn-mcp/src/handlers/owned_wait.rs"),
             "WAIT_SUSPENDED_MARKER",
             WAIT_MARKER,
         ),
         (
-            include_str!("../../../cairn-core/src/mcp/handlers/run/mod.rs"),
+            include_str!("../../../cairn-mcp/src/handlers/run/mod.rs"),
             "RUN_BATCH_SUSPENDED_MARKER",
             BATCH_MARKER,
         ),

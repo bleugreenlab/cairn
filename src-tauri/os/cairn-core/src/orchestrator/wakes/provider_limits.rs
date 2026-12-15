@@ -2433,10 +2433,8 @@ async fn resolve_supply_hold(
                             .map(str::to_owned)
                     });
                 if let Some(wait_id) = wait_id {
-                    crate::mcp::handlers::durable_suspend::resume_queue_wait(
-                        orch, db, &wait_id, &hold.id,
-                    )
-                    .await
+                    crate::runs::durable_suspend::resume_queue_wait(orch, db, &wait_id, &hold.id)
+                        .await
                 } else {
                     crate::execution::jobs::resume_held_continuation(
                         orch,
@@ -3189,7 +3187,7 @@ mod tests {
                 state,
                 Arc::new(TestServicesBuilder::new().build()),
                 root.path().to_path_buf(),
-                crate::resource_support::testing::port(),
+                crate::surface_testing::surface_ports(),
             )
             .build();
             let held = arm_supply_resume_hold(

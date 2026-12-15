@@ -1721,7 +1721,7 @@ pub(super) fn current_recovery_target(
 const MISSING_CALLBACK_KIND: &str = "tool_call_not_received";
 const NEAR_CALLBACK_KIND: &str = "tool_call_near_bound";
 
-pub(crate) async fn record_late_callback(
+pub async fn record_late_callback(
     db: &LocalDb,
     run_id: &str,
     tool: &str,

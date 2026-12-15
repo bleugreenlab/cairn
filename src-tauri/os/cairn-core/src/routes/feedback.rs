@@ -1071,7 +1071,7 @@ const RUN_LESS_LABEL_REFUSAL: &str = "Refused: this request speaks for no run an
 /// only the machine credential, is refused rather than trusted.
 pub async fn labeller(
     orch: &Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
+    request: &crate::callback::types::McpCallbackRequest,
 ) -> Result<Labeller, String> {
     if request.is_desktop_operator() {
         let origin = crate::routes::installation_machine_origin(orch)?;
@@ -1083,7 +1083,7 @@ pub async fn labeller(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err(RUN_LESS_LABEL_REFUSAL.to_string());
     }
-    let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("Only a chartered thread or the operator can label a decision routing, and this write's run could not be resolved: {error}")
@@ -1307,7 +1307,7 @@ fn original_citations(firings: &[RouteFiringRecord], row: &RouteFeedbackRow) -> 
 /// the event ended up on its refused-side row, which delivers nothing.
 pub async fn apply_label(
     orch: &Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
+    request: &crate::callback::types::McpCallbackRequest,
     project: &str,
     labeller: &Labeller,
     payload: &LabelPayload,
@@ -1451,7 +1451,7 @@ pub async fn apply_label(
                         format!("Decision: {}", original_citations(&firings, row))
                     };
                     let body = format!("Re-routed from {from} (event {event}): originally {attribution}\n\n{text}");
-                    crate::mcp::handlers::messages::append_thread_message(orch, request, &project_key, target_id, &body).await?;
+                    crate::messages::send::append_thread_message(orch, request, &project_key, target_id, &body).await?;
                     delivered = format!(" Delivered the original message to {target_uri}.");
                 }
                 Err(error) => delivered = format!(" The original record could not be hydrated ({error}), so nothing was delivered to {target_uri}."),

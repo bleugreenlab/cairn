@@ -1459,7 +1459,7 @@ mod tests {
             state,
             services,
             config_dir.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         db.execute_script(

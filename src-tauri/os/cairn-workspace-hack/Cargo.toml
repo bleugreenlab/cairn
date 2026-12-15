@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 2e9e645b4b30ffb5f347bce813bd500f808df7b8860aebb4872542a1aab4aba7
+# inputs-fingerprint: 090db22c2c8a99f94a3c957e1369c404eff64996c3963513606cd80898fa7f4a
 
 [package]
 name = "cairn-workspace-hack"
@@ -33,9 +33,11 @@ ws-cairn-config = ["dep:cairn-config", "cairn-config/test-utils"]
 ws-cairn-core = ["dep:cairn-core", "cairn-core/internal-api", "cairn-core/test-utils"]
 ws-cairn-db = ["dep:cairn-db", "cairn-db/test-utils"]
 ws-cairn-inference = ["dep:cairn-inference", "cairn-inference/test-utils"]
+ws-cairn-mcp = ["dep:cairn-mcp", "cairn-mcp/test-utils"]
 ws-cairn-models = ["dep:cairn-models", "cairn-models/test-utils"]
 ws-cairn-packs = ["dep:cairn-packs", "cairn-packs/test-support"]
 ws-cairn-platform = ["dep:cairn-platform", "cairn-platform/test-utils"]
+ws-cairn-pr = ["dep:cairn-pr", "cairn-pr/test-utils"]
 ws-cairn-procmem = ["dep:cairn-procmem", "cairn-procmem/test-utils"]
 ws-cairn-resources = ["dep:cairn-resources", "cairn-resources/test-utils"]
 ws-cairn-secret-store = ["dep:cairn-secret-store", "cairn-secret-store/test-utils"]
@@ -54,9 +56,11 @@ cairn-config = { path = "../cairn-config", optional = true, default-features = f
 cairn-core = { path = "../cairn-core", optional = true, default-features = false }
 cairn-db = { path = "../cairn-db", optional = true, default-features = false }
 cairn-inference = { path = "../cairn-inference", optional = true, default-features = false }
+cairn-mcp = { path = "../cairn-mcp", optional = true, default-features = false }
 cairn-models = { path = "../cairn-models", optional = true, default-features = false }
 cairn-packs = { path = "../cairn-packs", optional = true, default-features = false }
 cairn-platform = { path = "../cairn-platform", optional = true, default-features = false }
+cairn-pr = { path = "../cairn-pr", optional = true, default-features = false }
 cairn-procmem = { path = "../cairn-procmem", optional = true, default-features = false }
 cairn-resources = { path = "../cairn-resources", optional = true, default-features = false }
 cairn-secret-store = { path = "../cairn-secret-store", optional = true, default-features = false }

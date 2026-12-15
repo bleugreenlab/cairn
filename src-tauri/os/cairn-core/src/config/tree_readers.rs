@@ -10,7 +10,7 @@ pub struct ObjectRepoTree {
 
 impl TreeReader for ObjectRepoTree {
     fn file_at(&self, commit: &str, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
-        crate::mcp::handlers::read::file_at_commit(self.repo.clone(), commit.to_string(), rel_path)
+        crate::git::file_at_commit(self.repo.clone(), commit.to_string(), rel_path)
     }
 }
 

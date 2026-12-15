@@ -3813,7 +3813,7 @@ pub(super) async fn record_completion_for_test(
 /// module: `victim_resident_bytes` is the killed process's size, and
 /// `co_resident_compile_jobs` is what else of Cairn's was compiling there when
 /// it started.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(super) fn oom_killed_for_test(
     victim_resident_bytes: u64,
     machine_total_bytes: Option<u64>,

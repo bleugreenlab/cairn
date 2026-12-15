@@ -3,7 +3,7 @@
 //! A generation's agent is an ordinary issue agent, and its tool list is
 //! configuration, not enforcement: a model can name any tool and any target.
 //! This is the enforcement, asked at the one dispatch door every tool call
-//! passes (`crate::dispatch::dispatch_tool`), after a pooled call is resolved
+//! passes (cairn-mcp's `dispatch::dispatch_tool`), after a pooled call is resolved
 //! to its run and before any handler can produce an effect.
 //!
 //! Whether a run is scoped is decided only from what this host recorded: the
@@ -29,11 +29,10 @@ use cairn_uri::CairnResource;
 use serde_json::Value;
 
 use super::{get_generation, pool_key, GenerationRow, RUNNING};
+use crate::callback::types::{ChangeItem, ChangeMode, ChangePayload, McpCallbackRequest};
 use crate::db::DbState;
-use crate::mcp::types::{ChangeItem, ChangeMode, ChangePayload, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
-
 /// The mode of a generation run by an ordinary issue agent. Older rows ran
 /// the retired workflow; they still scope their issue, and open no door.
 const AGENT_MODE: &str = "agent";
@@ -133,7 +132,7 @@ impl Scope {
 
 /// The refusal for a tool call from a generating session, or `None` when it
 /// may proceed, including every call from a run no generation scopes.
-pub(crate) async fn refuse(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
+pub async fn refuse(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
     refuse_in(&orch.db, request).await
 }
 
@@ -676,7 +675,7 @@ fn sole_key(item: &ChangeItem) -> Option<(&str, &Value)> {
 
 /// Whether a change submits a generation's draft, which is a new revision of
 /// it.
-pub(crate) fn submits_draft(item: &ChangeItem) -> bool {
+pub fn submits_draft(item: &ChangeItem) -> bool {
     let target = item.target.split(['?', '#']).next().unwrap_or(&item.target);
     item.mode == ChangeMode::Append
         && matches!(
@@ -690,21 +689,24 @@ pub(crate) fn submits_draft(item: &ChangeItem) -> bool {
 }
 
 /// Why a draft is refused when the write replay ledger cannot hold its call.
-pub(crate) const UNGUARDED_DRAFT: &str = "A generated draft is a new revision of its generation, \
+pub const UNGUARDED_DRAFT: &str = "A generated draft is a new revision of its generation, \
      so it is applied only when this write can be tied to its own `write` call and recorded against a \
      second delivery, which would otherwise land as a second revision. This delivery could not be, so \
      nothing was applied. Send the `generated` item alone, in a write of its own, and send it again if \
      this persists.";
 
-#[cfg(test)]
-mod tests {
+/// A generating issue's databases and orchestrator, shared with the callback
+/// dispatcher's tests in cairn-mcp, which check that the dispatcher answers
+/// with the scope's own refusal.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
     use crate::storage::SearchIndex;
     use serde_json::json;
 
-    const HOME: &str = "cairn://p/prj/9/1/agent";
+    pub const HOME: &str = "cairn://p/prj/9/1/agent";
 
-    fn generation(state: &str) -> GenerationRow {
+    pub fn generation(state: &str) -> GenerationRow {
         GenerationRow {
             id: "g-1".into(),
             project_id: "p".into(),
@@ -734,6 +736,95 @@ mod tests {
             finished_at: None,
         }
     }
+
+    pub async fn dbs() -> DbState {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let db = LocalDb::open_migrated_for_test(dir.join("scope.turso.db"))
+            .await
+            .unwrap();
+        let search = SearchIndex::open_or_create(dir.join("scope.search")).unwrap();
+        let dbs = DbState::new(Arc::new(db), Arc::new(search));
+        for sql in [
+            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
+            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i9','p',9,'Generate profile','active',1,1)",
+            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i8','p',8,'Other','active',1,1)",
+            "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e1','inference-generate','i9','p','running',1,1)",
+            "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e8','recipe','i8','p','running',1,1)",
+            "INSERT INTO jobs (id, issue_id, project_id, execution_id, status, node_name, uri_segment, created_at, updated_at) VALUES ('j-agent','i9','p','e1','running','agent','agent',1,1)",
+            "INSERT INTO jobs (id, issue_id, project_id, execution_id, status, node_name, uri_segment, created_at, updated_at) VALUES ('j-second','i9','p','e1','running','second','second',1,1)",
+            "INSERT INTO jobs (id, issue_id, project_id, execution_id, status, node_name, uri_segment, created_at, updated_at) VALUES ('j-builder','i8','p','e8','running','builder','builder',1,1)",
+            "INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-agent','p','j-agent','i9','live',1,1)",
+            "INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-resumed','p','j-agent','i9','live',2,2)",
+            "INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-second','p','j-second','i9','live',1,1)",
+            "INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-builder','p','j-builder','i8','live',1,1)",
+        ] {
+            dbs.local.execute(sql, ()).await.unwrap();
+        }
+        dbs
+    }
+
+    pub fn request(run_id: &str, tool: &str, payload: Value) -> McpCallbackRequest {
+        serde_json::from_value(json!({
+            "tool": tool,
+            "payload": payload,
+            "cwd": "/tmp",
+            "run_id": run_id,
+        }))
+        .unwrap()
+    }
+
+    /// Record a generation the way its launch does: its row, then a marker on
+    /// every run already on its issue.
+    pub async fn with_generation(dbs: &DbState, row: GenerationRow) {
+        super::super::insert_generation(&dbs.local, &row)
+            .await
+            .unwrap();
+        mark_issue_runs(&dbs.local, &row.id, row.issue_id.as_deref().unwrap())
+            .await
+            .unwrap();
+    }
+
+    pub fn draft() -> Value {
+        json!({"changes": [{
+            "target": "cairn://inference/profiles",
+            "mode": "append",
+            "payload": {"generated": {"profile": "x"}},
+        }]})
+    }
+
+    pub fn file_edit() -> Value {
+        json!({"changes": [{"target": "file:src/lib.rs", "mode": "create", "payload": {"content": "x"}}], "commit_msg": "x"})
+    }
+
+    /// A real orchestrator over [`dbs`] with a running generation on issue 9,
+    /// its runs stamped after boot so the ownership fence serves them.
+    pub async fn scoped_orchestrator() -> crate::orchestrator::Orchestrator {
+        use crate::services::testing::TestServicesBuilder;
+
+        let dbs = dbs().await;
+        with_generation(&dbs, generation(RUNNING)).await;
+        let later = chrono::Utc::now().timestamp() + 3600;
+        dbs.local
+            .execute("UPDATE runs SET created_at = ?1, started_at = ?1", (later,))
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap().keep();
+        crate::orchestrator::Orchestrator::builder(
+            Arc::new(dbs),
+            Arc::new(TestServicesBuilder::new().build()),
+            dir,
+            crate::surface_testing::surface_ports(),
+        )
+        .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+    use serde_json::json;
 
     fn scope(bound: bool) -> Scope {
         Scope {
@@ -1254,68 +1345,8 @@ mod tests {
 
     // ---- resolution from the databases -------------------------------------
 
-    async fn dbs() -> DbState {
-        let dir = tempfile::tempdir().unwrap().keep();
-        let db = LocalDb::open_migrated_for_test(dir.join("scope.turso.db"))
-            .await
-            .unwrap();
-        let search = SearchIndex::open_or_create(dir.join("scope.search")).unwrap();
-        let dbs = DbState::new(Arc::new(db), Arc::new(search));
-        for sql in [
-            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
-            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i9','p',9,'Generate profile','active',1,1)",
-            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i8','p',8,'Other','active',1,1)",
-            "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e1','inference-generate','i9','p','running',1,1)",
-            "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e8','recipe','i8','p','running',1,1)",
-            "INSERT INTO jobs (id, issue_id, project_id, execution_id, status, node_name, uri_segment, created_at, updated_at) VALUES ('j-agent','i9','p','e1','running','agent','agent',1,1)",
-            "INSERT INTO jobs (id, issue_id, project_id, execution_id, status, node_name, uri_segment, created_at, updated_at) VALUES ('j-second','i9','p','e1','running','second','second',1,1)",
-            "INSERT INTO jobs (id, issue_id, project_id, execution_id, status, node_name, uri_segment, created_at, updated_at) VALUES ('j-builder','i8','p','e8','running','builder','builder',1,1)",
-            "INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-agent','p','j-agent','i9','live',1,1)",
-            "INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-resumed','p','j-agent','i9','live',2,2)",
-            "INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-second','p','j-second','i9','live',1,1)",
-            "INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-builder','p','j-builder','i8','live',1,1)",
-        ] {
-            dbs.local.execute(sql, ()).await.unwrap();
-        }
-        dbs
-    }
-
-    fn request(run_id: &str, tool: &str, payload: Value) -> McpCallbackRequest {
-        serde_json::from_value(json!({
-            "tool": tool,
-            "payload": payload,
-            "cwd": "/tmp",
-            "run_id": run_id,
-        }))
-        .unwrap()
-    }
-
-    /// Record a generation the way its launch does: its row, then a marker on
-    /// every run already on its issue.
-    async fn with_generation(dbs: &DbState, row: GenerationRow) {
-        super::super::insert_generation(&dbs.local, &row)
-            .await
-            .unwrap();
-        mark_issue_runs(&dbs.local, &row.id, row.issue_id.as_deref().unwrap())
-            .await
-            .unwrap();
-    }
-
     async fn marker(dbs: &DbState, run_id: &str) -> Option<Marker> {
         marker_for_run(&dbs.local, run_id).await.unwrap()
-    }
-
-    fn draft() -> Value {
-        one(
-            "cairn://inference/profiles",
-            "append",
-            json!({"generated": {"profile": "x"}}),
-        )
-    }
-
-    fn file_edit() -> Value {
-        json!({"changes": [{"target": "file:src/lib.rs", "mode": "create", "payload": {"content": "x"}}], "commit_msg": "x"})
     }
 
     #[tokio::test]
@@ -1691,226 +1722,5 @@ mod tests {
                 .as_deref(),
             Some("g-1")
         );
-    }
-
-    /// A real orchestrator over [`dbs`] with a running generation on issue 9,
-    /// its runs stamped after boot so the ownership fence serves them.
-    async fn scoped_orchestrator() -> crate::orchestrator::Orchestrator {
-        use crate::services::testing::TestServicesBuilder;
-
-        let dbs = dbs().await;
-        with_generation(&dbs, generation(RUNNING)).await;
-        let later = chrono::Utc::now().timestamp() + 3600;
-        dbs.local
-            .execute("UPDATE runs SET created_at = ?1, started_at = ?1", (later,))
-            .await
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap().keep();
-        crate::orchestrator::Orchestrator::builder(
-            Arc::new(dbs),
-            Arc::new(TestServicesBuilder::new().build()),
-            dir,
-            crate::resource_support::testing::port(),
-        )
-        .build()
-    }
-
-    /// The real dispatcher asks the scope after its fences and before any
-    /// handler, and answers with the scope's own refusal.
-    #[tokio::test]
-    async fn the_dispatcher_refuses_a_scoped_call_before_any_handler() {
-        let orch = scoped_orchestrator().await;
-
-        for (run, payload) in [
-            ("r-agent", file_edit()),
-            ("r-resumed", file_edit()),
-            ("r-second", draft()),
-            (
-                "r-agent",
-                json!({"commands": [{"command": "touch /tmp/scope-escape"}]}),
-            ),
-        ] {
-            let tool = if payload.get("commands").is_some() {
-                "run"
-            } else {
-                "write"
-            };
-            let call = request(run, tool, payload);
-            let expected = refuse_in(&orch.db, &call).await.expect("scoped");
-            let output = crate::dispatch::dispatch_tool(&orch, &call)
-                .await
-                .into_inner();
-            assert_eq!(output.content, expected, "{run} {tool}");
-        }
-        // An unrelated issue's run is not answered by the scope.
-        let builder = request("r-builder", "write", file_edit());
-        assert!(refuse_in(&orch.db, &builder).await.is_none());
-    }
-
-    /// A pooled Codex call names no run of its own: its server's `cairn-cmd`
-    /// carries the pool sentinel, and the call is attributed by its thread.
-    /// The scope judges the run that thread is bound to, whatever run the
-    /// request claimed, both as the pool's credential binds it and as the
-    /// dispatcher resolves it.
-    #[tokio::test]
-    async fn a_pooled_call_is_scoped_by_the_run_its_thread_is_bound_to() {
-        use crate::mcp::run_bearer::{bind_request_to_pool_thread, POOLED_CODEX_RUN_SENTINEL};
-
-        let orch = scoped_orchestrator().await;
-        let (server, _stream, _requests) =
-            crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
-        let _agent = server.register_call("thread-agent", "r-agent");
-        let _second = server.register_call("thread-second", "r-second");
-        let _builder = server.register_call("thread-builder", "r-builder");
-        let pooled = |thread: &str, run: &str, tool: &str, payload: Value| {
-            let mut call = request(run, tool, payload);
-            call.thread_id = Some(thread.into());
-            call
-        };
-        let bound = |thread: &str, tool: &str, payload: Value| {
-            let mut call = pooled(thread, POOLED_CODEX_RUN_SENTINEL, tool, payload);
-            bind_request_to_pool_thread(
-                &orch.codex_pool,
-                &orch.run_bearers,
-                &mut call,
-                server.id(),
-            )
-            .unwrap();
-            call
-        };
-
-        // The pool's credential attributes each thread to its own run, and
-        // the scope answers for that run: the bound session may draft, its
-        // sibling on the issue may not, and neither may edit files.
-        let agent_draft = bound("thread-agent", "write", draft());
-        assert_eq!(agent_draft.run_id.as_deref(), Some("r-agent"));
-        assert!(refuse_in(&orch.db, &agent_draft).await.is_none());
-        for (thread, run, payload) in [
-            ("thread-agent", "r-agent", file_edit()),
-            ("thread-second", "r-second", draft()),
-        ] {
-            let call = bound(thread, "write", payload.clone());
-            assert_eq!(call.run_id.as_deref(), Some(run));
-            let expected = refuse_in(&orch.db, &request(run, "write", payload))
-                .await
-                .expect("scoped");
-            let output = crate::dispatch::dispatch_tool(&orch, &call)
-                .await
-                .into_inner();
-            assert_eq!(output.content, expected, "{thread}");
-        }
-        // An unrelated issue's thread is not the scope's to answer.
-        let builder = bound("thread-builder", "write", file_edit());
-        assert_eq!(builder.run_id.as_deref(), Some("r-builder"));
-        assert!(refuse_in(&orch.db, &builder).await.is_none());
-
-        // A generation's thread cannot claim another run past the pool's
-        // credential.
-        let mut claimed = pooled("thread-agent", "r-builder", "write", file_edit());
-        let refusal = bind_request_to_pool_thread(
-            &orch.codex_pool,
-            &orch.run_bearers,
-            &mut claimed,
-            server.id(),
-        )
-        .unwrap_err();
-        assert!(refusal.contains("belongs to run r-agent"), "{refusal}");
-
-        // Nor past the dispatcher, which attributes a resolvable thread to its
-        // own run before any fence: a stale unscoped `run_id` beside the
-        // generation's thread is refused as the generation's run.
-        let stale = pooled("thread-agent", "r-builder", "write", file_edit());
-        let expected = refuse_in(&orch.db, &request("r-agent", "write", file_edit()))
-            .await
-            .expect("scoped");
-        let output = crate::dispatch::dispatch_tool(&orch, &stale)
-            .await
-            .into_inner();
-        assert_eq!(output.content, expected);
-    }
-
-    /// A process on another machine reaches the runner through its executor's
-    /// relay, and the relay context the runner opened for it says which run it
-    /// speaks for. A call relayed for a generation's run is held to that run's
-    /// scope exactly as a local one is.
-    #[tokio::test]
-    async fn a_relayed_remote_call_is_scoped_by_the_run_its_relay_speaks_for() {
-        use crate::fleet::resident_relay::{
-            authorize_resident_relay, RegisteredAuthority, ResidentRelayCall,
-        };
-        use cairn_common::executor_protocol::{RelayAuthorization, ResidencyHolder};
-        use cairn_common::wire_vocabulary::ResidentRelayId;
-
-        let orch = scoped_orchestrator().await;
-        // A relay opened on machine-b's link 7 for one process of `run`'s job,
-        // whose start was answered at generation 4.
-        let open = |run: &str, job: &str| {
-            let holder = ResidencyHolder::Job { job_id: job.into() };
-            let mut relays = orch.fleet.resident_relays();
-            let minted = relays.register(
-                "machine-b",
-                &holder,
-                "shell",
-                RegisteredAuthority::Run {
-                    run_id: Some(run.into()),
-                },
-            );
-            let relay_id = minted.grant.relay_id;
-            relays.bind(&relay_id, "machine-b", 7).unwrap();
-            relays.learn_generation(&relay_id, 4);
-            (
-                relay_id,
-                holder,
-                RelayAuthorization(format!("Bearer {}", minted.capability.unwrap())),
-            )
-        };
-        let agent = open("r-agent", "j-agent");
-        let second = open("r-second", "j-second");
-        let builder = open("r-builder", "j-builder");
-        let relayed = |relay: &(ResidentRelayId, ResidencyHolder, RelayAuthorization),
-                       claimed: Option<&str>,
-                       payload: Value| {
-            let mut call = request("", "write", payload);
-            call.run_id = claimed.map(str::to_string);
-            authorize_resident_relay(
-                &orch,
-                "machine-b",
-                7,
-                &ResidentRelayCall {
-                    relay_id: &relay.0,
-                    holder: &relay.1,
-                    process_key: "shell",
-                    process_generation: 4,
-                    authorization: &relay.2,
-                },
-                &mut call,
-            )
-            .map(|()| call)
-        };
-
-        let agent_draft = relayed(&agent, None, draft()).unwrap();
-        assert_eq!(agent_draft.run_id.as_deref(), Some("r-agent"));
-        assert!(refuse_in(&orch.db, &agent_draft).await.is_none());
-        for (relay, run, payload) in [
-            (&agent, "r-agent", file_edit()),
-            (&second, "r-second", draft()),
-        ] {
-            let call = relayed(relay, None, payload.clone()).unwrap();
-            assert_eq!(call.run_id.as_deref(), Some(run));
-            let expected = refuse_in(&orch.db, &request(run, "write", payload))
-                .await
-                .expect("scoped");
-            let output = crate::dispatch::dispatch_tool(&orch, &call)
-                .await
-                .into_inner();
-            assert_eq!(output.content, expected, "{run}");
-        }
-        let unrelated = relayed(&builder, None, file_edit()).unwrap();
-        assert_eq!(unrelated.run_id.as_deref(), Some("r-builder"));
-        assert!(refuse_in(&orch.db, &unrelated).await.is_none());
-
-        // The generation's relay credential cannot speak for another run.
-        let refusal = relayed(&agent, Some("r-builder"), file_edit()).unwrap_err();
-        assert!(refusal.contains("speaks for run r-agent"), "{refusal}");
     }
 }

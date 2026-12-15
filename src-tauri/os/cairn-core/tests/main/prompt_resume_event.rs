@@ -104,7 +104,7 @@ async fn synthetic_tool_result_attaches_to_question_call_and_turn() {
 #[tokio::test]
 async fn answered_write_question_preserves_report_and_opaque_answer() {
     use cairn_common::identity::AppearanceTransport;
-    use cairn_core::internal::mcp::handlers::planning::answer_prompt_id;
+    use cairn_core::internal::authorization::prompts::answer_prompt_id;
     use cairn_core::turns::queries::ResolutionProvenance;
     use serde_json::{json, Value};
 
@@ -181,7 +181,9 @@ async fn answered_write_question_preserves_report_and_opaque_answer() {
     assert!(
         matches!(
             outcome.continuation,
-            Some(cairn_core::internal::mcp::handlers::host_wait_successor::HostWaitContinuation::Refused { .. })
+            Some(
+                cairn_core::internal::runs::host_wait_successor::HostWaitContinuation::Refused { .. }
+            )
         ),
         "{outcome:?}"
     );

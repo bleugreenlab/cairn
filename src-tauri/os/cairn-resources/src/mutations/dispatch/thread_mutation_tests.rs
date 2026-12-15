@@ -431,7 +431,7 @@ async fn seeded_orch_with_emitter() -> (Orchestrator, Arc<CapturingEmitter>) {
                 .build(),
         ),
         tempfile::tempdir().unwrap().keep(),
-        std::sync::Arc::new(crate::ResourcesHost),
+        crate::test_support::test_surface_ports(),
     )
     .build();
     orch.update_settings(cairn_core::models::UpdateSettings {

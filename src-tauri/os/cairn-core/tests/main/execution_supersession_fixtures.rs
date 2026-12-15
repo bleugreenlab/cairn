@@ -4,9 +4,8 @@
 #![allow(dead_code, unused_imports)]
 
 use crate::common;
-use cairn_core::internal::dispatch::dispatch_tool;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::canonical::{self, Fence, SupersessionActor};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
@@ -131,5 +130,9 @@ pub fn commenting_write(run_id: &str) -> McpCallbackRequest {
 }
 
 pub async fn dispatch(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
-    dispatch_tool(orch, request).await.into_inner().content
+    orch.callbacks()
+        .dispatch_tool(orch, request)
+        .await
+        .into_inner()
+        .content
 }

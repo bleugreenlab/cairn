@@ -416,7 +416,7 @@ async fn append_recorded_write_reports(
         let is_write = tool
             .get("name")
             .and_then(|name| name.as_str())
-            .is_some_and(cairn_core::internal::mcp::handlers::write::is_change_tool_name);
+            .is_some_and(cairn_core::internal::callback::types::is_change_tool_name);
         let id = tool
             .get("id")
             .or_else(|| tool.get("toolUseId"))
@@ -424,11 +424,10 @@ async fn append_recorded_write_reports(
         let (true, Some(id), Some(input)) = (is_write, id, tool.get("input")) else {
             continue;
         };
-        if let Some(report) =
-            cairn_core::internal::mcp::handlers::write::replay::recorded_write_report(
-                db, run_id, id, input,
-            )
-            .await
+        if let Some(report) = cairn_core::internal::callback::write_replay::recorded_write_report(
+            db, run_id, id, input,
+        )
+        .await
         {
             rendered.push_str(&format!("**Recorded result ({id}):**\n{report}\n\n"));
         }
@@ -1504,12 +1503,11 @@ pub(super) fn grep_transcript_content(
     turn_sequences: &HashMap<String, i32>,
     clock: &cairn_core::internal::clock::HostClock,
     opts: &DigestOptions,
-    payload: &cairn_core::internal::mcp::handlers::search::GrepPayload,
+    payload: &cairn_mcp::handlers::search::GrepPayload,
     raw_uri: &str,
-) -> Result<cairn_core::internal::mcp::handlers::search::GrepWindow, String> {
-    use cairn_core::internal::mcp::handlers::search::{
-        grep_materialized_body, grep_no_matches_body, GrepWindow,
-    };
+) -> Result<cairn_core::internal::resource_support::values::GrepWindow, String> {
+    use cairn_core::internal::resource_support::values::GrepWindow;
+    use cairn_mcp::handlers::search::{grep_materialized_body, grep_no_matches_body};
 
     // An unusable pattern is a failed search even when no field reaches the
     // matcher; it must not come back as a zero-match.
@@ -2264,9 +2262,9 @@ mod tests {
         use cairn_core::internal::storage::events::reconstruct_fixture::{
             build_fixture, migrated_db, read_event, seed_chain,
         };
-        cairn_core::internal::mcp::handlers::read::register_archived_file_renderer();
         let fx = build_fixture();
         let db = migrated_db().await;
+        db.set_archived_file_renderer(cairn_mcp::CallbackHost.archived_file_renderer());
         seed_chain(
             &db,
             fx.origin.to_str().unwrap(),
@@ -2642,7 +2640,7 @@ mod tests {
     /// stays out of the transcript instead of showing as that call's result.
     #[tokio::test]
     async fn single_event_shows_only_reports_recorded_for_its_own_input() {
-        use cairn_core::internal::mcp::handlers::write::replay::record_write_report_for_test;
+        use cairn_core::internal::callback::write_replay::record_write_report_for_test;
         let db = LocalDb::open_migrated_for_test(
             tempfile::tempdir().unwrap().keep().join("transcript.db"),
         )
@@ -3935,7 +3933,7 @@ mod tests {
     #[test]
     fn grep_searches_only_the_turns_since_and_until_select() {
         let (events, turns) = dated_turns();
-        let payload: cairn_core::internal::mcp::handlers::search::GrepPayload =
+        let payload: cairn_mcp::handlers::search::GrepPayload =
             serde_json::from_value(serde_json::json!({ "pattern": "needle" })).unwrap();
         let grep = |opts: &DigestOptions| {
             grep_transcript_content(

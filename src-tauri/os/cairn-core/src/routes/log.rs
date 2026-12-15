@@ -75,7 +75,7 @@ pub fn presence_from_str(value: &str) -> Presence {
 }
 
 /// The operator's single, provider-independent presence.
-pub(crate) async fn operator_presence() -> Presence {
+pub async fn operator_presence() -> Presence {
     if crate::channels::operator_presence_status().await.presence
         == crate::channels::OperatorPresence::Present
     {

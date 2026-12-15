@@ -156,10 +156,8 @@ impl<A: WireAdapter> TurnEffects for CairnEffects<'_, A> {
                 let orch = self.orch.clone();
                 let run_id = self.config.run_id.clone();
                 if let Err(error) = run_backend_db(&self.backend_key, async move {
-                    crate::mcp::handlers::comments_artifacts::capture_call_structured_output(
-                        &orch, &run_id, value,
-                    )
-                    .await
+                    crate::artifacts::writes::capture_call_structured_output(&orch, &run_id, value)
+                        .await
                 }) {
                     log::warn!(
                         "Failed to capture {} structured output for run {}: {}",

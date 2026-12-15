@@ -3,7 +3,7 @@
 //! returns for it.
 //!
 //! It has no renderer of its own. [`read_address`] is a run-less read of one
-//! address through the read verb's own door ([`crate::dispatch::dispatch_tool`]),
+//! address through the read verb's own door ([`crate::callback::port::CallbackPort::dispatch_tool`]),
 //! exactly as [`crate::db_browser::read_db`] is for database URIs, so the pane
 //! shows the Markdown an agent's `read` gets, scrubbed at the same final
 //! crossing. It widens nothing: the runner's machine secret already admits a
@@ -19,7 +19,7 @@ use cairn_uri::{delegate_thread_descendant, parse_uri};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 
 /// Why an address was not read.
@@ -79,7 +79,9 @@ pub async fn read_address(orch: &Orchestrator, uri: &str) -> Result<AddressRead,
         payload: json!({ "paths": [target], "include_bodies": true }),
         ..Default::default()
     };
-    let output = crate::dispatch::dispatch_tool(orch, &request)
+    let output = orch
+        .callbacks()
+        .dispatch_tool(orch, &request)
         .await
         .into_inner();
     let envelope: ReadBatchEnvelope = serde_json::from_str(&output.content).map_err(|error| {

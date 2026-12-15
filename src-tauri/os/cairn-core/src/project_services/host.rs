@@ -774,7 +774,7 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
             Arc::new(crate::db::DbState::new(Arc::new(db), Arc::new(index))),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             config.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let mut spec = echo_spec();

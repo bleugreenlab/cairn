@@ -632,7 +632,7 @@ async fn trigger_can_fire(
         return checks_unsettled(conn, reference).await;
     }
     if subscription.source_kind == SOURCE_KIND_PROCESS {
-        return crate::mcp::handlers::terminal_ref::terminal_is_live_conn(conn, reference).await;
+        return crate::execution::terminal_refs::terminal_is_live_conn(conn, reference).await;
     }
     if let Some(clause) = RebuildClause::from_subscription(subscription) {
         return rebuild_can_fire(conn, job_id, &clause).await;

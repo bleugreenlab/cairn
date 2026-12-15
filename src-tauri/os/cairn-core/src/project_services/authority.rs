@@ -27,7 +27,7 @@
 //!   `docs/worktree-fence.md`).
 //!
 //! The intersection is enforced here, at the one dispatch door every tool call
-//! passes (`crate::dispatch::dispatch_tool`), and it is narrower than the
+//! passes (cairn-mcp's `dispatch::dispatch_tool`), and it is narrower than the
 //! caller wherever narrowing was simpler than modelling: no `file:` writes, no
 //! service control or service calls (no chains, no loops), no places outside
 //! the project, no REPLs or workflow targets. One caller is not narrowed that
@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use super::protocol::CallerKind;
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use cairn_uri::CairnResource;
 
@@ -232,7 +232,7 @@ pub struct ServiceRuns {
 /// A `run` batch a service run started, as the call's end needs it: a way to
 /// stop it. Defined here so `project_services` does not depend on the run
 /// handler's internals.
-pub(crate) trait BatchStop: Send + Sync {
+pub trait BatchStop: Send + Sync {
     /// Interrupt the batch's items and cancel its placement and its fleet
     /// request. A verdict-only batch publishes nothing, so it settles through
     /// the ordinary cancelled outcome.
@@ -336,7 +336,7 @@ impl ServiceRuns {
     /// was held. `false` means the call has ended (or was never a held run):
     /// its caller must stop the batch itself rather than leave it running,
     /// because nothing else now will.
-    pub(crate) fn hold_batch(
+    pub fn hold_batch(
         &self,
         run_id: &str,
         request_id: &str,
@@ -372,7 +372,7 @@ impl ServiceRuns {
     /// Let go of a batch that settled on its own, keeping the refusal it
     /// settled with when it never ran, so the call's logs can say why in the
     /// words the fleet used.
-    pub(crate) fn release_batch(&self, run_id: &str, request_id: &str, refusal: Option<String>) {
+    pub fn release_batch(&self, run_id: &str, request_id: &str, refusal: Option<String>) {
         if let Some(refusal) = refusal {
             if let Some(entry) = self
                 .started
@@ -474,7 +474,7 @@ impl ServiceRuns {
         ordinary.insert(run_id.to_string());
     }
 
-    pub(crate) fn for_request(&self, request: &McpCallbackRequest) -> Option<ServiceRun> {
+    pub fn for_request(&self, request: &McpCallbackRequest) -> Option<ServiceRun> {
         request
             .run_id
             .as_deref()
@@ -486,7 +486,7 @@ impl ServiceRuns {
 /// The refusal for a tool call from a service run, or `None` when it may
 /// proceed (including every call that is not from a service run at all).
 /// A refusal is also written to the service's log.
-pub(crate) async fn refuse(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
+pub async fn refuse(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
     if let Some(run) = orch.project_services.runs.for_request(request) {
         match classify(&run, &request.tool, &request.payload) {
             Ok(()) => {
@@ -615,7 +615,7 @@ pub(crate) fn classify(run: &ServiceRun, tool: &str, payload: &Value) -> Result<
 impl ServiceRun {
     /// Whether this run is a page's call, whose `run` batches the run tool
     /// must place only as page-call batches.
-    pub(crate) fn is_page_call(&self) -> bool {
+    pub fn is_page_call(&self) -> bool {
         matches!(
             self.role,
             ServiceRunRole::Delegated {
@@ -1368,7 +1368,7 @@ mod tests {
     /// an ordinary run's are never held.
     #[tokio::test]
     async fn a_call_holds_its_batches_and_its_end_stops_what_is_in_flight() {
-        let orch = crate::mcp::handlers::permission::testing::test_orchestrator().await;
+        let orch = crate::authorization::permission::testing::test_orchestrator().await;
         let runs = ServiceRuns::default();
         runs.insert("run-1", page_call());
         let settled = std::sync::Arc::new(CountingStop::default());

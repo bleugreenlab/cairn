@@ -3,7 +3,7 @@ use super::{
     executor_public_name, link_clock, output_guard, resident_relay, unix_time_ms, Fleet,
     ResidentProcessSubscriber, ResidentProcessSubscription,
 };
-use crate::mcp::handlers::permission::HandoffClosed;
+use crate::authorization::handoff::HandoffClosed;
 use cairn_common::executor_protocol::{
     CellRequest, ProcessBatch, ResidentProcessEvent, ResidentProcessEventKind,
     EXECUTOR_PROGRESS_FRESHNESS_MS,
@@ -13,12 +13,12 @@ use std::sync::{Arc, MutexGuard};
 
 #[derive(Clone)]
 pub(super) struct RunnerCallbackContext {
-    pub(super) request: Option<crate::mcp::types::McpCallbackRequest>,
-    pub(super) run_context: Option<crate::mcp::handlers::RunContext>,
+    pub(super) request: Option<crate::callback::types::McpCallbackRequest>,
+    pub(super) run_context: Option<crate::callback::run_context::RunContext>,
     pub(super) check_status_board: Option<crate::execution::checks::CheckStatusBoard>,
     /// The request of the agent run batch this context serves, whose live
     /// control hears its per-item start and completion reports
-    /// ([`crate::mcp::handlers::run::detached::note_item_started`]).
+    /// ([`crate::runs::batches::detached::note_item_started`]).
     pub(super) run_batch_request_id: Option<String>,
     /// Whether this batch runs in the project's externally owned live checkout.
     ///
@@ -792,7 +792,7 @@ impl Fleet {
             })
     }
 
-    pub(crate) fn reports_resident_output_end(
+    pub fn reports_resident_output_end(
         &self,
         holder: &cairn_common::executor_protocol::ResidencyHolder,
     ) -> bool {
@@ -894,7 +894,7 @@ impl Fleet {
         }
     }
 
-    pub(crate) fn subscribe_resident_process_events(
+    pub fn subscribe_resident_process_events(
         &self,
         subscriber: impl Fn(ResidentProcessEvent) + Send + Sync + 'static,
     ) -> ResidentProcessSubscription {

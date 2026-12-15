@@ -157,8 +157,7 @@ impl EvidenceDeps for OrchestratorDeps {
         anchors: &std::collections::HashSet<String>,
     ) -> Result<Option<MergeDigest>, String> {
         let store =
-            crate::mcp::handlers::branch::resolve_for_project_read(&self.orch, project_id, "main")
-                .await?;
+            crate::runs::branch::resolve_for_project_read(&self.orch, project_id, "main").await?;
         let objects = store.object_repository_path;
         let commit = commit.to_string();
         let anchors = anchors.clone();

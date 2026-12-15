@@ -42,7 +42,7 @@ pub async fn resolve_feed_home(
     // workspace-private and do not sync — so the id a feed filters on must come
     // from the same database `create_post` stamped it from.
     let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(local, project).await?;
+        cairn_core::internal::callback::run_context::project_id_by_key(local, project).await?;
     let (kind, id) = match (NodeAddress::new(number, exec_seq, node_id), task_name) {
         (NodeAddress::Thread { home }, None) => {
             let name = home.path();

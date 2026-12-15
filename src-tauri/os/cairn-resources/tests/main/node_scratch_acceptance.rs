@@ -9,10 +9,10 @@ use crate::node_scratch_acceptance_fixtures::*;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::storage::LocalDb;
 use cairn_db::storage::RowExt;
+use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;
 
 /// The guess half (tenet 1395): a batch a holder's affinity sends to the

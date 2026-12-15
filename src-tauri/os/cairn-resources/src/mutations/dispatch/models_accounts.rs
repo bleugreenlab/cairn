@@ -18,7 +18,7 @@ use super::super::{
     authorize_account_change, authorize_sign_in, build_failure, parse_models_account_change,
     ModelAccountChange,
 };
-use cairn_core::internal::mcp::types::{ChangeItem, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
 use cairn_core::internal::orchestrator::usage_refresh::{
     UsageMeasurement, UsageRefresh, UsageRefreshTarget,
 };

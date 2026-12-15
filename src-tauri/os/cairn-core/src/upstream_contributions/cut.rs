@@ -261,8 +261,7 @@ pub async fn refuse_stewarded_issue(
 ) -> Result<(), String> {
     let db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
-        crate::mcp::handlers::executions::resolve_project_and_issue(&db, project_key, number)
-            .await?;
+        crate::execution::filing::resolve_project_and_issue(&db, project_key, number).await?;
     let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
         .await
         .map_err(|error| error.to_string())?;

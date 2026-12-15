@@ -23,7 +23,7 @@ use cairn_common::executor_protocol::{
 
 /// What a caller that is able to wait should do with a placement failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlacementVerdict {
+pub enum PlacementVerdict {
     /// The machine had no room at this moment. Nothing about the batch is wrong,
     /// so presenting it again later is the correct response and the only thing
     /// that changes is when it runs.
@@ -34,7 +34,7 @@ pub(crate) enum PlacementVerdict {
 }
 
 impl PlacementVerdict {
-    pub(crate) fn is_capacity(self) -> bool {
+    pub fn is_capacity(self) -> bool {
         matches!(self, Self::Capacity)
     }
 }
@@ -48,7 +48,7 @@ impl PlacementVerdict {
 /// is supplied by the runner, which is the only party that knows it, and the
 /// verdict stays here where every other verdict is taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LinkRestoration {
+pub enum LinkRestoration {
     /// The supervisor is spawning, respawning, or attaching, and says so freshly
     /// and without a failure of its own. Positive evidence that the environment
     /// is coming back.
@@ -63,7 +63,7 @@ pub(crate) enum LinkRestoration {
 /// what to do without re-reading a diagnostic sentence.
 #[derive(Debug, Clone)]
 pub struct PlacementRefusal {
-    pub(crate) verdict: PlacementVerdict,
+    pub verdict: PlacementVerdict,
     /// The executor's typed kind, for a caller that answers kinds rather than
     /// verdicts; `None` for a refusal the runner made without an executor's
     /// answer. Like the verdict, it never reaches the agent.
@@ -80,7 +80,7 @@ impl std::fmt::Display for PlacementRefusal {
 }
 
 impl PlacementRefusal {
-    pub(crate) fn structural(diagnostic: impl Into<String>) -> Self {
+    pub fn structural(diagnostic: impl Into<String>) -> Self {
         Self {
             verdict: PlacementVerdict::Structural,
             kind: None,
@@ -291,10 +291,7 @@ pub(crate) fn classify_unavailable(
 /// Only `Unavailable` can ever be capacity-shaped: every other terminal outcome
 /// means the batch reached an executor, so re-presenting it would re-run work
 /// that already ran.
-pub(crate) fn classify_cell_outcome(
-    outcome: &CellOutcome,
-    link: LinkRestoration,
-) -> PlacementVerdict {
+pub fn classify_cell_outcome(outcome: &CellOutcome, link: LinkRestoration) -> PlacementVerdict {
     match outcome {
         CellOutcome::Unavailable { reason, .. } => classify_unavailable(reason, link),
         CellOutcome::Completed { .. }

@@ -120,7 +120,7 @@ pub async fn render(
 
 /// Wait for a reply to `client_id` newer than `since`, answering with the
 /// replies as JSON, or `pending` with the cursor when none came in time.
-pub(crate) async fn watch(orch: &Orchestrator, client_id: &str, since: Option<i64>) -> String {
+pub async fn watch(orch: &Orchestrator, client_id: &str, since: Option<i64>) -> String {
     match clients::find(&orch.db.local, client_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {

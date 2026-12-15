@@ -43,7 +43,7 @@ fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
         state,
         Arc::new(TestServicesBuilder::new().build()),
         root,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build()
 }
@@ -213,14 +213,14 @@ async fn assert_stored_is_derived(db: &LocalDb, step: &str) {
     }
 }
 
-fn request() -> crate::mcp::types::McpCallbackRequest {
+fn request() -> crate::callback::types::McpCallbackRequest {
     serde_json::from_value(serde_json::json!({
         "cwd": "/tmp/prj", "run_id": "r", "tool": "write", "payload": {}
     }))
     .unwrap()
 }
 
-fn payload(question: &str) -> crate::mcp::types::AskUserPayload {
+fn payload(question: &str) -> crate::callback::types::AskUserPayload {
     serde_json::from_value(serde_json::json!({
         "questions": [{"question": question, "options": [], "multiSelect": false}]
     }))
@@ -238,7 +238,7 @@ async fn newest_prompt(db: &LocalDb, background: bool) -> String {
 }
 
 async fn ask_background(orch: &Orchestrator) -> String {
-    let _ = crate::mcp::handlers::planning::ask_questions(
+    let _ = crate::authorization::prompts::ask_questions(
         orch,
         &request(),
         payload("Background?"),
@@ -266,7 +266,7 @@ async fn ask_blocking(orch: &Orchestrator) -> Option<String> {
     // that wait.
     let _ = tokio::time::timeout(
         std::time::Duration::from_millis(1500),
-        crate::mcp::handlers::planning::ask_questions(
+        crate::authorization::prompts::ask_questions(
             orch,
             &request(),
             payload("Blocking?"),
@@ -293,7 +293,7 @@ async fn ask_blocking(orch: &Orchestrator) -> Option<String> {
 }
 
 async fn answer(orch: &Orchestrator, prompt_id: &str) {
-    let _ = crate::mcp::handlers::planning::answer_prompt_payload(
+    let _ = crate::authorization::prompts::answer_prompt_payload(
         orch,
         prompt_id,
         &serde_json::json!({"answer": "yes"}),
@@ -310,10 +310,10 @@ async fn withdraw(db: &LocalDb, prompt_id: &str) {
     db.write(|conn| {
         let prompt_id = prompt_id.clone();
         Box::pin(async move {
-            crate::mcp::handlers::planning::withdraw_prompt_conn(
+            crate::authorization::prompts::withdraw_prompt_conn(
                 conn,
                 &prompt_id,
-                crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                crate::authorization::handoff::WithdrawalCause::OperatorStop,
                 chrono::Utc::now().timestamp(),
                 &crate::agent_process::process::AgentProcessState::default(),
             )
@@ -339,7 +339,7 @@ async fn job_status(db: &LocalDb, from: crate::models::JobStatus, to: crate::mod
 async fn write_artifact(db: &LocalDb) -> String {
     db.write(|conn| {
         Box::pin(async move {
-            crate::mcp::handlers::comments_artifacts::insert_next_artifact_version(
+            crate::artifacts::writes::insert_next_artifact_version(
                 conn, "j", "plan", "plan", "{}", false, None, None,
             )
             .await
@@ -1581,7 +1581,7 @@ async fn with_child(name: &str) -> (Arc<LocalDb>, Orchestrator, String) {
     (db, orch, session)
 }
 
-fn request_for(run: &str) -> crate::mcp::types::McpCallbackRequest {
+fn request_for(run: &str) -> crate::callback::types::McpCallbackRequest {
     serde_json::from_value(serde_json::json!({
         "cwd": "/tmp/prj", "run_id": run, "tool": "write", "payload": {}
     }))
@@ -1771,7 +1771,7 @@ async fn a_question_from_a_childs_task_at_depth_one_or_two_wakes_the_parent_once
     .await
     .unwrap();
     for (run, asked) in [("r-probe", "Depth one?"), ("r-deeper", "Depth two?")] {
-        let _ = crate::mcp::handlers::planning::ask_questions(
+        let _ = crate::authorization::prompts::ask_questions(
             &orch,
             &request_for(run),
             payload(asked),
@@ -1829,7 +1829,7 @@ async fn a_parent_wake_is_retried_then_falls_back_to_the_operator() {
     let ask = |question: &'static str| {
         let orch = orch.clone();
         async move {
-            let _ = crate::mcp::handlers::planning::ask_questions(
+            let _ = crate::authorization::prompts::ask_questions(
                 &orch,
                 &request_for("r-child"),
                 payload(question),

@@ -96,12 +96,14 @@ pub(crate) use calls::fail_orphaned_calls_on_startup;
 pub use child_tasks::{create_child_task, create_child_task_attributed};
 pub(crate) use goal_intent::{goal_intent_for_job, goal_intent_for_run, record_goal_intent};
 pub use goal_intent::{job_goal_state, set_job_goal_intent, GoalDisplay, GoalIntent, JobGoalState};
-pub(crate) use inputs::{
-    find_downstream_artifact_schema_conn, find_downstream_artifact_schema_with_snapshot_conn,
-    is_delivery_node_conn, is_long_running_node_conn, node_ships_a_pr_conn,
-    resolve_ctx_self_schemas_conn, resolve_ctx_self_schemas_with_snapshot,
-    resolve_instruction_prompt_conn,
-};
+pub use inputs::find_downstream_artifact_schema_conn;
+pub(crate) use inputs::find_downstream_artifact_schema_with_snapshot_conn;
+pub use inputs::is_delivery_node_conn;
+pub(crate) use inputs::is_long_running_node_conn;
+pub(crate) use inputs::node_ships_a_pr_conn;
+pub use inputs::resolve_ctx_self_schemas_conn;
+pub(crate) use inputs::resolve_ctx_self_schemas_with_snapshot;
+pub(crate) use inputs::resolve_instruction_prompt_conn;
 pub(crate) use lifecycle::{
     continue_automatic_retry, continue_job_launch_locked_for_operator_compact,
     continue_job_launch_locked_for_recovery, continue_job_launch_locked_for_set_aside,
@@ -159,10 +161,13 @@ pub use snapshots::{store_tool_result_event_with_resolution, store_tool_result_e
 #[cfg(any(test, feature = "test-utils"))]
 pub use snapshots::store_continuation_event_with_turn;
 pub use snapshots::store_launch_event_with_turn;
-pub(crate) use workflow::{
-    delete_workflow_run_row, is_workflow_agent_config, is_workflow_job, prepare_workflow_run,
-    redispatch_crashed_workflows, start_workflow_run, CreateWorkflowRunInput,
-};
+pub(crate) use workflow::delete_workflow_run_row;
+pub use workflow::is_workflow_agent_config;
+pub use workflow::is_workflow_job;
+pub(crate) use workflow::prepare_workflow_run;
+pub(crate) use workflow::redispatch_crashed_workflows;
+pub(crate) use workflow::start_workflow_run;
+pub(crate) use workflow::CreateWorkflowRunInput;
 // The header Restart action reaches this from the host crates via
 // `cairn_core::internal::execution::jobs::restart_workflow`.
 pub use workflow::restart_workflow;

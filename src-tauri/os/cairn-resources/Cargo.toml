@@ -48,11 +48,15 @@ cairn-analytics = { path = "../cairn-analytics" }
 cairn-codec = { path = "../cairn-codec" }
 cairn-vcs = { path = "../cairn-vcs" }
 cairn-db = { path = "../cairn-db" }
+cairn-mcp = { path = "../cairn-mcp" }
+cairn-pr = { path = "../cairn-pr" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+cairn-mcp = { path = "../cairn-mcp", features = ["test-utils"] }
+cairn-pr = { path = "../cairn-pr", features = ["test-utils"] }
 # The shared integration fixtures serve the executor relay over HTTP.
 axum = { version = "0.8", features = ["ws"] }
 cairn-object-serve = { path = "../cairn-object-serve" }

@@ -184,7 +184,7 @@ impl Orchestrator {
     /// Send one completion with the model `args` names, and only that model:
     /// the door behind `run cairn://models/complete`. `args` is the item's
     /// `payload.args_json`; it is journaled as the call's arguments.
-    pub(crate) async fn complete_named(
+    pub async fn complete_named(
         &self,
         project_id: Option<&str>,
         caller: ResponseCaller,
@@ -487,7 +487,7 @@ pub mod testing {
     }
 
     pub fn bound() -> InvocationBound {
-        crate::mcp::handlers::run::response_item_bound(Some(30_000))
+        crate::runs::batches::bounds::response_item_bound(Some(30_000))
     }
 
     pub fn caller() -> ResponseCaller {

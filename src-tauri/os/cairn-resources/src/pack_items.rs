@@ -25,10 +25,10 @@ use cairn_core::config::{
     agents as config_agents, recipes as config_recipes, responses as config_responses,
     routes as config_routes, skills as config_skills, workflows as config_workflows,
 };
-use cairn_core::internal::mcp::handlers::skills_resources::{render_skill, SkillScopeUri};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::{DecisionDiagnostic, Orchestrator};
 use cairn_core::internal::resource_support::library_listing::{item_link, links, origin_lines};
+use cairn_mcp::handlers::skills_resources::{render_skill, SkillScopeUri};
 
 pub(crate) async fn read_pack_item(
     orch: &Orchestrator,

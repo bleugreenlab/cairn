@@ -6,12 +6,12 @@
 
 use crate::common;
 
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::handlers::issue_resources::handle_read_issue_resource;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::LocalDb;
+use cairn_mcp::dispatch::dispatch_tool;
+use cairn_mcp::handlers::issue_resources::handle_read_issue_resource;
+use cairn_mcp::handlers::write::handle_write;
 
 const ALPHA: &str = "cairn://p/proj/42/1/alpha";
 const BETA: &str = "cairn://p/proj/42/1/beta";

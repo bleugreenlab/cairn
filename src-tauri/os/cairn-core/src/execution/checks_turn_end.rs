@@ -130,7 +130,7 @@ use crate::storage::{LocalDb, RowExt};
 const LOG_TAIL_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TurnEndAttempt {
+pub struct TurnEndAttempt {
     pub id: String,
     pub state: String,
     pub reason: Option<String>,
@@ -152,7 +152,7 @@ pub(crate) struct TurnEndAttempt {
 /// retired projection answers from the last plan recorded here.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WavePlan {
+pub struct WavePlan {
     pub head: String,
     /// Absent on legacy plans whose configuration provenance was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1024,7 +1024,7 @@ pub(crate) mod transition_faults {
     }
 }
 
-pub(crate) async fn current_turn_end_attempt(
+pub async fn current_turn_end_attempt(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Option<TurnEndAttempt>, String> {
@@ -3317,7 +3317,10 @@ async fn run_turn_end_checks_inner(
                         memory_class: plan.memory_class,
                     },
                     command: plan.command.clone(),
-                    stream_id: crate::mcp::handlers::run::check_stream_id(&checks_tool_id, index),
+                    stream_id: crate::runs::batches::checks::check_stream_id(
+                        &checks_tool_id,
+                        index,
+                    ),
                     env: extra_env.clone(),
                     verdict_environment_names: plan.verdict_environment_names.clone(),
                     timeout_ms: timeouts[index].into(),
@@ -4719,11 +4722,8 @@ async fn capture_review_head(
     job_id: &str,
     coords: &JobCoords,
     store: PathBuf,
-) -> Result<
-    crate::mcp::handlers::branch::CapturedRevision,
-    crate::mcp::handlers::branch::RevisionCaptureError,
-> {
-    use crate::mcp::handlers::branch::{
+) -> Result<crate::runs::branch::CapturedRevision, crate::runs::branch::RevisionCaptureError> {
+    use crate::runs::branch::{
         capture_revision, resolve_own_branch_revision, BranchRefResolutionError, CapturePurpose,
         RevisionCaptureError,
     };
@@ -5012,7 +5012,7 @@ impl ReviewGroupRecorder {
                 .iter()
                 .map(|(&index, result)| {
                     let result = match result {
-                        Ok(result) => Ok(crate::mcp::handlers::run::CheckExecResult {
+                        Ok(result) => Ok(crate::runs::batches::checks::CheckExecResult {
                             exit_code: result.exit_code,
                             output: result.output.clone(),
                             timed_out: result.timed_out,
@@ -6030,7 +6030,7 @@ mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -6859,7 +6859,7 @@ mod tests {
     #[test]
     fn a_wave_board_maps_to_lane_progress() {
         use crate::execution::checks_status::{wave_lane_progress, LaneProgress};
-        let entry = |name: &str, state: &str| crate::mcp::handlers::run::CheckStatusEntry {
+        let entry = |name: &str, state: &str| crate::runs::batches::types::CheckStatusEntry {
             index: 0,
             name: name.into(),
             state: state.into(),
@@ -7287,7 +7287,7 @@ pinBumps:
     fn durability_group_result() -> crate::execution::checks::CheckGroupResults {
         std::collections::HashMap::from([(
             1,
-            Ok(crate::mcp::handlers::run::CheckExecResult {
+            Ok(crate::runs::batches::checks::CheckExecResult {
                 exit_code: Some(0),
                 output: "completed bytes\n".into(),
                 timed_out: false,
@@ -7575,7 +7575,7 @@ pinBumps:
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn durability_group_error_is_logged_before_a_held_fact_sink() {
         const TARGET: &str = "cairn::review_durability";
-        crate::test_support::capture_log(TARGET);
+        crate::log_capture::capture_log(TARGET);
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
         let ready = entered.clone();
@@ -7778,7 +7778,7 @@ pinBumps:
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn durability_group_observation_and_fact_sink_failure_survives_slot_release_in_memory() {
         const TARGET: &str = "cairn::review_durability";
-        crate::test_support::capture_log(TARGET);
+        crate::log_capture::capture_log(TARGET);
         let steps = ReviewPersistenceSteps {
             observation: std::sync::Arc::new(|_, _| {
                 Err(crate::execution::cache::ObservationWriteError::Transient(

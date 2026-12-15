@@ -187,7 +187,7 @@ impl SnapshotFreshness {
 /// only the DELEGATED agents — so a thread's own agent appeared in no snapshot
 /// anywhere and the walk resolved to nothing. Rather than teach the walk about
 /// threads, this puts the snapshot where the walk already looks, which is why
-/// `permission.rs`, `run/sandbox_policy.rs`, and `config_loading.rs` need no
+/// `permission.rs`, `runs/batches/sandbox_policy.rs`, and `config_loading.rs` need no
 /// thread-specific branch.
 ///
 /// Four cases, in order: no execution at all (create one); an execution whose
@@ -1208,8 +1208,7 @@ pub(crate) fn store_blocking_write_result_with_resolution(
     let db = orch.db.local.clone();
     let (run, tool) = (run_id.to_string(), tool_use_id.to_string());
     let report = crate::storage::run_db_blocking(move || async move {
-        crate::mcp::handlers::write::replay::complete_blocking_report(&db, &run, &tool, blocking)
-            .await
+        crate::callback::write_replay::complete_blocking_report(&db, &run, &tool, blocking).await
     })?;
     // The report renders as the client renders the same call answered inline:
     // led by its failure line, and an error whenever an item failed.
@@ -1416,7 +1415,7 @@ mod host_snapshot_tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 
@@ -1584,7 +1583,7 @@ mod host_snapshot_tests {
             .unwrap();
 
         assert_eq!(
-            crate::mcp::handlers::permission::resolve_fence_policy(&fx.orch, Some("r")).await,
+            crate::authorization::fence::resolve_fence_policy(&fx.orch, Some("r")).await,
             None,
             "before the ensure there is no snapshot to resolve through"
         );
@@ -1592,7 +1591,7 @@ mod host_snapshot_tests {
         fx.ensure("j", SnapshotFreshness::Tracking).await;
 
         assert_eq!(
-            crate::mcp::handlers::permission::resolve_fence_policy(&fx.orch, Some("r")).await,
+            crate::authorization::fence::resolve_fence_policy(&fx.orch, Some("r")).await,
             Some(Fence::Allow)
         );
     }

@@ -111,7 +111,7 @@ mod host {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            std::sync::Arc::new(cairn_resources::ResourcesHost),
+            cairn_core::surface_testing::surface_ports(),
         )
         .build();
         let inventory = load_inventory(&db).await.unwrap();

@@ -36,7 +36,7 @@ use cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET;
 ///
 /// Like every suspension marker this says what actually happened -- the call is
 /// continuing -- and never implies anyone declined it
-/// (`crate::mcp::handlers::suspension_markers` pins that property). The
+/// (cairn-mcp's `suspension_markers` test pins that property). The
 /// transcript also reads it: a row whose result is a hand-off is still in
 /// flight, not settled (`src/components/chat/suspensionHandoff.ts`).
 pub(crate) const DELEGATED_TASKS_SUSPENDED_SUFFIX: &str =
@@ -526,10 +526,10 @@ pub async fn spawn_task_packets_within(
     // Each materialized child is its append's effect, whether or not this call
     // goes on to wait for it; a refused one is not marked.
     let landed: Vec<usize> = spawned.iter().map(|task| task.index).collect();
-    crate::dispatch::note_effect_landed(Some(&landed), None);
+    crate::callback::delivery::note_effect_landed(Some(&landed), None);
     for task in &spawned {
         if let Some(uri) = task.task_uri.as_deref() {
-            crate::dispatch::note_effect_detail(task.index, &format!("created {uri}"));
+            crate::callback::delivery::note_effect_detail(task.index, &format!("created {uri}"));
         }
     }
 
@@ -985,7 +985,7 @@ pub async fn spawn_call_packets(
     }
     // Every call is persisted and started: the appends' effect, ahead of any
     // wait for their results.
-    crate::dispatch::note_effect_landed(None, None);
+    crate::callback::delivery::note_effect_landed(None, None);
 
     if input.background {
         // Ordinary (non-workflow) callers never journal, so their response is
@@ -1187,7 +1187,7 @@ async fn wait_for_tasks_completion(
     let mut steerable = Some(orch.steerable_calls.open_wait(
         &parent_ctx.run_id,
         None,
-        crate::mcp::handlers::run::InlineWaitKind::Tasks {
+        crate::runs::batches::open_calls::InlineWaitKind::Tasks {
             addresses: homes.clone(),
         },
     ));
@@ -1245,10 +1245,10 @@ async fn wait_for_tasks_completion(
                     result: set_aside_tasks_text(
                         &homes,
                         match &cause {
-                            crate::mcp::handlers::run::SetAside::Message(message) => {
+                            crate::runs::batches::open_calls::SetAside::Message(message) => {
                                 Some(message.from.as_str())
                             }
-                            crate::mcp::handlers::run::SetAside::TurnEnded => None,
+                            crate::runs::batches::open_calls::SetAside::TurnEnded => None,
                         },
                     ),
                     ..Default::default()
@@ -2052,10 +2052,6 @@ pub mod unstarted_child_tests {
         assert_eq!(successor_count(&orch).await, 0, "nothing has settled yet");
         (orch, task.job_id.clone(), requests)
     }
-    pub fn fail_next_parent_resume_prepare(orch: &Orchestrator) {
-        orch.parent_resumes_in_flight.fail_next_prepare();
-    }
-
     /// The boot recovery of answers a dead process owed, in boot order:
     /// (stranded markers adopted, park tasks woken).
     pub async fn boot_recovery(orch: &Orchestrator) -> (usize, usize) {
@@ -2109,6 +2105,10 @@ pub mod unstarted_child_tests {
             stored_tool_result(orch).await.is_none(),
             "nothing was delivered"
         );
+    }
+    /// Make the next parent resume `orch` prepares fail, once.
+    pub fn fail_next_parent_resume_prepare(orch: &Orchestrator) {
+        orch.parent_resumes_in_flight.fail_next_prepare();
     }
     /// The provider ends the later turn too, and the parent's child fails
     /// before it ever started.
@@ -2951,7 +2951,7 @@ pub mod journal_replay_testing {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         (orch, local)

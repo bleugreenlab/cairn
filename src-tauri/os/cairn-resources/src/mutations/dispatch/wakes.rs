@@ -1,7 +1,7 @@
 //! Node wake subscription resource mutation dispatch, relocated from dispatch.rs.
 
 use super::super::build_failure;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::home::{
     is_home_relative_target, resolve_home_relative_against,
@@ -611,7 +611,7 @@ pub(super) async fn dispatch(
                 }
                 let db = orch.db.for_project(project).await;
                 if filter.kind == "terminal" {
-                    use cairn_core::internal::mcp::handlers::terminal_ref::{
+                    use cairn_core::internal::execution::terminal_refs::{
                         resolve_terminal_ref, TerminalCaller, TERMINAL_REF_FORMS,
                     };
                     let reference = filter.reference.as_deref().ok_or_else(|| {
@@ -1794,7 +1794,7 @@ async fn subscribe_terminal_wake(
     exec_seq: i32,
     node_id: &str,
 ) -> ResourceMutationResult<String> {
-    use cairn_core::internal::mcp::handlers::terminal_ref::{
+    use cairn_core::internal::execution::terminal_refs::{
         resolve_terminal_ref, terminal_not_found, TerminalCaller, TERMINAL_REF_FORMS,
     };
 
@@ -1815,7 +1815,7 @@ async fn subscribe_terminal_wake(
     let target = resolve_terminal_ref(db.as_ref(), &caller, reference)
         .await
         .map_err(|error| build_failure(index, item, error))?;
-    let row = cairn_core::internal::mcp::handlers::terminal::lookup_terminal_for_wake(
+    let row = cairn_core::execution::terminal_refs::lookup_terminal_for_wake(
         db.as_ref(),
         &target.owner,
         &target.slug,
@@ -1864,13 +1864,13 @@ async fn subscribe_terminal_exit_wake(
     dry_run: bool,
     slug: &str,
     uri: &str,
-    row: &cairn_core::internal::mcp::handlers::terminal::TerminalWakeRow,
+    row: &cairn_core::execution::terminal_refs::TerminalWakeRow,
 ) -> ResourceMutationResult<String> {
     if dry_run {
         return Ok(format!("Would subscribe terminal-exit wake: {slug}"));
     }
 
-    match cairn_core::internal::mcp::handlers::terminal::subscribe_terminal_exit_wake_once(
+    match cairn_mcp::terminal::subscribe_terminal_exit_wake_once(
         orch,
         job_id,
         slug,
@@ -1882,9 +1882,9 @@ async fn subscribe_terminal_exit_wake(
     .await
     .map_err(|error| build_failure(index, item, error))?
     {
-        cairn_core::internal::mcp::handlers::terminal::TerminalWakeSubscriptionOutcome::ExitAlreadyQueued => Ok(
-            format!("Terminal '{slug}' already exited; resume queued for turn end ({uri})"),
-        ),
+        cairn_mcp::terminal::TerminalWakeSubscriptionOutcome::ExitAlreadyQueued => Ok(format!(
+            "Terminal '{slug}' already exited; resume queued for turn end ({uri})"
+        )),
         _ => Ok(format!(
             "Subscribed to terminal '{slug}' exit; end your turn to resume when it finishes ({uri})"
         )),
@@ -1906,7 +1906,7 @@ async fn subscribe_terminal_output_wake(
     dry_run: bool,
     slug: &str,
     uri: &str,
-    row: &cairn_core::internal::mcp::handlers::terminal::TerminalWakeRow,
+    row: &cairn_core::execution::terminal_refs::TerminalWakeRow,
 ) -> ResourceMutationResult<String> {
     let phrase = filter
         .phrase
@@ -1927,7 +1927,7 @@ async fn subscribe_terminal_output_wake(
         ));
     }
 
-    match cairn_core::internal::mcp::handlers::terminal::subscribe_terminal_output_wake_once(
+    match cairn_mcp::terminal::subscribe_terminal_output_wake_once(
         orch,
         job_id,
         slug,
@@ -1940,17 +1940,17 @@ async fn subscribe_terminal_output_wake(
     .await
     .map_err(|error| build_failure(index, item, error))?
     {
-        cairn_core::internal::mcp::handlers::terminal::TerminalWakeSubscriptionOutcome::OutputAlreadyQueued => {
+        cairn_mcp::terminal::TerminalWakeSubscriptionOutcome::OutputAlreadyQueued => {
             Ok(format!(
                 "Terminal '{slug}' already printed \"{phrase}\"; resume queued for turn end ({uri})"
             ))
         }
-        cairn_core::internal::mcp::handlers::terminal::TerminalWakeSubscriptionOutcome::OutputRegistered => {
+        cairn_mcp::terminal::TerminalWakeSubscriptionOutcome::OutputRegistered => {
             Ok(format!(
                 "Subscribed to terminal '{slug}' output for phrase \"{phrase}\"; end your turn to resume when it appears ({uri})"
             ))
         }
-        cairn_core::internal::mcp::handlers::terminal::TerminalWakeSubscriptionOutcome::ExitAlreadyQueued => Ok(
+        cairn_mcp::terminal::TerminalWakeSubscriptionOutcome::ExitAlreadyQueued => Ok(
             format!(
                 "Terminal '{slug}' already exited before \"{phrase}\" appeared; resume queued for turn end ({uri})"
             ),

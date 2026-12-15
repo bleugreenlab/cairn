@@ -544,7 +544,7 @@ mod tests {
             state,
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let guard = orch

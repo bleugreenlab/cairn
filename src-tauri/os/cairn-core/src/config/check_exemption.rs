@@ -10,7 +10,7 @@
 //! them in the agent path only makes it match a trust decision the system already
 //! makes; the fence was never the guard on a declared check's *content*.
 //!
-//! [`DeclaredChecks`]: crate::mcp::handlers::run::DeclaredChecks
+//! [`DeclaredChecks`]: crate::runs::batches::sandbox_policy::DeclaredChecks
 //!
 //! ## Trust source: the canonical main checkout, not an executor projection
 //!

@@ -1,11 +1,11 @@
 //! Moved from cairn-core `mcp/handlers/run/adopted.rs` (`parked_cancel_tests`).
 
-use cairn_core::internal::mcp::handlers::durable_suspend;
-use cairn_core::internal::mcp::handlers::durable_suspend::Condition;
-use cairn_core::internal::mcp::handlers::run::adopted::parked_cancel_testing::*;
-use cairn_core::internal::mcp::handlers::run::adopted::*;
-use cairn_core::internal::mcp::handlers::run::detached;
-use cairn_core::internal::mcp::handlers::run::PersistedSettlement;
+use cairn_core::internal::runs::batches::adopted::parked_cancel_testing::*;
+use cairn_core::internal::runs::batches::adopted::*;
+use cairn_core::internal::runs::batches::detached;
+use cairn_core::internal::runs::batches::records::PersistedSettlement;
+use cairn_core::internal::runs::durable_suspend;
+use cairn_core::internal::runs::durable_suspend::Condition;
 use std::time::Duration;
 
 #[tokio::test]
@@ -26,7 +26,7 @@ async fn a_parked_publication_cancel_is_sealed_with_its_adopted_report() {
     assert!(detached::live_control("parked-note").is_none());
     orch.fleet
         .observe_result_upload("parked-note", "attempt-1", Some(12_000_000));
-    let report = cairn_core::internal::mcp::handlers::run::cancel::cancel_batch(
+    let report = cairn_core::internal::runs::batches::cancel::cancel_batch(
         &orch,
         &db,
         "parked-note",
@@ -36,7 +36,7 @@ async fn a_parked_publication_cancel_is_sealed_with_its_adopted_report() {
     .await;
     assert_eq!(
         report,
-        cairn_core::internal::mcp::handlers::run::cancel::CancelReport::AlreadySettling
+        cairn_core::internal::runs::batches::cancel::CancelReport::AlreadySettling
     );
     // Another principal must not replace the original cause.
     detached::record_publication_cancel(&db, "parked-note", "second")

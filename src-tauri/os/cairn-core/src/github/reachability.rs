@@ -17,7 +17,7 @@
 //! The module also keeps the process-wide "the forge answered" signal: the
 //! first answer after a transport failure (or after this process started)
 //! advances [`subscribe`]'s generation, which is what the forge settlement in
-//! `pr_data::actions::forge_wait` waits on.
+//! `cairn-pr`'s `actions::forge_wait` waits on.
 
 use crate::services::TransportKind;
 use std::sync::{LazyLock, Mutex};

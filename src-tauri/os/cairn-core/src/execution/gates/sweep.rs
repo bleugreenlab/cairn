@@ -1206,8 +1206,8 @@ pub mod testing {
     use crate::db::DbState;
     use crate::effects::types::WorkflowEffect;
 
+    use crate::execution::filing::start_execution_from_collection;
     use crate::execution::recipe::LaunchIntent;
-    use crate::mcp::handlers::executions::start_execution_from_collection;
     use crate::orchestrator::OrchestratorBuilder;
 
     use crate::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
@@ -1247,7 +1247,7 @@ pub mod testing {
 
     pub async fn file(env: &Env, number: i32, after: Value) -> Result<String, String> {
         let clauses = super::super::authoring::parse_after(Some(&after), "after")?;
-        let filing = crate::mcp::handlers::executions::resolve_filing(
+        let filing = crate::execution::filing::resolve_filing(
             &env.orch,
             "prj",
             number,
@@ -1417,7 +1417,7 @@ pub mod testing {
             Arc::new(DbState::new(db.clone(), search)),
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .effect_tx(Some(tx))
         .build();
@@ -1430,12 +1430,12 @@ pub(crate) mod tests {
     pub use super::testing::*;
     use super::*;
 
+    use crate::execution::filing::{patch_execution_gates, GatePatch};
     use crate::execution::gates::vocabulary::{
         test_support::green_observation, CheckVerdictCoordinate, CheckVerdictFact,
         CheckVerdictScope, GateFact,
     };
     use crate::execution::recipe::LaunchIntent;
-    use crate::mcp::handlers::executions::{patch_execution_gates, GatePatch};
 
     use crate::routes::FieldKind;
 

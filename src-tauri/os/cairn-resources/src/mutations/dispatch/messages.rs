@@ -2,8 +2,8 @@
 
 use super::super::{build_failure, payload_non_empty_str};
 use super::append_payload;
-use cairn_core::internal::mcp::handlers::messages;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::messages::send as messages;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::messages::queued::DeliveryUrgency;
@@ -86,7 +86,7 @@ fn direct_options(
 ) -> Result<DirectOptions, String> {
     if let Some(origin) = request.api_client() {
         if let Some(refusal) =
-            cairn_core::internal::mcp::api_client::message_key_refusal(origin, payload)
+            cairn_core::internal::callback::api_client::message_key_refusal(origin, payload)
         {
             return Err(refusal);
         }

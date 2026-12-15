@@ -802,7 +802,7 @@ impl CodexHost for CodexReaderHost {
         let run_id_capture = run_id.to_string();
         if let Err(e) =
             crate::backends::run_state::run_backend_db(super::CODEX_BACKEND_NAME, async move {
-                crate::mcp::handlers::comments_artifacts::capture_call_structured_output(
+                crate::artifacts::writes::capture_call_structured_output(
                     &orch_capture,
                     &run_id_capture,
                     value,
@@ -1061,7 +1061,7 @@ pub mod testing {
             state,
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -1377,7 +1377,7 @@ mod tests {
             state,
             Arc::new(TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .subscriptions(Arc::new(
             cairn_models::subscription::testing::RenewingCodex::refusing(),
@@ -2373,7 +2373,7 @@ mod tests {
                         .build(),
                 ),
                 root,
-                crate::resource_support::testing::port(),
+                crate::surface_testing::surface_ports(),
             )
             .build();
             let goal = |status: &str| {

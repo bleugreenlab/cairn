@@ -478,7 +478,7 @@ pub async fn launch(
             agents: Some(agents),
         });
     // Filed without work: the execution starts only once the ledger names it.
-    let issue = crate::mcp::handlers::issues::create_issue_in_project(
+    let issue = crate::issues::mutations::create_issue_in_project(
         orch,
         &project_key,
         title,

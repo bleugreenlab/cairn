@@ -7,7 +7,7 @@
 //! # Reads
 //!
 //! [`read_db`] is a run-less read of database URIs, dispatched through the read
-//! verb's own door ([`crate::dispatch::dispatch_tool`]), so it answers exactly
+//! verb's own door ([`crate::callback::port::CallbackPort::dispatch_tool`]), so it answers exactly
 //! what a run-less `read` answers and is scrubbed at the same final crossing a
 //! model-visible read is. It admits only database URIs: a thread database's
 //! overview, schema, tables and rows in the caller's own project, and the
@@ -29,7 +29,7 @@ use cairn_common::protocol::{RowWriteInstrument, RowWriteOrigin};
 use cairn_uri::{canonical_project, parse_uri, CairnResource};
 use serde_json::{json, Value};
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::pages::PageOperator;
 use crate::row_writes::{self, GatedChange, InputError};
@@ -64,7 +64,7 @@ impl std::fmt::Display for DbBrowserError {
 /// The project id a URI's project segment names, or why it names none.
 async fn project_id_of(orch: &Orchestrator, project: &str) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
-    crate::mcp::handlers::run_context::project_id_by_key(&db, project).await
+    crate::callback::run_context::project_id_by_key(&db, project).await
 }
 
 /// A thread URI's project must be the caller's: the browser is a pane of one
@@ -137,7 +137,9 @@ pub async fn read_db(
         payload: json!({ "paths": targets, "include_bodies": true }),
         ..Default::default()
     };
-    let output = crate::dispatch::dispatch_tool(orch, &request)
+    let output = orch
+        .callbacks()
+        .dispatch_tool(orch, &request)
         .await
         .into_inner();
     Ok(json!({ "result": output.content, "reminders": [] }))

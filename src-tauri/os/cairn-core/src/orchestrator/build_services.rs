@@ -4028,7 +4028,7 @@ impl Orchestrator {
     /// root ([`crate::config::build_services::managed_build_roots`]). Keying this
     /// on the fence instead left every build on an `allow`-dial workspace
     /// running plain `rustc` against no cache at all.
-    pub(crate) fn build_service_client_env(&self, build_dir: &Path) -> HashMap<String, String> {
+    pub fn build_service_client_env(&self, build_dir: &Path) -> HashMap<String, String> {
         let templates =
             settings::build_service_templates(&self.config_dir, Some(build_dir.to_path_buf()));
         let services = settings::load_build_services(&self.config_dir);
@@ -6094,7 +6094,7 @@ Max cache size                       50 GiB
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -6556,7 +6556,7 @@ Max cache size                       50 GiB
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().with_process(spawner).build()),
             config_dir.to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

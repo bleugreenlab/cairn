@@ -6,8 +6,7 @@
 use crate::common;
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::internal::agent_process::stream::TranscriptEvent;
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::security::{
     registry, Crossing, ObservedSafe, SecretCategory, SecretGuard, SecretId, SecretMaterial,

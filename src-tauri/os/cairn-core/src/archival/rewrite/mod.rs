@@ -131,13 +131,9 @@ use write::*;
 #[cfg(test)]
 mod tests_classify;
 #[cfg(test)]
-mod tests_durability;
-#[cfg(test)]
-mod tests_roundtrip;
-#[cfg(test)]
 mod tests_system_blob;
-#[cfg(test)]
-pub(crate) mod testsupport;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testsupport;
 
 /// One content-addressed segment blob: the sha256 of its uncompressed bytes,
 /// and the zstd-compressed bytes (decompressed before they are put).
@@ -178,7 +174,10 @@ pub struct ArchiveRange {
     /// the branch, and so the only one the pack excludes. It equals
     /// `target_head` unless the integration target is another agent branch.
     pub durable_head: String,
-    pub(crate) landing: Option<(String, crate::pr_data::actions::NodeLandingRange)>,
+    pub(crate) landing: Option<(
+        String,
+        crate::merge_requests::landing_journal::NodeLandingRange,
+    )>,
 }
 
 impl ArchiveRange {
@@ -386,12 +385,13 @@ pub async fn archive_execution(
     // objects, and compresses fallback payloads. Keep that synchronous unit off
     // the async runtime; the non-Send `ObjectStore` is created and dropped
     // entirely inside the blocking worker before the apply await.
+    let renderer = db.archived_file_renderer();
     let Classified {
         updates,
         summary,
         history,
         blobs,
-    } = tokio::task::spawn_blocking(move || classify(&loaded, &ranges))
+    } = tokio::task::spawn_blocking(move || classify(renderer, &loaded, &ranges))
         .await
         .map_err(|error| format!("archival classification task failed: {error}"))??;
 
@@ -684,7 +684,11 @@ fn primary_range(ranges: &[ArchiveRange]) -> &ArchiveRange {
         .unwrap_or(&ranges[ranges.len() - 1])
 }
 
-fn classify(loaded: &Loaded, ranges: &[ArchiveRange]) -> Result<Classified, String> {
+fn classify(
+    renderer: Option<&dyn crate::storage::render::ArchivedFileRenderer>,
+    loaded: &Loaded,
+    ranges: &[ArchiveRange],
+) -> Result<Classified, String> {
     let tool_map = build_tool_map(&loaded.events);
     let mut history: Option<ExecHistory> = None;
     let mut git: Option<GitContext<'_>> = None;
@@ -826,6 +830,7 @@ fn classify(loaded: &Loaded, ranges: &[ArchiveRange]) -> Result<Classified, Stri
             (Some("read"), Some(git)) => {
                 let candidates = git.read_candidates(&event.run_id);
                 try_read(
+                    renderer,
                     event,
                     tool,
                     &candidates,

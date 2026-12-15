@@ -2494,7 +2494,7 @@ pub enum SliceFallback<'a> {
     Nearest,
     /// Take the nearest free position and file this ask for the named one,
     /// committing the move and the card together.
-    Ask(&'a crate::mcp::handlers::authority::AuthorityPromptDetail),
+    Ask(&'a crate::authorization::authority_prompt::AuthorityPromptDetail),
 }
 
 /// Reorder only the authenticated owner's unparked slots. A position that is
@@ -2516,7 +2516,7 @@ pub async fn move_within_slice(
         SliceFallback::Exact => OwnFallback::Exact,
         SliceFallback::Nearest => OwnFallback::Nearest,
         SliceFallback::Ask(detail) => OwnFallback::Ask(Box::new(
-            crate::mcp::handlers::permission::QueueMoveAsk::new(detail)?,
+            crate::authorization::permission::QueueMoveAsk::new(detail)?,
         )),
     };
     let position = match goal {
@@ -2704,7 +2704,7 @@ enum OverrideMode {
 enum OwnFallback {
     Exact,
     Nearest,
-    Ask(Box<crate::mcp::handlers::permission::QueueMoveAsk>),
+    Ask(Box<crate::authorization::permission::QueueMoveAsk>),
 }
 
 async fn apply_override_scoped(
@@ -3919,6 +3919,72 @@ pub mod testing {
             .unwrap_or(Activity::Dormant)
             .as_str()
             .to_string()
+    }
+
+    /// Admit `job`'s execution through the launch gate every launch and resume
+    /// passes, so it holds a seat and its first admission is recorded.
+    pub async fn admit(orch: &crate::orchestrator::Orchestrator, job: &str) {
+        let db = orch.db.local.clone();
+        assert_eq!(
+            crate::orchestrator::wakes::queue_job_refusal(orch, &db, job)
+                .await
+                .unwrap(),
+            None,
+            "{job}'s launch is admitted"
+        );
+    }
+
+    /// The queue decision an explicit move to the top makes on a full line, taken
+    /// now and asserted to spare `incumbent`. Its activity and seat are what the
+    /// queue itself reads at this instant (`execution_facts` over the stored
+    /// rows); around it the line holds one seated entry waiting on review, ranked
+    /// above it, and the moved claimant. Read as working, the incumbent keeps its
+    /// seat and the waiter gives up its own. Read as waiting on someone, or as
+    /// idle, it would rank below that waiter and be the one unseated.
+    pub async fn assert_a_claim_spares(
+        orch: &crate::orchestrator::Orchestrator,
+        incumbent: &str,
+        step: &str,
+    ) {
+        let stored = stored_rows(&orch.db.local).await.unwrap();
+        let (mut facts, _, _) = execution_facts(orch, &stored).await.unwrap();
+        let fact = facts
+            .get(incumbent)
+            .unwrap_or_else(|| panic!("{incumbent} is not live {step}"))
+            .clone();
+        assert!(
+            fact.activity != Activity::Dormant && fact.external_wait.is_none(),
+            "{incumbent} reads as waiting or idle {step}: {fact:?}"
+        );
+        let mut row = stored
+            .iter()
+            .find(|row| row.execution_id == incumbent)
+            .unwrap_or_else(|| panic!("{incumbent} is not listed {step}"))
+            .clone();
+        assert!(row.seat_place > 0, "{incumbent} holds no seat {step}");
+        let mut entrant = |id: &str, seat_place, activity, external_wait| {
+            let mut other = row.clone();
+            other.execution_id = id.into();
+            other.issue_id = format!("issue-{id}");
+            other.seat_place = seat_place;
+            other.move_intent = false;
+            let mut other_fact = fact.clone();
+            other_fact.issue_id = other.issue_id.clone();
+            other_fact.activity = activity;
+            other_fact.external_wait = external_wait;
+            facts.insert(id.into(), other_fact);
+            other
+        };
+        let mut claimant = entrant("claimant", 0, Activity::Wanting, None);
+        claimant.move_intent = true;
+        let waiter = entrant("waiter", 1, Activity::Dormant, Some("review"));
+        row.seat_place = 2;
+        let state = decide(&[claimant, waiter, row], &facts, 2);
+        assert!(
+            state.runs("claimant") && state.runs(incumbent) && !state.runs("waiter"),
+            "a claim {step} must unseat the waiter, not {incumbent}: {:?}",
+            state.items
+        );
     }
 
     /// Give raw-seeded rows their stored facts (fixtures only; see

@@ -1,18 +1,10 @@
-//! The resource port a test builds its orchestrator with.
-//!
-//! The resource surface lives above the engine, in cairn-resources, so a
-//! cairn-core test cannot reach it. In a cairn-core test binary [`port`] is a
-//! tripwire that ends the test process the moment any method is called: a test
-//! that trips it exercises the resource surface and belongs in cairn-resources.
-//! A panic would not do: most orchestrator work runs off the test thread, where
-//! tokio turns a panic into a `JoinError` a detached handle drops, a
-//! `std::thread` dies without failing anything, and a `catch_unwind`
-//! supervisor swallows it. Ending the process fails the test from any thread or
-//! task, because nextest runs each test in its own process. The cairn-resources
-//! test binaries [`install`] the real port before any test runs, so the
-//! cairn-core fixtures they share serve the surface instead.
+//! The resource tripwire: the resource port a test binary that installs no
+//! resource host builds its orchestrators with. A test that trips it exercises
+//! the resource surface and belongs in cairn-resources, whose test binaries
+//! install the real host. See [`crate::surface_testing`] for why a reach ends
+//! the test process.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cairn_common::query::QueryParam;
 use cairn_common::references::ReferenceEntry;
@@ -27,65 +19,20 @@ use super::values::{
     ResourceAppliedChange, ResourceMutationResult, ResourceTargetHash, SeedPolicy, ThreadSeed,
 };
 use crate::authorization::prepare::Prepared;
+use crate::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::config::pack;
 use crate::db_records::DbJob;
 use crate::execution::jobs::liveness::WorkObserver;
-use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
 use crate::storage::{AdHocRead, DbResult, LocalDb};
 
-static INSTALLED: OnceLock<Arc<dyn ResourcePort>> = OnceLock::new();
+pub(crate) struct ResourceTripwire;
 
-/// Serve every orchestrator this test binary builds with `port`. Called once,
-/// before any test runs, by a binary that links the real surface; a later
-/// call is ignored.
-pub fn install(port: Arc<dyn ResourcePort>) {
-    let _ = INSTALLED.set(port);
-}
-
-/// The resource port a test passes to the orchestrator builder: the one its
-/// binary installed, or the tripwire.
-pub fn port() -> Arc<dyn ResourcePort> {
-    INSTALLED
-        .get()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(Tripwire))
-}
-
-struct Tripwire;
-
-/// The exit status of a test process that reached the resource surface.
-const TRIPWIRE_EXIT_CODE: i32 = 86;
-
-/// Report the reach on stderr and end the process.
-///
-/// The report is written straight to the stderr descriptor, not through
-/// `eprintln!`, whose output libtest captures and would lose when the process
-/// ends. Off the test thread the backtrace is the only pointer back to the
-/// production call site. The process exits rather than aborts so that no core
-/// dump is written per tripped test.
-///
-/// Under nextest this fails exactly the test that reached the surface. Under a
-/// plain `cargo test`, where one process runs many tests, it ends the whole
-/// binary's run, with the report as its last output.
 fn tripped(method: &str) -> ! {
-    use std::io::Write;
-    let report = format!(
-        "this cairn-core test reached the resource surface ({method}); it belongs in cairn-resources\n\
-         reached from thread '{}'\n\
-         stack backtrace:\n{}\n",
-        std::thread::current().name().unwrap_or("<unnamed>"),
-        std::backtrace::Backtrace::force_capture(),
-    );
-    {
-        let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(report.as_bytes());
-        let _ = stderr.flush();
-    }
-    std::process::exit(TRIPWIRE_EXIT_CODE)
+    crate::surface_testing::tripped("resource", method)
 }
 
-impl ResourcePort for Tripwire {
+impl ResourcePort for ResourceTripwire {
     fn read_resource<'a>(
         &'a self,
         _: &'a Orchestrator,
@@ -289,100 +236,5 @@ impl ResourcePort for Tripwire {
         _: Option<&pack::PackLock>,
     ) -> Result<PackMutationResult, String> {
         tripped("install_library_entry")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    //! Each test re-runs itself in a child process, where the scenario runs
-    //! and may end the process; the parent judges the child's outcome.
-
-    use std::process::Output;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use super::{port, TRIPWIRE_EXIT_CODE};
-    use crate::execution::delegation::runtime::spawn::journal_replay_testing::orch_with_db;
-
-    const CHILD: &str = "CAIRN_TEST_TRIPWIRE_CHILD";
-    const REACHED: &str = "reached the resource surface";
-
-    fn in_child() -> bool {
-        std::env::var_os(CHILD).is_some()
-    }
-
-    async fn run_child(test: &str) -> Output {
-        let module = module_path!().split_once("::").unwrap().1;
-        let test = format!("{module}::{test}");
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .kill_on_drop(true)
-            .args(["--exact", &test, "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1");
-        tokio::time::timeout(Duration::from_secs(60), command.output())
-            .await
-            .expect("child test process hung")
-            .unwrap()
-    }
-
-    fn assert_tripped(child: &Output, method: &str) {
-        let stderr = String::from_utf8_lossy(&child.stderr);
-        assert_eq!(
-            child.status.code(),
-            Some(TRIPWIRE_EXIT_CODE),
-            "the reach did not fail the child test:\n{stderr}"
-        );
-        assert!(
-            stderr.contains(&format!("{REACHED} ({method})")),
-            "the child's stderr does not name the reach:\n{stderr}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_reach_from_a_spawned_task_fails_the_test() {
-        if in_child() {
-            let orch = Arc::new(orch_with_db().await.0);
-            let task = cairn_common::task::spawn(async move {
-                let port = port();
-                port.references_block(&orch, "x").await
-            });
-            // A swallowed JoinError, as a detached or ignored handle leaves it.
-            let _ = task.await;
-            return;
-        }
-        let child = run_child("a_reach_from_a_spawned_task_fails_the_test").await;
-        assert_tripped(&child, "references_block");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_reach_from_a_std_thread_fails_the_test() {
-        if in_child() {
-            let orch = Arc::new(orch_with_db().await.0);
-            let thread = std::thread::spawn(move || {
-                // The call itself reaches the surface; its future is never polled.
-                drop(port().references_block(&orch, "x"));
-            });
-            let _ = thread.join();
-            return;
-        }
-        let child = run_child("a_reach_from_a_std_thread_fails_the_test").await;
-        assert_tripped(&child, "references_block");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_test_that_never_reaches_the_surface_passes() {
-        if in_child() {
-            let orch = Arc::new(orch_with_db().await.0);
-            let in_task = orch.clone();
-            cairn_common::task::spawn(async move { drop(in_task) })
-                .await
-                .unwrap();
-            std::thread::spawn(move || drop(orch)).join().unwrap();
-            return;
-        }
-        let child = run_child("a_test_that_never_reaches_the_surface_passes").await;
-        let stderr = String::from_utf8_lossy(&child.stderr);
-        assert!(child.status.success(), "the child test failed:\n{stderr}");
-        assert!(!stderr.contains(REACHED), "{stderr}");
     }
 }

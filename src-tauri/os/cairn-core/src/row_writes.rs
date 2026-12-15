@@ -17,7 +17,7 @@ use cairn_common::protocol::{DispatchOrigin, RowWriteOrigin};
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::{Map, Value};
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 
 /// One change as its instrument sent it, every key past `target`, `mode` and
@@ -252,7 +252,7 @@ pub(crate) async fn dispatch(
         origin: Some(DispatchOrigin::RowWrite(Box::new(origin.clone()))),
         ..Default::default()
     };
-    crate::mcp::handlers::write::handle_write(orch, &request).await
+    orch.callbacks().write_gated_rows(orch, &request).await
 }
 
 /// The URIs a change report names as written: each applied change's row URI

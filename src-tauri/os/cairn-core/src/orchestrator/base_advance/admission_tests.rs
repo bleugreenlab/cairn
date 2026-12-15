@@ -147,9 +147,9 @@ async fn a_name_the_journal_still_owes_cannot_be_created_again() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_in_flight_run_batch_refuses_every_writer_but_its_own_exact_sealed_publication() {
-    use crate::mcp::handlers::run::SealedPublication;
     use crate::orchestrator::base_advance::preparation::tests::{JOB, RUN};
     use crate::orchestrator::BatchAdmission;
+    use crate::runs::publication::SealedPublication;
     let h = harness_or_skip!("admit_in_flight_batch");
     h.db.execute_script(format!(
         "INSERT INTO sessions (id, job_id, status, backend_id, created_at, updated_at)
@@ -553,7 +553,7 @@ const STORE_WIDE_ADMISSION: &[&[&str]] = &[
 ];
 
 /// What admits a named writer: its branch's permit (`admit_landing_writers(`,
-/// in `pr_data::actions::default_landing`, mints `branch_write_permit` for a
+/// in `cairn-pr`'s default landing action, mints `branch_write_permit` for a
 /// landing's source and target together), or the bracket around it.
 const NAMED_ADMISSION: &[&[&str]] = &[
     &["branch_write_permit("],
@@ -573,7 +573,7 @@ const NAMED_WINDOW: usize = 50;
 /// call, each with where it happens. Re-verify an entry before keeping it.
 const ADMITTED_ELSEWHERE: &[(&str, &str, &str)] = &[
     (
-        "pr_data/actions/default_landing.rs",
+        "orchestrator/landing/transaction.rs",
         "install_default_landing(",
         "advance_landing_bookmarks is the shared publication installer: local ordinary and \
          approval paths admit both coordinates before journaling; remote publish_released \
@@ -581,14 +581,14 @@ const ADMITTED_ELSEWHERE: &[(&str, &str, &str)] = &[
          reservation through this native CAS and named export",
     ),
     (
-        "mcp/handlers/run/mod.rs",
+        "runs/publication.rs",
         "publish_logical_head_exported(",
         "publish_available_delta mints the branch permit on its held guard before \
          revalidating the prepared coordinate and integrating the delta; it retains that \
          guard and reservation through publication",
     ),
     (
-        "mcp/handlers/write/file_mutations.rs",
+        "cairn-mcp/handlers/write/file_mutations.rs",
         "publish_logical_head_exported(",
         "finalize_file_commit mints the prepared managed branch permit and revalidates its \
          coordinate under the write guard before the authority and recovery-fence checks; \
@@ -614,31 +614,31 @@ const ADMITTED_ELSEWHERE: &[(&str, &str, &str)] = &[
          handing both to the blocking worker",
     ),
     (
-        "mcp/handlers/run/mod.rs",
+        "runs/publication.rs",
         "create_bookmark_expecting_absent(",
         "create_exact_branch runs only inside publish_available_delta, after it mints the \
          request branch's write permit on its held guard and reservation",
     ),
     (
-        "mcp/handlers/run/mod.rs",
+        "runs/publication.rs",
         "retire_bookmark_expecting(",
         "remove_created_exact_branch undoes create_exact_branch inside publish_available_delta, \
          under the same guard, reservation and write permit",
     ),
     (
-        "pr_data/actions/default_landing.rs",
+        "orchestrator/landing/request_branch.rs",
         "retire_bookmark_expecting(",
         "retire_request_branch's closure runs inside end_request_branch, after it reserves the \
          request branch, takes the store lock and mints its write permit",
     ),
     (
-        "pr_data/actions/default_landing.rs",
+        "orchestrator/landing/request_branch.rs",
         "retire_bookmark_expecting(",
         "discard_sync_branch's closure runs inside end_request_branch, after it reserves the \
          upstream sync's request branch, takes the store lock and mints its write permit",
     ),
     (
-        "pr_data/actions/default_landing.rs",
+        "orchestrator/landing/request_branch.rs",
         "create_bookmark_at_commit(",
         "seal_request_head's closure runs inside sealing, after it reserves the fresh request \
          branch, takes the store lock and mints its write permit",
@@ -720,20 +720,45 @@ fn is_inert(line: &str) -> bool {
     code.starts_with("//") || code.starts_with('"')
 }
 
-/// Files compiled only for tests through `#[cfg(test)] #[path = "..."]`.
+/// The name a `mod name;` declaration gives its out-of-line module, if `line`
+/// is one.
+fn out_of_line_module(line: &str) -> Option<&str> {
+    let (visibility, rest) = line.split_once("mod ")?;
+    let visibility = visibility.trim();
+    if !(visibility.is_empty() || visibility.starts_with("pub")) {
+        return None;
+    }
+    let name = rest.strip_suffix(';')?.trim();
+    (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(name)
+}
+
+/// Files and directories compiled only for tests: what a `#[path = "..."]`
+/// under a test-only `cfg` names, and the `name.rs` and `name/` an out-of-line
+/// `mod name;` under one compiles from.
 fn test_only_files(files: &[PathBuf]) -> HashSet<PathBuf> {
     let mut test_only = HashSet::new();
     for file in files {
         let text = std::fs::read_to_string(file).unwrap();
+        let parent = file.parent().unwrap();
+        let stem = file.file_stem().unwrap();
+        let module_directory = if matches!(stem.to_str(), Some("mod" | "lib" | "main")) {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
         let mut in_test_attributes = false;
         for line in text.lines().map(str::trim) {
             if is_test_cfg(line) {
                 in_test_attributes = true;
             } else if in_test_attributes && line.starts_with("#[path") {
                 if let Some(path) = line.split('"').nth(1) {
-                    test_only.insert(file.parent().unwrap().join(path));
+                    test_only.insert(parent.join(path));
                 }
             } else if !line.starts_with("#[") {
+                if let Some(name) = out_of_line_module(line).filter(|_| in_test_attributes) {
+                    test_only.insert(module_directory.join(format!("{name}.rs")));
+                    test_only.insert(module_directory.join(name));
+                }
                 in_test_attributes = false;
             }
         }
@@ -743,7 +768,7 @@ fn test_only_files(files: &[PathBuf]) -> HashSet<PathBuf> {
 
 /// A file compiled only for tests: a `tests` module, a `*_tests.rs` file, a
 /// submodule of a `tests` module (anything under a `tests/` directory), or a
-/// file a test-only `#[path]` names.
+/// file `test_only_files` names or holds beneath a directory it names.
 fn is_test_file(root: &Path, file: &Path, test_only: &HashSet<PathBuf>) -> bool {
     let name = file.file_name().unwrap().to_string_lossy();
     let under_tests_dir = file
@@ -751,7 +776,10 @@ fn is_test_file(root: &Path, file: &Path, test_only: &HashSet<PathBuf>) -> bool 
         .unwrap()
         .parent()
         .is_some_and(|dir| dir.components().any(|part| part.as_os_str() == "tests"));
-    name == "tests.rs" || name.ends_with("_tests.rs") || under_tests_dir || test_only.contains(file)
+    name == "tests.rs"
+        || name.ends_with("_tests.rs")
+        || under_tests_dir
+        || file.ancestors().any(|path| test_only.contains(path))
 }
 
 /// The lines compiled outside tests: every item under a test-only `cfg`
@@ -942,22 +970,25 @@ fn the_brace_count_ignores_literals_and_comments() {
 #[test]
 fn every_production_store_wide_mutation_is_admitted_or_named_as_owed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&root, &mut files);
-    let test_only = test_only_files(&files);
-
+    // The callback surface publishes agent commits through the same admission.
+    let callback_root = root.join("../../cairn-mcp/src");
     let mut unadmitted = Vec::new();
-    for file in &files {
-        if is_test_file(&root, file, &test_only) {
-            continue;
+    for (root, prefix) in [(&root, ""), (&callback_root, "cairn-mcp/")] {
+        let mut files = Vec::new();
+        rust_files(root, &mut files);
+        let test_only = test_only_files(&files);
+        for file in &files {
+            if is_test_file(root, file, &test_only) {
+                continue;
+            }
+            let text = std::fs::read_to_string(file).unwrap();
+            let relative = file
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            unadmitted.extend(unadmitted_calls(&format!("{prefix}{relative}"), &text));
         }
-        let text = std::fs::read_to_string(file).unwrap();
-        let relative = file
-            .strip_prefix(&root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        unadmitted.extend(unadmitted_calls(&relative, &text));
     }
     unadmitted.sort();
     let mut expected: Vec<String> = OWED
@@ -1002,7 +1033,7 @@ fn run_batch_branch_fences_share_one_capability_predicate() {
         if code.contains("fn run_batch_holds_branch(") {
             definitions.push(relative.clone());
         }
-        if relative != "mcp/handlers/durable_suspend.rs" {
+        if relative != "runs/durable_suspend.rs" {
             for independent in [
                 "commits && !host",
                 "commits || (!verdict_only",
@@ -1015,5 +1046,5 @@ fn run_batch_branch_fences_share_one_capability_predicate() {
             }
         }
     }
-    assert_eq!(definitions, ["mcp/handlers/durable_suspend.rs"]);
+    assert_eq!(definitions, ["runs/durable_suspend.rs"]);
 }

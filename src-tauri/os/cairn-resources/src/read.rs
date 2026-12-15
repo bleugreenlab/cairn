@@ -59,7 +59,7 @@ use super::workflows::{read_workflow, read_workflows_collection};
 use base64::Engine;
 use cairn_common::query::{split_target_query, QueryParam};
 use cairn_common::read::{Affordance, ImageBlock, NaturalUnit};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_platform::stack::off_frame;
 use cairn_uri::{parse_uri, CairnResource};
@@ -801,12 +801,10 @@ pub(crate) async fn agent_sql_read(
 ) -> AdHocRead {
     let on_behalf_of = match (find_query_value(params, "sql"), request.run_id.as_deref()) {
         (Some(_), Some(run_id)) => Some(
-            cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_routed(
-                &orch.db, request,
-            )
-            .await
-            .unwrap_or_else(|_| format!("run {run_id}"))
-            .into(),
+            cairn_core::internal::callback::run_context::lookup_home_uri_routed(&orch.db, request)
+                .await
+                .unwrap_or_else(|_| format!("run {run_id}"))
+                .into(),
         ),
         _ => None,
     };
@@ -1372,10 +1370,9 @@ pub async fn produce_cairn_resource(
         };
         let affordance = affordance_spec_for_kind(address.kind(), Some(&address))
             .map(|spec| affordance_from_spec(spec, &address.to_uri()));
-        let content = cairn_core::internal::mcp::handlers::mcp_resources::handle_mcp_read(
-            orch, request, server, resource,
-        )
-        .await;
+        let content =
+            cairn_mcp::handlers::mcp_resources::handle_mcp_read(orch, request, server, resource)
+                .await;
         return match content {
             Ok(body) => RenderedResource::line(BodyFormat::Markdown, body, None, None, None),
             Err(error) => RenderedResource::failed(error, affordance),
@@ -1416,9 +1413,7 @@ pub async fn produce_cairn_resource(
         Ok(r) => r,
         Err(refusal) => {
             return RenderedResource::failed(
-                cairn_core::internal::mcp::handlers::resources::unparsed_uri_refusal(
-                    &identity, &refusal,
-                ),
+                cairn_mcp::handlers::resources::unparsed_uri_refusal(&identity, &refusal),
                 None,
             )
         }
@@ -1799,7 +1794,7 @@ pub async fn produce_cairn_resource(
     // A renderer that pages its own records keeps `offset`/`limit` under grep:
     // they choose the page grep searches, and only `head_limit` caps matches.
     let renderer_pages = !grep_offset_is_line_window(resource.kind());
-    match cairn_core::internal::mcp::handlers::search::body_grep_payload_with(
+    match cairn_mcp::handlers::search::body_grep_payload_with(
         &split.params,
         allow_glob,
         renderer_pages,
@@ -1885,10 +1880,8 @@ pub async fn produce_cairn_resource(
                 }
             };
             let mut window =
-                match cairn_core::internal::mcp::handlers::search::grep_materialized_body(
-                    &rendered_body,
-                    &payload,
-                ) {
+                match cairn_mcp::handlers::search::grep_materialized_body(&rendered_body, &payload)
+                {
                     Ok(result) => result,
                     // A failed search is not a grep result: rendering it as one
                     // would head an error with a match count.
@@ -2478,7 +2471,7 @@ async fn authorized_attachment_db(
     project: &str,
 ) -> Result<(std::sync::Arc<LocalDb>, String), String> {
     let db = if request.run_id.is_some() {
-        match cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
+        match cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
             .await
         {
             Ok((run, db)) if run.project_key.eq_ignore_ascii_case(project) => db,
@@ -2493,7 +2486,7 @@ async fn authorized_attachment_db(
         orch.db.for_project(project).await
     };
     let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project).await?;
+        cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await?;
     Ok((db, project_id))
 }
 
@@ -2529,7 +2522,7 @@ async fn render_attachment_body(
     reference: &cairn_uri::AttachmentRef,
 ) -> Result<String, String> {
     let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(db, project).await?;
+        cairn_core::internal::callback::run_context::project_id_by_key(db, project).await?;
     let fetched = match cairn_core::attachments::fetch_attachment(
         db,
         &project_id,
@@ -2600,8 +2593,8 @@ async fn grep_chat_transcript(
     orch: &Orchestrator,
     resource: &CairnResource,
     params: &[QueryParam],
-    payload: &cairn_core::internal::mcp::handlers::search::GrepPayload,
-) -> Option<Result<cairn_core::internal::mcp::handlers::search::GrepWindow, String>> {
+    payload: &cairn_mcp::handlers::search::GrepPayload,
+) -> Option<Result<cairn_core::internal::resource_support::values::GrepWindow, String>> {
     if !matches!(
         resource,
         CairnResource::NodeChat { .. }
@@ -3731,7 +3724,7 @@ async fn render_resource_body(
                     exec_seq,
                     &node_id,
                     task_name.as_deref(),
-                    &cairn_core::internal::mcp::handlers::durable_suspend::live_resolvers(orch),
+                    &cairn_core::internal::runs::durable_suspend::live_resolvers(orch),
                 )
                 .await
             }
@@ -3751,7 +3744,7 @@ async fn render_resource_body(
                     number,
                     exec_seq,
                     &node_id,
-                    &cairn_core::internal::mcp::handlers::durable_suspend::live_resolvers(orch),
+                    &cairn_core::internal::runs::durable_suspend::live_resolvers(orch),
                 )
                 .await
             }
@@ -4206,7 +4199,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("skills", &params) {
                 Err(error)
             } else {
-                cairn_core::internal::mcp::handlers::skills_resources::read_skills_collection(
+                cairn_mcp::handlers::skills_resources::read_skills_collection(
                     orch, request, None,
                 )
                 .await
@@ -4216,7 +4209,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("skill", &params) {
                 Err(error)
             } else {
-                cairn_core::internal::mcp::handlers::skills_resources::read_skill(
+                cairn_mcp::handlers::skills_resources::read_skill(
                     orch, request, &skill_id, &path, None,
                 )
                 .await
@@ -4226,7 +4219,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("project skills", &params) {
                 Err(error)
             } else {
-                cairn_core::internal::mcp::handlers::skills_resources::read_skills_collection(
+                cairn_mcp::handlers::skills_resources::read_skills_collection(
                     orch,
                     request,
                     Some(&project),
@@ -4242,7 +4235,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("project skill", &params) {
                 Err(error)
             } else {
-                cairn_core::internal::mcp::handlers::skills_resources::read_skill(
+                cairn_mcp::handlers::skills_resources::read_skill(
                     orch,
                     request,
                     &skill_id,
@@ -4754,7 +4747,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("repl", &params) {
                 Err(error)
             } else {
-                let job_id = cairn_core::internal::mcp::handlers::repl::resolve_node_repl_job_id(
+                let job_id = cairn_mcp::repl::resolve_node_repl_job_id(
                     db, &project, number, exec_seq, &node_id,
                 )
                 .await;
@@ -4763,13 +4756,13 @@ async fn render_resource_body(
                     .and_then(|jid| orch.repl_state.get(jid, &slug));
                 let record = match job_id.as_deref() {
                     Some(jid) => {
-                        cairn_core::internal::mcp::handlers::repl::store::load(db, jid, &slug)
+                        cairn_core::internal::execution::repl::store::load(db, jid, &slug)
                             .await
                             .unwrap_or_default()
                     }
                     None => None,
                 };
-                Ok(cairn_core::internal::mcp::handlers::repl::render_status(
+                Ok(cairn_mcp::repl::render_status(
                     &slug,
                     record.as_ref(),
                     session.as_ref(),
@@ -4848,7 +4841,7 @@ async fn render_resource_body(
                 .map(|page| page.body)
         }).await?,
         CairnResource::Mcp { server, resource } => off_frame(|| async move {
-            cairn_core::internal::mcp::handlers::mcp_resources::handle_mcp_read(
+            cairn_mcp::handlers::mcp_resources::handle_mcp_read(
                 orch, request, server, resource,
             )
             .await
@@ -5368,10 +5361,9 @@ async fn executor_page(
 /// The thread id that proposed tenet `key` in `project`, when it resolves.
 async fn tenet_proposing_thread(orch: &Orchestrator, project: &str, key: &str) -> Option<String> {
     let db = orch.db.for_project(project).await;
-    let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-            .ok()?;
+    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+        .await
+        .ok()?;
     cairn_core::tenets::proposing_thread_id(&db, &project_id, key)
         .await
         .ok()
@@ -5574,7 +5566,7 @@ mod tests {
             installed_version: None,
             override_command: None,
             set_by: None,
-            catalog: vec![cairn_core::internal::mcp::gateway::McpToolDef {
+            catalog: vec![cairn_core::internal::gateway::McpToolDef {
                 name: "look".into(),
                 description: None,
                 input_schema: serde_json::json!({}),
@@ -5696,12 +5688,12 @@ mod tests {
             ("progress.rs", include_str!("progress.rs")),
             ("request_lifecycle.rs", include_str!("request_lifecycle.rs")),
             (
-                "core/mcp_resources.rs",
-                include_str!("../../cairn-core/src/mcp/handlers/mcp_resources.rs"),
+                "cairn-mcp/mcp_resources.rs",
+                include_str!("../../cairn-mcp/src/handlers/mcp_resources.rs"),
             ),
             (
-                "core/skills_resources.rs",
-                include_str!("../../cairn-core/src/mcp/handlers/skills_resources.rs"),
+                "cairn-mcp/skills_resources.rs",
+                include_str!("../../cairn-mcp/src/handlers/skills_resources.rs"),
             ),
             (
                 "core/pages/render.rs",
@@ -5828,8 +5820,9 @@ mod tests {
         let mut observed = std::collections::BTreeMap::new();
         let mut found = Vec::new();
         for (name, source) in sources {
-            // Core's inline test matches Err only to assert a discovery refusal.
-            let source = if name.starts_with("core/") {
+            // Core's and the callback crate's inline tests match Err only to
+            // assert a refusal.
+            let source = if name.starts_with("core/") || name.starts_with("cairn-mcp/") {
                 source.split("#[cfg(test)]").next().unwrap()
             } else {
                 source
@@ -6252,7 +6245,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), Arc::new(index))),
             Arc::new(TestServicesBuilder::new().build()),
             config.path().to_path_buf(),
-            Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         let scope = CairnResource::ProjectSearch {
@@ -6462,7 +6455,7 @@ mod tests {
             )),
             Arc::new(cairn_core::internal::services::testing::TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         let request = read_request();
@@ -6515,7 +6508,7 @@ line2', X'0001020AFF', 2.5),
             db,
             Arc::new(TestServicesBuilder::new().build()),
             worktree.path().to_path_buf(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         (orch, db_dir)
@@ -7259,7 +7252,7 @@ line2', X'0001020AFF', 2.5),
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         // What boot does: the arc's embedded rulings become migrated tenets.
@@ -7402,7 +7395,7 @@ mod transcript_grep_tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build()
     }
@@ -7652,7 +7645,7 @@ mod write_outcome_tests {
         .unwrap();
         let pending = format!(
             "{}\n{CHECKPOINT}",
-            cairn_core::internal::mcp::handlers::write::replay::RESOURCE_PENDING
+            cairn_core::internal::callback::write_replay::RESOURCE_PENDING
         );
         let descriptor = r#"[["cairn:~/todos","append"],["file:src/unconfirmed.rs","patch"]]"#;
         for sql in [
@@ -7676,7 +7669,7 @@ mod write_outcome_tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build()
     }
@@ -7772,7 +7765,7 @@ mod write_outcome_tests {
         let orch = orch().await;
         let pending = format!(
             "{}\n{CHECKPOINT}",
-            cairn_core::internal::mcp::handlers::write::replay::RESOURCE_PENDING
+            cairn_core::internal::callback::write_replay::RESOURCE_PENDING
         );
         orch.db
             .local

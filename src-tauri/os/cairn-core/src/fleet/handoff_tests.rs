@@ -1,9 +1,9 @@
 use super::*;
 use crate::agent_process::process::{RunHandle, RunOccupancy};
-use crate::mcp::handlers::permission::testing::{
+use crate::authorization::permission::testing::{
     desktop_approval, seed_allow_all_permission, test_orchestrator,
 };
-use crate::mcp::handlers::permission::{
+use crate::authorization::permission::{
     resolve_permission_request, test_hooks, AnswerSurface, PermissionAnswer, PermissionDecision,
     PermissionScope,
 };
@@ -86,7 +86,7 @@ async fn fence_orchestrator_for(with_process: bool, payload: serde_json::Value) 
 }
 
 fn parent_answer(decision: PermissionDecision) -> PermissionAnswer {
-    let (actor, appearance) = crate::mcp::handlers::run_context::AuthenticatedAgent {
+    let (actor, appearance) = crate::callback::run_context::AuthenticatedAgent {
         home: "cairn://p/prj/1/1/parent".to_string(),
         run_id: "run-parent".to_string(),
         job_id: "job-parent".to_string(),
@@ -552,7 +552,7 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
         Some("gh pr view".into()),
         Some("gh pr view".into()),
     ];
-    crate::mcp::handlers::run::append_executor_withheld_logins(
+    crate::runs::batches::settlement::append_executor_withheld_logins(
         &orch,
         "executor-1",
         &typed,
@@ -564,13 +564,13 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
     assert_eq!(items[2].exit_code, Some(17));
     assert_eq!(items[3].body, legacy);
     let legacy_offer =
-        crate::mcp::handlers::fence::withheld_login_offer(&orch, "executor-1", "gh pr view");
+        crate::authorization::fence::withheld_login_offer(&orch, "executor-1", "gh pr view");
     assert_eq!(items[4].body, format!("{legacy_note}\n\n{legacy_offer}"));
     let item = &items[1];
     assert!(item.succeeded);
     assert_eq!(item.exit_code, Some(0));
     assert!(item.body.starts_with(raw));
-    let offer = crate::mcp::handlers::fence::withheld_login_offer(&orch, "executor-1", command);
+    let offer = crate::authorization::fence::withheld_login_offer(&orch, "executor-1", command);
     assert_eq!(item.body, format!("{raw}\n\n{refusal}\n\n{offer}"));
     assert!(item.body.contains("read your node's PR artifact"));
     assert!(offer.contains("not available here:"));
@@ -793,7 +793,7 @@ async fn another_crossing_in_an_approved_batch_inherits_the_held_call() {
     let first = raise_denial(&orch, "/outside/first-test-file", CrossingAccess::Write).await;
     assert_eq!(first.await.unwrap(), RunnerCallbackResult::Suspended);
     let (first_id, _, _) = permission(&orch).await;
-    let accepted = crate::mcp::handlers::permission::record_permission_response(
+    let accepted = crate::authorization::permission::record_permission_response(
         &orch.db.local,
         &first_id,
         "allowed",
@@ -986,21 +986,18 @@ async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor()
     let (request_id, _, _) = permission(&orch).await;
     let turns_after = turn_count(&orch).await;
     let delivered_after = delivered.lock().unwrap().len();
-    let again = crate::mcp::handlers::permission::withdraw_permission_request(
+    let again = crate::authorization::handoff::withdraw_permission_request(
         &orch,
         RUN,
         &request_id,
         TOOL_USE,
         Some(TURN),
-        crate::mcp::handlers::permission::WithdrawalCause::BatchSettled,
-        crate::mcp::handlers::permission::HandBackPolicy::Resume,
+        crate::authorization::handoff::WithdrawalCause::BatchSettled,
+        crate::authorization::handoff::HandBackPolicy::Resume,
     )
     .await
     .unwrap();
-    assert_eq!(
-        again,
-        crate::mcp::handlers::permission::Withdrawal::NotPending
-    );
+    assert_eq!(again, crate::authorization::handoff::Withdrawal::NotPending);
     let late = resolve_permission_request(
         &orch,
         &request_id,

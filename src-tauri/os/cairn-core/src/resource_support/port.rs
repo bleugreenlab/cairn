@@ -23,10 +23,10 @@ use super::values::{
     SeedPolicy, ThreadSeed,
 };
 use crate::authorization::prepare::Prepared;
+use crate::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::config::pack;
 use crate::db_records::DbJob;
 use crate::execution::jobs::liveness::WorkObserver;
-use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
 use crate::storage::{AdHocRead, DbResult, LocalDb};
 

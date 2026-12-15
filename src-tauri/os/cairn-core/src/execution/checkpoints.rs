@@ -299,7 +299,7 @@ async fn vouched_version(
     let Confirmer::AgentRun(run_id) = confirmer else {
         return Ok(None);
     };
-    let reader = crate::mcp::handlers::run_context::authenticated_agent_for_run(&orch.db, run_id)
+    let reader = crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id)
         .await
         .map_err(ConfirmError::Failed)?;
     let Some(head) = gated_head(db, job_id).await? else {
@@ -595,8 +595,7 @@ async fn confirmer_facts(
     orch: &Orchestrator,
     run_id: &str,
 ) -> Result<Option<ConfirmerFacts>, String> {
-    let agent =
-        crate::mcp::handlers::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
+    let agent = crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
     let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -672,7 +671,7 @@ async fn journal_refusal(
     let (run_id, attribution, carrier) = match confirmer {
         Confirmer::AgentRun(run_id) => {
             let attribution =
-                crate::mcp::handlers::run_context::authenticated_agent_for_run(&orch.db, run_id)
+                crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id)
                     .await
                     .ok()
                     .and_then(|agent| agent.appearance(now).ok());

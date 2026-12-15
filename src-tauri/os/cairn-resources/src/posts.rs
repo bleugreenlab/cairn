@@ -14,7 +14,7 @@ use cairn_core::internal::resource_support::posts::{
 };
 
 use cairn_common::query::QueryParam;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core::internal::storage::{LocalDb, PostScope};
@@ -98,7 +98,7 @@ fn options(params: &[QueryParam]) -> Result<PostsQuery, String> {
 /// project through an inner join on `jobs.project_id` — so "resolved but
 /// project-less" is not a reachable state and is not special-cased into one.
 ///
-/// [`lookup_run_routed`]: cairn_core::internal::mcp::handlers::run_context::lookup_run_routed
+/// [`lookup_run_routed`]: cairn_core::internal::callback::run_context::lookup_run_routed
 async fn corpus_window(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -111,19 +111,15 @@ async fn corpus_window(
         return Ok(None);
     }
     let (run, _) =
-        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
-            .await?;
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
     // A post's scope is a `projects` row in the LOCAL database — posts are
     // workspace-private and do not sync — so the id the window compares against
     // must come from the same database `create_post` stamped it from, not from
     // the (possibly team) replica that owns the run's rows. Same derivation the
     // feed uses, for the same reason.
-    cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
-        &orch.db.local,
-        &run.project_key,
-    )
-    .await
-    .map(Some)
+    cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, &run.project_key)
+        .await
+        .map(Some)
 }
 
 /// `cairn://posts` — the corpus as the caller may see it.

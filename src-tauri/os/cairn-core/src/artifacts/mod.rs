@@ -1,7 +1,9 @@
-//! Artifact query operations.
+//! Artifact query and persistence operations.
 
+pub mod contract;
 pub mod queries;
 pub(crate) mod review_anchor;
+pub mod writes;
 
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, RowExt};

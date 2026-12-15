@@ -64,7 +64,7 @@ pub(crate) struct LaneClaims {
 
 impl LaneClaims {
     /// How many write waves this registry has opened.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn waves_opened_for_test(&self) -> u64 {
         self.lock().next_wave
     }

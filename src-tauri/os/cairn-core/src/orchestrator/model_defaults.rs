@@ -443,7 +443,7 @@ mod tests {
             db_state,
             services,
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .subscriptions(Arc::new(TempHomes::new(config_dir.join("claude-profiles"))))
         .build()
@@ -514,7 +514,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_embedding_model_nothing_serves_is_refused_and_a_stored_one_survives_its_provider() {
         let (orch, _, key) =
-            crate::orchestrator::embed::tests::workspace_with_hub(Vec::new()).await;
+            crate::orchestrator::embed::testing::workspace_with_hub(Vec::new()).await;
         let refused = orch
             .update_settings(UpdateSettings {
                 embedding_model: Some(Some("no-such-embedder".into())),

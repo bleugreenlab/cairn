@@ -276,10 +276,10 @@ fn json_key_at(
 
 /// A declaration resolved against what one filing asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Resolved {
-    pub(crate) command: String,
-    pub(crate) timeout_ms: u64,
-    pub(crate) declaration: DeclaredAct,
+pub struct Resolved {
+    pub command: String,
+    pub timeout_ms: u64,
+    pub declaration: DeclaredAct,
 }
 
 fn expand(text: &str, values: &BTreeMap<&str, String>) -> String {
@@ -295,7 +295,7 @@ fn expand(text: &str, values: &BTreeMap<&str, String>) -> String {
 /// `read_current(path, jsonKey)` reads a release version's current value at
 /// `defined_by_commit`. Only validated literals reach the command (a release
 /// version's digits and dots, or a declared choice), so no shell syntax does.
-pub(crate) fn resolve(
+pub fn resolve(
     name: &str,
     spec: &ApprovedCommandSpec,
     requested: &BTreeMap<String, String>,
@@ -509,8 +509,8 @@ pub(crate) async fn freeze(
     request: &CallbackRequest,
     target: DeclaredCommandTarget,
 ) -> Result<FencedCommandAct, String> {
-    let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await?;
-    let project_id = crate::mcp::handlers::branch::resolve_current_for_read(orch, request)
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
+    let project_id = crate::runs::branch::resolve_current_for_read(orch, request)
         .await?
         .project_id;
     let config = config_source(orch, &project_id).await?;
@@ -670,7 +670,7 @@ pub(crate) fn card_consequence(
 
 /// SHA-256 of the act's canonical encoding: what its sealed commit's
 /// `Cairn-Request-Act` trailer names.
-pub(crate) fn act_sha(act: &FencedCommandAct) -> Result<String, String> {
+pub fn act_sha(act: &FencedCommandAct) -> Result<String, String> {
     Ok(sha256_hex(super::encode_act(act)?.as_bytes()))
 }
 
@@ -821,7 +821,7 @@ pub(crate) fn sealed_reads_resolved(
 
 /// A reported landed commit is on the default branch and is this act's
 /// landing.
-pub(crate) async fn verify_landed(
+pub async fn verify_landed(
     orch: &Orchestrator,
     act: &FencedCommandAct,
     commit: &str,

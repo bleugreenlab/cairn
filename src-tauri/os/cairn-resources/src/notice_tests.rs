@@ -1,6 +1,6 @@
 use super::produce_cairn_resource;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::gates::sweep::testing::{env, resolve_issue};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
 use serde_json::json;
 
 fn request() -> McpCallbackRequest {
@@ -115,7 +115,7 @@ async fn notice_mutation_attributes_operator_and_thread_and_rejects_unverified()
     use super::mutations::dispatch::thread_adoption_tests::{add_thread, thread_run};
     use super::mutations::dispatch_resource_change;
     use cairn_common::protocol::DispatchOrigin;
-    use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
+    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 
     let env = env("notice-mutation-boundary.db").await;
     add_thread(&env, "notice-thread", "maintenance").await;

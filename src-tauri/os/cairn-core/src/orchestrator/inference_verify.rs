@@ -3769,7 +3769,7 @@ machines:
             state,
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

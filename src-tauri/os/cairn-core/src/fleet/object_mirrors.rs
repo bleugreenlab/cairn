@@ -499,7 +499,7 @@ impl Fleet {
 }
 
 impl Orchestrator {
-    pub(crate) fn replicate_object_commit(&self, repository: &RepositoryIdentity, commit: &str) {
+    pub fn replicate_object_commit(&self, repository: &RepositoryIdentity, commit: &str) {
         let queued = self.fleet.queue_replication(repository, commit);
         if !queued.is_empty() {
             let fleet = self.fleet.clone();

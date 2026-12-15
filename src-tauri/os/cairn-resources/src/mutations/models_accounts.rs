@@ -24,7 +24,7 @@ use cairn_models::interface::{ModelScope, Models};
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::Value;
 
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::account_events::SignInInitiator;
 use cairn_core::internal::orchestrator::Orchestrator;
 
@@ -371,8 +371,7 @@ pub(crate) async fn authorize_sign_in(
 ) -> Result<SignInInitiator, String> {
     let event_id = authorize_account_change(orch, request, authority).await?;
     let agent =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await?;
+        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let (principal, appearance) = agent.appearance(orch.services.clock.now())?;
     SignInInitiator::attributed(principal, appearance, event_id)
 }

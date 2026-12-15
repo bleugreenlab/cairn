@@ -332,7 +332,7 @@ pub async fn serve_filing(
             return None;
         }
     }
-    let resolution = crate::mcp::handlers::branch::resolve_current_for_read(orch, request)
+    let resolution = crate::runs::branch::resolve_current_for_read(orch, request)
         .await
         .ok()?;
     let (project_key, repository) = project_scope(orch, &resolution.project_id).await?;
@@ -349,7 +349,7 @@ pub async fn serve_filing(
     if rendered.failed {
         return None;
     }
-    let home = crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
+    let home = crate::callback::run_context::lookup_home_uri_routed(&orch.db, request)
         .await
         .unwrap_or_default();
     use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};

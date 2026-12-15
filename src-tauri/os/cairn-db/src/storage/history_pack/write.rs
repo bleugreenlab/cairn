@@ -604,7 +604,7 @@ enum PageBody {
     Events {
         run: String,
         rows: Vec<StoredRow>,
-        gathered: Gathered,
+        gathered: Box<Gathered>,
         vibes: Vec<(i64, Map<String, Json>)>,
         read_tokens: Vec<(i64, Map<String, Json>)>,
     },
@@ -771,7 +771,7 @@ impl HistoryPacker {
                         body: PageBody::Events {
                             run: run_id,
                             rows,
-                            gathered,
+                            gathered: Box::new(gathered),
                             vibes,
                             read_tokens,
                         },
@@ -886,7 +886,7 @@ impl HistoryPacker {
                 read_tokens,
             } => {
                 let stored: Vec<Event> = rows.iter().map(|row| row.event.clone()).collect();
-                let reconstructed = finish_gathered(gathered, stored);
+                let reconstructed = finish_gathered(*gathered, stored);
                 let event_rows = rows.len() as u64;
                 let tally = self.run_tally.entry(run.clone()).or_default();
                 for (row, (event, outcome)) in rows.into_iter().zip(reconstructed) {

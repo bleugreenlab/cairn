@@ -140,7 +140,7 @@ fn merge_tree(
                 Err("merge-tree reported success without a tree".into())
             }
         }
-        Some(1) => crate::pr_data::helpers::merge_tree_conflict_paths(&stdout)
+        Some(1) => crate::merge_requests::helpers::merge_tree_conflict_paths(&stdout)
             .map(Merge::Conflict)
             .ok_or_else(|| "merge-tree returned no usable conflict record".into()),
         _ => Err(format!(

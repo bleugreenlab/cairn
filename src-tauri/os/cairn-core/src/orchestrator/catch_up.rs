@@ -568,7 +568,7 @@ pub(crate) async fn clear_for_issue_conn(
 
 /// End a landed branch's mode, right after its landing is recorded. Advisory:
 /// the lazy expiry in [`mode_for`] ends it on the next read regardless.
-pub(crate) async fn end_on_landing(
+pub async fn end_on_landing(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -651,7 +651,7 @@ pub fn unreviewed_base_paths(
 
 /// [`mode_for`] against the database that owns the project, for callers that
 /// hold an orchestrator rather than a database (the landing).
-pub(crate) async fn mode_for_project(
+pub async fn mode_for_project(
     orch: &crate::orchestrator::Orchestrator,
     project_id: &str,
     store: &Path,
@@ -745,7 +745,7 @@ pub async fn landing_review_gate(
 }
 
 /// Record a landing's catch-up merge in the branch's audit trail. Advisory.
-pub(crate) async fn record_landing_merged(
+pub async fn record_landing_merged(
     orch: &crate::orchestrator::Orchestrator,
     mode: &CatchUpMode,
     store: &Path,

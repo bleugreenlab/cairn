@@ -4,7 +4,7 @@
 
 pub use super::testing::*;
 use super::*;
-use crate::mcp::handlers::run_context::AuthenticatedAgent;
+use crate::callback::run_context::AuthenticatedAgent;
 use crate::services::testing::CapturingEmitter;
 use cairn_common::identity::PrincipalRef;
 const CHANNELS: &str = "t-channels";

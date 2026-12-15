@@ -72,7 +72,7 @@
 //! no movement and no merge list.
 
 mod bouts;
-pub(crate) mod config_publication;
+pub mod config_publication;
 mod corroboration;
 mod incident_sources;
 mod incidents;
@@ -2256,7 +2256,7 @@ async fn refresh_default_branch(
             &store,
             &[default_branch],
             "main cadence canonical refresh",
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+            crate::orchestrator::STORE_LOCK_TIMEOUT,
         )
         .await?;
     let guard = orch
@@ -9268,7 +9268,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let lane = linux_lane();
@@ -9537,7 +9537,7 @@ mod tests {
     }
 
     async fn failed_preload_recovery(result_first: bool, reject_loss: bool) {
-        use crate::mcp::handlers::run::adopted::{adopt, Adoption};
+        use crate::runs::batches::adopted::{adopt, Adoption};
         use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage};
 
         let root = tempfile::tempdir().unwrap();
@@ -9571,7 +9571,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         orch.fleet.await_restart_adoptions_loaded().await;
@@ -9822,7 +9822,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         orch.fleet.await_restart_adoptions_loaded().await;
@@ -10009,7 +10009,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let claim = adoption_claim("running");
@@ -12396,7 +12396,7 @@ mod tests {
                     .build(),
             ),
             root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         (orch, db)

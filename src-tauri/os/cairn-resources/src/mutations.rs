@@ -34,7 +34,7 @@ pub(crate) use models_accounts::{
 pub(crate) use projects::project_write_crossing_path;
 pub(crate) use settings::workspace_settings_authority;
 
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationFailure;
 use cairn_uri::{classify_uri, CairnResource};
@@ -200,7 +200,7 @@ pub(super) async fn target_resource_for_request(
         None => target,
     };
     let resource = classify_uri(&target).map_err(|refusal| {
-        cairn_core::internal::mcp::handlers::resources::unparsed_uri_refusal(&target, &refusal)
+        cairn_mcp::handlers::resources::unparsed_uri_refusal(&target, &refusal)
     })?;
     cairn_uri::delegate_thread_descendant(resource)
 }

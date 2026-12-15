@@ -104,7 +104,7 @@ pub fn validate(page: &Value) -> Result<(), String> {
         badge?;
     }
     let schema = crate::output_schemas::load_embedded_preset_schema(PAGE_ARTIFACT_TYPE)?;
-    crate::mcp::handlers::comments_artifacts::validate_against_schema(&schema, page)
+    crate::artifacts::writes::validate_against_schema(&schema, page)
         .map_err(|error| error.replacen("Artifact does not match", "Page does not match", 1))?;
 
     let files = page

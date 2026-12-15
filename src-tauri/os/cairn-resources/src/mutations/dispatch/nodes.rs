@@ -1,7 +1,7 @@
 //! Bare-node patch dispatch for session control and PR publication/resolution.
 
 use super::super::{build_failure, payload_str};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
@@ -62,7 +62,7 @@ pub(super) async fn dispatch(
                     "payload.action must be a string (stop|retry|merge|close|refresh|publish)",
                 )
             })?;
-            let precondition = cairn_core::pr_data::actions::parse_merge_precondition(
+            let precondition = cairn_core::merge_requests::resolution::parse_merge_precondition(
                 payload.get("precondition"),
                 action,
             )
@@ -139,12 +139,10 @@ pub(super) async fn dispatch(
                     format!("Queued PR publication retry for {node_id} on the same node")
                 }
             } else {
-                let mr_context = cairn_core::pr_data::actions::try_resolve_mr_context_for_job(
-                    &orch.db.local,
-                    &owner_id,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?;
+                let mr_context =
+                    cairn_pr::actions::try_resolve_mr_context_for_job(&orch.db.local, &owner_id)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
                 let Some(mr_context) = mr_context else {
                     return Err(build_failure(
                         index,
@@ -174,7 +172,7 @@ pub(super) async fn dispatch(
                                 .unwrap_or_default();
                             format!("Would merge PR for {node_id}{suffix}{gate}")
                         } else {
-                            cairn_core::pr_data::actions::merge_pr_for_job_preserving_run(
+                            cairn_pr::actions::merge_pr_for_job_preserving_run(
                                 orch,
                                 &owner_id,
                                 method,
@@ -188,12 +186,12 @@ pub(super) async fn dispatch(
                     }
                     "close" => {
                         if dry_run {
-                            cairn_core::pr_data::actions::close_preview(
-                                cairn_core::pr_data::actions::assess_close(orch, &owner_id).await,
+                            cairn_pr::close::close_preview(
+                                cairn_pr::close::assess_close(orch, &owner_id).await,
                                 &node_id.to_string(),
                             )
                         } else {
-                            cairn_core::pr_data::actions::close_pr_for_job(
+                            cairn_pr::close::close_pr_for_job(
                                 orch,
                                 &owner_id,
                                 resolution_attribution(orch, request).await,
@@ -207,17 +205,17 @@ pub(super) async fn dispatch(
                             format!("Would refresh PR for {node_id}")
                         } else {
                             let barrier =
-                                cairn_core::internal::mcp::handlers::run::held::job_commit_barrier(orch, &owner_id)
+                                cairn_core::internal::runs::batches::held::job_commit_barrier(orch, &owner_id)
                                     .await;
                             let cache =
-                                cairn_core::pr_data::actions::refresh_pr_for_job(orch, &owner_id)
+                                cairn_pr::actions::refresh_pr_for_job(orch, &owner_id)
                                     .await
                                     .map_err(|error| {
                                         build_failure(index, item, barrier.prefix(error))
                                     })?;
                             barrier.prefix(format!(
                                 "Refreshed {} for {node_id}",
-                                cairn_core::pr_data::publication::refreshed_summary(&cache)
+                                cairn_core::merge_requests::snapshot::refreshed_summary(&cache)
                             ))
                         }
                     }
@@ -225,7 +223,7 @@ pub(super) async fn dispatch(
                         if dry_run {
                             format!("Would publish the PR branch for {node_id}")
                         } else {
-                            cairn_core::pr_data::actions::publish_pr_branch_for_job(orch, &owner_id)
+                            cairn_pr::actions::publish_pr_branch_for_job(orch, &owner_id)
                                 .await
                                 .map_err(|error| build_failure(index, item, error))?
                         }

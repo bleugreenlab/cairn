@@ -16,7 +16,7 @@
 use cairn_common::authorization::{AuthorityGrant, AuthorityLifetime};
 use cairn_common::identity::PrincipalRef;
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 

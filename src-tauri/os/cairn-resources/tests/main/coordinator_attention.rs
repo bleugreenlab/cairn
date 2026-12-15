@@ -3,8 +3,7 @@
 
 use crate::common;
 use crate::coordinator_attention_fixtures::*;
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::LocalDb;
@@ -13,6 +12,7 @@ use cairn_core::models::{
     RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeSnapshot, RecipeTrigger,
     TriggerContext, TriggerType,
 };
+use cairn_mcp::dispatch::dispatch_tool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;

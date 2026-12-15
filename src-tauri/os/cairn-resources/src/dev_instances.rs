@@ -384,7 +384,7 @@ async fn query_pid(instance: &DevInstance) -> Result<u32, String> {
 
 /// Parse the `process_info` callback result — a bare process id — into a pid.
 fn parse_pid_body(result: &str) -> Result<u32, String> {
-    if result.trim() == cairn_core::dispatch::NO_ATTACHED_UI_PID {
+    if result.trim() == cairn_mcp::dispatch::NO_ATTACHED_UI_PID {
         return Err("no desktop UI is attached; launch or reconnect the dev GUI".to_string());
     }
     result

@@ -9,11 +9,15 @@ use crate::common;
 
 use std::sync::Arc;
 
-use crate::common::{
-    change_resource as change, config_dir, orchestrator, project_resource_fixture,
-    read_resource as read, register_project_library, resource_orchestrator_fixture,
-    trust_project_library, untrusted_refusal,
-};
+use crate::callback_fixtures::change_resource as change;
+use crate::callback_fixtures::read_resource as read;
+use crate::common::config_dir;
+use crate::common::orchestrator;
+use crate::common::project_resource_fixture;
+use crate::common::register_project_library;
+use crate::common::resource_orchestrator_fixture;
+use crate::common::trust_project_library;
+use crate::common::untrusted_refusal;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde_json::json;

@@ -641,7 +641,7 @@ mod tests {
             dbs,
             services,
             config_dir.to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

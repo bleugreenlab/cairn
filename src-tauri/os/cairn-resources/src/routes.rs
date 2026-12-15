@@ -1,7 +1,7 @@
 use crate::library_scope::LibraryScope;
 use cairn_common::query::QueryParam;
 use cairn_core::config::{routes as cfg, ConfigResult};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::{RouteDefinition, RouteNodeConfig, RouteSink};
 use cairn_uri::*;

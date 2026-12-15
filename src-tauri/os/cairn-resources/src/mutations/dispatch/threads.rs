@@ -2,7 +2,7 @@
 
 use super::super::{build_failure, payload_non_empty_str};
 use super::append_payload;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::thread_name::validate_thread_name;
@@ -183,9 +183,7 @@ async fn thread_write_scope(
     project: &str,
     home: &cairn_uri::ThreadHome,
 ) -> Result<(WriteScope, Writer), String> {
-    use cairn_core::internal::mcp::handlers::run_context::{
-        lookup_home_uri_routed, lookup_run_routed,
-    };
+    use cairn_core::internal::callback::run_context::{lookup_home_uri_routed, lookup_run_routed};
     let (db, project_id) = project_id(orch, project).await?;
     let thread = thread_by_home(&db, &project_id, home).await?;
     let mut scope = WriteScope {
@@ -286,7 +284,7 @@ pub(super) async fn run_thread_id(
     request: &McpCallbackRequest,
 ) -> Option<String> {
     let (context, context_db) =
-        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
             .await
             .ok()?;
     owning_thread_id(&context_db, &context.job_id)
@@ -302,7 +300,7 @@ pub(super) async fn run_thread_home(
     request: &McpCallbackRequest,
 ) -> Option<String> {
     let (context, db) =
-        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
             .await
             .ok()?;
     let thread_id = owning_thread_id(&db, &context.job_id).await.ok()??;
@@ -336,7 +334,7 @@ impl ReportingLine {
         request: &McpCallbackRequest,
         content: &str,
     ) -> Result<String, String> {
-        let id = cairn_core::internal::mcp::handlers::messages::append_thread_message(
+        let id = cairn_core::internal::messages::send::append_thread_message(
             orch,
             request,
             &self.project,
@@ -355,10 +353,9 @@ impl ReportingLine {
             .await
             .map_err(|error| error.to_string())?;
         Ok(match number {
-            Some(number) => cairn_core::internal::mcp::handlers::messages::message_uri(
-                &self.project,
-                number as u64,
-            ),
+            Some(number) => {
+                cairn_core::internal::messages::send::message_uri(&self.project, number as u64)
+            }
             None => format!("{}/messages (message {id})", self.parent),
         })
     }
@@ -397,7 +394,7 @@ pub(super) async fn child_reporting_line(
         return Ok(None);
     }
     let (context, db) =
-        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
             .await
             .map_err(unread)?;
     #[cfg(test)]
@@ -594,8 +591,7 @@ pub(super) async fn project_id(
     project: &str,
 ) -> Result<(std::sync::Arc<cairn_db::storage::LocalDb>, String), String> {
     let db = orch.db.for_project(project).await;
-    let id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project).await?;
+    let id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await?;
     Ok((db, id))
 }
 
@@ -723,7 +719,7 @@ async fn mutate_db_grant(
     let by = if request.row_write_origin().is_some() {
         "operator".to_string()
     } else {
-        cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
+        cairn_core::internal::callback::run_context::lookup_home_uri_routed(&orch.db, request)
             .await
             .map_err(|e| build_failure(index, item, e))?
     };

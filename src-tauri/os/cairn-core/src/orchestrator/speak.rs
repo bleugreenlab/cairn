@@ -28,7 +28,7 @@ use super::Orchestrator;
 
 /// A finished clip: one playable file's bytes and how it was made.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Spoken {
+pub struct Spoken {
     /// A complete file: MP3 frames, chained Ogg Opus, or PCM wrapped in WAV.
     pub audio: Vec<u8>,
     /// The format the provider served, before any WAV wrapping.
@@ -39,7 +39,7 @@ pub(crate) struct Spoken {
 
 impl Spoken {
     /// The file extension and media type the clip is stored under.
-    pub(crate) fn file_type(&self) -> (&'static str, &'static str) {
+    pub fn file_type(&self) -> (&'static str, &'static str) {
         match self.format.encoding {
             AudioEncoding::Mp3 => ("mp3", "audio/mpeg"),
             AudioEncoding::Opus => ("ogg", "audio/ogg"),
@@ -51,7 +51,7 @@ impl Spoken {
 /// How far one clip may go before it is dropped: past `deadline`, or past
 /// `max_bytes` of audio (the most an attachment holds).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ClipLimits {
+pub struct ClipLimits {
     pub deadline: Instant,
     pub max_bytes: usize,
 }
@@ -61,7 +61,7 @@ impl Orchestrator {
     /// names none), narrowed to `provider`'s offers when given, as one clip
     /// within `limits`. Blocking: it holds the provider's stream until the
     /// clip ends.
-    pub(crate) fn speak_blocking(
+    pub fn speak_blocking(
         &self,
         project_id: Option<&str>,
         model: Option<&str>,

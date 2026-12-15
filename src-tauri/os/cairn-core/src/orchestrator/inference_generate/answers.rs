@@ -11,8 +11,8 @@ use cairn_inference::OperatorAnswer;
 use serde_json::Value;
 
 use super::GenerationRow;
+use crate::authorization::permission::{answerer_label, is_operator_transport};
 use crate::channels::ledger::{self, AskResolution};
-use crate::mcp::handlers::permission::{answerer_label, is_operator_transport};
 use crate::models::question::{PromptAnswers, Question};
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
@@ -145,8 +145,8 @@ mod tests {
 
     use super::super::{insert_generation, RUNNING};
     use super::*;
-    use crate::mcp::handlers::planning::{answer_prompt_payload, ask_questions};
-    use crate::mcp::types::{AskUserPayload, McpCallbackRequest};
+    use crate::authorization::prompts::{answer_prompt_payload, ask_questions};
+    use crate::callback::types::{AskUserPayload, McpCallbackRequest};
     use crate::models::question::QuestionOption;
     use crate::turns::queries::ResolutionProvenance;
 
@@ -188,7 +188,7 @@ mod tests {
     /// (job `j-gen`, run `r-gen`) and its ancestor `builder`, and open
     /// generation `g1`.
     async fn seeded() -> Orchestrator {
-        let orch = crate::mcp::handlers::permission::tests::test_orchestrator().await;
+        let orch = crate::authorization::permission::tests::test_orchestrator().await;
         let db = &orch.db.local;
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",

@@ -32,14 +32,14 @@ use tracing::Instrument;
 
 use super::diff::{diff_data_between, escape_table, filter_patch, short, RangeDiff};
 use super::files::{dedupe_file_changes_by_path, push_file_change_table, FileChangeRow};
-use cairn_core::internal::mcp::handlers::branch::{
-    resolve_current_for_read, resolve_for_project_read, BranchResolution,
-};
-use cairn_core::internal::mcp::handlers::read::overlay::ByteLru;
-use cairn_core::internal::mcp::handlers::run_context::project_id_by_key;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::run_context::project_id_by_key;
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::git::overlay::ByteLru;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
+use cairn_core::internal::runs::branch::{
+    resolve_current_for_read, resolve_for_project_read, BranchResolution,
+};
 
 /// Rendered answers held across reads, by bytes.
 const ANSWER_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -459,7 +459,7 @@ async fn resolve_from(
         return resolve_named(orch, project_id, "from", requested).await;
     }
     let caller_base = if request.run_id.as_deref().is_some_and(|id| !id.is_empty()) {
-        cairn_core::internal::mcp::handlers::branch::current_base_branch(orch, request)
+        cairn_core::internal::runs::branch::current_base_branch(orch, request)
             .await
             .ok()
             .filter(|(caller_project, _)| caller_project == project_id)

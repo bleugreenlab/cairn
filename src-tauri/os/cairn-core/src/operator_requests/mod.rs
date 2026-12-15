@@ -35,8 +35,8 @@ use cairn_db::storage::requests as store;
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::{json, Value};
 
-use crate::mcp::handlers::branch::{commit_revision, not_reachable_on_main};
 use crate::orchestrator::Orchestrator;
+use crate::runs::branch::{commit_revision, not_reachable_on_main};
 use crate::security::Sanitizer;
 use crate::storage::RowExt;
 use crate::threads::headlines;
@@ -314,7 +314,7 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
     if request.row_write_origin().is_some() {
         return Err("Operator requests must be filed by an authenticated issue or thread run, not a page or service".into());
     }
-    let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let parsed = parse_uri(&agent.home);
     let service_home = match parsed.as_ref().and_then(cairn_uri::thread_home_path) {
         Some((_, _, path)) => path.first().is_some_and(|part| part == "services"),
@@ -323,7 +323,7 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
     if service_home {
         return Err("Services cannot file operator requests as a thread".into());
     }
-    let (ctx, db) = crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (ctx, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request).await?;
     if matches!(ctx.agent_config_id.as_deref(), Some("service" | "action")) {
         return Err("Services cannot file operator requests as a thread".into());
     }
@@ -1671,10 +1671,9 @@ pub(crate) async fn accept_with(
                     sequence: scratch.head_seq,
                 }),
             };
-            let repo =
-                crate::mcp::handlers::branch::project_repository_path(orch, &inputs.project_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
+            let repo = crate::runs::branch::project_repository_path(orch, &inputs.project_id)
+                .await
+                .map_err(|error| error.to_string())?;
             let pin = fenced_command::commit_pin::stage(
                 &repo,
                 &inputs.request_id,

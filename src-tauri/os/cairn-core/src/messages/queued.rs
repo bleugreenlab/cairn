@@ -71,7 +71,7 @@ impl QueuedMessage {
             .map(|receipt| {
                 serde_json::from_value(serde_json::Value::String(receipt.surface.clone()))
                     .map(|surface| {
-                        crate::mcp::handlers::permission::answerer_label(
+                        crate::authorization::permission::answerer_label(
                             surface,
                             receipt.actor.as_deref(),
                             receipt.provider.as_deref(),

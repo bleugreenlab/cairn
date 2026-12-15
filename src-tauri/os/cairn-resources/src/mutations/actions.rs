@@ -7,7 +7,7 @@
 //! read-only — the underlying queries reject patch/delete on them.
 
 use cairn_core::action_configs::queries as action_queries;
-use cairn_core::internal::mcp::handlers::run_context;
+use cairn_core::internal::callback::run_context;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{CreateActionConfig, UpdateActionConfig};
 

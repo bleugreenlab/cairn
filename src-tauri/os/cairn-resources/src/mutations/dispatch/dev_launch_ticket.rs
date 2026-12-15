@@ -11,14 +11,14 @@
 //! terminal what it was refused directly.
 
 use super::super::build_failure;
+use cairn_core::internal::authorization::fence::fence_policy_for_run;
+use cairn_core::internal::authorization::fence::{resolve_run_fence, RunFenceResolution};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::dev_instances::launch_ticket::{self, Issuer, TerminalIssuer};
-use cairn_core::internal::mcp::handlers::fence::{resolve_run_fence, RunFenceResolution};
-use cairn_core::internal::mcp::handlers::permission::fence_policy_for_run;
-use cairn_core::internal::mcp::handlers::terminal::run_less_terminal_for_session;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::models::Fence;
+use cairn_mcp::terminal::run_less_terminal_for_session;
 use cairn_uri::CairnResource;
 
 const DENY_REFUSAL: &str = "fence denies crossings, and a dev instance's runtime runs outside it";
@@ -132,7 +132,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build()
     }

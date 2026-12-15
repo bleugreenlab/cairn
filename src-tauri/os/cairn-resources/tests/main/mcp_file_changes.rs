@@ -4,14 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cairn_core::internal::backends::replayed_anthropic_context_for_test;
-use cairn_core::internal::db::DbState;
-use cairn_core::internal::jj;
-use cairn_core::internal::mcp::handlers::read::handle_read_file;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::handlers::write::replay::{
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::callback::write_replay::{
     gate_resource_item, gate_settled_delivery, ItemPhase,
 };
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::db::DbState;
+use cairn_core::internal::jj;
 use cairn_core::internal::orchestrator::lifecycle;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::services::testing::{MockHttpClient, TestServicesBuilder};
@@ -22,6 +20,8 @@ use cairn_core::models::{
     TriggerType,
 };
 use cairn_db::turso::params;
+use cairn_mcp::handlers::read::handle_read_file;
+use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;
 
 // The change/write path seals and discards through the jj VCS seam, so a
@@ -343,7 +343,7 @@ async fn a_write_whose_branch_moves_before_its_seal_is_written_again_under_the_l
     let id = "branch-moves-before-seal";
     record_write_call(&repo.orch.db.local, id, &request.payload).await;
     request.tool_use_id = Some(id.into());
-    let (reached, resume) = cairn_core::internal::mcp::handlers::write::test_pause::before_seal(id);
+    let (reached, resume) = cairn_mcp::handlers::write::test_pause::before_seal(id);
     let write = cairn_common::task::spawn(async move { handle_write(&orch, &request).await });
     tokio::time::timeout(std::time::Duration::from_secs(60), reached.notified())
         .await
@@ -394,8 +394,7 @@ async fn a_file_seal_checks_acceptance_debt_that_appeared_after_patch_interpreta
             request.run_id = Some("run-change".into());
             request.tool_use_id = Some(id.clone());
             record_write_call(&repo.orch.db.local, &id, &request.payload).await;
-            let (reached, resume) =
-                cairn_core::internal::mcp::handlers::write::test_pause::before_seal(&id);
+            let (reached, resume) = cairn_mcp::handlers::write::test_pause::before_seal(&id);
             let orch = repo.orch.clone();
             let write =
                 cairn_common::task::spawn(async move { handle_write(&orch, &request).await });
@@ -477,12 +476,9 @@ async fn a_locked_write_adopts_three_owner_publications_without_spending_race_re
     request.run_id = Some("run-change".into());
     record_write_call(&repo.orch.db.local, id, &request.payload).await;
     request.tool_use_id = Some(id.into());
-    let observations =
-        cairn_core::internal::mcp::handlers::write::test_pause::observe_interpretations(id);
-    let (optimistic, resume_optimistic) =
-        cairn_core::internal::mcp::handlers::write::test_pause::before_seal(id);
-    let (locked, resume_locked) =
-        cairn_core::internal::mcp::handlers::write::test_pause::before_locked_write(id);
+    let observations = cairn_mcp::handlers::write::test_pause::observe_interpretations(id);
+    let (optimistic, resume_optimistic) = cairn_mcp::handlers::write::test_pause::before_seal(id);
+    let (locked, resume_locked) = cairn_mcp::handlers::write::test_pause::before_locked_write(id);
     let orch = repo.orch.clone();
     let write = cairn_common::task::spawn(async move { handle_write(&orch, &request).await });
     tokio::time::timeout(std::time::Duration::from_secs(60), optimistic.notified())
@@ -552,11 +548,8 @@ async fn an_optimistic_write_restarts_when_only_its_base_coordinate_changes() {
         record_write_call(&repo.orch.db.local, tool_use_id, &request.payload).await;
         request.tool_use_id = Some(tool_use_id.to_string());
         let interpretations =
-            cairn_core::internal::mcp::handlers::write::test_pause::observe_interpretations(
-                tool_use_id,
-            );
-        let (reached, resume) =
-            cairn_core::internal::mcp::handlers::write::test_pause::before_seal(tool_use_id);
+            cairn_mcp::handlers::write::test_pause::observe_interpretations(tool_use_id);
+        let (reached, resume) = cairn_mcp::handlers::write::test_pause::before_seal(tool_use_id);
         let write = cairn_common::task::spawn(async move { handle_write(&orch, &request).await });
         tokio::time::timeout(std::time::Duration::from_secs(60), reached.notified())
             .await
@@ -667,7 +660,7 @@ async fn a_duplicate_delivery_sealed_inside_the_optimistic_window_replays(atomic
     record_write_call(&repo.orch.db.local, tool_use_id, &payload).await;
 
     let (reached, resume) =
-        cairn_core::internal::mcp::handlers::write::test_pause::after_replay_lookup(tool_use_id);
+        cairn_mcp::handlers::write::test_pause::after_replay_lookup(tool_use_id);
     let orch = repo.orch.clone();
     let mut request = make_request(repo.cwd(), payload.clone());
     request.run_id = Some("run-change".to_string());
@@ -800,7 +793,7 @@ async fn a_different_input_sealed_inside_the_optimistic_window_is_refused() {
     repo.write("other.txt", "keep\n");
     let tool_use_id = "toolu_window_other_input";
     let (reached, resume) =
-        cairn_core::internal::mcp::handlers::write::test_pause::after_replay_lookup(tool_use_id);
+        cairn_mcp::handlers::write::test_pause::after_replay_lookup(tool_use_id);
     let orch = repo.orch.clone();
     let mut request = make_request(repo.cwd(), notes_patch("other.txt", "keep", "changed"));
     request.run_id = Some("run-change".to_string());
@@ -873,7 +866,7 @@ async fn a_carried_id_reused_for_another_resource_input_applies_nothing() {
 /// Once the row can be read, the same redelivery replays.
 #[tokio::test]
 async fn a_resource_redelivery_whose_ledger_row_cannot_be_read_applies_nothing() {
-    use cairn_core::internal::mcp::handlers::write::replay::fail_ledger_reads;
+    use cairn_core::internal::callback::write_replay::fail_ledger_reads;
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");
         return;
@@ -949,8 +942,7 @@ async fn a_resource_claim_inside_a_file_seal_window_leaves_each_its_own_answer()
         "payload": { "content": "cross-kind resource input" }
     }]});
 
-    let (reached, resume) =
-        cairn_core::internal::mcp::handlers::write::test_pause::after_publication(key);
+    let (reached, resume) = cairn_mcp::handlers::write::test_pause::after_publication(key);
     let orch = repo.orch.clone();
     let mut request = make_request(repo.cwd(), file_input.clone());
     request.run_id = Some("run-change".to_string());
@@ -1063,7 +1055,7 @@ async fn a_dispatched_write_keeps_its_entry_identity_through_a_cut_report() {
         cairn_common::protocol::MODEL_FACING_ORIGIN,
     );
     let (delivered, ()) = tokio::join!(
-        cairn_core::internal::dispatch::dispatch_tool(&repo.orch, &request),
+        cairn_mcp::dispatch::dispatch_tool(&repo.orch, &request),
         async {
             gate.entered().await;
             record_write_call(&repo.orch.db.local, "toolu_cut_late", &payload).await;
@@ -1895,8 +1887,7 @@ async fn a_file_batch_with_a_pull_request_action_is_refused_before_anything_appl
     repo.write("action-batch.txt", "before\n");
     repo.seal_base("seed pull-request action specimen");
     bind_remote_pr_to_job(&repo).await;
-    let edits =
-        cairn_core::pr_data::actions::prose_edit_seam::install(repo.project.path(), |_| Ok(()));
+    let edits = cairn_pr::actions::prose_edit_seam::install(repo.project.path(), |_| Ok(()));
     let head = repo.branch_head();
     let store = jj::project_store_dir(repo.config.path(), repo.project.path());
 
@@ -2149,7 +2140,7 @@ async fn orchestrator_with_config(config_dir: &Path) -> Orchestrator {
         db_state,
         services,
         config_dir.to_path_buf(),
-        crate::resource_port(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build()
 }
@@ -3253,7 +3244,7 @@ async fn a_mixed_batch_syncs_its_create_pr_artifact_after_releasing_its_locks() 
     };
     repo.write("notes.txt", "tail\n");
     bind_remote_pr_to_job(&repo).await;
-    let edits = cairn_core::pr_data::actions::prose_edit_seam::install(repo.project.path(), |_| {
+    let edits = cairn_pr::actions::prose_edit_seam::install(repo.project.path(), |_| {
         Err("scripted: GitHub refused the edit".to_string())
     });
 
@@ -3309,8 +3300,7 @@ async fn a_failed_branch_push_leaves_the_deferred_create_pr_sync_unsynced() {
     repo.write("notes.txt", "tail\n");
     bind_remote_pr_to_job(&repo).await;
     repo.break_origin();
-    let edits =
-        cairn_core::pr_data::actions::prose_edit_seam::install(repo.project.path(), |_| Ok(()));
+    let edits = cairn_pr::actions::prose_edit_seam::install(repo.project.path(), |_| Ok(()));
 
     let first = repo
         .change_report_as_tool_use("toolu_deferred_unpublished", file_and_create_pr_payload())
@@ -3875,10 +3865,9 @@ async fn a_mixed_write_whose_file_edit_failed_replays_without_rerunning_its_appe
     let report = handle_write(&repo.orch, &request).await;
     assert!(report.len() > limit, "the report outgrows the limit");
     // What the dispatch boundary does to a report past its client's limit.
-    let fitted = cairn_core::internal::mcp::handlers::write::fit_report_to_delivery(
-        &repo.orch, &request, report, limit,
-    )
-    .await;
+    let fitted =
+        cairn_mcp::handlers::write::fit_report_to_delivery(&repo.orch, &request, report, limit)
+            .await;
     let shown = cairn_common::delivery::change_result_text(&fitted);
     assert!(shown.is_error, "{}", shown.text);
     assert!(
@@ -4268,7 +4257,7 @@ fn kill_for_silence(repo: &ChangeTestRepo) -> tokio::task::JoinHandle<Result<(),
 /// it once, `none`, and the branch is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_cut_off_before_its_commit_is_answered_once_as_nothing_applied() {
-    use cairn_core::internal::dispatch::{serve_delivery, Delivery, DropAction};
+    use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");
         return;
@@ -4283,8 +4272,7 @@ async fn a_write_cut_off_before_its_commit_is_answered_once_as_nothing_applied()
     });
     let request = guarded_request(&repo, tool_use_id, &payload).await;
     let head = repo.branch_head();
-    let (reached, _resume) =
-        cairn_core::internal::mcp::handlers::write::test_pause::before_seal(tool_use_id);
+    let (reached, _resume) = cairn_mcp::handlers::write::test_pause::before_seal(tool_use_id);
     let delivery = Delivery::new();
     let orch = repo.orch.clone();
     let write = cairn_common::task::spawn(serve_delivery(delivery.clone(), async move {
@@ -4322,7 +4310,7 @@ async fn a_write_cut_off_before_its_commit_is_answered_once_as_nothing_applied()
 /// record its row, and the kill answers the call once, `landed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_cut_off_after_its_commit_finishes_and_is_answered_once_as_landed() {
-    use cairn_core::internal::dispatch::{serve_delivery, Delivery, DropAction};
+    use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");
         return;
@@ -4334,8 +4322,7 @@ async fn a_write_cut_off_after_its_commit_finishes_and_is_answered_once_as_lande
         "commit_msg": "landed before the kill"
     });
     let request = guarded_request(&repo, tool_use_id, &payload).await;
-    let (reached, resume) =
-        cairn_core::internal::mcp::handlers::write::test_pause::after_publication(tool_use_id);
+    let (reached, resume) = cairn_mcp::handlers::write::test_pause::after_publication(tool_use_id);
     let delivery = Delivery::new();
     let orch = repo.orch.clone();
     let write = cairn_common::task::spawn(serve_delivery(delivery.clone(), async move {
@@ -4384,7 +4371,7 @@ async fn a_write_cut_off_after_its_commit_finishes_and_is_answered_once_as_lande
 /// answers it `partial`, listing exactly the items that ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mixed_write_cut_off_between_items_stops_there_and_is_answered_partial() {
-    use cairn_core::internal::dispatch::{serve_delivery, Delivery, DropAction};
+    use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");
         return;
@@ -4434,7 +4421,7 @@ async fn a_mixed_write_cut_off_between_items_stops_there_and_is_answered_partial
 /// item instead of being cut off mid-item or running on to the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_uncorrelated_resource_write_cut_off_between_items_stops_there() {
-    use cairn_core::internal::dispatch::{serve_delivery, Delivery, DropAction};
+    use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");
         return;
@@ -4474,10 +4461,12 @@ async fn an_uncorrelated_resource_write_cut_off_between_items_stops_there() {
 /// notice built from it says applied with the commit, never failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_write_parked_in_bookkeeping_reads_applied_with_its_commit() {
-    use cairn_core::internal::dispatch::{
-        finish_delivery, serve_delivery, Delivery, DispatchOutput, DropAction, ItemState,
+    use cairn_core::internal::callback::delivery::{
+        serve_delivery, Delivery, DropAction, ItemState,
     };
+    use cairn_core::internal::callback::dispatch_types::DispatchOutput;
     use cairn_core::internal::security::{Crossing, ObservedSafe};
+    use cairn_mcp::dispatch::finish_delivery;
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");
         return;
@@ -4490,8 +4479,7 @@ async fn a_file_write_parked_in_bookkeeping_reads_applied_with_its_commit() {
     });
     let mut request = guarded_request(&repo, tool_use_id, &payload).await;
     request.callback_id = Some("cb-parked-file".to_string());
-    let (sealing, seal) =
-        cairn_core::internal::mcp::handlers::write::test_pause::before_seal(tool_use_id);
+    let (sealing, seal) = cairn_mcp::handlers::write::test_pause::before_seal(tool_use_id);
     let gate = gate_settled_delivery("run-change", tool_use_id);
     let delivery = Delivery::new();
     let write = {

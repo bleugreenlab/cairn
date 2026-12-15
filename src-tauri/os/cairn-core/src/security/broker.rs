@@ -145,7 +145,7 @@ pub enum CredentialSource {
     /// This desktop's own account credential for the Cairn API.
     AccountDevice,
     /// A bearer the orchestrator minted for one run's agent to present to its
-    /// streamable-HTTP MCP endpoint (`mcp::run_bearer`). `serial` distinguishes
+    /// streamable-HTTP MCP endpoint (`callback::run_bearer`). `serial` distinguishes
     /// the bearers of one run, so each registers its own scrubbing identity.
     RunMcpBearer {
         run_id: String,
@@ -154,7 +154,7 @@ pub enum CredentialSource {
     },
     /// The bearer a pooled Codex app-server's `cairn-cmd` presents: scoped to
     /// that one server's calls, each attributed to its own run by the MCP
-    /// endpoint (`mcp::run_bearer::bind_request_to_pool_thread`).
+    /// endpoint (`callback::run_bearer::bind_request_to_pool_thread`).
     CodexPoolMcpBearer { server_id: String, serial: u64 },
     /// One field of a secret slot the operator supplied on a `secret_slot`
     /// card, resolved by [`slot`] for the consumer its grant binds. Named by
@@ -663,15 +663,17 @@ pub fn mcp_var_is_set(
 ///
 /// `presented_to` is the server URL the token will be sent to; a stored token
 /// whose resource does not cover it is refused rather than returned (see
-/// [`crate::mcp::oauth::store::get_valid_access_token`]).
+/// [`crate::security::mcp_oauth::store::get_valid_access_token`]).
 pub async fn mcp_oauth_token(
     credential_key: &str,
     presented_to: &str,
     purpose: &str,
 ) -> Result<Option<BrokeredSecret>, String> {
-    let Some(value) =
-        crate::mcp::oauth::store::get_valid_access_token(credential_key, Some(presented_to))
-            .await?
+    let Some(value) = crate::security::mcp_oauth::store::get_valid_access_token(
+        credential_key,
+        Some(presented_to),
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -719,7 +721,8 @@ pub async fn pack_oauth_token(
     purpose: &str,
 ) -> Result<Option<BrokeredSecret>, String> {
     let account = crate::web_providers::oauth::account(pack, credential);
-    let Some(value) = crate::mcp::oauth::store::get_valid_access_token(&account, None).await?
+    let Some(value) =
+        crate::security::mcp_oauth::store::get_valid_access_token(&account, None).await?
     else {
         return Ok(None);
     };
@@ -3493,9 +3496,9 @@ mod tests {
             .unwrap()
             .is_none());
         let token = "oa-Ty62Nb17Kc";
-        crate::mcp::oauth::store::save(
+        crate::security::mcp_oauth::store::save(
             &crate::web_providers::oauth::account(pack, credential),
-            &crate::mcp::oauth::store::StoredAuth {
+            &crate::security::mcp_oauth::store::StoredAuth {
                 issuer: None,
                 resource: String::new(),
                 authorization_endpoint: "https://login.test/a".into(),

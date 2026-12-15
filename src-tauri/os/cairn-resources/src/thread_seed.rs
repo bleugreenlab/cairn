@@ -3004,7 +3004,7 @@ async fn open_questions_census(db: &LocalDb, job_id: &str, base_uri: &str, now: 
             // A row with no segment has no address to point at; listing one
             // would hand the reader a URI that resolves to nothing.
             let Some(uri) = segment.as_deref().and_then(|segment| {
-                cairn_core::internal::mcp::handlers::planning::question_uri_under_home(
+                cairn_core::internal::authorization::prompts::question_uri_under_home(
                     base_uri, segment,
                 )
             }) else {
@@ -5181,7 +5181,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             dir.path().join("config"),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .effect_tx(Some(effect_tx))
         .build();
@@ -6319,7 +6319,7 @@ mod tests {
                 Arc::new(DbState::new(db.clone(), search.clone())),
                 Arc::new(TestServicesBuilder::new().build()),
                 dir.path().join("config"),
-                Arc::new(crate::ResourcesHost),
+                crate::test_support::test_surface_ports(),
             )
             .effect_tx(effect_tx)
             .build();

@@ -1,8 +1,8 @@
 //! Moved from cairn-core `routes/feedback_tests.rs`.
 
 use cairn_common::protocol::DispatchOrigin;
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::db::DbState;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
 use cairn_core::internal::services::testing::TestServicesBuilder;
@@ -68,7 +68,7 @@ async fn orchestrator() -> Orchestrator {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        std::sync::Arc::new(cairn_resources::ResourcesHost),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
     std::fs::create_dir_all(orch.config_dir.join("routes")).unwrap();

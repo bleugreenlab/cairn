@@ -192,7 +192,7 @@ impl AgentBackend for AgyBackend {
             .mcp_bearer
             .as_ref()
             .ok_or_else(|| format!("run {run_id} has no MCP bearer to attach Cairn with"))?;
-        if crate::mcp::run_bearer::mcp_credential_env(&config.mcp, bearer)?.is_some() {
+        if crate::callback::run_bearer::mcp_credential_env(&config.mcp, bearer)?.is_some() {
             return Err(
                 "Antigravity attaches Cairn only by process lineage; this host's attachment needs a credential, which Cairn will not write into agy's config"
                     .to_string(),
@@ -215,7 +215,7 @@ impl AgentBackend for AgyBackend {
             &segments,
         );
 
-        let scope = crate::mcp::run_bearer::BearerScope::Run(run_id.clone());
+        let scope = crate::callback::run_bearer::BearerScope::Run(run_id.clone());
 
         let spec = SessionSpec {
             start: config.session_start.clone(),
@@ -1586,7 +1586,7 @@ mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .models_runtime(runtime)
         .build();
@@ -1615,13 +1615,13 @@ mod tests {
         .unwrap();
 
         let home_uri = "cairn://p/PREF/1/1/builder".to_string();
-        let audience = crate::mcp::run_bearer::audience_for_host("127.0.0.1");
+        let audience = crate::callback::run_bearer::audience_for_host("127.0.0.1");
         let mcp_bearer = orch
             .run_bearers
             .mint("run-ref", &home_uri, audience.clone())
             .unwrap();
         let bearer_token =
-            crate::mcp::run_bearer::service_credential(&mcp_bearer, &audience).unwrap();
+            crate::callback::run_bearer::service_credential(&mcp_bearer, &audience).unwrap();
         assert!(orch.run_bearers.verify(&bearer_token, &audience).is_ok());
         let cfg = SessionConfig {
             run_id: "run-ref".to_string(),
@@ -1963,7 +1963,7 @@ mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .models_runtime(runtime)
         .build();
@@ -2010,7 +2010,7 @@ mod tests {
         );
 
         let home_uri = "cairn://p/PREP/1/1/builder".to_string();
-        let audience = crate::mcp::run_bearer::audience_for_host("127.0.0.1");
+        let audience = crate::callback::run_bearer::audience_for_host("127.0.0.1");
         let mcp_bearer = orch.run_bearers.mint(RUN, &home_uri, audience).unwrap();
         let cfg = SessionConfig {
             run_id: RUN.to_string(),

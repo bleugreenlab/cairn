@@ -617,7 +617,7 @@ pub(super) fn stamp_substrate_elapsed(
 /// a wave that outlives the bound keeps running, keeps `/checks` reporting
 /// it as in flight, and records its verdicts (and publishes any fix commit)
 /// on its own, while the caller returns a pending line in its place.
-pub(crate) async fn run_write_checks_after_seal(
+pub async fn run_write_checks_after_seal(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
     cwd: &str,
@@ -707,12 +707,12 @@ async fn run_write_checks_after_seal_for_suite(
 }
 
 /// The commit a write-cadence wave evaluates.
-pub(crate) enum WriteCheckTarget<'a> {
+pub enum WriteCheckTarget<'a> {
     /// The call sealed `commit` on `branch`. `branch` is the resolution the
     /// call prepared against, so its `commit_id` is the branch's PRE-write tip:
     /// only its coordinates are taken, and the wave evaluates `commit`.
     Sealed {
-        branch: &'a crate::mcp::handlers::branch::BranchResolution,
+        branch: &'a crate::runs::branch::BranchResolution,
         commit: &'a str,
     },
     /// The calling session's own branch head, resolved when the wave starts.
@@ -722,16 +722,12 @@ pub(crate) enum WriteCheckTarget<'a> {
 impl WriteCheckTarget<'_> {
     /// The branch resolved AT the sealed commit, or `None` when the wave is to
     /// resolve the session's head itself.
-    pub(super) fn sealed_resolution(
-        &self,
-    ) -> Option<crate::mcp::handlers::branch::BranchResolution> {
+    pub(super) fn sealed_resolution(&self) -> Option<crate::runs::branch::BranchResolution> {
         match self {
-            Self::Sealed { branch, commit } => {
-                Some(crate::mcp::handlers::branch::BranchResolution {
-                    commit_id: (*commit).to_string(),
-                    ..(*branch).clone()
-                })
-            }
+            Self::Sealed { branch, commit } => Some(crate::runs::branch::BranchResolution {
+                commit_id: (*commit).to_string(),
+                ..(*branch).clone()
+            }),
             Self::CurrentHead => None,
         }
     }
@@ -1343,7 +1339,7 @@ pub(super) async fn run_write_checks_after_seal_inner(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
     cwd: &str,
-    sealed_resolution: Option<&crate::mcp::handlers::branch::BranchResolution>,
+    sealed_resolution: Option<&crate::runs::branch::BranchResolution>,
     progress: tokio::sync::watch::Sender<WaveProgress>,
     // Held until this function returns, which is after every verdict the wave
     // records has been recorded.
@@ -1372,7 +1368,7 @@ pub(super) async fn run_write_checks_after_seal_filtered(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
     cwd: &str,
-    sealed_resolution: Option<&crate::mcp::handlers::branch::BranchResolution>,
+    sealed_resolution: Option<&crate::runs::branch::BranchResolution>,
     progress: tokio::sync::watch::Sender<WaveProgress>,
     // Held until this function returns, which is after every verdict the wave
     // records has been recorded.
@@ -1407,7 +1403,7 @@ pub(super) async fn run_owned_write_wave(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
     cwd: &str,
-    sealed_resolution: Option<&crate::mcp::handlers::branch::BranchResolution>,
+    sealed_resolution: Option<&crate::runs::branch::BranchResolution>,
     progress: tokio::sync::watch::Sender<WaveProgress>,
     // Held until this function returns, which is after every verdict the wave
     // records has been recorded.
@@ -1491,7 +1487,7 @@ pub(super) async fn drive_write_wave(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
     cwd: &str,
-    sealed_resolution: Option<&crate::mcp::handlers::branch::BranchResolution>,
+    sealed_resolution: Option<&crate::runs::branch::BranchResolution>,
     progress: tokio::sync::watch::Sender<WaveProgress>,
     // Held until this function returns, which is after every verdict the wave
     // records has been recorded.
@@ -1542,9 +1538,9 @@ pub(super) async fn drive_write_wave(
         .or(sealed_resolution)
     {
         Some(resolution) => resolution.clone(),
-        None => crate::mcp::handlers::branch::resolve_current_for_read(
+        None => crate::runs::branch::resolve_current_for_read(
             orch,
-            &crate::mcp::types::McpCallbackRequest {
+            &crate::callback::types::McpCallbackRequest {
                 run_id: Some(run_context.run_id.clone()),
                 cwd: cwd.to_string(),
                 ..Default::default()
@@ -1916,7 +1912,7 @@ pub(super) async fn drive_write_wave(
     // of them is about the tree that lands, and each check runs once.
     let mut tree_hash = tree_hash;
     let mut commit = sealed_commit.clone();
-    let mut folds: Vec<crate::mcp::handlers::run::PublishedSlotDelta> = Vec::new();
+    let mut folds: Vec<crate::runs::publication::PublishedSlotDelta> = Vec::new();
     // Each fixer whose fix to a pending conflict's files was left out.
     let mut withheld: Vec<(String, Vec<String>)> = Vec::new();
     // Lanes whose answer in hand describes a tree a later fold replaced.
@@ -1941,7 +1937,7 @@ pub(super) async fn drive_write_wave(
                     process_env: &process_env,
                 },
                 keyed[index].0.command.clone(),
-                crate::mcp::handlers::run::check_stream_id(tool_use_id, index),
+                crate::runs::batches::checks::check_stream_id(tool_use_id, index),
             );
             let phase_key = format!("{wave_id}:{index}:fixer");
             let FixerOutcome {
@@ -2214,7 +2210,7 @@ pub(super) async fn drive_write_wave(
                 index,
                 &at,
                 keyed[index].0.command.clone(),
-                crate::mcp::handlers::run::check_stream_id(tool_use_id, index),
+                crate::runs::batches::checks::check_stream_id(tool_use_id, index),
             );
             let phase_key = format!("{wave_id}:{index}:convergence");
             async move {
@@ -2296,7 +2292,7 @@ pub(super) async fn drive_write_wave(
                 index,
                 &at,
                 keyed[index].0.command.clone(),
-                crate::mcp::handlers::run::check_stream_id(tool_use_id, index),
+                crate::runs::batches::checks::check_stream_id(tool_use_id, index),
             );
             let mut finalized = durable::retry("final fixer recording", || {
                 requests::finalize_planned_check_request(orch, &key, &request)
@@ -2710,7 +2706,7 @@ async fn fold_fixer_delta(
     orch: &Orchestrator,
     fold: FixerFold<'_>,
     since: i64,
-) -> Result<crate::mcp::handlers::run::PublishedSlotDelta, FixerFoldFailure> {
+) -> Result<crate::runs::publication::PublishedSlotDelta, FixerFoldFailure> {
     #[cfg(test)]
     if let Some((attempts, storage_failures)) = FOLD_ATTEMPTS
         .lock()
@@ -2750,7 +2746,7 @@ async fn fold_fixer_delta(
     };
     // This narrows a retry after a raced retirement; the publisher still makes
     // the authoritative decision under the store lock immediately before sealing.
-    match crate::mcp::handlers::branch::publication_authority(
+    match crate::runs::branch::publication_authority(
         &orch.db,
         &fold.run_context.job_id,
         Some(&fold.run_context.run_id),
@@ -2758,13 +2754,13 @@ async fn fold_fixer_delta(
     )
     .await
     {
-        crate::mcp::handlers::branch::PublicationAuthority::Authorized => {}
-        crate::mcp::handlers::branch::PublicationAuthority::Retired(reason) => {
+        crate::runs::branch::PublicationAuthority::Authorized => {}
+        crate::runs::branch::PublicationAuthority::Retired(reason) => {
             return Err(FixerFoldFailure::Refused(format!(
                 "Checks: ✗ write-check fold (job retired before the fold's outcome was recorded; not determined. {reason})"
             )))
         }
-        crate::mcp::handlers::branch::PublicationAuthority::Unknown(reason) => {
+        crate::runs::branch::PublicationAuthority::Unknown(reason) => {
             return Err(FixerFoldFailure::Retryable(reason))
         }
     }
@@ -2779,8 +2775,8 @@ async fn fold_fixer_delta(
                 "read the branch's pending conflict before folding: {error}"
             ))
         })?;
-    use crate::mcp::handlers::run::CheckDeltaRefusal;
-    let published = crate::mcp::handlers::run::publish_and_seal_slot_delta_replayable(
+    use crate::runs::publication::CheckDeltaRefusal;
+    let published = crate::runs::publication::publish_and_seal_slot_delta_replayable(
         orch,
         fold.store_dir,
         fold.request,
@@ -3172,7 +3168,7 @@ pub(super) struct FoldRekey<'a> {
 pub(super) async fn rekey_wave_onto_fix(
     orch: &Orchestrator,
     fold: FoldRekey<'_>,
-    fix: &crate::mcp::handlers::run::PublishedSlotDelta,
+    fix: &crate::runs::publication::PublishedSlotDelta,
     claims: &mut WaveClaims,
 ) -> Result<FixedWave, String> {
     let planning = FixReplanning {

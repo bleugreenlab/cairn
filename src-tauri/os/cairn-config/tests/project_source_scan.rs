@@ -81,20 +81,68 @@ fn rust_files(root: &Path, directory: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Test-only items are gated `#[cfg(test)]`, or
+/// `#[cfg(any(test, feature = "test-utils"))]`: a crate's fixtures shared with
+/// its dependents' tests.
+fn is_test_cfg(line: &str) -> bool {
+    matches!(
+        line,
+        "#[cfg(test)]" | "#[cfg(any(test, feature = \"test-utils\"))]"
+    )
+}
+
+/// The name a `mod name;` declaration gives its out-of-line module, if `line`
+/// is one.
+fn out_of_line_module(line: &str) -> Option<&str> {
+    let (visibility, rest) = line.split_once("mod ")?;
+    let visibility = visibility.trim();
+    if !(visibility.is_empty() || visibility.starts_with("pub")) {
+        return None;
+    }
+    let name = rest.strip_suffix(';')?.trim();
+    (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(name)
+}
+
+/// The files and directories an out-of-line module declared under a test-only
+/// `cfg` compiles from: `name.rs` and everything under `name/`, beside the
+/// declaring file when it is a `mod.rs`, `lib.rs` or `main.rs`, and in the
+/// directory named for it otherwise.
+fn test_only_module_paths(files: &[(PathBuf, String)]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for (path, source) in files {
+        let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) else {
+            continue;
+        };
+        let directory = if matches!(stem.to_str(), Some("mod" | "lib" | "main")) {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        let mut gated = false;
+        for line in source.lines().map(str::trim) {
+            if is_test_cfg(line) {
+                gated = true;
+            } else if !line.starts_with("#[") {
+                if let Some(name) = out_of_line_module(line).filter(|_| gated) {
+                    paths.push(directory.join(format!("{name}.rs")));
+                    paths.push(directory.join(name));
+                }
+                gated = false;
+            }
+        }
+    }
+    paths
+}
+
 /// A source file's lines with each test-only item's body blanked, so line numbers
-/// still match the file. Test-only items are gated `#[cfg(test)]`,
-/// or `#[cfg(any(test, feature = "test-utils"))]`: a crate's fixtures
-/// shared with its dependents' tests. Braces are counted naively, which a
+/// still match the file. Braces are counted naively, which a
 /// brace inside a string literal can mislead; the cost is a missed line, never
 /// a false refusal of production code outside a test module.
 fn production_lines(source: &str) -> Vec<&str> {
     let mut lines = source.lines().collect::<Vec<_>>();
     let mut index = 0;
     while index < lines.len() {
-        if !matches!(
-            lines[index].trim(),
-            "#[cfg(test)]" | "#[cfg(any(test, feature = \"test-utils\"))]"
-        ) {
+        if !is_test_cfg(lines[index].trim()) {
             index += 1;
             continue;
         }
@@ -269,15 +317,28 @@ fn project_paths_are_named_only_by_project_source() {
         "scan visited only {} Rust files",
         files.len()
     );
+    let sources = files
+        .into_iter()
+        .map(|path| {
+            let source = std::fs::read_to_string(&path).expect("read source file");
+            (path, source)
+        })
+        .collect::<Vec<_>>();
+    let test_only = test_only_module_paths(&sources);
     let mut findings = Vec::new();
-    for path in &files {
-        let source = std::fs::read_to_string(path).expect("read source file");
+    for (path, source) in &sources {
+        if path
+            .ancestors()
+            .any(|ancestor| test_only.iter().any(|gated| gated == ancestor))
+        {
+            continue;
+        }
         let relative = path
             .strip_prefix(&root)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        scan_file(&relative, &source, &mut findings);
+        scan_file(&relative, source, &mut findings);
     }
     let mut used = vec![false; EXEMPTIONS.len()];
     let refused = findings

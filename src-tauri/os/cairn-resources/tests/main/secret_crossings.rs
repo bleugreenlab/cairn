@@ -2,7 +2,7 @@
 //! cairn-core's `tests/main/secret_crossings.rs`.
 
 use crate::secret_crossings_fixtures::*;
-use cairn_core::internal::dispatch::dispatch_tool;
+use cairn_mcp::dispatch::dispatch_tool;
 
 /// The control for the rejection tests above.
 ///
@@ -56,4 +56,106 @@ async fn credential_shaped_content_that_is_not_registered_reaches_the_handler() 
         output.content
     );
     assert!(output.content.contains(&target.display().to_string()));
+}
+
+/// Tests that ran in cairn-core's integration binary until the callback
+/// handlers they reach moved to cairn-mcp.
+mod callback_surface {
+    use crate::secret_crossings_fixtures::*;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
+    use cairn_mcp::dispatch::dispatch_tool;
+
+    fn read_request(path: &str) -> McpCallbackRequest {
+        McpCallbackRequest {
+            callback_id: None,
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/tmp".to_string(),
+            run_id: Some("run-1".to_string()),
+            tool: "read".to_string(),
+            payload: serde_json::json!({ "path": path }),
+            tool_use_id: None,
+            origin: None,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_model_write_carrying_a_registered_secret_is_refused_before_any_side_effect() {
+        const SECRET: &str = "inbound-JqR7t2Vm9Xa4Zc";
+        let _guard = register("crossing-inbound", SECRET);
+        let (_temp, orch) = fixture().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("leak.txt");
+        let request = write_request(
+            &format!("file:{}", target.display()),
+            &format!("export TOKEN={SECRET}\n"),
+        );
+
+        let output = dispatch_tool(&orch, &request).await.into_inner();
+
+        assert!(
+            output.content.contains("was refused"),
+            "expected a refusal, got: {}",
+            output.content
+        );
+        // The write handler always answers with a change report, successful or not.
+        // Its absence is the evidence that no handler ran at all — which is what
+        // "before any side effect" means, and is stronger than checking one file.
+        assert!(
+            !output.content.contains("\"applied\""),
+            "the handler must never run, so no change report may exist: {}",
+            output.content
+        );
+        // The refusal must not become an oracle for probing the registry.
+        assert!(
+            !output.content.contains(SECRET),
+            "the refusal must not echo the value"
+        );
+        assert!(
+            !output.content.contains("crossing-inbound"),
+            "the refusal must not name which secret matched"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reading_a_file_that_contains_a_registered_secret_returns_it_redacted() {
+        const SECRET: &str = "onread-Cv4Gm8Pk2Zx6Ly";
+        let _guard = register("crossing-read", SECRET);
+        let (_temp, orch) = fixture().await;
+
+        // The file predates the registration and was authored outside the model, so
+        // it is left alone on disk; only what the model *observes* is sanitized.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.env");
+        let on_disk = format!("TOKEN={SECRET}\nSHA=f7d6a7a84a958f847a91f491cdb9908192b9a338\n");
+        std::fs::write(&path, &on_disk).unwrap();
+
+        let output = dispatch_tool(&orch, &read_request(&format!("file:{}", path.display())))
+            .await
+            .into_inner();
+
+        assert!(
+            !output.content.contains(SECRET),
+            "the model must not observe the plaintext: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("[REDACTED]"),
+            "the redaction must be visible, not silent: {}",
+            output.content
+        );
+        assert!(
+            output
+                .content
+                .contains("f7d6a7a84a958f847a91f491cdb9908192b9a338"),
+            "an unrelated content hash must survive untouched: {}",
+            output.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            on_disk,
+            "reading must never rewrite the file on disk"
+        );
+    }
 }

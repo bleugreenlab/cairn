@@ -5,10 +5,13 @@
 //! settled from its durable record the way a restarted runner adopts it, which
 //! reaches the same `settle_run_batch` publication a live result does.
 
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::jj::tests::git_stdout;
-use cairn_core::internal::mcp::handlers::run::slot_publication_testing::*;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::runs::publication::testing::*;
+use cairn_mcp::handlers::run::slot_publication_testing::{
+    bind_adoptable_batch, finish_adopted_batch,
+};
 
 const SECOND_JOB: &str = "job-second";
 const THIRD_JOB: &str = "job-third";
@@ -37,7 +40,7 @@ async fn seed_sibling_jobs(orch: &Orchestrator) {
 /// A committing `write` of one file through the real handler, by `run`'s job,
 /// which must answer without a failure.
 async fn write_lands(orch: &Orchestrator, fx: &Straddle, run: &str, file: &str, content: &str) {
-    let report = cairn_core::internal::mcp::handlers::write::handle_write(
+    let report = cairn_mcp::handlers::write::handle_write(
         orch,
         &McpCallbackRequest {
             answer_bound_ms: None,

@@ -1,16 +1,16 @@
+//! Provider configuration and routing tests. The callback host's web tests
+//! cover fetch and PDF reads through the installed surface.
+
 use super::choices::Settled;
 pub use super::testing::*;
 use super::*;
 use crate::config::secrets::{self, mock_keychain};
-use crate::mcp::oauth::store::{self as oauth_store, StoredAuth};
+use crate::security::mcp_oauth::store::{self as oauth_store, StoredAuth};
 use crate::services::{RealFileSystem, RealGitClient};
 use cairn_packs::provider::http::{self, Inputs, PreparedRequest};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-/// The app's real resource directory: `src-tauri`, holding `packs/`.
-fn app_resources() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
+
 /// A resource dir holding one PDF provider pack named `id`: an MCP server of
 /// the same name, and a binding that hands the URL to its `extract` tool.
 fn fixture_pdf_pack(resources: &Path, id: &str) {
@@ -30,12 +30,7 @@ fn fixture_pdf_pack(resources: &Path, id: &str) {
         ),
     );
 }
-fn provider_of(resolved: Resolved) -> Box<Active> {
-    match resolved {
-        Resolved::Provider(active) => active,
-        other => panic!("expected a provider, got {other:?}"),
-    }
-}
+
 fn secret_present(pack: &str, credential: &str, var: &str) -> bool {
     secrets::has_secret(&secrets::pack_credential_key(pack, credential), var).unwrap()
 }
@@ -442,60 +437,7 @@ fn an_installed_old_cloudflare_gains_browser_run_at_the_boot_sync() {
         .expect("the boot sync installs the newly shipped provider");
     assert_eq!(provider.provider.label, "Cloudflare Browser Run");
 }
-/// The last tool call a [`MockGateway`] saw: server, tool, arguments, timeout.
-type RecordedCall = (String, String, serde_json::Value, Option<u32>);
-/// The text every [`MockGateway`] tool call returns.
-const MOCK_TEXT: &str = "# bmd markdown";
-#[derive(Default)]
-struct MockGateway {
-    last: std::sync::Mutex<Option<RecordedCall>>,
-    /// The server name and URL the last call was handed: which definition of
-    /// a server won shows here.
-    endpoint: std::sync::Mutex<Option<(String, Option<String>)>>,
-}
-#[async_trait::async_trait]
-impl crate::mcp::gateway::McpGateway for MockGateway {
-    async fn list_tools(
-        &self,
-        _: &str,
-        _: &str,
-        _: &crate::security::BrokeredMcpConfig,
-    ) -> Result<crate::mcp::gateway::McpToolCatalog, String> {
-        Ok(Default::default())
-    }
-    async fn list_resources(
-        &self,
-        _: &str,
-        _: &str,
-        _: &crate::security::BrokeredMcpConfig,
-    ) -> Result<Vec<crate::mcp::gateway::McpResourceDef>, String> {
-        Ok(vec![])
-    }
-    async fn read_resource(
-        &self,
-        _: &str,
-        _: &str,
-        _: &crate::security::BrokeredMcpConfig,
-        _: &str,
-    ) -> Result<String, String> {
-        Ok(String::new())
-    }
-    async fn call_tool(
-        &self,
-        session: &str,
-        server: &str,
-        config: &crate::security::BrokeredMcpConfig,
-        tool: &str,
-        args: serde_json::Value,
-        timeout: Option<u32>,
-    ) -> Result<crate::mcp::gateway::McpToolCallResult, String> {
-        *self.last.lock().unwrap() = Some((session.into(), tool.into(), args, timeout));
-        *self.endpoint.lock().unwrap() =
-            Some((server.into(), config.resolved_for_connect().url.clone()));
-        Ok(crate::mcp::gateway::McpToolCallResult::from_text(MOCK_TEXT))
-    }
-    async fn close_session(&self, _: &str) {}
-}
+
 /// `activeWebFetch: bmd` installs the bmd pack. Its server needs auth until
 /// connected, a settings server of the same name shadows it (and so keeps an
 /// existing connection), and the binding calls `fetch` with `{source}`.
@@ -766,47 +708,7 @@ fn a_fetched_choice_settles_by_one_rule() {
         prepared.url
     );
 }
-/// At use, a blank fetched choice is the credential's gap while the credential
-/// holds nothing, and once it does the listing really goes out through `send`:
-/// this fixture's host cannot resolve, so it fails, and the read fails naming
-/// the option rather than sending a request with no account in it.
-#[tokio::test]
-async fn a_fetch_fills_its_blank_choice_from_the_credential_or_says_why_not() {
-    mock_keychain::install();
-    let temp = TempDir::new().unwrap();
-    let (resources, config) = (temp.path().join("res"), temp.path().join("home"));
-    std::fs::create_dir_all(&config).unwrap();
-    choices_pack(&resources, "wp-fill", "WP_FILL_KEY");
-    install(&resources, &config, "wp-fill");
-    settings(&config, "activeWebFetch: wp-fill\n");
 
-    let mut active = provider_of(resolve(&config, Slot::WebFetch));
-    assert!(matches!(
-        choices::fill_required(&config, &mut active).await,
-        choices::Gap::Credential(CredentialKind::Secret { .. })
-    ));
-
-    store_credential(&config, "wp-fill", "api-key", "wf-Hx20Qa").unwrap();
-    let gap = choices::fill_required(&config, &mut active).await;
-    let choices::Gap::Failed { option, error } = &gap else {
-        panic!("an unreachable listing is a failure, got {gap:?}");
-    };
-    assert_eq!(option, "Account");
-    assert!(
-        error.contains("Fixture could not list its Account choices"),
-        "{error}"
-    );
-    assert!(!error.contains("wf-Hx20Qa"), "{error}");
-
-    let orch = orchestrator(&config).await;
-    crate::mcp::handlers::fetch_web::read_fetch_markdown(
-        &orch,
-        "https://example.com/",
-        cairn_web::Mode::Main,
-    )
-    .await
-    .unwrap_err();
-}
 /// A copy of the shipped Cloudflare pack under its own id, so the keychain
 /// account its token is stored under belongs to this test alone.
 fn cloudflare_copy(resources: &Path, id: &str) {
@@ -822,17 +724,7 @@ fn cloudflare_copy(resources: &Path, id: &str) {
         write(&resources.join("packs").join(id).join(rel), &text);
     }
 }
-/// A listing stand-in that records each request and answers with `answer`.
-fn listing(
-    seen: &std::sync::Arc<std::sync::Mutex<Vec<PreparedRequest>>>,
-    answer: impl Fn() -> choices::test_listing::Answer + Send + Sync + 'static,
-) -> choices::test_listing::StandIn {
-    let seen = seen.clone();
-    std::sync::Arc::new(move |request| {
-        seen.lock().unwrap().push(request);
-        answer()
-    })
-}
+
 fn answered(status: u16, body: &'static str) -> choices::test_listing::Answer {
     Box::pin(async move { Ok((status, body.to_string())) })
 }
@@ -967,28 +859,39 @@ fn a_pack_credential_value_is_read_only_by_the_slots_and_their_choices() {
         }
     }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // The search and fetch handlers that send a slot's request are callbacks.
+    let callback = src.join("../../cairn-mcp/src");
     let mut files = Vec::new();
     walk(&src, &mut files);
+    walk(&callback, &mut files);
     let mut found: Vec<String> = files
         .iter()
-        .filter(|path| !path.ends_with("web_providers/tests.rs"))
+        .filter(|path| {
+            !path.ends_with("web_providers/tests.rs")
+                && !path.ends_with("handlers/web/provider_tests.rs")
+        })
         .filter(|path| {
             std::fs::read_to_string(path).unwrap().lines().any(|line| {
                 line.contains("credential_value(") && !line.contains("fn credential_value(")
             })
         })
         .map(|path| {
-            path.strip_prefix(&src)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/")
+            match path.strip_prefix(&callback) {
+                Ok(relative) => format!("cairn-mcp/{}", relative.to_string_lossy()),
+                Err(_) => path
+                    .strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            }
+            .replace('\\', "/")
         })
         .collect();
     found.sort();
     assert_eq!(
         found,
         [
-            "mcp/handlers/fetch_web.rs",
+            "cairn-mcp/handlers/fetch_web.rs",
             "search/web.rs",
             "web_providers/choices.rs",
         ],
@@ -997,96 +900,4 @@ fn a_pack_credential_value_is_read_only_by_the_slots_and_their_choices() {
          value only through `web_providers::send` and never into a response, a log line or a \
          spawn environment, then update this list."
     );
-}
-/// Read `target` the way `read` does for an `http(s)://` target.
-async fn read_web(
-    orch: &crate::orchestrator::Orchestrator,
-    target: &str,
-) -> Result<String, String> {
-    let request = crate::mcp::types::McpCallbackRequest {
-        tool: "read_web".to_string(),
-        payload: serde_json::json!({ "target": target }),
-        ..read_request()
-    };
-    crate::mcp::handlers::web::read_web_markdown(orch, &request).await
-}
-/// A workspace whose `activePdf: bmd` the migration has carried onto the
-/// bundled bmd pack, with a recording gateway installed on its orchestrator.
-async fn bmd_pdf_workspace(
-    temp: &TempDir,
-) -> (
-    PathBuf,
-    crate::orchestrator::Orchestrator,
-    std::sync::Arc<MockGateway>,
-) {
-    let config = temp.path().join("home");
-    settings(&config, "activePdf: bmd\n");
-    let report = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
-    assert!(report.installed.contains(&"bmd".to_string()), "{report:?}");
-    let orch = orchestrator(&config).await;
-    let gateway = std::sync::Arc::new(MockGateway::default());
-    assert!(orch.set_mcp_gateway(gateway.clone()).is_ok());
-    (config, orch, gateway)
-}
-/// A remote PDF read with `activePdf: bmd` goes through the bmd pack's binding
-/// on the orchestrator's (sanitizing) gateway, and the reader gets exactly what
-/// the compiled bmd provider returned for the same call. A `bmd` server the
-/// user authored in settings is the one connected, not the pack's.
-#[tokio::test]
-async fn a_remote_pdf_read_goes_through_the_bmd_pack_and_returns_its_text_verbatim() {
-    mock_keychain::install();
-    let temp = TempDir::new().unwrap();
-    let (config, orch, gateway) = bmd_pdf_workspace(&temp).await;
-    settings(
-        &config,
-        "activePdf: bmd\nmcpServers:\n  bmd:\n    type: http\n    url: https://bmd.workspace.test/mcp\n",
-    );
-    let url = "https://example.com/paper.pdf?rev=2";
-
-    let text = read_web(&orch, url).await.unwrap();
-
-    let (session, tool, args, timeout) = gateway.last.lock().unwrap().clone().unwrap();
-    assert_eq!(session, "cairn-pdf");
-    assert_eq!(tool, "fetch");
-    assert_eq!(args, serde_json::json!({ "source": url }));
-    assert_eq!(timeout, Some(120_000));
-    assert_eq!(
-        gateway.endpoint.lock().unwrap().clone(),
-        Some((
-            "bmd".to_string(),
-            Some("https://bmd.workspace.test/mcp".to_string())
-        )),
-        "the settings server shadows the pack's https://api.become.md/mcp"
-    );
-    assert_eq!(text, MOCK_TEXT);
-}
-/// The pack's own bmd server needs OAuth, so until it is connected a PDF read
-/// is guidance naming the server, and nothing reaches the gateway.
-#[tokio::test]
-async fn a_remote_pdf_read_with_bmd_unconnected_is_guidance() {
-    mock_keychain::install();
-    let temp = TempDir::new().unwrap();
-    let (_config, orch, gateway) = bmd_pdf_workspace(&temp).await;
-
-    read_web(&orch, "https://example.com/paper.pdf")
-        .await
-        .unwrap();
-    assert!(gateway.last.lock().unwrap().is_none());
-}
-/// A selected pack that is not installed is guidance, not a quiet fall back to
-/// the local extractor: a lost installation stays visible. The `.test` host
-/// cannot resolve, so a local download would have been an `Err`.
-#[tokio::test]
-async fn a_remote_pdf_read_with_its_pack_missing_is_guidance_not_local() {
-    mock_keychain::install();
-    let temp = TempDir::new().unwrap();
-    let config = temp.path().join("home");
-    settings(&config, "activePdf: wp-pdf-gone\n");
-    let orch = orchestrator(&config).await;
-    let gateway = std::sync::Arc::new(MockGateway::default());
-    assert!(orch.set_mcp_gateway(gateway.clone()).is_ok());
-
-    read_web(&orch, "https://pdf.wp-pdf-gone.test/paper.pdf")
-        .await
-        .unwrap();
 }

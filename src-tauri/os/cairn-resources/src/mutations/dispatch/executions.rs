@@ -1,8 +1,8 @@
 //! Execution collection/edit dispatch, relocated from dispatch.rs.
 
 use super::super::{build_failure, payload_non_empty_str};
-use cairn_core::internal::mcp::handlers::executions;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::execution::filing as executions;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
@@ -261,7 +261,7 @@ pub(super) async fn dispatch(
                         original.start, filing.resolution.line()
                     )));
                 }
-                let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
+                let agent = cairn_core::internal::callback::run_context::authenticated_agent(
                     &orch.db, request,
                 )
                 .await
@@ -271,14 +271,14 @@ pub(super) async fn dispatch(
                     .map_err(|error| build_failure(index, item, error))?;
                 let authorship = cairn_core::issues::crud::IssueAuthorship::new(author, appearance)
                     .map_err(|error| build_failure(index, item, error.to_string()))?;
-                let outcome = cairn_core::internal::mcp::handlers::issues::create_issue_in_project(
+                let outcome = cairn_core::internal::issues::mutations::create_issue_in_project(
                     orch,
                     project,
                     title,
                     Some(description),
                     None,
                     Some(
-                        cairn_core::internal::mcp::handlers::issues::CreateExecutionSpec {
+                        cairn_core::internal::issues::mutations::CreateExecutionSpec {
                             principal: filing.principal,
                             recipe: Some(filing.resolution.recipe),
                             creator: filing.creator,
@@ -463,7 +463,7 @@ pub(super) async fn dispatch(
                 let mut adopted = None;
                 let mut adoption_note = String::new();
                 let adopt_parent = async {
-                    use cairn_core::internal::mcp::handlers::issues::adopt_unparented_issue_into_thread;
+                    use cairn_core::internal::issues::mutations::adopt_unparented_issue_into_thread;
                     use cairn_core::issues::crud::ThreadAdoption;
 
                     let Some((thread_id, thread_name)) = &adopter else {

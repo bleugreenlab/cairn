@@ -129,7 +129,7 @@ pub async fn for_branch(
 /// denominator. Configuration comes from the trusted default branch, never
 /// the candidate's. `None` when it cannot be judged: the landing records the
 /// fact as unknown and lands regardless.
-pub(crate) async fn for_landing(
+pub async fn for_landing(
     orch: &Orchestrator,
     project: &str,
     repo: &Path,
@@ -310,7 +310,7 @@ mod tests {
                     .build(),
             ),
             config.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .jj_binary_path(bin)
         .build();

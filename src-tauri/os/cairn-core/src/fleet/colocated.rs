@@ -350,7 +350,7 @@ impl Fleet {
     /// what the host is doing, and it ends when the host's storage returns,
     /// with no further act of the runner's. The supervisor re-declares it at
     /// every read, so it stays fresh only while the supervisor is watching.
-    pub(crate) fn link_restoration(&self) -> placement::LinkRestoration {
+    pub fn link_restoration(&self) -> placement::LinkRestoration {
         let Some(evidence) = self.colocated_substrate() else {
             return placement::LinkRestoration::NotRestoring;
         };

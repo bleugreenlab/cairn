@@ -7,6 +7,7 @@ pub mod delete;
 pub mod duplicates;
 pub mod endorsement;
 pub mod filing_receipt;
+pub mod mutations;
 pub mod relations;
 #[cfg(test)]
 pub(crate) mod resolution_tests;

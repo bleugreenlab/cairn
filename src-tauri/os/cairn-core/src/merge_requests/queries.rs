@@ -25,7 +25,7 @@ pub(crate) async fn synchronize_accepted_branch_head(
 /// Whether a locally sealed managed-workspace commit may wait for the next
 /// explicit publication barrier or must advance an already external PR head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PublicationRequirement {
+pub enum PublicationRequirement {
     DeferredUntilPublication,
     RequiredForOpenPr,
 }
@@ -41,7 +41,7 @@ pub(crate) enum PublicationRequirement {
 /// from that clause, because only a landing ever moves its origin copy. Query
 /// failure is intentionally left to callers to classify as `RequiredForOpenPr`;
 /// uncertainty must never make a possibly-public branch local-only.
-pub(crate) async fn publication_requirement_for_managed_branch(
+pub async fn publication_requirement_for_managed_branch(
     db: &LocalDb,
     job_id: &str,
     project_id: &str,
@@ -162,7 +162,7 @@ mod publication_requirement_tests {
              ('mr-child', 'job-child', 'p-a', 'Child', 'child', 'agent/shared', 'open', 1, 1, 1)",
             (),
         ).await.unwrap();
-        let export = crate::mcp::handlers::run::record_accepted_branch_head(
+        let export = crate::runs::publication::record_accepted_branch_head(
             &db,
             "p-a",
             "agent/shared",
@@ -262,7 +262,7 @@ fn pr_cache_from_row(row: &cairn_db::turso::Row) -> DbResult<PrCache> {
     let status = row.text(7)?;
 
     // A non-positive number is not a pull request binding; see `bound_pr_number`
-    // in `pr_data::actions::context`.
+    // in `merge_requests::context`.
     let pr_number = row.opt_i64(2)?.filter(|value| *value > 0).map(|v| v as i32);
     let is_local = row.opt_i64(18)?.unwrap_or(0) != 0;
 

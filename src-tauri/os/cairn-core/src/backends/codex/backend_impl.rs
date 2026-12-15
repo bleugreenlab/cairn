@@ -374,7 +374,8 @@ impl AgentBackend for CodexBackend {
                 config.run_id
             )
         })?;
-        let mcp_credential = crate::mcp::run_bearer::mcp_credential_env(&config.mcp, mcp_bearer)?;
+        let mcp_credential =
+            crate::callback::run_bearer::mcp_credential_env(&config.mcp, mcp_bearer)?;
 
         let identity = config
             .identity
@@ -420,7 +421,7 @@ impl AgentBackend for CodexBackend {
 
         let root = orch.run_bearers.pending_root(
             &config.mcp,
-            crate::mcp::run_bearer::BearerScope::Run(config.run_id.clone()),
+            crate::callback::run_bearer::BearerScope::Run(config.run_id.clone()),
         );
         orch.start_attempts.handshake_began(&config.run_id);
         let client = runtime
@@ -985,12 +986,12 @@ fn acquire_pooled_server(
                     .map_err(String::from)?
             };
             let mcp = pooled_mcp_attachment(orch);
-            let bearer = crate::mcp::run_bearer::bearer_for_pool(orch, &mcp, server_id)?;
+            let bearer = crate::callback::run_bearer::bearer_for_pool(orch, &mcp, server_id)?;
             let revoke = || {
                 orch.run_bearers
                     .revoke_pool(server_id, "closed (pooled Codex server failed to start)")
             };
-            let mcp_credential = crate::mcp::run_bearer::mcp_credential_env(&mcp, &bearer)
+            let mcp_credential = crate::callback::run_bearer::mcp_credential_env(&mcp, &bearer)
                 .inspect_err(|_| {
                     revoke();
                 })?;
@@ -1001,7 +1002,7 @@ fn acquire_pooled_server(
                 ("CODEX_HOME".to_string(), codex_home),
                 (
                     "CAIRN_RUN_ID".to_string(),
-                    crate::mcp::run_bearer::POOLED_CODEX_RUN_SENTINEL.to_string(),
+                    crate::callback::run_bearer::POOLED_CODEX_RUN_SENTINEL.to_string(),
                 ),
             ]);
             let secrets = match mcp_credential {
@@ -1018,7 +1019,7 @@ fn acquire_pooled_server(
             // must name a thread that is a live call on this server.
             let root = orch.run_bearers.pending_root(
                 &mcp,
-                crate::mcp::run_bearer::BearerScope::CodexPool(server_id.to_string()),
+                crate::callback::run_bearer::BearerScope::CodexPool(server_id.to_string()),
             );
             let client = runtime
                 .codex
@@ -1269,7 +1270,7 @@ mod tests {
                     .build(),
             ),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .subscriptions(Arc::new(subscriptions))
         .build();

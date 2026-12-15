@@ -13,7 +13,8 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use cairn_core::internal::agent_process::process::RunHandle;
-use cairn_core::internal::dispatch::{deliver_at_tool_boundary, ReminderBudget};
+use cairn_core::internal::callback::dispatch_types::ReminderBudget;
+use cairn_core::internal::callback::reminders::deliver_at_tool_boundary;
 use cairn_core::internal::execution::operator_compact::{
     compact_job, test_hooks, ColdCompact, CompactResult, OperatorCompactOutcome,
 };
@@ -426,8 +427,8 @@ async fn cold_compact_withdraws_permission_and_question() {
         .unwrap();
     assert_eq!(status, "withdrawn");
     assert_eq!(
-        cairn_core::internal::mcp::handlers::permission::withdrawn_cause(response.as_deref()),
-        Some(cairn_core::internal::mcp::handlers::permission::WithdrawalCause::OperatorCompact)
+        cairn_core::internal::authorization::permission::withdrawn_cause(response.as_deref()),
+        Some(cairn_core::internal::authorization::handoff::WithdrawalCause::OperatorCompact)
     );
     assert_eq!(
         text(&db, "SELECT withdrawn_cause FROM prompts WHERE id = 'q-1'")
@@ -437,7 +438,7 @@ async fn cold_compact_withdraws_permission_and_question() {
     );
 
     let turns_before = count(&db, "SELECT COUNT(*) FROM turns").await;
-    let late_question = cairn_core::internal::mcp::handlers::planning::answer_prompt_id(
+    let late_question = cairn_core::internal::authorization::prompts::answer_prompt_id(
         &orch,
         "q-1",
         cairn_core::models::question::PromptAnswers::new(
@@ -460,7 +461,7 @@ async fn cold_compact_withdraws_permission_and_question() {
         .withdrawn
         .expect("the refusal names the withdrawal");
     let late_permission =
-        cairn_core::internal::mcp::handlers::permission::record_permission_response(
+        cairn_core::internal::authorization::permission::record_permission_response(
             &db,
             "perm-1",
             "allowed",
@@ -848,7 +849,7 @@ async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_the_running_turn_an
         .and_then(|(_, rest)| rest.strip_suffix(']'))
         .expect("an oversized steer goes as a reference");
     assert!(!pending(&db, "qm-huge").await);
-    let original = common::read_resource(&orch, uri).await;
+    let original = crate::callback_fixtures::read_resource(&orch, uri).await;
     assert!(
         original.contains(&huge),
         "{uri} reads the original whole: {original}"

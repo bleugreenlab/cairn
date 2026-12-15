@@ -88,6 +88,33 @@ pub mod testing {
 
     use super::*;
 
+    /// A live terminal session with no process behind it, whose transcript a test
+    /// reads back through the returned buffer.
+    pub fn transcript_session_for_test(
+        orch: &crate::orchestrator::Orchestrator,
+        session_id: &str,
+    ) -> Arc<std::sync::Mutex<OutputRing>> {
+        let output_buffer = Arc::new(std::sync::Mutex::new(OutputRing::default()));
+        let session = Arc::new(std::sync::Mutex::new(PtySession {
+            master: None,
+            writer: None,
+            lease: None,
+            child: Box::new(RemoteTerminalChild),
+            output_buffer: Some(output_buffer.clone()),
+            is_agent_spawned: true,
+            last_output_at: None,
+            command_state: None,
+            output_watchers: None,
+            output_log: Some(Arc::new(std::sync::Mutex::new(None))),
+        }));
+        orch.pty_state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), session);
+        output_buffer
+    }
+
     macro_rules! service_setter {
         ($name:ident, $field:ident, $trait:path, $arg:ident) => {
             #[doc = concat!("Set a custom ", stringify!($trait), " implementation.")]

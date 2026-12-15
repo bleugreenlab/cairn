@@ -6,7 +6,7 @@
 
 pub use super::testing::*;
 use super::*;
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::project_services::authority::DelegatedScope;
 use crate::project_services::protocol::{CallerKind, Instrument};
 use crate::project_services::schedule;
@@ -16,23 +16,7 @@ use crate::project_services::schedule;
 /// `deadline` though the draining generation answered it; these tests are about
 /// the replacement, not the deadline, so the call gets the longest one allowed.
 const ECHO_THROUGH_REPLACEMENT: &str = "name: Echo\nlimits:\n  callTimeoutSeconds: 300\n";
-async fn harness() -> Harness {
-    let (orch, config) = crate::fleet::service_placement::tests::attached_orchestrator().await;
-    crate::project_services::testing::seed_project(&orch.db.local).await;
-    let host = Arc::new(FakeHost::default());
-    let source = Arc::new(FakeSource::default());
-    source.put("echo", ECHO, "serve({})");
-    orch.project_services.supervisor.install_for_test(
-        Arc::new(host.clone()),
-        Arc::new(FakeProvider(source.clone())),
-    );
-    Harness {
-        orch,
-        host,
-        source,
-        _config: config,
-    }
-}
+
 fn agent() -> CallerFrame {
     CallerFrame {
         kind: CallerKind::Agent,
@@ -78,13 +62,7 @@ async fn eventually(what: &str, check: impl Fn() -> bool) {
     }
     panic!("timed out waiting for {what}");
 }
-fn status(h: &Harness, service: &str) -> ServiceStatus {
-    h.orch
-        .project_services
-        .supervisor
-        .status("p", &ServiceOwner::Project, service)
-        .expect("the service has a cell")
-}
+
 async fn log_texts(h: &Harness, service: &str) -> Vec<String> {
     crate::project_services::log::list(&h.orch.db.local, "p", "", service, None, None, Some(200))
         .await
@@ -93,9 +71,7 @@ async fn log_texts(h: &Harness, service: &str) -> Vec<String> {
         .map(|row| row.text)
         .collect()
 }
-fn local() -> crate::security::lease::LeaseAudience {
-    crate::mcp::run_bearer::audience_for_host("127.0.0.1")
-}
+
 fn authority_of(frame: &Value) -> (String, String) {
     (
         frame["authority"]["runId"].as_str().unwrap().to_string(),
@@ -123,7 +99,7 @@ async fn a_call_starts_the_service_answers_and_revokes_its_bearer() {
     assert!(
         matches!(
             h.orch.run_bearers.verify(&token, &local()),
-            Err(crate::mcp::run_bearer::BearerRefusal::Revoked { .. })
+            Err(crate::callback::run_bearer::BearerRefusal::Revoked { .. })
         ),
         "a call's bearer must be revoked when the call returns"
     );
@@ -200,7 +176,7 @@ async fn a_dropped_caller_still_ends_its_call_and_revokes_its_bearer() {
     .await;
     assert!(matches!(
         h.orch.run_bearers.verify(&token, &local()),
-        Err(crate::mcp::run_bearer::BearerRefusal::Revoked { .. })
+        Err(crate::callback::run_bearer::BearerRefusal::Revoked { .. })
     ));
     assert_eq!(status(&h, "echo").pending_calls, 0);
 }
@@ -307,7 +283,7 @@ async fn a_deadline_after_dispatch_cancels_the_call_and_revokes_its_bearer() {
     );
     assert!(matches!(
         h.orch.run_bearers.verify(&token, &local()),
-        Err(crate::mcp::run_bearer::BearerRefusal::Revoked { .. })
+        Err(crate::callback::run_bearer::BearerRefusal::Revoked { .. })
     ));
     assert!(h.orch.project_services.runs.get(&run_id).is_none());
     assert_eq!(
@@ -350,7 +326,7 @@ async fn a_live_call_s_bearer_holds_past_its_deadline_until_its_run_ends() {
     // Ended, and refused at once: the clock is still well inside the backstop.
     assert!(matches!(
         h.orch.run_bearers.verify(&token, &local()),
-        Err(crate::mcp::run_bearer::BearerRefusal::Revoked { .. })
+        Err(crate::callback::run_bearer::BearerRefusal::Revoked { .. })
     ));
 }
 /// A call whose end never came is still bounded: past the backstop its
@@ -374,7 +350,7 @@ async fn a_call_bearer_past_its_backstop_is_refused_though_its_run_never_ended()
     assert!(
         matches!(
             &refusal,
-            crate::mcp::run_bearer::BearerRefusal::Expired { .. }
+            crate::callback::run_bearer::BearerRefusal::Expired { .. }
         ),
         "{refusal:?}"
     );
@@ -919,10 +895,9 @@ async fn a_thread_writes_a_service_and_the_write_starts_it() {
         h.orch.project_services.runs.get(&standing).unwrap().home(),
         TUTOR
     );
-    let agent =
-        crate::mcp::handlers::run_context::authenticated_agent_for_run(&h.orch.db, &standing)
-            .await
-            .unwrap();
+    let agent = crate::callback::run_context::authenticated_agent_for_run(&h.orch.db, &standing)
+        .await
+        .unwrap();
     assert_eq!(
         agent.home, TUTOR,
         "the run's lineage resolves to the thread's service"
@@ -2117,17 +2092,17 @@ async fn a_prompt_from_a_scheduled_call_fails_closed_and_wakes_the_thread_once()
         .await;
         let (run_id, _) = authority_of(&h.host.frames_of("call")[calls_before]);
         // What the run handler's fence or tool gate would do for a crossing.
-        let wait = crate::mcp::handlers::permission::await_permission_decision(
+        let wait = crate::authorization::permission::await_permission_decision(
             &h.orch,
             &run_id,
             "tool-1",
             "run",
             &json!({"command": "touch /etc/x"}),
-            crate::mcp::handlers::permission::Handoff::Unwatched,
+            crate::authorization::handoff::Handoff::Unwatched,
         )
         .await;
         assert!(
-            matches!(&wait, crate::mcp::handlers::permission::PermissionWait::Unavailable(why) if why.contains("cannot raise a permission prompt")),
+            matches!(&wait, crate::authorization::permission::PermissionWait::Unavailable(why) if why.contains("cannot raise a permission prompt")),
             "a service call never prompts"
         );
         assert_eq!(
@@ -2149,44 +2124,7 @@ async fn a_prompt_from_a_scheduled_call_fails_closed_and_wakes_the_thread_once()
         assert_eq!(count(&h, notices).await, expected_notices);
     }
 }
-const PROBE_SHA: &str = "eb5765e715747caccda94ba30266d6d8616861bc9893ca152700546db938df54";
-fn native_manifest(transport: &str) -> String {
-    format!(
-        "name: Probe\nruntime: native\nplacement: per-machine\ntransport: {transport}\nargs: [serve]\nartifacts:\n  version: 1.0.0\n  prove: [--version]\n  targets:\n    x86_64-unknown-linux-gnu:\n      url: https://example.invalid/probe\n      sha256: {PROBE_SHA}\n      size: 10\n      executable: probe\nprobe:\n  args: [status]\n  every: 5m\n  ready: /ready\n  reason: [/reason]\n  waitingForOperator: [permission-denied]\n"
-    )
-}
-struct MachineHarness {
-    h: Harness,
-    _pack: tempfile::TempDir,
-}
-fn view(name: &str) -> machine::MachineView {
-    machine::MachineView {
-        floors_service_residents: true,
-        name: name.to_string(),
-        target: Some("x86_64-unknown-linux-gnu".to_string()),
-        installed: Vec::new(),
-    }
-}
-/// A pack `kit` declaring the native service `probe` (with `transport`), and
-/// the fake host seeing `machines` attached.
-async fn machine_harness(transport: &str, machines: &[&str]) -> MachineHarness {
-    let h = harness().await;
-    let pack = tempfile::tempdir().unwrap();
-    let dir = pack.path().join("services/probe");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("service.yaml"), native_manifest(transport)).unwrap();
-    h.source.packs.lock().unwrap().push((
-        "kit".to_string(),
-        Arc::new(
-            crate::project_services::pack_source::PackServiceSource::at_root(
-                "kit",
-                pack.path().to_path_buf(),
-            ),
-        ),
-    ));
-    *h.host.machines.lock().unwrap() = Some(machines.iter().map(|name| view(name)).collect());
-    MachineHarness { h, _pack: pack }
-}
+
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 /// [`native_manifest`] placed on the whole fleet: no probe.
 fn fleet_manifest() -> String {
@@ -2433,13 +2371,7 @@ fn launched_on(h: &Harness) -> Vec<String> {
     machines.sort();
     machines
 }
-fn instance_state(h: &Harness, machine: &str) -> machine::InstanceState {
-    machine::instances(&h.orch, &probe_key())
-        .into_iter()
-        .find(|instance| instance.machine == machine)
-        .expect("the machine is selected")
-        .state
-}
+
 /// One resident per selected machine, and none on a machine the row does
 /// not select; and nothing of Cairn's reaches it.
 #[tokio::test]
@@ -2775,344 +2707,7 @@ async fn an_instance_keeps_one_facade_and_each_connection_gets_a_fresh_process()
         "letting a resident go is not a crash"
     );
 }
-/// A gateway that answers every placed call at once and records which
-/// machine's facade each one went to, with the bound it was handed.
-#[derive(Default)]
-struct PlacedCalls {
-    calls: StdMutex<Vec<(String, String, Option<u32>)>>,
-    /// How long each call takes. It holds `slot` meanwhile, as the real
-    /// gateway holds a machine's one connection for the whole call.
-    delay: StdMutex<std::time::Duration>,
-    slot: tokio::sync::Mutex<()>,
-    /// A call whose future was dropped before it answered, which is what
-    /// cancels the request at a real resident.
-    abandoned: std::sync::atomic::AtomicBool,
-}
-impl PlacedCalls {
-    fn calls(&self) -> Vec<(String, String, Option<u32>)> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-/// Marks its call abandoned when dropped before it is disarmed.
-struct Unanswered<'a>(&'a std::sync::atomic::AtomicBool, bool);
-impl Drop for Unanswered<'_> {
-    fn drop(&mut self) {
-        if !self.1 {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-}
-#[async_trait::async_trait]
-impl crate::mcp::gateway::McpGateway for PlacedCalls {
-    async fn call_placed_tool_once(
-        &self,
-        facade: Arc<dyn crate::mcp::gateway::PlacedFacade>,
-        tool: &str,
-        _: Value,
-        timeout_ms: Option<u32>,
-        _: Option<crate::mcp::gateway::McpProgressSink>,
-    ) -> Result<crate::mcp::gateway::McpCallOutcome, String> {
-        let key = facade.key().to_string();
-        self.calls
-            .lock()
-            .unwrap()
-            .push((key.clone(), tool.to_string(), timeout_ms));
-        let mut pending = Unanswered(&self.abandoned, false);
-        let _held = self.slot.lock().await;
-        let delay = *self.delay.lock().unwrap();
-        tokio::time::sleep(delay).await;
-        pending.1 = true;
-        Ok(crate::mcp::gateway::McpCallOutcome::Complete(
-            crate::mcp::gateway::McpToolCallResult::from_text(format!("{tool} answered on {key}")),
-        ))
-    }
-    async fn list_tools(
-        &self,
-        _: &str,
-        _: &str,
-        _: &crate::security::BrokeredMcpConfig,
-    ) -> Result<crate::mcp::gateway::McpToolCatalog, String> {
-        Ok(Default::default())
-    }
-    async fn list_resources(
-        &self,
-        _: &str,
-        _: &str,
-        _: &crate::security::BrokeredMcpConfig,
-    ) -> Result<Vec<crate::mcp::gateway::McpResourceDef>, String> {
-        Ok(Vec::new())
-    }
-    async fn read_resource(
-        &self,
-        _: &str,
-        _: &str,
-        _: &crate::security::BrokeredMcpConfig,
-        _: &str,
-    ) -> Result<String, String> {
-        Ok(String::new())
-    }
-    async fn call_tool_once(
-        &self,
-        _: &str,
-        _: &str,
-        _: &crate::security::BrokeredMcpConfig,
-        _: &str,
-        _: Value,
-        _: Option<Value>,
-        _: Option<String>,
-        _: Option<u32>,
-        _: Option<&str>,
-        _: Option<crate::mcp::gateway::McpProgressSink>,
-    ) -> Result<crate::mcp::gateway::McpCallOutcome, String> {
-        Err("a machine-service call never reaches a configured server".to_string())
-    }
-    async fn close_session(&self, _: &str) {}
-}
-/// The pack `kit`, installed in the workspace from a bundle, shipping the
-/// MCP-speaking service `probe` and the machine-service entry `probe-mcp`
-/// that reaches it, selected and running on each of `serving`.
-async fn served_harness(
-    machines: &[&str],
-    serving: &[&str],
-) -> (MachineHarness, tempfile::TempDir, Arc<PlacedCalls>) {
-    let m = machine_harness("mcp-stdio", machines).await;
-    let resources = tempfile::tempdir().unwrap();
-    let root = resources.path().join("packs/kit");
-    std::fs::create_dir_all(root.join("services/probe")).unwrap();
-    std::fs::write(
-        root.join("cairn-pack.yaml"),
-        "id: kit\nname: Kit\nversion: 1.0.0\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("mcp.yaml"),
-        "mcpServers:\n  probe-mcp:\n    type: machine-service\n    service: probe\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("services/probe/service.yaml"),
-        native_manifest("mcp-stdio"),
-    )
-    .unwrap();
-    cairn_packs::sync_one_pack(
-        &crate::services::RealGitClient,
-        &crate::services::RealFileSystem,
-        resources.path(),
-        &m.h.orch.config_dir,
-        "kit",
-    )
-    .unwrap();
-    let gateway = Arc::new(PlacedCalls::default());
-    assert!(m.h.orch.set_mcp_gateway(gateway.clone()).is_ok());
-    for machine in serving {
-        select(&m.h, machine);
-    }
-    machine::apply_machine_services(&m.h.orch, "test").await;
-    for machine in serving {
-        assert_eq!(instance_state(&m.h, machine), machine::InstanceState::Ready);
-    }
-    (m, resources, gateway)
-}
-/// The text of a `run` call's envelope.
-async fn run_batch(h: &Harness, payload: Value) -> String {
-    let envelope = crate::mcp::handlers::run::handle_run(
-        &h.orch,
-        &McpCallbackRequest {
-            tool: "run".into(),
-            payload,
-            ..Default::default()
-        },
-    )
-    .await;
-    serde_json::from_str::<Value>(&envelope)
-        .ok()
-        .and_then(|value| value["text"].as_str().map(str::to_string))
-        .unwrap_or(envelope)
-}
-#[tokio::test]
-async fn one_serving_machine_takes_a_call_with_no_selector() {
-    let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha"]).await;
-    let out = run_batch(
-        &m.h,
-        json!({"commands": [{"target": "cairn://mcp/probe-mcp/look", "timeout": 600000}]}),
-    )
-    .await;
-    assert!(out.contains("look answered on kit/probe@alpha"), "{out}");
-    // The declared bound reaches the resident unclamped: a machine-service
-    // call runs to its own timeout like any MCP-tool item, past the window.
-    assert_eq!(
-        gateway.calls(),
-        [(
-            "kit/probe@alpha".to_string(),
-            "look".to_string(),
-            Some(600_000)
-        )]
-    );
-}
-/// Two serving machines and no selector: refused naming both, and nothing
-/// reaches either resident, not even the items the refusal would not need.
-#[tokio::test]
-async fn several_serving_machines_and_no_selector_run_nothing() {
-    let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha", "beta"]).await;
-    run_batch(
-        &m.h,
-        json!({"commands": [
-            {"target": "cairn://mcp/probe-mcp/look"},
-            {"target": "cairn://mcp/probe-mcp/click"},
-        ]}),
-    )
-    .await;
-    assert!(gateway.calls().is_empty(), "{:?}", gateway.calls());
 
-    run_batch(
-        &m.h,
-        json!({
-            "executor": {"name": "beta"},
-            "commands": [
-                {"target": "cairn://mcp/probe-mcp/look"},
-                {"target": "cairn://mcp/probe-mcp/click"},
-            ],
-        }),
-    )
-    .await;
-    let machines: Vec<String> = gateway.calls().into_iter().map(|call| call.0).collect();
-    assert_eq!(machines, ["kit/probe@beta", "kit/probe@beta"]);
-}
-#[tokio::test]
-async fn a_selector_naming_a_machine_that_does_not_serve_is_refused_naming_those_that_do() {
-    let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha"]).await;
-    run_batch(
-        &m.h,
-        json!({
-            "executor": {"name": "beta"},
-            "commands": [{"target": "cairn://mcp/probe-mcp/look"}],
-        }),
-    )
-    .await;
-    assert!(gateway.calls().is_empty());
-
-    // The selector chooses a machine only for machine-service calls.
-    run_batch(
-        &m.h,
-        json!({
-            "executor": {"name": "alpha"},
-            "commands": [
-                {"target": "cairn://mcp/probe-mcp/look"},
-                {"target": "cairn://models/decide"},
-            ],
-        }),
-    )
-    .await;
-    assert!(gateway.calls().is_empty());
-}
-/// A call to a server no machine serves reaches no resident.
-#[tokio::test]
-async fn a_machine_service_with_no_serving_machine_reads_and_refuses_by_machine() {
-    let (m, _resources, gateway) = served_harness(&["alpha"], &[]).await;
-    select(&m.h, "gamma");
-    run_batch(
-        &m.h,
-        json!({"commands": [{"target": "cairn://mcp/probe-mcp/look"}]}),
-    )
-    .await;
-    assert!(gateway.calls().is_empty());
-}
-/// Option A of cairn/5991: a machine-service call declared longer than the
-/// synchronous window parks its batch, keeps running on the resident while the
-/// turn is parked, and the parked call resumes with its result. It is never
-/// cut at the window, and the resident is handed the declared bound.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_long_machine_service_call_parks_and_resumes_with_its_result() {
-    use crate::mcp::handlers::run::host_batch_tests as batches;
-    let (m, _resources, gateway) = served_harness(&["alpha"], &["alpha"]).await;
-    *gateway.delay.lock().unwrap() = std::time::Duration::from_millis(800);
-    batches::seed_parkable_run(&m.h.orch).await;
-
-    let text = batches::run_parkable_item(
-        &m.h.orch,
-        "cairn://mcp/probe-mcp/run on alpha",
-        batches::machine_service_spec("probe-mcp", "run", Some(5_000), probe_key(), "alpha"),
-        std::time::Duration::from_millis(100),
-    )
-    .await;
-    assert!(
-        text.contains(crate::mcp::handlers::run::RUN_BATCH_SUSPENDED_MARKER),
-        "{text}"
-    );
-    let (state, condition) = batches::wait_row(&m.h.orch).await;
-    assert_eq!(state, "pending");
-    assert!(condition.contains("\"host\":true"), "{condition}");
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let result = loop {
-        if let Some(result) =
-            batches::tool_result_containing(&m.h.orch, "run answered on kit/probe@alpha").await
-        {
-            break result;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the parked call resumes with the resident's result"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    };
-    let resumed: Value = serde_json::from_str(&result).unwrap();
-    assert_eq!(resumed["toolUseId"], "tool-1");
-    assert_eq!(resumed["toolResult"], "run answered on kit/probe@alpha");
-    assert_eq!(resumed["isError"], false);
-    assert!(
-        !gateway.abandoned.load(std::sync::atomic::Ordering::SeqCst),
-        "parking did not cancel the call"
-    );
-    assert_eq!(
-        gateway.calls(),
-        [(
-            "kit/probe@alpha".to_string(),
-            "run".to_string(),
-            Some(5_000)
-        )]
-    );
-}
-/// A machine waiting for its operator has its resident up, so a call that
-/// names it reaches it (Axon's `permit`, which asks for the grant). It never
-/// serves a call that does not name it.
-#[tokio::test]
-async fn a_machine_waiting_for_its_operator_takes_a_call_that_names_it() {
-    let (m, _resources, gateway) = served_harness(&["alpha"], &[]).await;
-    *m.h.host.probe_answer.lock().unwrap() = Some(Ok(
-        r#"{"ready":false,"reason":"permission-denied"}"#.to_string(),
-    ));
-    select(&m.h, "alpha");
-    machine::apply_machine_services(&m.h.orch, "test").await;
-    assert!(
-        matches!(
-            instance_state(&m.h, "alpha"),
-            machine::InstanceState::WaitingForOperator { .. }
-        ),
-        "{:?}",
-        instance_state(&m.h, "alpha")
-    );
-
-    run_batch(
-        &m.h,
-        json!({"commands": [{"target": "cairn://mcp/probe-mcp/look"}]}),
-    )
-    .await;
-    assert!(gateway.calls().is_empty());
-
-    let named = run_batch(
-        &m.h,
-        json!({
-            "executor": {"name": "alpha"},
-            "commands": [{"target": "cairn://mcp/probe-mcp/permit"}],
-        }),
-    )
-    .await;
-    assert!(
-        named.contains("permit answered on kit/probe@alpha"),
-        "{named}"
-    );
-}
 /// An `on_demand` service with no call for its idle stop is stopped, not
 /// stickily, and the next call starts it again; a call in flight holds it.
 #[tokio::test]
@@ -3336,7 +2931,7 @@ async fn eventually_frame(h: &Harness, method: &str) -> Value {
 /// would resolve to a batch of its own.
 #[tokio::test]
 async fn a_service_calls_batch_is_named_by_its_project_request_address() {
-    use crate::mcp::handlers::run::{detached, ledger};
+    use crate::runs::batches::{detached, ledger};
     let h = harness().await;
     let db = &h.orch.db.local;
     let job =

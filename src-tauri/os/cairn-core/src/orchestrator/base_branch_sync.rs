@@ -225,7 +225,7 @@ fn key(project_id: &str, branch: &str) -> BranchKey {
 
 /// Per-process registry behind [`Orchestrator::base_branch_sync`].
 #[derive(Default)]
-pub(crate) struct BaseBranchSyncRegistry {
+pub struct BaseBranchSyncRegistry {
     branches: Mutex<HashMap<BranchKey, BranchEntry>>,
     /// The next [`Observation`]'s order.
     observations: AtomicU64,
@@ -241,7 +241,7 @@ pub(crate) struct BaseBranchSyncRegistry {
 }
 
 impl BaseBranchSyncRegistry {
-    pub(crate) fn snapshot(&self, project_id: &str, branch: &str) -> Option<BranchSync> {
+    pub fn snapshot(&self, project_id: &str, branch: &str) -> Option<BranchSync> {
         self.branches
             .lock()
             .unwrap()
@@ -526,7 +526,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 /// Bring the store's copy of `branch` to origin's tip and reconcile everything
 /// downstream of it, at most once at a time per branch. Returns once a pass
 /// that started no earlier than this call has finished.
-pub(crate) async fn sync(orch: &Orchestrator, project_id: &str, branch: &str) {
+pub async fn sync(orch: &Orchestrator, project_id: &str, branch: &str) {
     let store = match project_repo_path(orch, project_id).await {
         Some(repo) => crate::jj::project_store_dir(&orch.config_dir, &repo),
         None => {
@@ -610,12 +610,9 @@ async fn sync_if_behind(
     {
         let (orch, project_id, branch) = (orch.clone(), project_id.clone(), branch.clone());
         cairn_common::task::spawn(async move {
-            crate::pr_data::actions::refresh::observe_external_resolutions(
-                &orch,
-                &project_id,
-                &branch,
-            )
-            .await
+            orch.pr()
+                .observe_external_resolutions(&orch, &project_id, &branch)
+                .await
         });
     }
     cairn_common::task::spawn(async move { sync(&orch, &project_id, &branch).await });
@@ -1582,4 +1579,4 @@ fn excerpt(message: &str) -> String {
 
 #[cfg(test)]
 #[path = "base_branch_sync_tests.rs"]
-mod tests;
+pub(crate) mod tests;

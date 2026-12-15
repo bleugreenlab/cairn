@@ -21,7 +21,7 @@
 //! failed part way can simply be pressed again.
 
 use crate::agent_process::process::{GoalPause, PauseIntent};
-use crate::mcp::handlers::permission::{HandBackPolicy, Withdrawal, WithdrawalCause};
+use crate::authorization::handoff::{HandBackPolicy, Withdrawal, WithdrawalCause};
 use crate::models::Run;
 use crate::orchestrator::lifecycle::{
     find_descendant_job_ids, kill_session_with_reason_launch_locked, settle_live_turn,
@@ -623,7 +623,7 @@ fn settle_asks_and_turns(
         let orch_for_task = orch.clone();
         let permission = permission.clone();
         let withdrawal = run_db_blocking(move || async move {
-            crate::mcp::handlers::permission::withdraw_permission_request(
+            crate::authorization::handoff::withdraw_permission_request(
                 &orch_for_task,
                 &permission.run_id,
                 &permission.id,
@@ -653,11 +653,10 @@ fn settle_asks_and_turns(
                     let process_state = process_state.clone();
                     Box::pin(async move {
                         let mut withdrawn = 0;
-                        let mut forwards =
-                            crate::mcp::handlers::planning::MootedForwards::default();
+                        let mut forwards = crate::authorization::prompts::MootedForwards::default();
                         for question in &questions {
                             let (withdrew, mooted) =
-                                crate::mcp::handlers::planning::withdraw_prompt_conn(
+                                crate::authorization::prompts::withdraw_prompt_conn(
                                     conn,
                                     question,
                                     WithdrawalCause::OperatorCompact,
@@ -702,7 +701,7 @@ fn settle_asks_and_turns(
             let db_for_task = db.clone();
             let job = job.clone();
             report.waits_abandoned += run_db_blocking(move || async move {
-                crate::mcp::handlers::durable_suspend::abandon_job_waits_for_operator_compact(
+                crate::runs::durable_suspend::abandon_job_waits_for_operator_compact(
                     &orch_for_task,
                     &db_for_task,
                     &job,
@@ -872,7 +871,7 @@ mod tests {
             state,
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let lock = orch.job_launch_lock("job");
@@ -975,7 +974,7 @@ mod tests {
             state,
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         orch.process_state
@@ -1079,7 +1078,7 @@ mod tests {
             state,
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let live = LiveWork::for_job(&db, "job").await.unwrap();

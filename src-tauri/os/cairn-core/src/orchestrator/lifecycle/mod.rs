@@ -30,7 +30,7 @@ mod finalize;
 mod process_lifetime;
 #[cfg(test)]
 mod process_lifetime_tests;
-mod review_push;
+pub mod review_push;
 mod stop;
 mod turn_end_tail;
 #[cfg(test)]
@@ -74,8 +74,8 @@ pub use finalize::{
     release_and_stop_process, release_owned_completion, transition_owned_completion_to_warm,
     LAUNCH_ATTACH_FAILED_EXIT_REASON,
 };
-#[cfg(test)]
-pub(crate) use process_lifetime::RetireCause;
+#[cfg(any(test, feature = "test-utils"))]
+pub use process_lifetime::RetireCause;
 pub use process_lifetime::{
     launch_still_wanted, retire_unowned_idle, run_sessions, sweep_process_lifetimes, NotRetired,
     RetireGrounds,
@@ -92,7 +92,7 @@ pub use review_push::{
 pub(crate) use stop::cancel_open_input_and_live_turns_for_job;
 pub(crate) use stop::displace_at_tool_boundary;
 pub use stop::displace_execution;
-pub(crate) use stop::finish_resolution_response;
+pub use stop::finish_resolution_response;
 #[cfg(test)]
 pub(crate) use stop::park_owned_turn;
 #[cfg(test)]
@@ -119,6 +119,7 @@ pub use stop::{
     HostShutdownStops, ParkSlots, StopOrigin, TerminalPolicy, RUNNER_SHUTDOWN_EXIT_REASON,
     SUSPEND_HANDOFF_GRACE,
 };
+pub use unanswered_calls::settle_late_set_aside;
 #[cfg(test)]
 pub(crate) use unanswered_calls::{
     lost_call_answer, pending_tool_result_ids, process_end_opening, CallEffect, LedgerRow, Loss,
@@ -126,8 +127,8 @@ pub(crate) use unanswered_calls::{
 };
 pub(crate) use unanswered_calls::{
     lost_calls_note, open_call_names, set_aside_calls_open_at_turn_end,
-    settle_calls_cut_off_by_process_end, settle_late_set_aside, settle_unanswered_calls,
-    InterruptCause, HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ENDED_REASON,
+    settle_calls_cut_off_by_process_end, settle_unanswered_calls, InterruptCause,
+    HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ENDED_REASON,
     USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
 };
 pub(crate) use unowned_running::{render_unowned_push_body, sweep_unowned_running};
@@ -136,15 +137,14 @@ pub(crate) use unowned_running::{sweep_unowned_running_in, UNOWNED_OWED_SECS};
 #[cfg(test)]
 pub(crate) use watchdog_notice::{deliver_owed_filer_notices, deliver_owed_filer_notices_at};
 pub(crate) use watchdog_recovery::notify_watchdog_successor_started;
-pub(crate) use watchdog_recovery::sweep_give_up_notices;
-pub(crate) use watchdog_recovery::{
-    hand_over_dead_recovery_claims, record_late_callback, sweep_missing_callbacks,
-    sweep_stranded_watchdog_jobs, STRANDED_WATCHDOG_LEASE_SQL,
-};
+pub use watchdog_recovery::record_late_callback;
+pub(crate) use watchdog_recovery::sweep_stranded_watchdog_jobs;
+pub(crate) use watchdog_recovery::{hand_over_dead_recovery_claims, STRANDED_WATCHDOG_LEASE_SQL};
 pub(crate) use watchdog_recovery::{
     recover_provider_watchdog, recover_provider_watchdog_at_deadline, ProviderWatchdogRecovery,
     ALREADY_TERMINAL_RECONCILED_REASON,
 };
+pub(crate) use watchdog_recovery::{sweep_give_up_notices, sweep_missing_callbacks};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use finalize::{handle_session_crash, run_digest_reseed_fallback};
@@ -199,3 +199,187 @@ pub mod warm_completion_tests;
 /// undelivered row.
 #[cfg(test)]
 mod review_push_tests;
+
+/// The review-push fixtures core's tests share with the artifact-write tests
+/// in cairn-mcp, which reach the review edge through the write handler.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod review_push_testing {
+    use super::evaluate_review_readiness;
+    use crate::db::DbState;
+    use crate::orchestrator::attention_push::list_pending;
+    use crate::orchestrator::attention_push::Push;
+    use crate::orchestrator::attention_push::Wake;
+    use crate::orchestrator::Orchestrator;
+    use crate::orchestrator::OrchestratorBuilder;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::LocalDb;
+    use crate::storage::SearchIndex;
+    use std::sync::Arc;
+
+    pub const ISSUE_URI: &str = "cairn://p/prj/7";
+
+    pub const REVIEW_KEY: &str = "review:cairn://p/prj/7";
+
+    pub async fn test_db() -> LocalDb {
+        crate::storage::migrated_test_db("review-push.db").await
+    }
+
+    pub fn test_orchestrator(db: LocalDb) -> Orchestrator {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.keep();
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(config_dir.join("agents")).unwrap();
+        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
+        let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
+        let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
+        let services = Arc::new(TestServicesBuilder::new().build());
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::surface_testing::surface_ports(),
+        )
+        .build()
+    }
+
+    /// Producing builder node `j-prod` (issue `i-rev` / `cairn://p/prj/7`, exec
+    /// seq 1) whose just-ended turn carries `start_reason`, a watcher job
+    /// `j-watch` on its parent issue, and active subscriptions for BOTH so the producing
+    /// node's self-exclusion is exercised. The watcher is mid-turn, so a push
+    /// queues for that turn instead of resuming it and taking delivery.
+    pub async fn seed(db: &LocalDb, start_reason: &str) {
+        db.execute_script(format!(
+                "
+                INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
+                INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                  VALUES('p-rev','w','Project','prj','/tmp/repo',1,1);
+                INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
+                  VALUES('i-rev','p-rev',7,'Rev','active','active','none',1,1),
+                        ('i-watch-parent','p-rev',5,'Parent','active','active','none',1,1);
+                INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+                  VALUES('e-rev','r','i-rev','p-rev','running',1,1);
+                INSERT INTO jobs(id, execution_id, project_id, issue_id, status, uri_segment, node_name, branch, created_at, updated_at)
+                  VALUES('j-prod','e-rev','p-rev','i-rev','complete','builder','builder','b',1,1);
+                INSERT INTO jobs(id, project_id, issue_id, status, node_name, current_session_id, created_at, updated_at)
+                  VALUES('j-watch','p-rev','i-watch-parent','running','watcher','s-watch',1,1);
+                INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
+                  VALUES('s-watch','j-watch','claude','claude-watch','open',1,1,1);
+                INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+                  VALUES('t-watch','s-watch','j-watch',1,'running','initial',1,1);
+                UPDATE jobs SET current_turn_id='t-watch' WHERE id='j-watch';
+                UPDATE issues SET parent_issue_id='i-watch-parent', parent_job_id='j-watch' WHERE id='i-rev';
+                INSERT INTO runs(id, project_id, job_id, issue_id, created_at, updated_at)
+                  VALUES('r-prod','p-rev','j-prod','i-rev',1,1);
+                INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+                  VALUES('t-prod','s-prod','j-prod',1,'complete','{start_reason}',1,1);
+                INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, state, created_by, created_at, updated_at, one_shot)
+                  VALUES('sub-watch','j-watch','issue','{ISSUE_URI}','active','agent',1,1,0);
+                INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, state, created_by, created_at, updated_at, one_shot)
+                  VALUES('sub-prod','j-prod','issue','{ISSUE_URI}','active','agent',1,1,0);
+                "
+            ))
+            .await
+            .unwrap();
+    }
+
+    pub async fn pending(orch: &Orchestrator, recipient: &str) -> Vec<Push> {
+        list_pending(&orch.db.local, recipient).await.unwrap()
+    }
+
+    pub async fn has_reviewable_artifact(
+        db: &LocalDb,
+        project_key: &str,
+        issue_number: i32,
+        job_id: &str,
+    ) -> Result<bool, String> {
+        super::review_push::review_artifact_ref(db, project_key, issue_number, job_id)
+            .await
+            .map(|artifact| artifact.is_some())
+    }
+
+    pub async fn run_review_push(orch: &Orchestrator) {
+        // Both trigger edges now run through the single readiness evaluator; this
+        // helper models any semantic or recovery re-evaluation edge.
+        evaluate_review_readiness(orch, "i-rev").await;
+    }
+
+    /// [`seed_reviewed_plan`] before any review of the plan exists.
+    pub async fn seed_plan_under_parent() -> Orchestrator {
+        let db = test_db().await;
+        seed(&db, "initial").await;
+        db.execute_script(
+            "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
+               VALUES('i-parent','p-rev',6,'Parent','active','active','none',1,1);
+             INSERT INTO jobs(id, project_id, issue_id, status, uri_segment, node_name,
+                              current_session_id, created_at, updated_at)
+               VALUES('j-coord','p-rev','i-parent','running','coordinator','coordinator',
+                      's-coord',1,1);
+             INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
+               VALUES('s-coord','j-coord','claude','claude-coord','open',1,1,1);
+             INSERT INTO runs(id, project_id, job_id, issue_id, session_id, created_at, updated_at)
+               VALUES('r-coord','p-rev','j-coord','i-parent','s-coord',1,1);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES('t-coord','s-coord','r-coord','j-coord',1,'running','initial',1,1);
+             UPDATE jobs SET current_turn_id = 't-coord' WHERE id = 'j-coord';
+             UPDATE issues SET parent_issue_id = 'i-parent', parent_job_id = 'j-coord' WHERE id = 'i-rev';
+             INSERT INTO artifacts
+               (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed,
+                created_at, updated_at, written_by_job_id)
+               VALUES('a-plan-1','j-prod','plan',1,'{\"title\":\"Plan\",\"content\":\"Do it.\"}',1,
+                      'plan',0,10,10,'j-prod');",
+        )
+        .await
+        .unwrap();
+        test_orchestrator(db)
+    }
+
+    /// The builder's turn that makes the change: started at 100, ended at 300.
+    pub async fn builder_turn(orch: &Orchestrator) {
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason,
+                                   created_at, started_at, ended_at, updated_at)
+                   VALUES('t-prod-2','s-prod','j-prod',2,'complete','initial',100,100,300,300);",
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The builder's run sends the parent a steer direct at `at`, written as the
+    /// send path writes it: the message, its recipient row, and the waking
+    /// `direct:` push. Returns the push key.
+    pub async fn builder_messages_parent(orch: &Orchestrator, id: &str, at: i64) -> String {
+        orch.db
+            .local
+            .execute_script(format!(
+                "INSERT INTO messages(id, channel_type, sender_run_id, sender_name, content,
+                                      created_at, urgency, wake_cause)
+                   VALUES('{id}','direct','r-prod','cairn://p/prj/7/1/builder',
+                          'Revised the plan as asked; the PR body says what changed.',
+                          {at},'steer','addressed');
+                 INSERT INTO message_recipients(message_id, position, recipient_job_id, created_at, wake)
+                   VALUES('{id}',0,'j-coord',{at},'wake');"
+            ))
+            .await
+            .unwrap();
+        let key = crate::orchestrator::attention_push::direct_push_key(id, None);
+        crate::orchestrator::attention_push::push(
+            &orch.db.local,
+            "j-coord",
+            "cairn://p/prj/7/1/builder",
+            Wake::Wake,
+            crate::orchestrator::attention_push::Boundary::Event,
+            &key,
+        )
+        .await
+        .unwrap();
+        key
+    }
+
+    pub async fn waking_keys(orch: &Orchestrator, recipient: &str) -> Vec<String> {
+        crate::orchestrator::attention_push::pending_waking_keys(&orch.db.local, recipient)
+            .await
+            .unwrap()
+    }
+}

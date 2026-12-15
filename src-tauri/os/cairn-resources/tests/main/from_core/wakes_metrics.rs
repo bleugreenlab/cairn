@@ -17,7 +17,7 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
         db,
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        Arc::new(cairn_resources::ResourcesHost),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build()
 }
@@ -311,7 +311,7 @@ async fn metric_projection_bounds_trends_and_seeks_past_reading_ties() {
 /// push only to its own thread's metric, never to the new namesake's.
 #[tokio::test]
 async fn a_services_push_follows_its_owner_by_id_not_by_name() {
-    use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
+    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
     use cairn_core::internal::project_services::authority::{ServiceRun, ServiceRunRole};
     use cairn_core::internal::project_services::ServiceOwner;
 
@@ -406,7 +406,7 @@ async fn a_services_push_follows_its_owner_by_id_not_by_name() {
 #[tokio::test]
 async fn only_the_desktop_operator_writes_without_a_run() {
     use cairn_common::protocol::DispatchOrigin;
-    use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
+    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 
     let (orch, db) = fixture("metrics-operator.db").await;
     let as_origin = |origin: Option<DispatchOrigin>| {

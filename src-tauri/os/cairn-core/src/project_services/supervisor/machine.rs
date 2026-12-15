@@ -22,7 +22,7 @@
 use super::super::declaration::{NativeSpec, Placement};
 use super::*;
 use crate::config::mcp_servers::{MachineStateTag, MachineVerdict};
-use crate::mcp::gateway::{DuplexIo, McpToolDef, PlacedFacade};
+use crate::gateway::{DuplexIo, McpToolDef, PlacedFacade};
 use cairn_common::executor_protocol::{
     managed_program_path, InstalledMachineService, MachineServiceInstallOutcome, ManagedProgram,
     RemotePlatform, LOCAL_EXECUTOR_NAME,
@@ -931,7 +931,7 @@ pub enum InstanceState {
 
 impl InstanceState {
     /// The state as a short phrase: `ready`, `waiting for the operator: …`.
-    pub(crate) fn sentence(&self) -> String {
+    pub fn sentence(&self) -> String {
         match self {
             Self::NotInstalled { reason } => format!("not installed: {reason}"),
             Self::Installing => "installing".to_string(),

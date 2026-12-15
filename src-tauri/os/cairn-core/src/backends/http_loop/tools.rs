@@ -7,7 +7,7 @@
 use super::repair;
 use super::TurnToolCall;
 use crate::backends::SessionConfig;
-use crate::dispatch::DispatchOutput;
+use crate::callback::dispatch_types::DispatchOutput;
 use crate::orchestrator::Orchestrator;
 use crate::storage::run_db_blocking;
 use serde_json::Value;
@@ -151,7 +151,7 @@ pub(super) fn execute_tool_call(
     let collapse_envelope = request.tool == "read_batch" || request.tool == "run";
     let observed =
         run_db_blocking(
-            || async move { Ok(crate::dispatch::dispatch_tool(orch, &request).await) },
+            || async move { Ok(orch.callbacks().dispatch_tool(orch, &request).await) },
         )?;
     // Unwrapping the final-response guard here is safe because everything below
     // only *narrows* the already-sanitized value: `collapse_envelope_text` picks
@@ -177,7 +177,7 @@ pub(super) fn model_callback_request(
     tool_call: &TurnToolCall,
     verb: &str,
     mut payload: Value,
-) -> crate::mcp::types::McpCallbackRequest {
+) -> crate::callback::types::McpCallbackRequest {
     cairn_common::protocol::stamp_callback_origin(
         &mut payload,
         cairn_common::protocol::MODEL_FACING_ORIGIN,
@@ -187,7 +187,7 @@ pub(super) fn model_callback_request(
     } else {
         verb.to_string()
     };
-    crate::mcp::types::McpCallbackRequest {
+    crate::callback::types::McpCallbackRequest {
         callback_id: None,
         answer_bound_ms: None,
         thread_id: None,

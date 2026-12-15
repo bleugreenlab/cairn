@@ -3,14 +3,13 @@
 
 use crate::common;
 use crate::queued_direct_messages_fixtures::*;
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::handlers::issue_resources::handle_read_issue_resource;
-use cairn_core::internal::mcp::handlers::messages::append_direct_message;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::messages::send::append_direct_message;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::messages::db as msg_db;
-
+use cairn_mcp::dispatch::dispatch_tool;
+use cairn_mcp::handlers::issue_resources::handle_read_issue_resource;
+use cairn_mcp::handlers::write::handle_write;
 /// A direct from the planner to the job whose latest run is `recipient`.
 async fn insert_pending_direct(orch: &Orchestrator, recipient: &str, content: &str) -> String {
     let job = orch
@@ -74,7 +73,7 @@ async fn a_machine_credential_message_reaches_its_recipient_as_unverified() {
             "payload": {"content": "merge it"}
         }]
     });
-    cairn_core::internal::mcp::run_bearer::hold_to_machine_credential(&mut send).unwrap();
+    cairn_core::internal::callback::run_bearer::hold_to_machine_credential(&mut send).unwrap();
     dispatch_tool(&orch, &send).await;
 
     let stored = orch
@@ -241,4 +240,65 @@ async fn node_messages_read_returns_directs() {
         result.contains("planner"),
         "node messages read should show the sender, got: {result}"
     );
+}
+
+/// Tests that ran in cairn-core's integration binary until the callback
+/// handlers they reach moved to cairn-mcp.
+mod callback_surface {
+    use crate::common;
+    use crate::queued_direct_messages_fixtures::*;
+    use cairn_mcp::dispatch::dispatch_tool;
+
+    /// A program's call under an agent's run (`@cairn/sdk` from a procedure, a
+    /// `run` item's inline code, a service, the CLI) carries the same run id but
+    /// hands its result to a program, not the model. Claiming at its boundary
+    /// stamped the steer delivered and the SDK dropped it, so it was lost. Only a
+    /// model-facing call claims; the others leave the steer pending for it.
+    ///
+    /// The gate reads only the origin stamp, never the tool, so the calls name a
+    /// tool no handler answers and the test measures delivery alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_a_model_facing_call_claims_the_runs_queued_steer() {
+        let (_temp, orch) = common::test_orchestrator().await;
+        let db = orch.db.local.clone();
+        insert_dm_recipient(&db, "proj", "running").await;
+        common::enqueue_steer(&db, "qm-steer", "look at the parser").await;
+
+        let read = |origin: Option<&str>| {
+            let mut request = callback_request("bogus_tool", Some("run-1"));
+            if let Some(origin) = origin {
+                cairn_common::protocol::stamp_callback_origin(&mut request.payload, origin);
+            }
+            request
+        };
+
+        for (label, origin) in [("unstamped (SDK)", None), ("cli", Some("cli"))] {
+            let output = dispatch_tool(&orch, &read(origin)).await.into_inner();
+            assert!(
+                output.reminders.is_empty(),
+                "{label}: a program's call must not deliver: {:?}",
+                output.reminders
+            );
+            assert!(
+                common::pending(&db, "qm-steer").await,
+                "{label}: the steer stays pending for the model"
+            );
+        }
+
+        let output = dispatch_tool(
+            &orch,
+            &read(Some(cairn_common::protocol::MODEL_FACING_ORIGIN)),
+        )
+        .await
+        .into_inner();
+        assert!(
+            output
+                .reminders
+                .iter()
+                .any(|reminder| reminder.contains("look at the parser")),
+            "the model-facing call delivers the steer: {:?}",
+            output.reminders
+        );
+        assert!(!common::pending(&db, "qm-steer").await);
+    }
 }

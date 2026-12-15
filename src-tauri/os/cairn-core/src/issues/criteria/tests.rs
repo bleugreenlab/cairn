@@ -229,7 +229,7 @@ async fn fixture(name: &str) -> Fixture {
         Arc::new(DbState::new(local.clone(), search)),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build();
     Fixture {
@@ -1507,7 +1507,7 @@ async fn only_a_change_to_what_is_read_starts_a_new_generation() {
         .await
         .unwrap();
     merge(&fx, "i1", now(), FreezeInputs::default()).await;
-    let request = crate::mcp::types::McpCallbackRequest::default();
+    let request = crate::callback::types::McpCallbackRequest::default();
     let generation = |db: Arc<LocalDb>| async move {
         db.query_opt_i64("SELECT generation FROM metrics WHERE name = 'm.sql'", ())
             .await

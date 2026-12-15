@@ -49,7 +49,7 @@ impl Notifier {
 
     /// Announce an artifact write, scoped to the job that owns it. `db` is the
     /// database the artifact was written to.
-    pub(crate) async fn artifact(&self, db: &crate::storage::LocalDb, a: &models::Artifact) {
+    pub async fn artifact(&self, db: &crate::storage::LocalDb, a: &models::Artifact) {
         let change = artifact_db_change_for_id(db, &a.id, "update").await;
         let _ = self.emitter.emit("db-change", change);
         // Every artifact write announces itself here, so this is the one place

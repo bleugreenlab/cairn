@@ -376,8 +376,8 @@ pub(crate) fn trusted_roots(config_dir: &Path, project: &Path) -> library::Libra
 /// Record in the runner's trust registry that the project checked out at
 /// `project` is trusted, for tests that exercise layering through the
 /// orchestrator rather than trust itself.
-#[cfg(test)]
-pub(crate) fn trust_for_test(project: &Path, key: &str) {
+#[cfg(any(test, feature = "test-utils"))]
+pub fn trust_for_test(project: &Path, key: &str) {
     library::trust::set(project, key, library::ProjectTrust::Trusted);
 }
 

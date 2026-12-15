@@ -108,7 +108,8 @@ async fn as_run(
     if let Some(payload) = payload {
         change["payload"] = payload;
     }
-    common::change_resource_as_run(&fixture.orch, json!([change]), Some(run)).await
+    crate::callback_fixtures::change_resource_as_run(&fixture.orch, json!([change]), Some(run))
+        .await
 }
 
 async fn sql(fixture: &Fixture, sql: &str) -> String {
@@ -157,7 +158,7 @@ async fn home(fixture: &Fixture, job: &str) -> String {
 /// Every `_cairn_grant_writes` row as `node action table key changed`, oldest
 /// first, read the way anyone reads the store: `?sql=`.
 async fn audit(fixture: &Fixture) -> Vec<String> {
-    let rendered = common::read_resource(
+    let rendered = crate::callback_fixtures::read_resource(
         &fixture.orch,
         format!(
             "{}?sql=SELECT 'AUDIT[' || COALESCE(group_concat(node || ' ' || action || ' ' || table_name || ' ' || COALESCE(row_key, '-') || ' ' || changed, '~'), '') || ']' AS a FROM (SELECT * FROM _cairn_grant_writes ORDER BY id)",
@@ -179,7 +180,7 @@ async fn audit(fixture: &Fixture) -> Vec<String> {
 
 /// The first one-line JSON document a `format=json` read renders.
 async fn json_read(fixture: &Fixture, uri: String) -> Value {
-    let rendered = common::read_resource(&fixture.orch, uri).await;
+    let rendered = crate::callback_fixtures::read_resource(&fixture.orch, uri).await;
     let line = rendered
         .lines()
         .find(|line| line.starts_with('{'))
@@ -201,7 +202,7 @@ async fn grants(fixture: &Fixture) -> Vec<Value> {
 
 /// The Markdown overview's `## Write grants` section, if it renders one.
 async fn grants_section(fixture: &Fixture) -> Option<String> {
-    let rendered = common::read_resource(&fixture.orch, root()).await;
+    let rendered = crate::callback_fixtures::read_resource(&fixture.orch, root()).await;
     let start = rendered.find("## Write grants")?;
     let section = &rendered[start..];
     let end = section[3..]

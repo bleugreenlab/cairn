@@ -629,7 +629,7 @@ impl ResolutionCreator {
                 uri: None,
             };
         }
-        match crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request).await {
+        match crate::callback::run_context::lookup_home_uri_routed(&orch.db, request).await {
             Ok(home) => Self {
                 kind: match cairn_uri::parse_uri(&home)
                     .as_ref()

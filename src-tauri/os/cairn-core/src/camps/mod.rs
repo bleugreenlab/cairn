@@ -335,11 +335,11 @@ const NON_THREAD_REFUSAL: &str = "only a thread acts on camps: this run acts for
 
 pub async fn acting_thread(
     orch: &crate::orchestrator::Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
+    request: &crate::callback::types::McpCallbackRequest,
     project: &str,
 ) -> Result<ActingThread, String> {
     use crate::storage::RowExt;
-    let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("camps are a thread's act and need its authenticated run: {error}")
@@ -358,7 +358,7 @@ pub async fn acting_thread(
     let Some((thread_id, thread_project)) = lineage else {
         return Err(NON_THREAD_REFUSAL.to_string());
     };
-    let project_id = crate::mcp::handlers::run_context::project_id_by_key(&db, project).await?;
+    let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
     if thread_project != project_id {
         return Err("a thread is a member of its own project's camps only".to_string());
     }

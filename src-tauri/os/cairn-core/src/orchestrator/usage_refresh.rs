@@ -511,7 +511,7 @@ pub mod testing {
             Arc::new(DbState::new(Arc::new(db), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .credential_store(credentials)
         .subscriptions(Arc::new(homes.clone()))

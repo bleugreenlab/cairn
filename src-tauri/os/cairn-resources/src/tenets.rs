@@ -34,7 +34,7 @@ fn wants_json(params: &[QueryParam]) -> Result<bool, String> {
 }
 
 async fn project_id(db: &LocalDb, project_key: &str) -> Result<String, String> {
-    cairn_core::internal::mcp::handlers::run_context::project_id_by_key(db, project_key).await
+    cairn_core::internal::callback::run_context::project_id_by_key(db, project_key).await
 }
 
 /// The verdict line, with its answerer and time always beside it.

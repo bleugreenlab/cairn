@@ -151,7 +151,7 @@ impl AttentionHost for CoreAttentionHost {
             use cairn_attention::runtime::ContentRequest;
             match request {
                 ContentRequest::PendingPermission(reference) => {
-                    crate::mcp::handlers::permission::pending_approval_notice_for_uri(
+                    crate::authorization::permission::pending_approval_notice_for_uri(
                         &self.0, reference,
                     )
                     .await

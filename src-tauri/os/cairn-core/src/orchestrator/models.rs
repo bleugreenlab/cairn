@@ -879,13 +879,13 @@ pub mod testing {
     pub async fn bare_orchestrator_with(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
     ) -> Orchestrator {
-        bare_orchestrator_on(subscriptions, crate::resource_support::testing::port()).await
+        bare_orchestrator_on(subscriptions, crate::surface_testing::surface_ports()).await
     }
 
     /// [`bare_orchestrator_with`] answering resources through `resources`.
     pub async fn bare_orchestrator_on(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
-        resources: Arc<dyn crate::resource_support::port::ResourcePort>,
+        resources: crate::surface_ports::SurfacePorts,
     ) -> Orchestrator {
         cairn_common::scratch::testing::pin_private_root();
         let root = tempfile::tempdir().unwrap().keep();
@@ -913,13 +913,13 @@ pub mod testing {
     pub async fn seeded_orchestrator_with(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
     ) -> Orchestrator {
-        seeded_orchestrator_on(subscriptions, crate::resource_support::testing::port()).await
+        seeded_orchestrator_on(subscriptions, crate::surface_testing::surface_ports()).await
     }
 
     /// [`seeded_orchestrator_with`] answering resources through `resources`.
     pub async fn seeded_orchestrator_on(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
-        resources: Arc<dyn crate::resource_support::port::ResourcePort>,
+        resources: crate::surface_ports::SurfacePorts,
     ) -> Orchestrator {
         let orch = bare_orchestrator_on(subscriptions, resources).await;
         orch.update_settings(UpdateSettings {

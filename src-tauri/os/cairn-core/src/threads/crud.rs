@@ -107,16 +107,12 @@ pub async fn update_with_lifecycle(
     {
         crate::node_scratch::lifecycle::close_for_thread(orch, &outcome.thread.id).await;
         crate::scratch::residences::end_thread(orch, db, &outcome.thread.id).await;
-        crate::mcp::handlers::planning::moot_forwards_of_closed_thread(
-            orch,
-            db,
-            &outcome.thread.id,
-        )
-        .await;
+        crate::authorization::prompts::moot_forwards_of_closed_thread(orch, db, &outcome.thread.id)
+            .await;
         for (_, child) in &outcome.closed_children {
             crate::node_scratch::lifecycle::close_for_thread(orch, &child.id).await;
             crate::scratch::residences::end_thread(orch, db, &child.id).await;
-            crate::mcp::handlers::planning::moot_forwards_of_closed_thread(orch, db, &child.id)
+            crate::authorization::prompts::moot_forwards_of_closed_thread(orch, db, &child.id)
                 .await;
         }
     }
@@ -915,7 +911,7 @@ pub async fn delete(
     process_state: &std::sync::Arc<crate::agent_process::process::AgentProcessState>,
     id: &str,
     device_id: &str,
-) -> Result<(bool, crate::mcp::handlers::planning::MootedForwards), CairnError> {
+) -> Result<(bool, crate::authorization::prompts::MootedForwards), CairnError> {
     let id = id.to_string();
     let device_id = device_id.to_string();
     let now = chrono::Utc::now().timestamp();
@@ -946,7 +942,7 @@ pub async fn delete(
                 // Before its rows go, so each mooted forward can still name
                 // the question it forwarded.
                 let forwards = if parent.is_some() {
-                    crate::mcp::handlers::planning::moot_forwards_of_deleted_thread_conn(
+                    crate::authorization::prompts::moot_forwards_of_deleted_thread_conn(
                         conn,
                         &id,
                         now,
@@ -954,7 +950,7 @@ pub async fn delete(
                     )
                     .await?
                 } else {
-                    crate::mcp::handlers::planning::MootedForwards::default()
+                    crate::authorization::prompts::MootedForwards::default()
                 };
                 let mut rows = conn
                     .query(
@@ -1968,7 +1964,7 @@ mod tests {
             std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(local), search)),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         crate::execution::provider_change::tests::seed_edit_catalog(&orch).await;

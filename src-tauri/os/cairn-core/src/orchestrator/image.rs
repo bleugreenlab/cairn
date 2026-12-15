@@ -57,7 +57,7 @@ impl Orchestrator {
     /// names none), narrowed to `provider`'s offers when given, within
     /// `timeout` (at most the facet's own [`IMAGE_TIMEOUT`]). Blocking: it
     /// posts to the provider, or waits on Codex's image workers.
-    pub(crate) fn draw_blocking(
+    pub fn draw_blocking(
         &self,
         project_id: Option<&str>,
         model: Option<&str>,

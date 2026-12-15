@@ -135,7 +135,7 @@ async fn job_ships_a_pr(db: &LocalDb, job_id: &str) -> Result<bool, String> {
 
 /// What arming a wave did.
 #[derive(Debug)]
-pub(crate) enum Armed {
+pub enum Armed {
     /// The job's node ships no pull request, so nothing is armed.
     NotShipping,
     /// The job's head could not be read; nothing was filed.
@@ -157,7 +157,7 @@ pub(crate) enum Armed {
 
 impl Armed {
     /// One line for the log.
-    pub(crate) fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         match self {
             Self::NotShipping => "not armed: the node ships no pull request".into(),
             Self::NoHead(error) => format!("not armed: no readable head ({error})"),
@@ -199,7 +199,7 @@ pub(crate) type SendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>
 
 /// Arm the handoff wave for a job that just created or refreshed its PR
 /// artifact.
-pub(crate) fn arm_on_pr_artifact<'a>(
+pub fn arm_on_pr_artifact<'a>(
     orch: &'a Orchestrator,
     job_id: &'a str,
 ) -> SendFuture<'a, Result<Armed, String>> {

@@ -789,10 +789,9 @@ async fn tenet_preview(
     key: &str,
 ) -> Option<ReferenceEntry> {
     let db = orch.db.for_project(project).await;
-    let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-            .ok()?;
+    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+        .await
+        .ok()?;
     let number = cairn_core::tenets::resolve_number(&db, &project_id, key)
         .await
         .ok()??;
@@ -816,10 +815,9 @@ async fn check_preview(
     handle: &str,
 ) -> Option<ReferenceEntry> {
     let db = orch.db.for_project(project).await;
-    let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-            .ok()?;
+    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+        .await
+        .ok()?;
     let observation =
         cairn_core::internal::execution::cache::get_check_result_observation_by_handle(
             db,

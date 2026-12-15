@@ -603,6 +603,6 @@ async fn writer_requires_verified_operator_or_authenticated_run() {
     ));
     assert_eq!(
         resolution_attribution(&env.orch, &call).await,
-        Some(cairn_core::pr_data::actions::PrResolutionAttribution::operator_ui())
+        Some(cairn_core::merge_requests::resolution::PrResolutionAttribution::operator_ui())
     );
 }

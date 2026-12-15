@@ -704,7 +704,7 @@ mod account_reach_tests {
             state,
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .credential_store(Some(store))
         .build();
@@ -1404,7 +1404,7 @@ pub(crate) struct ClaudeOpenConfig {
     pub(crate) output_schema: Option<serde_json::Value>,
     pub(crate) mcp: cairn_models::session::mcp::McpServer,
     /// Minted for `run_id`.
-    pub(crate) mcp_bearer: Option<crate::mcp::run_bearer::RunBearer>,
+    pub(crate) mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
     pub(crate) identity: Option<crate::identity::UserIdentity>,
     /// `None` for an interactive process, whose input arrives on stdin.
     pub(crate) one_shot_prompt: Option<String>,
@@ -1519,7 +1519,7 @@ pub(crate) fn open_claude(
         .mcp_bearer
         .as_ref()
         .ok_or_else(|| format!("run {} has no MCP bearer to attach Cairn with", open.run_id))?;
-    let mcp_credential = crate::mcp::run_bearer::mcp_credential_env(&open.mcp, mcp_bearer)?;
+    let mcp_credential = crate::callback::run_bearer::mcp_credential_env(&open.mcp, mcp_bearer)?;
 
     // Prefer the pre-resolved identity (includes project overrides).
     let identity = open.identity.clone().or_else(|| orch.get_identity());
@@ -1650,7 +1650,7 @@ pub(crate) fn open_claude(
     )?;
     let root = orch.run_bearers.pending_root(
         &open.mcp,
-        crate::mcp::run_bearer::BearerScope::Run(open.run_id.clone()),
+        crate::callback::run_bearer::BearerScope::Run(open.run_id.clone()),
     );
     let launched =
         runtime
@@ -2853,7 +2853,7 @@ mod flush_pending_tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -3654,7 +3654,7 @@ impl ClaudeHost for ClaudeReaderHost {
         let orch_capture = orch.clone();
         let run_id_capture = run_id.to_string();
         match run_backend_db(CLAUDE_BACKEND_NAME, async move {
-            crate::mcp::handlers::comments_artifacts::capture_call_structured_output(
+            crate::artifacts::writes::capture_call_structured_output(
                 &orch_capture,
                 &run_id_capture,
                 structured,

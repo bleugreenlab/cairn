@@ -392,7 +392,7 @@ fn seconds(duration: Duration) -> String {
 impl InvocationBound {
     /// What the caller itself asked for: the ask a cap overrode, or the limit
     /// when no cap did.
-    pub(crate) fn requested(&self) -> Option<Duration> {
+    pub fn requested(&self) -> Option<Duration> {
         match &self.cap {
             Some(cap) => cap.requested,
             None => Some(self.limit),
@@ -476,7 +476,7 @@ impl InvocationInterrupt {
 
     /// Resolve once an interruption fires; never, if its interrupter is
     /// dropped without firing.
-    pub(crate) async fn wait(&mut self) -> Interruption {
+    pub async fn wait(&mut self) -> Interruption {
         // The read guard is released before any further await, which keeps
         // this future `Send`.
         let fired = self
@@ -1747,7 +1747,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.join("config"),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -2188,7 +2188,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_detached_request_logs_its_tail_once_it_returns() {
         const TARGET: &str = "cairn_core::responses";
-        crate::test_support::capture_log(TARGET);
+        crate::log_capture::capture_log(TARGET);
         let orch = test_orchestrator().await;
         let responses = orch.config_dir.join("responses");
         std::fs::create_dir_all(&responses).unwrap();
@@ -2225,7 +2225,7 @@ mod tests {
         };
         let lines_for = |id: &str| {
             let marker = format!(" response_id={id} ");
-            crate::test_support::captured_log(TARGET)
+            crate::log_capture::captured_log(TARGET)
                 .into_iter()
                 .filter(|line| line.contains(&marker))
                 .collect::<Vec<_>>()

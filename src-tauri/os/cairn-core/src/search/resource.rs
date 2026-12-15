@@ -26,8 +26,8 @@ use super::{
     candidate_limit, merge_adjacent_turns, semantic_applies, SemanticLane, RRF_DAMPING,
     SPAN_ACCRUAL, SPAN_TIME_GAP, SPAN_TURN_GAP,
 };
+use crate::callback::types::McpCallbackRequest;
 use crate::embeddings::turns::{elapsed_ms, Decline, ScoredTurn, SEMANTIC_DEADLINE};
-use crate::mcp::types::McpCallbackRequest;
 use crate::models::{Excerpt, SearchContentType, SearchFilters};
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
@@ -2382,7 +2382,7 @@ mod local_time_tests {
             Arc::new(DbState::new(db.clone(), Arc::new(index))),
             Arc::new(TestServicesBuilder::new().build()),
             config.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         orch.search_records().reserved(&db).await;

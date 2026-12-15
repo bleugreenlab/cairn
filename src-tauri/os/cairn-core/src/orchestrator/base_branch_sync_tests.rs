@@ -58,6 +58,14 @@ fn test_orchestrator_builder(
     db: LocalDb,
     git: Arc<dyn GitClient>,
 ) -> crate::orchestrator::OrchestratorBuilder {
+    test_orchestrator_builder_with(db, git, crate::surface_testing::surface_ports())
+}
+
+fn test_orchestrator_builder_with(
+    db: LocalDb,
+    git: Arc<dyn GitClient>,
+    ports: crate::surface_ports::SurfacePorts,
+) -> crate::orchestrator::OrchestratorBuilder {
     let config_dir = tempfile::tempdir().unwrap().keep();
     let db_state = Arc::new(DbState::new(
         Arc::new(db),
@@ -65,12 +73,119 @@ fn test_orchestrator_builder(
     ));
     let mut services = TestServicesBuilder::new().build();
     services.git = git;
-    Orchestrator::builder(
-        db_state,
-        Arc::new(services),
-        config_dir,
-        crate::resource_support::testing::port(),
-    )
+    Orchestrator::builder(db_state, Arc::new(services), config_dir, ports)
+}
+
+/// The pull-request host the base-branch sync reaches: when origin is ahead of
+/// the store it asks the host to read pull requests resolved outside Cairn.
+/// This fixture records each `(project, branch)` it is asked about; every other
+/// pull-request method stays a tripwire, so a test using it still fails on any
+/// reach beyond the sync's.
+#[derive(Default)]
+pub(crate) struct OutsideResolutionReads {
+    reads: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl OutsideResolutionReads {
+    /// Surface hosts with this fixture as the pull-request host.
+    pub(crate) fn surface_ports(self: &Arc<Self>) -> crate::surface_ports::SurfacePorts {
+        crate::surface_ports::SurfacePorts {
+            pr: self.clone(),
+            ..crate::surface_testing::surface_ports()
+        }
+    }
+
+    /// Wait for the sync's background read of `branch`, which it spawns.
+    pub(crate) async fn expect_read(&self, project_id: &str, branch: &str) {
+        let wanted = (project_id.to_string(), branch.to_string());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if self.reads.lock().unwrap().contains(&wanted) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sync never asked for outside resolutions on {wanted:?}; it asked for {:?}",
+                self.reads.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl crate::merge_requests::port::PrPort for OutsideResolutionReads {
+    fn handle_pr_node<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a crate::models::ActionRun,
+        _: std::collections::HashMap<String, serde_json::Value>,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+        crate::surface_testing::tripped("pull-request", "handle_pr_node")
+    }
+
+    fn open_pr_for_job<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a LocalDb,
+        _: &'a str,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+        crate::surface_testing::tripped("pull-request", "open_pr_for_job")
+    }
+
+    fn refresh_pr_for_job<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::models::PrCache, String>> {
+        crate::surface_testing::tripped("pull-request", "refresh_pr_for_job")
+    }
+
+    fn merge_pr_for_job<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: Option<String>,
+        _: Option<crate::merge_requests::resolution::PrResolutionAttribution>,
+        _: Option<crate::merge_requests::resolution::MergePrecondition>,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+        crate::surface_testing::tripped("pull-request", "merge_pr_for_job")
+    }
+
+    fn close_pr_for_job<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: Option<crate::merge_requests::resolution::PrResolutionAttribution>,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+        crate::surface_testing::tripped("pull-request", "close_pr_for_job")
+    }
+
+    fn pr_publish_input_revision<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a crate::models::ActionRun,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<String>, String>> {
+        crate::surface_testing::tripped("pull-request", "pr_publish_input_revision")
+    }
+
+    fn observe_external_resolutions<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        project_id: &'a str,
+        branch: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((project_id.to_string(), branch.to_string()));
+        Box::pin(async {})
+    }
 }
 
 async fn seed_project(db: &LocalDb, id: &str, repo_path: &str) {
@@ -604,7 +719,14 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
 
     let db = crate::storage::migrated_test_db("base-branch-parent-e2e.db").await;
     seed_project(&db, "proj-parent", &repo_path).await;
-    let orch = real_jj_orchestrator(db);
+    let outside_reads = Arc::new(OutsideResolutionReads::default());
+    let orch = test_orchestrator_builder_with(
+        db,
+        Arc::new(crate::services::RealGitClient),
+        outside_reads.surface_ports(),
+    )
+    .fixture_compute_budgets()
+    .build();
     let db = orch.db.local.clone();
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
@@ -686,6 +808,9 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         &["main".to_string(), PARENT.to_string()],
     )
     .await;
+    // Origin ahead of the store means a pull request may have merged outside
+    // Cairn, so the poll asks the pull-request host to read it.
+    outside_reads.expect_read("proj-parent", PARENT).await;
     sync(&orch, "proj-parent", PARENT).await;
 
     assert_eq!(

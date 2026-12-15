@@ -291,13 +291,10 @@ pub(crate) fn read_stub(id: &str, paths: &[&str]) -> String {
 /// `live_read_batch_round_trips_through_archival`); this builder is the
 /// convenience the per-shape tests assert against.
 ///
-/// Routes through the registered [`ArchivedFileRenderer`] rather than naming the
-/// mcp read layer, so `storage` carries no upward edge into it. The caller
-/// must register the renderer first (`register_archived_file_renderer()`); every
-/// archival test does so through its shared `seed_chain` setup.
-pub fn render_targets(targets: &[(&str, &[u8])]) -> String {
-    let renderer =
-        crate::storage::render::archived_file_renderer().expect("archived renderer registered");
+pub fn render_targets(
+    renderer: &dyn crate::storage::render::ArchivedFileRenderer,
+    targets: &[(&str, &[u8])],
+) -> String {
     let segments: Vec<cairn_common::read::ReadSegment> = targets
         .iter()
         .map(|(target, bytes)| {
@@ -335,10 +332,11 @@ pub enum MixedSection<'a> {
 /// reconstruction will): file sections route through the shared segment builder,
 /// resource sections stay verbatim. Mirrors [`render_targets`] for the per-target
 /// hybrid path, where only the `file:` sections are git-addressed.
-pub fn mixed_render_targets(sections: &[MixedSection]) -> String {
+pub fn mixed_render_targets(
+    renderer: &dyn crate::storage::render::ArchivedFileRenderer,
+    sections: &[MixedSection],
+) -> String {
     use cairn_common::read::{NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
-    let renderer =
-        crate::storage::render::archived_file_renderer().expect("archived renderer registered");
     let segments: Vec<ReadSegment> = sections
         .iter()
         .map(|section| match section {

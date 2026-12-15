@@ -363,8 +363,8 @@ impl CheckRequestAnswer {
 }
 
 fn answer_from_error(error: ManualCheckError) -> CheckRequestAnswer {
-    use crate::mcp::handlers::branch::RevisionCaptureError;
     use crate::orchestrator::base_advance::preparation::PreparationRefusal;
+    use crate::runs::branch::RevisionCaptureError;
     if let ManualCheckError::Capture(RevisionCaptureError::Preparation { refusal, .. }) = &error {
         if let PreparationRefusal::Conflict(conflict) = &**refusal {
             return CheckRequestAnswer::ConflictsWithBase {
@@ -799,7 +799,7 @@ async fn validate_filing_placement(
     suite: &str,
     revision: &ManualCheckRevision,
 ) -> Result<(), String> {
-    use crate::mcp::handlers::branch::RevisionAuthority;
+    use crate::runs::branch::RevisionAuthority;
     let Some(pin) = spec
         .placement
         .as_ref()
@@ -816,7 +816,7 @@ async fn validate_filing_placement(
             let RevisionAuthority::Managed { branch, .. } = &typed.authority else {
                 return Err("expected a managed branch for check placement".into());
             };
-            let store = crate::mcp::handlers::branch::run_revision_store(orch, &typed.project_path);
+            let store = crate::runs::branch::run_revision_store(orch, &typed.project_path);
             let commit = cairn_vcs::resolve_coordinate(&store, branch)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -865,7 +865,7 @@ async fn validate_filing_placement(
         return validate(&checks);
     };
     let row = super::manual::load_manual_job_row(db, &owner).await?;
-    let store = crate::mcp::handlers::branch::run_revision_store(orch, &repository);
+    let store = crate::runs::branch::run_revision_store(orch, &repository);
     let fork = cairn_vcs::merge_base(&store, &commit, &row.integration_target)
         .await
         .map_err(|error| error.to_string())?;
@@ -929,7 +929,7 @@ async fn managed_owner(
     subject_job_id: &str,
     revision: &ManualCheckRevision,
 ) -> Option<String> {
-    use crate::mcp::handlers::branch::RevisionAuthority;
+    use crate::runs::branch::RevisionAuthority;
     Some(match revision {
         ManualCheckRevision::OwnHead => subject_job_id.to_string(),
         ManualCheckRevision::Managed(typed) => match &typed.authority {
@@ -3104,7 +3104,7 @@ pub mod testing {
             std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         (root, orch)

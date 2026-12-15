@@ -5228,7 +5228,7 @@ fn placement_not_found(
 /// resource, whose `action:"cancel"` patch ends that batch and nothing else.
 /// The fleet request id of a run batch is the batch's request id.
 fn run_batch_line(request_id: &str) -> String {
-    use cairn_core::internal::mcp::handlers::run::detached;
+    use cairn_core::internal::runs::batches::detached;
     match detached::live_owner(request_id).and_then(|owner| owner.home) {
         // A service's batch is read at its project request address, which
         // offers no cancel.
@@ -5238,8 +5238,7 @@ fn run_batch_line(request_id: &str) -> String {
         ),
         Some(home) => {
             let batch =
-                cairn_core::internal::mcp::handlers::run::detached::live_segment(request_id)
-                    .unwrap_or_else(|| request_id.to_string());
+                detached::live_segment(request_id).unwrap_or_else(|| request_id.to_string());
             format!(
                 "  - Run batch: `{home}/batches/{batch}`, which reads its whole lifecycle; cancel it with `write({{changes:[{{target:\"{home}/batches/{batch}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})`\n"
             )
@@ -7874,7 +7873,7 @@ fn render_running_now_with_attribution(
         return String::new();
     }
     let publication_phase = |request_id: &str| {
-        cairn_core::internal::mcp::handlers::run::detached::live_publication(request_id)
+        cairn_core::internal::runs::batches::detached::live_publication(request_id)
             .or_else(|| fleet.observed_publication(request_id).map(Into::into))
             .map(|phase| phase.describe(now as i64))
     };
@@ -7929,7 +7928,7 @@ fn render_running_now_with_attribution(
                 format!("attempt {}", request.attempt_id),
             ),
             None => (request.cell_id.clone(), {
-                use cairn_core::internal::mcp::handlers::run::detached;
+                use cairn_core::internal::runs::batches::detached;
                 match detached::live_owner(&request.request_id)
                     .and_then(|owner| owner.home)
                     .zip(detached::live_segment(&request.request_id))

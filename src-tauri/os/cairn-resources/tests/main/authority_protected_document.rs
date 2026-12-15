@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use crate::common::orchestrator;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;
 
 fn write_request(changes: serde_json::Value) -> McpCallbackRequest {

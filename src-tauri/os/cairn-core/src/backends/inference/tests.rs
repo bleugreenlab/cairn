@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::*;
 use crate::fleet::models::RequestHandle;
-use crate::orchestrator::embed::tests::Scripted;
+use crate::orchestrator::embed::testing::Scripted;
 use crate::orchestrator::inference_route::tests::waited_for;
 use crate::orchestrator::inference_route::{Asked, Route};
 

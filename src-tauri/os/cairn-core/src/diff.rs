@@ -460,7 +460,7 @@ async fn resolve_node_coordinates(
         .as_ref()
         .filter(|range| range.landing_job.is_none());
     let usable_legacy = legacy.filter(|range| range.base != range.tip);
-    use crate::pr_data::actions::{recorded_node_landing_range, NodeLanding};
+    use crate::merge_requests::landing_journal::{recorded_node_landing_range, NodeLanding};
 
     let live_tip = match &live {
         Ok(Some(range)) if range.base != range.tip => Some(range.tip.as_str()),

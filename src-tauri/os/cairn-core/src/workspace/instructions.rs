@@ -70,7 +70,7 @@ pub(crate) struct ProjectInstructions {
 /// directory is a scratch residence, never a checkout.
 ///
 /// The coordinate is the one every `file:` read of the run resolves
-/// ([`crate::mcp::handlers::branch::resolve_current_for_run`]): the job's
+/// ([`crate::runs::branch::resolve_current_for_run`]): the job's
 /// branch, else its base branch, else the project default branch. A thread
 /// session has no branch, so it reads its base or the project default head.
 ///
@@ -80,7 +80,7 @@ pub(crate) async fn read_project_instructions(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
 ) -> Result<Option<ProjectInstructions>, String> {
-    let resolution = crate::mcp::handlers::branch::resolve_current_for_run(orch, run_id).await?;
+    let resolution = crate::runs::branch::resolve_current_for_run(orch, run_id).await?;
     let text = agents_md_at_commit(&resolution.object_repository_path, &resolution.commit_id)?;
     Ok(text.map(|text| ProjectInstructions {
         text,
@@ -364,7 +364,7 @@ mod tests {
             std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin.to_string())

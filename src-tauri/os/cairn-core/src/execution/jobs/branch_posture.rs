@@ -3,7 +3,7 @@
 //! A recipe node's job exists, and already owns a session, from the moment its
 //! execution creates it. Its branch exists only once [`super::prepare_job`] has
 //! run its start. Between the two, the job's write coordinate
-//! (`mcp::handlers::branch::resolve_job_rev`) falls through to its base branch,
+//! (`runs::branch::resolve_job_rev`) falls through to its base branch,
 //! which for most work is the project's default. Only an execution filed with
 //! `branch: base` declares the base as its target. So "no branch" means one of
 //! two very different things, and this module is the one place that tells them

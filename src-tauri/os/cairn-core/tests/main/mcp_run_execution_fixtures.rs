@@ -12,9 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cairn_core::internal::agent_process::process::RunHandle;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::db::DbState;
-use cairn_core::internal::mcp::handlers::run::handle_run;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::services::testing::TestServicesBuilder;
 use cairn_core::internal::services::RealProcessSpawner;
@@ -50,7 +49,7 @@ pub(crate) fn orchestrator_without_executor(temp: &TempDir, db: Arc<LocalDb>) ->
         db_state,
         services,
         temp.path().join("config"),
-        crate::resource_port(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .boot_at(0)
     .build();
@@ -334,4 +333,23 @@ pub(crate) fn run_text(result: &str) -> String {
         .as_str()
         .unwrap()
         .to_string()
+}
+
+// Build a REPL run context matching a job seeded by `seed_run`.
+pub(crate) fn repl_ctx(
+    run_id: &str,
+    _cwd: &str,
+) -> cairn_core::internal::callback::run_context::RunContext {
+    cairn_core::internal::callback::run_context::RunContext {
+        run_id: run_id.to_string(),
+        job_id: format!("job-{run_id}"),
+        exec_seq: Some(1),
+        issue_id: Some(format!("issue-{run_id}")),
+        issue_number: Some(1),
+        thread_id: None,
+        project_id: String::new(),
+        project_key: "RHG".to_string(),
+        job_name: Some("builder".to_string()),
+        agent_config_id: None,
+    }
 }

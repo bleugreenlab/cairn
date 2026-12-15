@@ -6,9 +6,9 @@ use cairn_common::authorization::{
     AuthorityRequest, AuthorityScope,
 };
 use cairn_core::authorization::prepare::Prepared;
+use cairn_core::internal::authorization::authority_prompt::QueueMoveOwner;
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::execution::queue;
-use cairn_core::internal::mcp::handlers::authority::QueueMoveOwner;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::internal::storage::RowExt;
@@ -206,7 +206,7 @@ async fn resolve(
     };
     let db = orch.db.for_project(&project).await;
     let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, &project).await?;
+        cairn_core::internal::callback::run_context::project_id_by_key(&db, &project).await?;
     let executions = db
         .query_all(
             "SELECT e.id, e.seq FROM executions e JOIN issues i ON i.id = e.issue_id
@@ -609,7 +609,7 @@ async fn request_for(
 
     let db = orch.db.for_project(project).await;
     let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project).await?;
+        cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await?;
     let state = queue::read(orch).await?;
     let mut adjusted = None;
     if !matches!(act, Act::Unpin(_)) {
@@ -878,11 +878,9 @@ pub(crate) async fn queue_authority(
                 // share both the target project's identity and the thread.
                 let db = orch.db.for_project(&project).await;
                 let target_project =
-                    cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
-                        &db, &project,
-                    )
-                    .await
-                    .ok()?;
+                    cairn_core::internal::callback::run_context::project_id_by_key(&db, &project)
+                        .await
+                        .ok()?;
                 if db
                     .query_text(
                         "SELECT project_id FROM issues WHERE id=?1",
@@ -954,10 +952,9 @@ pub(super) async fn dispatch(
         .await
         .map_err(|_| fail(NO_THREAD.into()))?;
     let db = orch.db.for_project(project).await;
-    let project_id =
-        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-            .map_err(fail)?;
+    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+        .await
+        .map_err(fail)?;
     let actor = cairn_core::authorization::resolve_actor(orch, request)
         .await
         .ok_or_else(|| fail("Denied: queue actions require an authenticated run.".into()))?;
@@ -1019,7 +1016,7 @@ pub(super) async fn dispatch(
                         "Queue: {} moved your entry {issue} with the operator's single-use approval. {moved}",
                         asker.thread_name
                     );
-                    cairn_core::internal::mcp::handlers::permission::tell_queue_move_owner(
+                    cairn_core::internal::authorization::permission::tell_queue_move_owner(
                         orch, thread, &line, &ids[0],
                     )
                     .await;
@@ -1042,7 +1039,9 @@ pub(super) async fn dispatch(
                 belongs(&owner)
             )));
         }
-        use cairn_core::internal::mcp::handlers::{authority, fence, permission};
+        use cairn_core::internal::authorization::{
+            authority_prompt as authority, fence, permission,
+        };
         use cairn_core::models::Fence;
         match fence::resolve_run_fence(orch, request).await {
             fence::RunFenceResolution::Resolved(_, Fence::Deny) => {
@@ -1238,7 +1237,7 @@ pub(super) async fn dispatch(
                          {ask}"
                     )));
                 }
-                use cairn_core::internal::mcp::handlers::{authority, fence};
+                use cairn_core::internal::authorization::{authority_prompt as authority, fence};
                 use cairn_core::models::Fence;
                 match fence::resolve_run_fence(orch, request).await {
                     fence::RunFenceResolution::Resolved(_, Fence::Deny) => return Err(fail(format!(
@@ -1525,7 +1524,8 @@ mod runtime_tests {
 
     #[tokio::test(start_paused = true)]
     async fn queue_move_ask_returns_applies_other_items_and_resolves_once() {
-        use cairn_core::internal::mcp::handlers::{permission, write};
+        use cairn_core::internal::authorization::permission;
+        use cairn_mcp::handlers::write;
         for (scenario, approve, lifetime) in [
             ("refused", false, AuthorityLifetimeKind::Once),
             ("advance", true, AuthorityLifetimeKind::Once),
@@ -1699,7 +1699,7 @@ mod runtime_tests {
                 };
                 let mut missing = request.clone();
                 missing.run_id = Some("missing-run".into());
-                let ask = cairn_core::internal::mcp::handlers::authority::queue_move_ask(
+                let ask = cairn_core::internal::authorization::authority_prompt::queue_move_ask(
                     &authn, missing, &authority, reason,
                 );
                 let before = queue::stored_rows(db).await.unwrap();
@@ -1806,8 +1806,10 @@ mod runtime_tests {
                 .unwrap()
                 .unwrap();
             let detail =
-                cairn_core::internal::mcp::handlers::authority::parse_authority_detail(&input)
-                    .unwrap();
+                cairn_core::internal::authorization::authority_prompt::parse_authority_detail(
+                    &input,
+                )
+                .unwrap();
             assert!(detail.queue_move_ask);
             if scenario == "advance" {
                 let preview = detail.authority.facts.queue_move.as_ref().unwrap();
@@ -2136,8 +2138,9 @@ mod runtime_tests {
     /// stay refused naming the owner.
     #[tokio::test(start_paused = true)]
     async fn a_move_of_another_threads_entry_asks_once_and_applies_only_on_approval() {
-        use cairn_core::internal::mcp::handlers::{authority, permission, write};
+        use cairn_core::internal::authorization::{authority_prompt as authority, permission};
         use cairn_core::internal::orchestrator::attention_push::Wake;
+        use cairn_mcp::handlers::write;
         for approve in [false, true] {
             let orch = crate::test_support::test_orchestrator(
                 cairn_core::internal::storage::migrated_test_db("queue-foreign-move.db").await,

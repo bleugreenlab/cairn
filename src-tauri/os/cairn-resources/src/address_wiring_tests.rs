@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::db::DbState;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core::internal::services::testing::TestServicesBuilder;
 use cairn_core::internal::storage::{LocalDb, SearchIndex};
@@ -63,7 +63,7 @@ async fn seeded() -> Orchestrator {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        Arc::new(crate::ResourcesHost),
+        crate::test_support::test_surface_ports(),
     )
     .build()
 }
@@ -234,7 +234,7 @@ async fn record_reads_issue_their_declared_key_steps() {
 #[tokio::test]
 async fn status_callback_batches_key_steps_and_keeps_target_order() {
     use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
-    use cairn_core::internal::mcp::handlers::read::batch::handle_read_batch;
+    use cairn_mcp::handlers::read::batch::handle_read_batch;
 
     let orch = seeded().await;
     orch.db.local.execute_script(
@@ -302,7 +302,7 @@ async fn status_callback_batches_key_steps_and_keeps_target_order() {
 async fn status_providers_use_current_versions_generations_and_event_dates() {
     use cairn_common::identity::PrincipalRef;
     use cairn_core::internal::clock::{stamp, stamp_millis};
-    use cairn_core::internal::mcp::handlers::read::batch::handle_read_batch;
+    use cairn_mcp::handlers::read::batch::handle_read_batch;
 
     let orch = seeded().await;
     let proposer = serde_json::to_string(&PrincipalRef::Agent {

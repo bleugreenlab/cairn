@@ -98,7 +98,25 @@ pub struct PlacementDefault {
     pub(crate) cleared: Option<Cleared>,
 }
 
+pub fn with_default_suffix(default: Option<&PlacementDefault>, detail: String) -> String {
+    match default {
+        Some(default) => format!("{detail}\n\n{}", default.refusal_suffix()),
+        None => detail,
+    }
+}
+
 impl PlacementDefault {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn active_for_test(selector: ExecutorSelector, executor_id: Option<String>) -> Self {
+        Self {
+            selector,
+            executor_id,
+            set_by: "operator".into(),
+            set_at: 100,
+            cleared: None,
+        }
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.cleared.is_none()
     }
@@ -419,7 +437,7 @@ pub async fn load(db: &LocalDb, owner: &DefaultOwner) -> Result<Option<Placement
 /// A lookup failure is logged and read as "no default": a default is a
 /// convenience over naming the machine per call, and a store hiccup must not
 /// refuse work that never asked for one.
-pub(crate) async fn for_job_work(
+pub async fn for_job_work(
     db: &LocalDb,
     job_id: &str,
 ) -> (Option<PlacementDefault>, Option<String>) {
@@ -705,7 +723,7 @@ pub(crate) fn label_landing(text: &str) -> String {
 /// CLI's payload stamp prove nothing about who stands behind a request.
 async fn writer(
     orch: &Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
+    request: &crate::callback::types::McpCallbackRequest,
 ) -> Result<String, String> {
     if request.is_desktop_operator() {
         return Ok("operator".to_string());
@@ -713,7 +731,7 @@ async fn writer(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err("Refused: a placement default is set by the desktop operator or by an authenticated run, and this request is neither. Nothing was changed.".to_string());
     }
-    crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+    crate::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map(|agent| agent.home)
 }
@@ -722,7 +740,7 @@ async fn writer(
 /// `null` clears it. Answers the line the write result echoes.
 pub async fn apply_patch(
     orch: &Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
+    request: &crate::callback::types::McpCallbackRequest,
     db: &LocalDb,
     owner: &DefaultOwner,
     value: &serde_json::Value,
@@ -748,7 +766,7 @@ pub enum PreparedPatch {
 /// any of them applies.
 pub async fn prepare_patch(
     orch: &Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
+    request: &crate::callback::types::McpCallbackRequest,
     value: &serde_json::Value,
 ) -> Result<PreparedPatch, String> {
     if value.is_null() {

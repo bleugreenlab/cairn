@@ -2,11 +2,11 @@
 
 use super::super::{build_failure, payload_non_empty_str, payload_str};
 use cairn_common::authorization::AuthorityLifetimeKind;
-use cairn_core::internal::mcp::handlers::permission::{
+use cairn_core::internal::authorization::permission::{
     AnswerSurface, PermissionAnswer, PermissionDecision, PermissionScope, ResolveOutcome,
 };
-use cairn_core::internal::mcp::handlers::planning;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::authorization::prompts as planning;
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
@@ -342,7 +342,7 @@ pub(super) async fn dispatch(
                         }
                     }
                 }
-                let actor = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
+                let actor = cairn_core::internal::callback::run_context::authenticated_agent(
                     &orch.db, request,
                 )
                 .await
@@ -400,7 +400,7 @@ pub(super) async fn dispatch(
                     segment, project, number, exec_seq, node_id
                 )
             } else {
-                let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
+                let agent = cairn_core::internal::callback::run_context::authenticated_agent(
                     &orch.db, request,
                 )
                 .await
@@ -412,7 +412,7 @@ pub(super) async fn dispatch(
                     .with_authenticated_appearance(actor, appearance)
                     .map_err(|error| build_failure(index, item, error))?;
                 let outcome =
-                    cairn_core::internal::mcp::handlers::permission::answer_node_permission(
+                    cairn_core::internal::authorization::permission::answer_node_permission(
                         orch, project, *number, *exec_seq, node_id, None, segment, answer,
                     )
                     .await
@@ -443,7 +443,7 @@ pub(super) async fn dispatch(
                     segment, project, number, exec_seq, node_id, task_name
                 )
             } else {
-                let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
+                let agent = cairn_core::internal::callback::run_context::authenticated_agent(
                     &orch.db, request,
                 )
                 .await
@@ -455,7 +455,7 @@ pub(super) async fn dispatch(
                     .with_authenticated_appearance(actor, appearance)
                     .map_err(|error| build_failure(index, item, error))?;
                 let outcome =
-                    cairn_core::internal::mcp::handlers::permission::answer_node_permission(
+                    cairn_core::internal::authorization::permission::answer_node_permission(
                         orch,
                         project,
                         *number,

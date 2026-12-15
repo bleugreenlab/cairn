@@ -28,6 +28,8 @@ pub mod namespace;
 pub mod record;
 pub mod reporting;
 pub mod search_rows;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing;
 pub(crate) use cairn_db::lineage::{is_dormant_thread_session, thread_status_conn};
 
 pub use definition::{default_thread_definition, resolve_thread_definition, ThreadDefinition};

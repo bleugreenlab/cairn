@@ -145,7 +145,7 @@ impl WorkflowProcessEvents {
 }
 
 /// Parameters required to dispatch a workflow into an executor lease.
-pub(crate) struct WorkflowSpawnParams {
+pub struct WorkflowSpawnParams {
     pub run_id: String,
     /// What this workflow is invoked as. It is what a surface showing the
     /// running runtime calls it, so the row names the workflow rather than the
@@ -165,7 +165,7 @@ pub(crate) struct WorkflowSpawnParams {
     pub replace_existing: bool,
 }
 
-pub(crate) async fn spawn_workflow_process(
+pub async fn spawn_workflow_process(
     orch: &Orchestrator,
     params: WorkflowSpawnParams,
 ) -> Result<(), String> {
@@ -344,9 +344,7 @@ pub(crate) async fn spawn_workflow_process(
     // resident-process seam starts honoring the declaration. Unfenced, it still
     // carries the operator credential boundary.
     let sandbox_mode =
-        match crate::mcp::handlers::permission::resolve_fence_policy(orch, Some(&params.run_id))
-            .await
-        {
+        match crate::authorization::fence::resolve_fence_policy(orch, Some(&params.run_id)).await {
             Some(fence) if crate::services::sandbox::sandbox_applies(fence) => {
                 ProcessSandboxMode::Confined
             }
@@ -734,7 +732,7 @@ mod finalize_tests {
             Arc::new(DbState::new(local.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         (orch, local)

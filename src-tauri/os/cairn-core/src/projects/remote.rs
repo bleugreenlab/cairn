@@ -1,7 +1,7 @@
 use crate::db_records::DbProject;
 use crate::error::CairnError;
 use crate::github::api::parse_repo_from_url;
-use crate::pr_data::helpers::{
+use crate::merge_requests::helpers::{
     assert_main_checkout_clean_for_default_merge, reconcile_main_checkout_after_merge,
 };
 use crate::projects::crud;
@@ -66,7 +66,7 @@ pub enum CheckoutAfterPush {
     NotExamined,
     /// The reconcile ran: `None` means the checkout is on the branch, `Some`
     /// why it was left behind.
-    Examined(Option<crate::pr_data::helpers::LeftBehind>),
+    Examined(Option<crate::merge_requests::helpers::LeftBehind>),
 }
 
 pub fn attach_remote(
@@ -452,7 +452,9 @@ mod tests {
                 project_id: "local".to_string(),
                 default_branch: "main".to_string(),
                 checkout: CheckoutAfterPush::Examined(Some(
-                    crate::pr_data::helpers::LeftBehind::Untracked(vec!["added.rs".to_string()])
+                    crate::merge_requests::helpers::LeftBehind::Untracked(vec![
+                        "added.rs".to_string()
+                    ])
                 )),
             }
         );

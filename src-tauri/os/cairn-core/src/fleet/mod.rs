@@ -31,7 +31,7 @@ mod narrow_compile;
 mod object_mirrors;
 pub(crate) mod occupancy;
 pub(crate) mod operator_act;
-pub(crate) mod output_guard;
+pub mod output_guard;
 pub mod placement;
 pub mod placement_default;
 mod placement_facts;
@@ -70,13 +70,13 @@ pub use cairn_config::fleet::{
 /// The stable id of the operator's desktop machine: the executor colocated
 /// with the app, where a host spawn runs and where an operator act runs when
 /// its filing names no executor.
-pub(crate) const fn desktop_executor() -> &'static str {
+pub const fn desktop_executor() -> &'static str {
     COLOCATED_EXECUTOR_ID
 }
 
-#[cfg(test)]
-use crate::mcp::handlers::run::{ResolvedRunBatch, RunSpec};
 use crate::orchestrator::Orchestrator;
+#[cfg(test)]
+use crate::runs::batches::types::{ResolvedRunBatch, RunSpec};
 use cairn_common::executor_protocol::needs_build_volume;
 use cairn_common::executor_protocol::MachineSample;
 use cairn_common::executor_protocol::SandboxCapabilityEvidence;
@@ -148,9 +148,14 @@ use colocated::require_colocated_population;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use colocated::PendingTreeAdoptionResult;
 pub use colocated::{kernel_wait_diagnostic, NO_COLOCATED_EXECUTOR};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) use dispatch::grant_left_without_result;
 pub use dispatch::CancelOutcome;
+#[cfg(any(test, feature = "test-utils"))]
+pub use dispatch::ExecutedRequest;
+#[cfg(not(any(test, feature = "test-utils")))]
+pub(crate) use dispatch::ExecutedRequest;
+pub use dispatch::GrantWithoutResult;
 #[cfg(test)]
 use dispatch::{
     account_of_claimed_attempt, batch_runs_javascript, outcome_matches, restamp_outcome,
@@ -163,8 +168,7 @@ use dispatch::{
     LeaderPreparation, RunnerStop,
 };
 pub(crate) use dispatch::{
-    BatchPace, CellStanding, ExecutedRequest, GrantBindingError, GrantWithoutResult, PlacementStop,
-    RequestReport,
+    BatchPace, CellStanding, GrantBindingError, PlacementStop, RequestReport,
 };
 pub use health::{evidence_context, SnapshotReceipt};
 #[cfg(test)]
@@ -200,20 +204,22 @@ use requirements::{
 };
 #[cfg(test)]
 use residency_routes::residency_placement_request;
+#[cfg(test)]
+pub(crate) use residency_routes::residency_placement_request_for_test;
+#[cfg(any(test, feature = "test-utils"))]
+pub use residency_routes::residency_queue_entry_id;
+pub use residency_routes::HomeReattachment;
 use residency_routes::{
     acquired_residency_holder, judge_link, pipe_floor_work, GrantedCell, PreviousHome,
     ResidencyRoute,
 };
-pub(crate) use residency_routes::{
-    describe_quiet_ms, EnvironmentEviction, EvictionCause, HomeReattachment,
-};
-#[cfg(test)]
-pub(crate) use residency_routes::{residency_placement_request_for_test, residency_queue_entry_id};
+pub(crate) use residency_routes::{describe_quiet_ms, EnvironmentEviction, EvictionCause};
 pub use residency_routes::{DrainResidents, HeldEnvironment};
 use residency_routes::{HomePrices, WithdrawnHome, ENVIRONMENT_LEASE_GRACE_MS};
 #[cfg(test)]
 use residency_routes::{MaterializationReadCandidate, HOME_WITHDRAWAL_MS};
 pub use selection::publisher_ineligibility;
+pub use selection::PROJECT_CONFIG_REFUSAL;
 #[cfg(test)]
 use selection::{
     account_from_journal, aggregate_batch_learned_estimates, clamp_declared_concurrency,
@@ -226,9 +232,7 @@ use selection::{
     queued_placement_evidence, repository_is_transferable, selected_executor, survey_candidates,
     waits_on_machine, Placement, PlacementRejectionLog, ReservationPlan, SelectedExecutor,
 };
-pub(crate) use selection::{
-    project_config_refusal, publication_role_rejection, PlacementScope, PROJECT_CONFIG_REFUSAL,
-};
+pub(crate) use selection::{project_config_refusal, publication_role_rejection, PlacementScope};
 
 #[cfg(test)]
 use cairn_common::executor_protocol::{
@@ -798,7 +802,7 @@ impl CancelCause {
 /// What the runner knows about how a request ended that the executor's
 /// outcome does not say.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct CellAccount {
+pub struct CellAccount {
     /// Why Cairn cancelled the request, when it did and recorded why.
     pub cancel_cause: Option<CancelCause>,
     /// The machine that claimed the request, once one did. Without it a lost
@@ -847,7 +851,7 @@ pub(crate) struct MeasurementBlindness {
 
 /// The machine a request was placed on: the one that claimed it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CellPlacement {
+pub struct CellPlacement {
     pub executor_id: String,
     /// The link generation the claim was made on.
     pub generation: u64,
@@ -1120,14 +1124,14 @@ struct ResidentProcessSubscribers {
 /// that a subscriber, or anything it releases, can drop a subscription without
 /// deadlocking.
 #[must_use = "dropping the subscription unregisters the subscriber at once; hold it for as long as events matter, or `detach` it for a subscriber that lives as long as the fleet"]
-pub(crate) struct ResidentProcessSubscription {
+pub struct ResidentProcessSubscription {
     id: u64,
     subscribers: std::sync::Weak<Mutex<ResidentProcessSubscribers>>,
 }
 
 impl ResidentProcessSubscription {
     /// Keep the subscriber registered for as long as the fleet exists.
-    pub(crate) fn detach(mut self) {
+    pub fn detach(mut self) {
         self.subscribers = std::sync::Weak::new();
     }
 }
@@ -1291,7 +1295,7 @@ fn enrolled_artifact_target(os: &str, arch: &str) -> Option<&'static str> {
 
 /// See [`Fleet::predicted_job_home`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PredictedJobHome {
+pub struct PredictedJobHome {
     pub executor_id: String,
     /// Whether a residency route names this machine, as opposed to it being the
     /// colocated machine guessed for an owner that has no environment yet.
@@ -1655,7 +1659,7 @@ pub struct Fleet {
     /// when the journals attach.
     runner_incarnation: Arc<std::sync::OnceLock<String>>,
     /// Results that arrived for no binding this process holds, for the
-    /// orchestrator's adoption to decide (`run::adopted`).
+    /// orchestrator's adoption to decide (`runs::batches::adopted`).
     unbound_results: Arc<Mutex<UnboundResults>>,
     check_adoptions: Arc<Mutex<check_adoptions::CheckAdoptions>>,
     operator_adoptions: Arc<Mutex<operator_adoptions::OperatorAdoptions>>,
@@ -1717,7 +1721,7 @@ struct UnboundResults {
 /// Never dropped by a runner process that died first, which is the point.
 /// Dropped by a panic, it acknowledges nothing: a settlement that unwound is
 /// not one that finished.
-pub(crate) struct DeferredResultAck {
+pub struct DeferredResultAck {
     fleet: Fleet,
     request_id: String,
     retain: bool,
@@ -1837,7 +1841,7 @@ impl Fleet {
             }
             observed.clone()
         };
-        crate::mcp::handlers::run::detached::note_publishing(request_id, &observed);
+        crate::runs::batches::detached::note_publishing(request_id, &observed);
     }
 
     /// Whether the queue holds `request_id` under an attempt other than
@@ -1860,13 +1864,13 @@ impl Fleet {
         (!self.replaced_attempt(request_id, &observed.attempt_id)).then_some(observed)
     }
 
-    pub(crate) fn request_is_publishing(&self, request_id: &str) -> bool {
+    pub fn request_is_publishing(&self, request_id: &str) -> bool {
         self.observed_publication(request_id).is_some()
     }
 
     /// One attempt ended: its result was acknowledged, or it was lost. A
     /// later attempt's observation is not this one's to retire.
-    pub(crate) fn retire_attempt_publication(&self, request_id: &str, attempt_id: &str) {
+    pub fn retire_attempt_publication(&self, request_id: &str, attempt_id: &str) {
         let mut requests = self.request_publication.lock().unwrap();
         if requests
             .get(request_id)
@@ -2905,6 +2909,9 @@ impl Fleet {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+mod testing;
+
 #[cfg(test)]
 mod tests;
 
@@ -2920,3 +2927,14 @@ mod dispatcher_properties;
 /// does not (cairn/4937).
 #[cfg(test)]
 mod handoff_tests;
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Fleet {
+    /// Execution metadata for a test's completed outcome.
+    pub fn execution_meta_for_test(&self) -> cairn_common::executor_protocol::CellExecutionMeta {
+        cairn_common::executor_protocol::CellExecutionMeta {
+            stop: None,
+            ..resource_profiles::oom_killed_for_test(0, None, 0, 1)
+        }
+    }
+}

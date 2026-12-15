@@ -100,7 +100,7 @@ async fn a_thread_task_writes_the_artifact_it_was_spawned_to_produce() {
         Some(format!("cairn://p/{PROJECT}/{THREAD}/task/{TASK}").as_str())
     );
 
-    let result = common::change_resource(
+    let result = crate::callback_fixtures::change_resource(
         &orch,
         json!([{
             "target": format!("{}/return", home.unwrap()),
@@ -124,7 +124,7 @@ async fn a_thread_task_owns_its_todos_and_its_session_keeps_its_own() {
     let (_temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     seed_thread_with_task(&db).await;
 
-    let result = common::change_resource(
+    let result = crate::callback_fixtures::change_resource(
         &orch,
         json!([{
             "target": format!("cairn://p/{PROJECT}/{THREAD}/task/{TASK}/todos"),
@@ -154,7 +154,7 @@ async fn an_unknown_thread_task_is_refused_by_its_own_address() {
     let (_temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     seed_thread_with_task(&db).await;
 
-    let result = common::change_resource(
+    let result = crate::callback_fixtures::change_resource(
         &orch,
         json!([{
             "target": format!("cairn://p/{PROJECT}/{THREAD}/task/ghost/return"),

@@ -1,6 +1,6 @@
 //! Moved from cairn-core `orchestrator/base_advance/dismissal_tests.rs`.
 
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::base_advance::preparation::journal_store_key;
 use cairn_core::internal::orchestrator::base_advance::preparation::testing::{
     git, Harness, BRANCH, JOB, MAIN_LINE,

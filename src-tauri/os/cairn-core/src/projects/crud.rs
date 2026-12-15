@@ -1268,7 +1268,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(Arc::new(db), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -1810,13 +1810,13 @@ mod tests {
 
         assert_eq!(project.key, "lcltw");
         assert_eq!(
-            crate::mcp::handlers::run_context::project_id_by_key(&db, "LCLTW")
+            crate::callback::run_context::project_id_by_key(&db, "LCLTW")
                 .await
                 .unwrap(),
             project.id
         );
         assert_eq!(
-            crate::mcp::handlers::run_context::project_id_by_key(&db, "lcltw")
+            crate::callback::run_context::project_id_by_key(&db, "lcltw")
                 .await
                 .unwrap(),
             project.id

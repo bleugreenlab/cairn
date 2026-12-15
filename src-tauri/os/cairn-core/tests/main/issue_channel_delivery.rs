@@ -4,7 +4,7 @@
 
 use crate::common;
 use crate::queued_direct_messages_fixtures::callback_request;
-use cairn_core::internal::mcp::handlers::messages::append_channel_message;
+use cairn_core::internal::messages::send::append_channel_message;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::messages::queued::DeliveryUrgency;

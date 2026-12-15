@@ -15,7 +15,7 @@
 //! contract advertises, so a resource cannot start declaring `offset` or
 //! `limit` without deciding which of the two meanings it takes.
 
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use cairn_common::query::QueryParam;
 use cairn_uri::ResourceKind;
 

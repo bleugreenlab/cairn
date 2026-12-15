@@ -34,7 +34,7 @@ async fn orch_with_project() -> (Orchestrator, Arc<CapturingEmitter>) {
                 .build(),
         ),
         tempfile::tempdir().unwrap().keep(),
-        std::sync::Arc::new(crate::ResourcesHost),
+        crate::test_support::test_surface_ports(),
     )
     .build();
     (orch, emitter)

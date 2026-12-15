@@ -5,7 +5,7 @@
 //! advances no DAG.
 
 use super::super::{build_failure, mode_name};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
@@ -39,16 +39,15 @@ pub(super) async fn dispatch(
              and a run-less write cannot be told apart from an agent that dropped its own.",
         ));
     }
-    let agent =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await
-            .map_err(|error| {
-                build_failure(
-                    index,
-                    item,
-                    format!("A page write must come from a run Cairn can resolve: {error}"),
-                )
-            })?;
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+        .await
+        .map_err(|error| {
+            build_failure(
+                index,
+                item,
+                format!("A page write must come from a run Cairn can resolve: {error}"),
+            )
+        })?;
     let writer = cairn_core::pages::PageWriter {
         job_id: agent.job_id,
     };

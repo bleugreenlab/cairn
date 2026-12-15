@@ -1,5 +1,5 @@
 use cairn_config::library::{self, LibraryKind, LibraryRoots, Origin};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 
 /// The roots a response write addresses: the explicit project's selected

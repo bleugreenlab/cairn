@@ -4,8 +4,8 @@
 /// workspace has the pack's `build` (planner, builder, review) and `chore`
 /// (builder only) recipes on disk, written to by a live coordinator's run.
 mod doors {
+    use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core::internal::execution::gates::sweep::testing::{count, Env};
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
     use serde_json::{json, Value};
 
     /// The sweep world, numbering new issues past the ones it seeds.
@@ -37,8 +37,7 @@ mod doors {
             origin: None,
             callback_id: None,
         };
-        let raw =
-            cairn_core::internal::mcp::handlers::write::handle_write(&env.orch, &request).await;
+        let raw = cairn_mcp::handlers::write::handle_write(&env.orch, &request).await;
         serde_json::from_str(&raw).unwrap_or_else(|_| panic!("{raw}"))
     }
 
@@ -105,7 +104,7 @@ mod doors {
             .await
             .unwrap();
 
-        let filing = cairn_core::internal::mcp::handlers::executions::resolve_filing(
+        let filing = cairn_core::internal::execution::filing::resolve_filing(
             &env.orch,
             "prj",
             4,
@@ -116,7 +115,7 @@ mod doors {
         .await
         .unwrap();
         let steps = preview().await;
-        let reply = cairn_core::internal::mcp::handlers::executions::resolution_lines(
+        let reply = cairn_core::internal::execution::filing::resolution_lines(
             &filing,
             None,
             &steps,

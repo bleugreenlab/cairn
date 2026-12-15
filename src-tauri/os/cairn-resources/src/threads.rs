@@ -362,8 +362,8 @@ mod tests {
 
     #[tokio::test]
     async fn endorsement_reply_reads_and_queue_agree_as_shares_change() {
+        use cairn_core::internal::callback::types::McpCallbackRequest;
         use cairn_core::internal::db::DbState;
-        use cairn_core::internal::mcp::types::McpCallbackRequest;
         use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
         use cairn_core::internal::services::testing::TestServicesBuilder;
         use cairn_core::internal::storage::SearchIndex;
@@ -408,7 +408,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().join("config"),
-            Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         let dbs = orch.db.all_dbs().await;

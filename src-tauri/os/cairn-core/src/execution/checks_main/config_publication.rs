@@ -34,7 +34,7 @@ fn projection(snapshot: &WorkspaceSnapshot) -> Result<serde_yaml::Value, String>
 
 /// Call only after a successful, non-no-op publication. Recovery never relies
 /// on this notification: startup and heartbeat independently inspect HEAD.
-pub(crate) fn published(orch: &Orchestrator, project: &str, before: &str, after: &str) {
+pub fn published(orch: &Orchestrator, project: &str, before: &str, after: &str) {
     if before == after {
         return;
     }

@@ -7,7 +7,8 @@
 //! as extracted text, text as text, anything else as a described object with the
 //! action that would give it a path.
 
-use crate::common::{self, read_resource};
+use crate::callback_fixtures::read_resource;
+use crate::common;
 use cairn_core::attachments::{
     store_attachment_bytes, AttachmentAnchor, AttachmentProvenance, AttachmentScope,
 };

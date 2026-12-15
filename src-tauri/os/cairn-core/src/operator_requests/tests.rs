@@ -1,7 +1,7 @@
 use super::*;
 use crate::db::DbState;
-use crate::mcp::handlers::branch::CommitRefusal;
 use crate::orchestrator::OrchestratorBuilder;
+use crate::runs::branch::CommitRefusal;
 use crate::services::testing::TestServicesBuilder;
 use crate::storage::{LocalDb, SearchIndex};
 use async_trait::async_trait;
@@ -227,7 +227,7 @@ async fn capturing_fixture() -> (
                 .build(),
         ),
         root,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build();
     for statement in [
@@ -468,7 +468,7 @@ async fn production_unavailable_refuses_filing_and_acceptance_without_authorizin
 
 /// The home of the run's node, task or thread: where its outcome wakes it.
 async fn home(orch: &Orchestrator, run: &str) -> String {
-    crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(&orch.db.local, run)
+    crate::callback::run_context::lookup_home_uri_by_run_id(&orch.db.local, run)
         .await
         .unwrap()
 }
@@ -1596,7 +1596,7 @@ async fn agent_appearance_and_mismatched_operator_cannot_accept_or_decline() {
     register(&orch, RequestKind::Rebuild);
     let card = file_rebuild(&orch, "run", "needs operator").await;
     let request = callback("run");
-    let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, &request)
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, &request)
         .await
         .unwrap();
     let (principal, appearance) = agent.appearance(1).unwrap();
@@ -2868,7 +2868,7 @@ mod production_lift_drain {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .boot_at(boot_at)
         .build();
@@ -4275,7 +4275,7 @@ mod raw_act_recovery {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let consumer = FencedCommandConsumer::new();
@@ -4651,7 +4651,7 @@ mod raw_act_recovery {
                     Arc::new(DbState::new(Arc::new(local), search)),
                     Arc::new(TestServicesBuilder::new().build()),
                     root,
-                    crate::resource_support::testing::port(),
+                    crate::surface_testing::surface_ports(),
                 )
                 .build();
                 let consumer = FencedCommandConsumer::new();
@@ -4830,7 +4830,7 @@ mod restart_carry {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .boot_at(chrono::Utc::now().timestamp())
         .build();
@@ -7661,7 +7661,7 @@ mod secret_slot_supply {
             &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
         )
         .await;
-        crate::test_support::capture_log(BROKER_LOG);
+        crate::log_capture::capture_log(BROKER_LOG);
         let store = Watched::over_process_store();
         let path_style = binding_in(&orch, &store, name, None, true).await;
         let hosted = binding_in(&orch, &store, name, None, false).await;
@@ -7725,7 +7725,7 @@ mod secret_slot_supply {
         assert_eq!(drain.sign_request(&elsewhere).await.err(), refused);
         assert_eq!(store.unseal_count(), unseals);
         assert_eq!(journal_rows(&orch).await, before);
-        let logged = crate::test_support::captured_log(BROKER_LOG);
+        let logged = crate::log_capture::captured_log(BROKER_LOG);
         assert!(
             logged
                 .iter()
@@ -9820,7 +9820,7 @@ mod outcome_delivery {
         );
     }
 
-    use crate::mcp::handlers::durable_suspend::{self, AbandonCause, Condition};
+    use crate::runs::durable_suspend::{self, AbandonCause, Condition};
 
     /// A parked waiting call of `run` on `request`, as `wait::park` writes it.
     async fn park(orch: &Orchestrator, filed: &FiledOperatorRequest, state: &str) {
@@ -10144,7 +10144,7 @@ mod outcome_delivery {
         durable_suspend::cancel_run_waits_for_stop(
             &orch.db.local,
             "run",
-            crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+            crate::authorization::handoff::WithdrawalCause::OperatorStop,
         )
         .await
         .unwrap();
@@ -10374,7 +10374,7 @@ mod outcome_delivery {
                 durable_suspend::cancel_run_waits_for_stop(
                     &orch.db.local,
                     "run",
-                    crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                    crate::authorization::handoff::WithdrawalCause::OperatorStop,
                 )
                 .await
                 .unwrap();

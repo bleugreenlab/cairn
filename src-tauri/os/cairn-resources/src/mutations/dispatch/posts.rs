@@ -1,7 +1,7 @@
 use super::super::build_failure;
 use super::append_payload;
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::posts::{PostTarget, PublishComment, PublishError, PublishPost};
@@ -65,10 +65,9 @@ async fn identity(
     index: usize,
     item: &ChangeItem,
 ) -> ResourceMutationResult<(PrincipalRef, AppearanceSnapshot, String, String)> {
-    let agent =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await
-            .map_err(|error| build_failure(index, item, error))?;
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
     let job_id = agent.job_id.clone();
     let home = cairn_uri::parse_uri(&agent.home)
         .ok_or_else(|| build_failure(index, item, "Authenticated run has an invalid home URI"))?;
@@ -89,7 +88,7 @@ async fn own_project_id(
     index: usize,
     item: &ChangeItem,
 ) -> ResourceMutationResult<String> {
-    cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&orch.db.local, project)
+    cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, project)
         .await
         .map_err(|error| build_failure(index, item, error))
 }

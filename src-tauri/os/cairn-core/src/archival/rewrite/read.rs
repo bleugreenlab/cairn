@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::storage::events::reconstruct::{StubReport, StubTally};
+use crate::storage::render::ArchivedFileRenderer;
 
 /// Verify a read against the stored agent-seen bytes and rewrite it.
 ///
@@ -18,7 +19,9 @@ use crate::storage::events::reconstruct::{StubReport, StubTally};
 /// straight to zstd, with no coordinate resolved and no render attempted, and
 /// counts as `ineligible_read`. Every miss verification does meet is tallied
 /// into the summary rather than logged.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_read(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     event: &Event,
     tool: Option<&(String, Value)>,
     candidates: &[String],
@@ -33,7 +36,7 @@ pub(super) fn try_read(
     };
     if !paths
         .iter()
-        .any(|target| reconstruct::read_target_is_coordinate_eligible(target))
+        .any(|target| reconstruct::read_target_is_coordinate_eligible(renderer, target))
     {
         push_zstd(event, Some("read"), updates, summary)?;
         summary.ineligible_read += 1;
@@ -42,6 +45,7 @@ pub(super) fn try_read(
 
     let mut tally = StubTally::default();
     let outcome = verify_read(
+        renderer,
         event,
         &paths,
         &stored,
@@ -59,6 +63,7 @@ pub(super) fn try_read(
 /// Render-and-compare an eligible read at each candidate, then rewrite it.
 #[allow(clippy::too_many_arguments)]
 fn verify_read(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     event: &Event,
     paths: &[String],
     stored: &str,
@@ -70,7 +75,7 @@ fn verify_read(
 ) -> Result<(), String> {
     let mut first: Option<(&str, String)> = None;
     for commit in candidates {
-        let rendered = reconstruct::reconstruct_read(commit, paths, Some(store), report);
+        let rendered = reconstruct::reconstruct_read(renderer, commit, paths, Some(store), report);
         if rendered == stored {
             // Pure-file fast path: every target resolved and the batch
             // reproduced byte-for-byte at this commit.
@@ -95,7 +100,7 @@ fn verify_read(
 
     match first {
         Some((commit, rendered)) if rendered.contains(reconstruct::STUB_PREFIX) => try_hybrid_read(
-            event, paths, commit, store, stored, report, updates, summary,
+            renderer, event, paths, commit, store, stored, report, updates, summary,
         ),
         Some(_) => {
             push_zstd(event, Some("read"), updates, summary)?;
@@ -119,6 +124,7 @@ fn verify_read(
 /// comparing to the stored bytes before they are discarded.
 #[allow(clippy::too_many_arguments)]
 fn try_hybrid_read(
+    renderer: Option<&dyn ArchivedFileRenderer>,
     event: &Event,
     paths: &[String],
     commit: &str,
@@ -132,11 +138,16 @@ fn try_hybrid_read(
     let mut cursor = 0usize;
     let mut indices: Vec<usize> = Vec::new();
     for (index, target) in paths.iter().enumerate() {
-        if !reconstruct::read_target_is_coordinate_eligible(target) {
+        if !reconstruct::read_target_is_coordinate_eligible(renderer, target) {
             continue; // resource, ?branch, or multi-file target: stays verbatim.
         }
-        let section =
-            reconstruct::render_archived_file_section(commit, target, Some(store), report);
+        let section = reconstruct::render_archived_file_section(
+            renderer,
+            commit,
+            target,
+            Some(store),
+            report,
+        );
         if section.contains(reconstruct::STUB_PREFIX) {
             continue; // glob/directory/unresolvable: stays verbatim.
         }
@@ -160,6 +171,7 @@ fn try_hybrid_read(
     // Verify-then-discard: splice the skeleton back with the same renderer that
     // built it and bail to zstd on any mismatch.
     let rebuilt = reconstruct::splice_hybrid_skeleton(
+        renderer,
         &skeleton,
         commit,
         paths,

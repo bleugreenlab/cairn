@@ -126,7 +126,7 @@ pub async fn filer_of(
             ..Filer::default()
         };
     };
-    let home = crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
+    let home = crate::callback::run_context::lookup_home_uri_routed(&orch.db, request)
         .await
         .ok();
     let created_by =
@@ -304,7 +304,7 @@ pub async fn check_metric_names(
         return Ok(());
     }
     let db = orch.db.for_project(project_key).await;
-    let project_id = crate::mcp::handlers::run_context::project_id_by_key(&db, project_key).await?;
+    let project_id = crate::callback::run_context::project_id_by_key(&db, project_key).await?;
     let names = db
         .read(move |conn| {
             let project_id = project_id.clone();
@@ -386,7 +386,7 @@ pub async fn precheck_create(
     edits: &[CriterionEdit],
 ) -> Result<(), String> {
     let db = orch.db.for_project(project_key).await;
-    let project_id = crate::mcp::handlers::run_context::project_id_by_key(&db, project_key).await?;
+    let project_id = crate::callback::run_context::project_id_by_key(&db, project_key).await?;
     for edit in edits {
         let input = match edit {
             CriterionEdit::Withdraw { metric } => {
@@ -434,7 +434,7 @@ pub async fn apply(
     dry_run: bool,
 ) -> Result<Vec<String>, String> {
     let db = orch.db.for_project(project_key).await;
-    let project_id = crate::mcp::handlers::run_context::project_id_by_key(&db, project_key).await?;
+    let project_id = crate::callback::run_context::project_id_by_key(&db, project_key).await?;
     let label = format!("{}/{number}", cairn_uri::canonical_project(project_key));
     let issue = load_issue(&db, &project_id, number)
         .await

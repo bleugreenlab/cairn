@@ -1,8 +1,8 @@
 //! The write callback publishes to synchronized scratch without a checkout.
 
-use crate::resource_port;
 use cairn_common::executor_protocol::ScratchWriteBackOutcome;
 use cairn_core::internal as engine;
+use cairn_core::surface_testing::surface_ports as resource_port;
 
 #[path = "../../../cairn-core/src/node_scratch/test_sync_fixture.rs"]
 mod sync_fixture;
@@ -10,8 +10,8 @@ use sync_fixture::{applied, read, world};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_absolute_write_callback_publishes_owned_scratch_without_a_checkout() {
-    use engine::mcp::handlers::write::handle_write;
-    use engine::mcp::types::McpCallbackRequest;
+    use cairn_mcp::handlers::write::handle_write;
+    use engine::callback::types::McpCallbackRequest;
     use serde_json::{json, Value};
 
     let world = world(None).await;

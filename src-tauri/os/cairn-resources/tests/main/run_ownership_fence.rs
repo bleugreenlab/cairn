@@ -19,11 +19,11 @@ use crate::common;
 use std::sync::{Arc, Mutex};
 
 use cairn_core::internal::agent_process::process::RunHandle;
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
+use cairn_mcp::dispatch::dispatch_tool;
 
 /// Wall-clock stand-in for "this runner booted". Fixture runs are placed on
 /// either side of it in whole seconds, which is the granularity `runs` stores.
@@ -327,7 +327,7 @@ mod production_defaults {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().join("config"),
-            crate::resource_port(),
+            cairn_core::surface_testing::surface_ports(),
         )
         .build();
         (temp, db, orch)

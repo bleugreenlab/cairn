@@ -622,7 +622,7 @@ mod jobs_base_commit_sql_reach {
         ));
     }
 
-    /// The column is judged one statement at a time: the `mcp/handlers/run/held.rs`
+    /// The column is judged one statement at a time: the `runs/batches/held.rs`
     /// drain fixtures seed `jobs` and `held_publications.base_commit` in one batch.
     #[test]
     fn the_detector_reads_each_statement_on_its_own() {

@@ -27,7 +27,6 @@ use cairn_uri::{
     ResourceKind, RESERVED_TABLE_SEGMENT,
 };
 
-use cairn_core::internal::mcp::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
 use cairn_core::internal::resource_support::affordance::affordance_from_spec;
 use cairn_core::internal::resource_support::affordance::affordance_spec_for_kind;
 use cairn_core::internal::resource_support::paging::{sql_limit, sql_offset, ReadLimits};
@@ -40,6 +39,7 @@ use cairn_core::internal::resource_support::sql_values::DB_SQL_DEFAULT_LIMIT;
 use cairn_core::internal::resource_support::sql_values::DB_SQL_MAX_LIMIT;
 use cairn_core::internal::resource_support::values::RenderedResource;
 use cairn_core::internal::storage::{DbResult, LocalDb};
+use cairn_core::internal::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
 
 /// Markdown cells longer than this are cut on a model's read; `format=json`
 /// carries full values. A read from code has no context to protect, so its

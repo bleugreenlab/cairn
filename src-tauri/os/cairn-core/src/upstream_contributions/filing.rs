@@ -29,8 +29,8 @@ use cairn_db::storage::upstream_contributions as store;
 
 use super::github::{self, ReadError, UpstreamPr};
 use super::refresh::ClaimOutcome;
+use crate::execution::filing::{ExecutionFiling, StartedExecution};
 use crate::github::cli::{OriginRepo, UpstreamRepo};
-use crate::mcp::handlers::executions::{ExecutionFiling, StartedExecution};
 use crate::models::{BranchTarget, Continuity, ContributionTarget};
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
@@ -487,8 +487,7 @@ pub async fn prepare_round(
 ) -> Result<Option<CheckedContribution>, String> {
     let db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
-        crate::mcp::handlers::executions::resolve_project_and_issue(&db, project_key, number)
-            .await?;
+        crate::execution::filing::resolve_project_and_issue(&db, project_key, number).await?;
     let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -541,8 +540,7 @@ pub async fn check_round_after(
     }
     let db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
-        crate::mcp::handlers::executions::resolve_project_and_issue(&db, project_key, number)
-            .await?;
+        crate::execution::filing::resolve_project_and_issue(&db, project_key, number).await?;
     let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -628,7 +626,11 @@ pub async fn check_desktop_admission(
             {
                 return Err(format!(
                     "{upstream}#{} already has a live round: {}/{} execution {} is {}. Open that issue in Cairn and stop the execution, or wait for it to finish. Nothing was filed.",
-                    named.number, round.project_key, round.issue_number, round.execution_seq, round.status,
+                    named.number,
+                    round.project_key,
+                    round.issue_number,
+                    round.execution_seq,
+                    round.status,
                 ));
             }
         }
@@ -924,7 +926,7 @@ async fn adopt_and_start(
     })?;
     let started = match adopted_gate(&adopt.uri) {
         Ok(adopt_gate) => {
-            crate::mcp::handlers::executions::start_execution(
+            crate::execution::filing::start_execution(
                 orch,
                 project_key,
                 number,

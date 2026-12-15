@@ -38,7 +38,7 @@ struct Snapshot {
     priority: CellPriority,
     item: PlannedCheckBatchItem,
     #[serde(skip)]
-    run_context: Option<crate::mcp::handlers::RunContext>,
+    run_context: Option<crate::callback::run_context::RunContext>,
     // Only the three content transports are data. Launch credentials are
     // reacquired from the runner's environment, never journaled.
     //
@@ -625,13 +625,13 @@ pub(crate) async fn load_planned_fold(
     orch: &Orchestrator,
     project_id: &str,
     key: &str,
-) -> Result<Option<Result<crate::mcp::handlers::run::PublishedSlotDelta, String>>, String> {
+) -> Result<Option<Result<crate::runs::publication::PublishedSlotDelta, String>>, String> {
     let db = request_db(orch, project_id).await?;
     Ok(context(&db, &filing_id(project_id, key))
         .await?
         .and_then(|c| c.fold)
         .map(|r| {
-            r.map(|f| crate::mcp::handlers::run::PublishedSlotDelta {
+            r.map(|f| crate::runs::publication::PublishedSlotDelta {
                 commit: f.commit,
                 patch: f.patch,
                 paths: f.paths,
@@ -645,7 +645,7 @@ pub(crate) async fn record_planned_fold(
     orch: &Orchestrator,
     project_id: &str,
     key: &str,
-    fold: &Result<crate::mcp::handlers::run::PublishedSlotDelta, String>,
+    fold: &Result<crate::runs::publication::PublishedSlotDelta, String>,
 ) -> Result<(), String> {
     let db = request_db(orch, project_id).await?;
     let id = filing_id(project_id, key);

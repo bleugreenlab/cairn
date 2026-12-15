@@ -1,7 +1,7 @@
 use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use cairn_core::config::skills::{self as config_skills, FileSkill, SkillMetaUpdate};
-use cairn_core::internal::mcp::handlers::run_context;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::run_context;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_uri::{build_project_skill_uri, build_skill_uri};
 

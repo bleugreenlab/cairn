@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 /// and check the stored activity against the read-time rule after every one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stored_activity_tracks_the_rule_through_a_random_sequence_of_writes() {
-    use cairn_core::internal::mcp::handlers::durable_suspend;
+    use cairn_core::internal::runs::durable_suspend;
     use cairn_core::models::{JobStatus, TurnStartReason, TurnState, TurnYieldReason};
 
     let orch = cairn_resources::testing::test_orchestrator(
@@ -713,7 +713,7 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
 /// proves the worker writes evidence to each of these tables.)
 #[tokio::test]
 async fn placement_evidence_tables_read_through_the_db_resource() {
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_resources::testing::produce_cairn_resource;
 
     let orch = cairn_resources::testing::test_orchestrator(

@@ -3,7 +3,7 @@ use super::*;
 use crate::db::DbState;
 use crate::execution::check_placement::EffectiveCheckPlacement;
 use crate::execution::selection::CheckScope;
-use crate::mcp::handlers::run::adopted::{adopt, Adoption};
+use crate::runs::batches::adopted::{adopt, Adoption};
 use crate::services::testing::TestServicesBuilder;
 use crate::storage::{check_lane_adoptions as claims, RowExt, SearchIndex};
 use cairn_common::executor_protocol::{ExecutorMessage, ProcessBatchItemOutcome};
@@ -80,7 +80,7 @@ pub(super) async fn boot(home: &Path, local: Arc<LocalDb>) -> Orchestrator {
         Arc::new(DbState::new(local, search)),
         Arc::new(TestServicesBuilder::new().build()),
         home.to_path_buf(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
@@ -1136,7 +1136,7 @@ async fn a_lane_whose_request_already_settled_is_released_at_boot_for(
         physical.state = "joined".into();
     })
     .await;
-    crate::mcp::handlers::run::adopted::start(&orch);
+    crate::runs::batches::adopted::start(&orch);
     let key = (REQUEST.to_string(), ATTEMPT.to_string());
     assert_eq!(
         orch.fleet.adoption_owner(&key),
@@ -1198,7 +1198,7 @@ async fn an_adopted_request_that_fails_to_record_releases_its_lane() {
         |physical| physical.input_hashes = vec!["drifted-input".into()],
     )
     .await;
-    crate::mcp::handlers::run::adopted::start(&orch);
+    crate::runs::batches::adopted::start(&orch);
     let mut frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
     resend(&orch);
     orch.fleet
@@ -2910,7 +2910,7 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         db,
         Arc::new(TestServicesBuilder::new().build()),
         home.path().to_path_buf(),
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))

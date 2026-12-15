@@ -256,7 +256,7 @@ pub async fn put_checked(
     let head_seq = scratch.head_seq;
     let mut resulting_head_seq = head_seq;
     if !options.dry_run && !staged.is_empty() {
-        if !crate::dispatch::begin_delivery_effect() {
+        if !crate::callback::delivery::begin_delivery_effect() {
             return Err("the delivery ended before the scratch write could publish".into());
         }
 

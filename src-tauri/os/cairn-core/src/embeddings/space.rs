@@ -511,7 +511,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::embeddings::embedder::stub::StubEmbed;
     use crate::embeddings::vector;
-    use crate::test_support::{capture_log, captured_log};
+    use crate::log_capture::{capture_log, captured_log};
 
     pub(crate) async fn count(db: &LocalDb, sql: &str) -> i64 {
         db.query_one(sql, (), |row| row.i64(0)).await.unwrap()

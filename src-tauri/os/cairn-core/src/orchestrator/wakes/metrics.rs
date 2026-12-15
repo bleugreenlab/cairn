@@ -31,7 +31,7 @@ use tokio::sync::Notify;
 
 use super::measures::{self, DeferredValidation, APP_DB_SOURCE};
 use super::rebuild::{current_boot, Containment, StoreContainment};
-use crate::mcp::types::McpCallbackRequest;
+use crate::callback::types::McpCallbackRequest;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::sql_values::TypedRows;
@@ -171,7 +171,7 @@ async fn project_id(
     project_key: &str,
 ) -> Result<(Arc<LocalDb>, String), String> {
     let db = orch.db.for_project(project_key).await;
-    let id = crate::mcp::handlers::run_context::project_id_by_key(&db, project_key).await?;
+    let id = crate::callback::run_context::project_id_by_key(&db, project_key).await?;
     Ok((db, id))
 }
 

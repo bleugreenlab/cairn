@@ -304,7 +304,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db, search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.join("config"),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }

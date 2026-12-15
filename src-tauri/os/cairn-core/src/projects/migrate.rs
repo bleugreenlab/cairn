@@ -651,125 +651,12 @@ async fn sweep_project_rows(
 #[cfg(all(test, feature = "test-utils"))]
 pub(super) mod tests {
     use std::collections::{BTreeSet, HashSet};
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
+    use std::sync::Arc;
 
-    use async_trait::async_trait;
     use cairn_db::storage::skyline_watermarks::{record_event_insert, record_vibe_change};
 
     use super::*;
-    use crate::channels::discord::{DiscordApi, DiscordGuildPermissions, DiscordRemoteChannel};
-    use crate::channels::discord_surfaces::DiscordSurfaceReconciler;
     use crate::storage::{migrated_test_db, RowExt};
-
-    #[derive(Default)]
-    struct CountingDiscordApi {
-        calls: AtomicUsize,
-    }
-
-    impl CountingDiscordApi {
-        fn called(&self) {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[async_trait]
-    impl DiscordApi for CountingDiscordApi {
-        async fn inspect_guild_permissions(
-            &self,
-            _guild_id: u64,
-        ) -> Result<DiscordGuildPermissions, String> {
-            self.called();
-            Ok(DiscordGuildPermissions {
-                manage_channels: true,
-                manage_threads: true,
-                manage_messages: true,
-                send_messages_in_threads: true,
-            })
-        }
-
-        async fn inspect_channel(&self, channel_id: u64) -> Result<DiscordRemoteChannel, String> {
-            self.called();
-            Ok(DiscordRemoteChannel {
-                channel_id,
-                parent_id: None,
-                topic: None,
-                archived: false,
-                locked: false,
-            })
-        }
-
-        async fn find_channel_by_marker(
-            &self,
-            _guild_id: u64,
-            _marker: &str,
-        ) -> Result<Option<DiscordRemoteChannel>, String> {
-            self.called();
-            Ok(None)
-        }
-
-        async fn create_category(
-            &self,
-            _guild_id: u64,
-            _name: &str,
-            _marker: &str,
-        ) -> Result<u64, String> {
-            self.called();
-            Ok(1)
-        }
-
-        async fn create_text_channel(
-            &self,
-            _guild_id: u64,
-            _parent_id: u64,
-            _name: &str,
-            _marker: &str,
-        ) -> Result<u64, String> {
-            self.called();
-            Ok(2)
-        }
-
-        async fn send_message(&self, _channel_id: u64, _body: &str) -> Result<u64, String> {
-            self.called();
-            Ok(3)
-        }
-
-        async fn create_public_thread(
-            &self,
-            _channel_id: u64,
-            _seed_message_id: u64,
-            _name: &str,
-        ) -> Result<u64, String> {
-            self.called();
-            Ok(4)
-        }
-
-        async fn edit_message(
-            &self,
-            _channel_id: u64,
-            _message_id: u64,
-            _body: &str,
-        ) -> Result<(), String> {
-            self.called();
-            Ok(())
-        }
-
-        async fn set_thread_archived(
-            &self,
-            _channel_id: u64,
-            _archived: bool,
-        ) -> Result<(), String> {
-            self.called();
-            Ok(())
-        }
-
-        async fn lock_thread(&self, _channel_id: u64) -> Result<(), String> {
-            self.called();
-            Ok(())
-        }
-    }
 
     async fn seed_key_addressed_channel_state(db: &LocalDb, project_key: &str) {
         db.execute_batch(&format!(
@@ -973,7 +860,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn routed_delete_sweeps_channel_state_and_quiets_discord() {
+    async fn routed_delete_sweeps_channel_state() {
         let db = Arc::new(migrated_test_db("project-delete-channels.db").await);
         seed_complete_project_graph(&db).await;
         seed_key_addressed_channel_state(&db, "delete").await;
@@ -1064,15 +951,6 @@ pub(super) mod tests {
         ] {
             assert_eq!(count_rows(&db, table).await, 0, "{table} retained rows");
         }
-        assert!(crate::channels::discord_surfaces::list_due(&db, 2)
-            .await
-            .unwrap()
-            .is_empty());
-
-        let api = Arc::new(CountingDiscordApi::default());
-        let reconciler = DiscordSurfaceReconciler::new(db, api.clone());
-        assert_eq!(reconciler.reconcile_due(2).await.unwrap(), 0);
-        assert_eq!(api.calls.load(Ordering::SeqCst), 0);
     }
 
     /// A pending delivery row of a message to the operator goes with its

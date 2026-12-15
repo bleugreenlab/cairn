@@ -21,7 +21,7 @@ pub(super) async fn seeded_orch() -> Orchestrator {
         db,
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        std::sync::Arc::new(crate::ResourcesHost),
+        crate::test_support::test_surface_ports(),
     )
     .build()
 }
@@ -2359,11 +2359,10 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
             tool: "write".into(),
             ..Default::default()
         };
-        let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
-            &orch.db, &request,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{run} did not authenticate: {error}"));
+        let agent =
+            cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, &request)
+                .await
+                .unwrap_or_else(|error| panic!("{run} did not authenticate: {error}"));
         assert_eq!(agent.home, home, "{run}");
     }
     let to_parent = || async {
@@ -4353,7 +4352,7 @@ async fn an_unresolvable_caller_errors_while_an_operator_reads_the_whole_corpus(
 
 /// The project key a seeded project was created under, as a row id.
 async fn project_id_for_key(orch: &Orchestrator, key: &str) -> String {
-    cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&orch.db.local, key)
+    cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, key)
         .await
         .unwrap()
 }
@@ -4716,12 +4715,10 @@ fn rebuild_ledger_mutations_are_refused_before_dispatch() {
 async fn question_attribution_fixture() -> (Orchestrator, i32, String) {
     let orch = seeded_orch().await;
     let (number, job_id, run_id) = seed_running_node(&orch).await;
-    let project_id = cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
-        &orch.db.local,
-        "cairn",
-    )
-    .await
-    .unwrap();
+    let project_id =
+        cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, "cairn")
+            .await
+            .unwrap();
     let (_, _, answering_run) = seed_thread_session_run(&orch, &project_id, "answerer").await;
     exec_sql(
         &orch,
@@ -4833,12 +4830,10 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
             .to_string(),
     )
     .await;
-    let project_id = cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
-        &orch.db.local,
-        "cairn",
-    )
-    .await
-    .unwrap();
+    let project_id =
+        cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, "cairn")
+            .await
+            .unwrap();
     let (_, cc_job, _) = seed_thread_session_run(&orch, &project_id, "hillclimbing").await;
     let (_, other_job, _) = seed_thread_session_run(&orch, &project_id, "other").await;
     let target = format!("cairn://p/cairn/{number}/messages");

@@ -458,8 +458,7 @@ pub async fn request_at(
         return Ok(None);
     };
     let project_db = orch.db.for_project(&project).await;
-    let project_id =
-        crate::mcp::handlers::run_context::project_id_by_key(&project_db, &project).await?;
+    let project_id = crate::callback::run_context::project_id_by_key(&project_db, &project).await?;
     let db = request_db(orch, &project_id).await?;
     let (row, _) = load_request_by_segment(&db, &project_id, &id)
         .await?

@@ -320,7 +320,7 @@ impl Orchestrator {
     }
 
     /// Resolve only the git author/committer identity for a project.
-    pub(crate) fn resolve_git_identity_for_project(
+    pub fn resolve_git_identity_for_project(
         &self,
         project_id: Option<&str>,
     ) -> Option<(String, String)> {
@@ -1147,7 +1147,7 @@ mod tests {
             db_state,
             services,
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .subscriptions(Arc::new(TempHomes::new(config_dir.join("claude-profiles"))))
     }
@@ -1303,7 +1303,7 @@ mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .subscriptions(subscriptions)
         .build()
@@ -1450,7 +1450,7 @@ mod tests {
             db,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .credential_store(Some(loaded))
         .build();

@@ -21,6 +21,47 @@ use std::time::{Duration, Instant};
 
 use super::Orchestrator;
 
+/// How long a file-target write waits for the project store lock. It is the
+/// shared constant rather than a mirror of one: the wait here and the socket
+/// ceiling `cairn-cmd` sizes above it are the same fact, and a mirror is a place
+/// for them to drift.
+pub const STORE_LOCK_TIMEOUT: Duration =
+    Duration::from_millis(cairn_common::write_contract::WRITE_STORE_LOCK_WAIT_MS);
+
+/// A store-lock wait that ran out before the lock was granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreLockTimedOut;
+
+pub async fn acquire_store_lock(
+    orch: &Orchestrator,
+    store: Option<&Path>,
+    class: StoreLockClass,
+    operation: &str,
+    timeout: Duration,
+) -> Result<Option<JjStoreGuard>, String> {
+    let Some(store) = store else { return Ok(None) };
+    orch.acquire_jj_store_lock_with_timeout(store, class, operation, Some(timeout))
+        .await
+        .map(Some)
+        .map_err(|StoreLockTimedOut| store_busy_message(orch.store_lock_status(store).as_ref()))
+}
+
+/// The refusal for a store-lock wait that ran out, naming who holds the lock,
+/// for how long, and how many others are queued.
+fn store_busy_message(status: Option<&StoreLockStatus>) -> String {
+    match status {
+        Some(status) if status.holder.is_some() => format!(
+            "The project's version-control store is busy behind: {} ({} waiting); retry this \
+             operation.",
+            status.describe_holder(),
+            status.waiters.len()
+        ),
+        _ => "The project's version-control store is busy behind: another version-control \
+              operation; retry this operation."
+            .to_string(),
+    }
+}
+
 pub(super) const JJ_STORE_LOCK_WARN_AFTER: Duration = Duration::from_secs(5);
 pub(super) const JJ_STORE_LOCK_SAMPLE_CAPACITY: usize = 256;
 
@@ -99,7 +140,7 @@ pub struct JjStorePhaseTimer {
 }
 
 impl JjStoreOperationTrace {
-    pub(crate) fn phase(&self, phase: impl Into<Arc<str>>) -> JjStorePhaseTimer {
+    pub fn phase(&self, phase: impl Into<Arc<str>>) -> JjStorePhaseTimer {
         self.phase_from(phase.into(), Instant::now())
     }
 
@@ -175,7 +216,7 @@ impl JjStoreOperationTrace {
         );
     }
 
-    pub(crate) fn deferred(&self, phase: &str) {
+    pub fn deferred(&self, phase: &str) {
         log::debug!(
             "jj_store_phase correlation_id={} operation={} store={} phase={}",
             self.correlation_id,
@@ -512,7 +553,7 @@ pub(crate) struct StoreLockWaiter {
 /// Who holds a store's lock, for how long, and who is queued behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreLockStatus {
-    pub(crate) holder: Option<(String, Duration)>,
+    pub holder: Option<(String, Duration)>,
     /// In service order: the first is served next.
     pub(crate) waiters: Vec<StoreLockWaiter>,
 }
@@ -629,18 +670,18 @@ pub struct JjStoreGuard {
 }
 
 impl JjStoreGuard {
-    pub(crate) fn trace(&self) -> JjStoreOperationTrace {
+    pub fn trace(&self) -> JjStoreOperationTrace {
         self.trace.clone()
     }
 
-    pub(crate) fn phase(&self, phase: impl Into<Arc<str>>) -> JjStorePhaseTimer {
+    pub fn phase(&self, phase: impl Into<Arc<str>>) -> JjStorePhaseTimer {
         self.trace.phase(phase)
     }
 
     /// Whether this guard is the writer lock of the store at `store_dir`, so
     /// work on that store may run under it instead of re-acquiring the
     /// non-reentrant lock.
-    pub(crate) fn covers(&self, store_dir: &Path) -> bool {
+    pub fn covers(&self, store_dir: &Path) -> bool {
         *self.trace.store == *store_dir.to_string_lossy()
     }
 
@@ -655,11 +696,7 @@ impl JjStoreGuard {
     }
 
     /// See [`JjStoreOperationTrace::blocking_phase`].
-    pub(crate) fn blocking_phase<T>(
-        &self,
-        phase: impl Into<Arc<str>>,
-        work: impl FnOnce() -> T,
-    ) -> T {
+    pub fn blocking_phase<T>(&self, phase: impl Into<Arc<str>>, work: impl FnOnce() -> T) -> T {
         self.trace.blocking_phase(phase, work)
     }
 }
@@ -704,15 +741,15 @@ impl Drop for JjStoreGuard {
 /// [`Orchestrator::hold_jj_store_lock_on_another_task`]. Dropping it asks the
 /// holder to release; [`StoreHeldElsewhere::release`] also waits until the
 /// lock is free.
-#[cfg(test)]
-pub(crate) struct StoreHeldElsewhere {
+#[cfg(any(test, feature = "test-utils"))]
+pub struct StoreHeldElsewhere {
     release: Option<tokio::sync::oneshot::Sender<()>>,
     holder: Option<tokio::task::JoinHandle<()>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl StoreHeldElsewhere {
-    pub(crate) async fn release(mut self) {
+    pub async fn release(mut self) {
         if let Some(release) = self.release.take() {
             let _ = release.send(());
         }
@@ -724,7 +761,7 @@ impl StoreHeldElsewhere {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl Drop for StoreHeldElsewhere {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
@@ -755,13 +792,13 @@ impl Orchestrator {
             .expect("an acquisition without a timeout cannot time out")
     }
 
-    pub(crate) async fn acquire_jj_store_lock_with_timeout(
+    pub async fn acquire_jj_store_lock_with_timeout(
         &self,
         store_dir: &Path,
         class: StoreLockClass,
         operation: impl Into<String>,
         timeout: Option<Duration>,
-    ) -> Result<JjStoreGuard, ()> {
+    ) -> Result<JjStoreGuard, StoreLockTimedOut> {
         let operation = operation.into();
         let store = store_dir.to_string_lossy().into_owned();
         // Checked in release builds too. The lock is not reentrant, so a task
@@ -799,7 +836,7 @@ impl Orchestrator {
                         waited.as_secs_f64(),
                         class.label()
                     );
-                    return Err(());
+                    return Err(StoreLockTimedOut);
                 }
             },
             None => lock.acquire(class).await,
@@ -854,8 +891,8 @@ impl Orchestrator {
     /// held by the test body itself would make the body the holder, so the
     /// code under test, awaited from that same body, would be refused as
     /// re-entering its own hold instead of waiting behind a busy store.
-    #[cfg(test)]
-    pub(crate) async fn hold_jj_store_lock_on_another_task(
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn hold_jj_store_lock_on_another_task(
         &self,
         store_dir: &Path,
         class: StoreLockClass,
@@ -941,7 +978,7 @@ impl Orchestrator {
     /// joins a queue, so it rechecks only when the queue changed. `false`
     /// when no such waiter appeared in time.
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) async fn wait_for_store_lock_waiter(
+    pub async fn wait_for_store_lock_waiter(
         &self,
         store_dir: &Path,
         operation_prefix: &str,
@@ -971,7 +1008,7 @@ impl Orchestrator {
 
     /// Who holds `store_dir`'s lock and who is queued behind it, in service
     /// order. `None` for a store nothing has ever acquired.
-    pub(crate) fn store_lock_status(&self, store_dir: &Path) -> Option<StoreLockStatus> {
+    pub fn store_lock_status(&self, store_dir: &Path) -> Option<StoreLockStatus> {
         let all = self.jj_store_lock_metrics.lock().unwrap();
         all.get(store_dir.to_string_lossy().as_ref())
             .map(|metrics| metrics.status(Instant::now()))
@@ -1029,7 +1066,57 @@ impl JjStoreLockMetrics {
 mod tests {
     use super::*;
 
-    fn trace() -> JjStoreOperationTrace {
+    /// Build an Orchestrator rooted at `config_dir` (the dir whose `jj-stores`
+    /// subtree `project_store_dir` keys off). No jj binary required: the lock key
+    /// is pure path + map logic.
+    async fn orch_with_config(db_name: &str, config_dir: std::path::PathBuf) -> Orchestrator {
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
+        let db = crate::storage::migrated_test_db(db_name).await;
+        let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
+        let db_state = Arc::new(DbState::new(Arc::new(db), search));
+        let services = Arc::new(TestServicesBuilder::new().build());
+        crate::orchestrator::Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::surface_testing::surface_ports(),
+        )
+        .build()
+    }
+
+    #[tokio::test]
+    async fn store_lock_timeout_names_current_holder() {
+        let root = tempfile::TempDir::new().unwrap();
+        let orch = orch_with_config("store_lock_holder", root.path().to_path_buf()).await;
+        let store = root.path().join("store");
+        let _holder = orch
+            .hold_jj_store_lock_on_another_task(
+                &store,
+                StoreLockClass::Foreground,
+                "sibling reconcile (external advance on main)",
+            )
+            .await;
+
+        let error = acquire_store_lock(
+            &orch,
+            Some(&store),
+            StoreLockClass::Foreground,
+            "test waiter",
+            Duration::from_millis(10),
+        )
+        .await
+        .err()
+        .expect("waiter times out");
+
+        assert!(
+            error.contains("sibling reconcile (external advance on main)"),
+            "{error}"
+        );
+    }
+
+    pub fn trace() -> JjStoreOperationTrace {
         JjStoreOperationTrace {
             operation: Arc::from("op"),
             store: Arc::from("store"),
@@ -1385,7 +1472,7 @@ impl BranchReservation {
     /// Record that the holder's `commit` has landed. From here on only
     /// bookkeeping keeps these branches reserved, so a waiter is told what the
     /// holder is doing and waits at most [`LANDED_HOLDER_PATIENCE`] more.
-    pub(crate) fn landed(&self, commit: &str) {
+    pub fn landed(&self, commit: &str) {
         let mut progress = self.progress.lock().unwrap();
         if progress.landed.is_none() {
             progress.landed = Some((commit.to_string(), Instant::now()));
@@ -1393,13 +1480,13 @@ impl BranchReservation {
     }
 
     /// Name the step the holder is on, for anyone refused by this reservation.
-    pub(crate) fn step(&self, step: impl Into<String>) {
+    pub fn step(&self, step: impl Into<String>) {
         self.progress.lock().unwrap().step = Some(step.into());
     }
 
     /// Whether this reservation holds `branch` of the store at `store`, by
     /// the store's canonical path.
-    pub(crate) fn covers(&self, store: &Path, branch: &str) -> bool {
+    pub fn covers(&self, store: &Path, branch: &str) -> bool {
         self.store == canonical_store_key(store)
             && self
                 .names
@@ -1682,7 +1769,7 @@ impl Orchestrator {
 
     /// The purpose of whoever reserves `branch` of `store` now, if anyone.
     #[cfg(feature = "test-utils")]
-    pub(crate) fn branch_reservation_holder(&self, store: &Path, branch: &str) -> Option<String> {
+    pub fn branch_reservation_holder(&self, store: &Path, branch: &str) -> Option<String> {
         self.branch_reservations
             .foreign(store, None)
             .into_iter()
@@ -1753,13 +1840,13 @@ use crate::storage::{LocalDb, RowExt};
 /// the next one. That re-check is cheap and passes unless the branch moved
 /// outside Cairn, because only a preparation opens a journal row and a
 /// preparation must hold the branch's reservation.
-pub(crate) struct BranchWritePermit<'g> {
+pub struct BranchWritePermit<'g> {
     _guard: std::marker::PhantomData<&'g JjStoreGuard>,
 }
 
 /// Which run batches may hold the branch while a writer moves it.
 #[derive(Clone, Copy)]
-pub(crate) enum BatchAdmission<'a> {
+pub enum BatchAdmission<'a> {
     /// An ordinary writer: refused while any run batch on the branch may
     /// still commit to it.
     None,
@@ -1774,7 +1861,7 @@ pub(crate) enum BatchAdmission<'a> {
     /// that exact job and request are exempt, and only on the project, store
     /// and branch it was sealed for, so another batch, or a child task's batch
     /// on the same branch, still refuses.
-    Sealed(&'a crate::mcp::handlers::run::SealedPublication),
+    Sealed(&'a crate::runs::publication::SealedPublication),
     /// Reserved landing from committed store state, never an executor checkout.
     /// Held through merge recording, after which resolution revokes publication.
     LandingIssue(&'a str),
@@ -1783,14 +1870,14 @@ pub(crate) enum BatchAdmission<'a> {
 impl<'a> BatchAdmission<'a> {
     /// A publication's own sealed result when it has one, an ordinary writer
     /// otherwise.
-    pub(crate) fn of(sealed: Option<&'a crate::mcp::handlers::run::SealedPublication>) -> Self {
+    pub(crate) fn of(sealed: Option<&'a crate::runs::publication::SealedPublication>) -> Self {
         sealed.map_or(Self::None, Self::Sealed)
     }
 }
 
 /// Why a branch writer was not admitted. In every case nothing was moved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BranchAdmissionRefusal {
+pub enum BranchAdmissionRefusal {
     /// The caller does not hold the branch's reservation.
     Unreserved { branch: String },
     /// A journal row is still owed after settlement against the exact head.
@@ -1908,7 +1995,7 @@ impl JjStoreGuard {
     /// before any settlement write. Indexed reads only; no graph work and no
     /// network. A store not created yet has no bookmark for a row to describe,
     /// so it owes nothing.
-    pub(crate) async fn branch_write_permit<'g>(
+    pub async fn branch_write_permit<'g>(
         &'g self,
         db: &LocalDb,
         reservation: &BranchReservation,

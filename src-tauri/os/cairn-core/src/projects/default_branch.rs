@@ -82,7 +82,7 @@ async fn store_witness<'a>(
     if let Some(guard) = held.filter(|guard| guard.covers(&store)) {
         return Ok(StoreWitness::Lent(guard));
     }
-    let guard = crate::mcp::vcs::acquire_store_lock(
+    let guard = crate::orchestrator::acquire_store_lock(
         orch,
         Some(&store),
         StoreLockClass::Foreground,
@@ -120,7 +120,7 @@ pub async fn write_project_settings<T>(
         default_branch,
         held,
         principal,
-        crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+        crate::orchestrator::STORE_LOCK_TIMEOUT,
         mutate,
     )
     .await
@@ -318,7 +318,7 @@ pub async fn write_workspace_settings_document<T>(
                 orch,
                 &context.checkout,
                 held,
-                crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+                crate::orchestrator::STORE_LOCK_TIMEOUT,
             )
             .await?,
         )
@@ -442,7 +442,7 @@ pub mod testing {
             Arc::new(DbState::new(Arc::new(db), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         Fixture {

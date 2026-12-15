@@ -1707,7 +1707,7 @@ pub struct ThreadDrainActor {
 
 pub async fn thread_drain_actor(
     orch: &Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
+    request: &crate::callback::types::McpCallbackRequest,
 ) -> Result<ThreadDrainActor, String> {
     if request.origin.is_some()
         || request.run_id.as_deref().is_none_or(str::is_empty)
@@ -1718,9 +1718,8 @@ pub async fn thread_drain_actor(
     {
         return Err("drain writes require an authenticated thread run; page, service and runless calls cannot own a drain".into());
     }
-    let (context, db) =
-        crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await?;
-    let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await?;
+    let (context, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let thread_id = owning_drain_thread(&db, &context.job_id).await?;
     let (principal, _) = agent.appearance(drain_timestamp_ms(orch.services.clock.now())?)?;
     Ok(ThreadDrainActor {
@@ -1822,7 +1821,7 @@ pub async fn set_thread_drain(
     enabled: bool,
     reason: Option<&str>,
     refs: &[String],
-    request: &crate::mcp::types::McpCallbackRequest,
+    request: &crate::callback::types::McpCallbackRequest,
 ) -> Result<DrainOutcome, String> {
     cairn_config::drain::validate_drain_refs(refs)?;
     let actor = thread_drain_actor(orch, request).await?;
@@ -3548,7 +3547,7 @@ mod tests {
             std::sync::Arc::new(DbState::new(std::sync::Arc::new(local), search)),
             std::sync::Arc::new(TestServicesBuilder::new().build()),
             config_dir.to_path_buf(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -3710,8 +3709,8 @@ mod tests {
         ).await.unwrap();
     }
 
-    fn drain_request(run: &str) -> crate::mcp::types::McpCallbackRequest {
-        crate::mcp::types::McpCallbackRequest {
+    fn drain_request(run: &str) -> crate::callback::types::McpCallbackRequest {
+        crate::callback::types::McpCallbackRequest {
             run_id: Some(run.into()),
             tool: "write".into(),
             // Payload identity is deliberately irrelevant.

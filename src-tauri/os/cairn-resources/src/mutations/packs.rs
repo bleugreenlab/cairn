@@ -1069,7 +1069,7 @@ mod tests {
             db_state,
             services,
             home.clone(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         );
         if let Some(library) = library {
             builder = builder.library_context(library);
@@ -1577,7 +1577,7 @@ mod tests {
     #[tokio::test]
     async fn a_resource_delete_of_a_shipped_item_survives_the_next_sync() {
         let ws = workspace().await;
-        let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+        let request = cairn_core::internal::callback::types::McpCallbackRequest {
             answer_bound_ms: None,
             cwd: "/empty/scratch".to_string(),
             run_id: None,

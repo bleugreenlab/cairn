@@ -19,10 +19,10 @@ use cairn_core::config::mcp_servers::{
 };
 use cairn_core::config::mcp_tools::{self, ToolScope};
 use cairn_core::config::project_source_context::ProjectSourceContext;
-use cairn_core::internal::mcp::handlers::run_context;
-use cairn_core::internal::mcp::oauth::store::{self as oauth_store, ProviderRevocation};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::run_context;
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::security::mcp_oauth::store::{self as oauth_store, ProviderRevocation};
 use cairn_uri::{parse_uri, CairnResource};
 
 /// Where a `cairn://mcp` mutation lands.
@@ -680,8 +680,7 @@ pub(super) async fn apply_mcp_action(
             "action:\"restart\" takes no other fields (got '{extra}'); edit the server with a separate patch"
         ));
     }
-    let caller =
-        cairn_core::internal::mcp::handlers::mcp_resources::McpCaller::resolve(orch, request).await;
+    let caller = cairn_mcp::handlers::mcp_resources::McpCaller::resolve(orch, request).await;
     let (session_key, connection) = caller.connection_key(&orch.config_dir, server)?;
     if dry_run {
         return Ok(format!(
@@ -762,7 +761,7 @@ pub(super) async fn apply_mcp_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::mcp::types::ChangeItem;
+    use cairn_core::internal::callback::types::ChangeItem;
 
     fn item(target: &str, mode: ChangeMode, payload: serde_json::Value) -> ChangeItem {
         ChangeItem {
@@ -785,7 +784,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.to_path_buf(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build()
     }
@@ -889,7 +888,7 @@ mod tests {
             },
         };
         let binding = context.binding("2025-11-25");
-        let catalog = cairn_core::internal::mcp::gateway::McpToolCatalog {
+        let catalog = cairn_core::internal::gateway::McpToolCatalog {
             protocol_version: Some("2025-11-25".into()),
             ..Default::default()
         };
@@ -924,13 +923,13 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl cairn_core::internal::mcp::gateway::McpGateway for RestartRecorder {
+    impl cairn_core::internal::gateway::McpGateway for RestartRecorder {
         async fn list_tools(
             &self,
             _: &str,
             _: &str,
             _: &cairn_core::security::BrokeredMcpConfig,
-        ) -> Result<cairn_core::internal::mcp::gateway::McpToolCatalog, String> {
+        ) -> Result<cairn_core::internal::gateway::McpToolCatalog, String> {
             unreachable!("a restart lists nothing")
         }
         async fn list_resources(
@@ -938,7 +937,7 @@ mod tests {
             _: &str,
             _: &str,
             _: &cairn_core::security::BrokeredMcpConfig,
-        ) -> Result<Vec<cairn_core::internal::mcp::gateway::McpResourceDef>, String> {
+        ) -> Result<Vec<cairn_core::internal::gateway::McpResourceDef>, String> {
             unreachable!("a restart lists nothing")
         }
         async fn read_resource(

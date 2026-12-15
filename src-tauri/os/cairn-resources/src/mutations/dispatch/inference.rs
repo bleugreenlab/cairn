@@ -14,9 +14,9 @@
 
 use super::super::{build_failure, payload_str};
 use cairn_common::authorization::AuthorityRequest;
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::fleet::models::{self, PinTarget};
 use cairn_core::internal::fleet::pools::PoolKey;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::inference::{adopt, write_inventory, Authoring, Removals};
 use cairn_core::internal::orchestrator::inference_generate::{
     self as generation, detected_pool, executor_snapshots as snapshots, pool_hardware,
@@ -463,8 +463,7 @@ async fn run_project(
         };
     }
     let Ok(agent) =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-            .await
+        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await
     else {
         return Ok(None);
     };
@@ -528,7 +527,7 @@ async fn actor(
             "Inference changes require the desktop operator or an authenticated run".into(),
         );
     }
-    cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+    cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map(|agent| agent.home)
 }
@@ -929,13 +928,15 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some("Would write a generation's draft profile".into()));
             }
-            let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
-                &orch.db, request,
-            )
-            .await
-            .map_err(|_| {
-                fail("only a profile generation's bound agent writes a generated profile".into())
-            })?;
+            let agent =
+                cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+                    .await
+                    .map_err(|_| {
+                        fail(
+                            "only a profile generation's bound agent writes a generated profile"
+                                .into(),
+                        )
+                    })?;
             // The origin's answers are the operator's own, from the private
             // ledger, never what the agent submitted.
             let generated = generation::stamp_operator_answers(orch, &agent.job_id, generated)
@@ -990,7 +991,7 @@ pub(super) async fn dispatch(
                 None
             } else {
                 Some(
-                    cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
+                    cairn_core::internal::callback::run_context::authenticated_agent(
                         &orch.db, request,
                     )
                     .await
@@ -1030,7 +1031,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(fail)?
             {
-                let caller = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
+                let caller = cairn_core::internal::callback::run_context::authenticated_agent(
                     &orch.db, request,
                 )
                 .await

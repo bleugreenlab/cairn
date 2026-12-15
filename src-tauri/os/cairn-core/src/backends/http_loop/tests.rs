@@ -7,7 +7,7 @@ use super::tools::{
 };
 use super::{HttpUsageExt, TurnToolCall, TurnUsage};
 use crate::agent_process::stream::{TokenCounts, TranscriptEvent};
-use crate::dispatch::DispatchOutput;
+use crate::callback::dispatch_types::DispatchOutput;
 use crate::storage::LocalDb;
 use serde_json::json;
 use std::sync::Arc;
@@ -321,7 +321,7 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
         db_state,
         services,
         config_dir,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build();
 
@@ -521,7 +521,7 @@ async fn each_familys_usage_persists_as_its_golden() {
         db_state,
         services,
         config_dir,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build();
 

@@ -1,0 +1,73 @@
+[package]
+name = "cairn-mcp"
+version.workspace = true
+edition = "2021"
+description = "MCP callback execution above the Cairn engine"
+license = "BUSL-1.1"
+repository = "https://github.com/bleugreenlab/cairn"
+homepage = "https://cairn.computer"
+
+[dependencies]
+cairn-pr = { path = "../cairn-pr" }
+cairn-core = { path = "../cairn-core", features = ["internal-api"] }
+futures-util = "0.3"
+async-trait = "0.1"
+cairn-common = { path = "../cairn-common" }
+cairn-tls = { path = "../cairn-tls" }
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+reqwest = { version = "0.13", features = ["json", "stream"] }
+reqwest-oauth = { package = "reqwest", version = "0.12", default-features = false }
+rmcp = { version = "3", features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+sse-stream = "0.2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "io-util", "process", "rt", "sync", "time"] }
+cairn-attention = { path = "../cairn-attention" }
+cairn-channels = { path = "../cairn-channels" }
+cairn-db = { path = "../cairn-db" }
+cairn-models = { path = "../cairn-models" }
+cairn-session = { path = "../cairn-session" }
+cairn-uri = { path = "../cairn-uri" }
+chrono = { version = "0.4", features = ["serde"] }
+pulldown-cmark = "0.13"
+sha2 = "0.10"
+uuid = { version = "1.0", features = ["v4", "v7", "serde"] }
+cairn-config = { path = "../cairn-config" }
+cairn-platform = { path = "../cairn-platform" }
+cairn-packs = { path = "../cairn-packs" }
+regex = "1"
+tracing = "0.1"
+url = "2"
+base64 = "0.22"
+cairn-web = { path = "../cairn-web" }
+cairn-sandbox = { path = "../cairn-sandbox" }
+ignore = "0.4"
+globset = "0.4"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+tempfile = "3"
+cairn-symbols = { path = "../cairn-symbols" }
+cairn-codec = { path = "../cairn-codec" }
+cairn-vcs = { path = "../cairn-vcs" }
+matfile = "0.5"
+
+[dev-dependencies]
+serde_yaml = "0.9"
+axum = "0.8"
+cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
+cairn-core = { path = "../cairn-core", features = ["test-utils"] }
+ctor = { version = "1", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+serial_test = "3"
+
+[features]
+test-utils = ["cairn-core/test-utils"]

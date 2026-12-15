@@ -508,6 +508,7 @@ pub(crate) struct PackageOrigin {
 
 impl PackageOrigin {
     /// `.cairn/services/<id>` at the base tip.
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn repository(id: &str) -> Self {
         let services_dir = cairn_config::project_source::tree_rel("services");
         Self {
@@ -1097,8 +1098,9 @@ pub(crate) fn source_hash(files: &[(String, Vec<u8>)]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Assemble a package from its files. The manifest must be among them and the
-/// entry it names must exist.
+/// Assemble a repository package from fixture files. The manifest and the
+/// entry it names must both be present.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn package_from_files(
     id: &str,
     files: Vec<(String, Vec<u8>)>,
@@ -1106,7 +1108,7 @@ pub(crate) fn package_from_files(
     package_from_files_in(&PackageOrigin::repository(id), id, files)
 }
 
-/// [`package_from_files`], naming `origin` in its errors.
+/// Assemble a package from its files, using `origin` in errors.
 pub(crate) fn package_from_files_in(
     origin: &PackageOrigin,
     id: &str,
@@ -1237,7 +1239,7 @@ impl BaseTipSource {
     }
 
     fn limits() -> cairn_codec::objects::ObjectReadLimits {
-        crate::mcp::handlers::read::object_read::serve_limits()
+        crate::git::object_read::serve_limits()
     }
 }
 

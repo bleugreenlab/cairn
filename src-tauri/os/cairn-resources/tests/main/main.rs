@@ -2,17 +2,10 @@
 //! the tool surface and so reach the resource surface. They shared cairn-core's
 //! `tests/main` binary until that surface left cairn-core, and still share its
 //! fixtures: `common`, `test_litter` and the `*_fixtures` modules are compiled
-//! into both binaries, each binary supplying the resource port its fixtures
-//! build orchestrators with.
+//! into both binaries. Each binary installs the surface hosts its fixtures use.
 
 #[path = "../../../cairn-core/tests/main/common/mod.rs"]
 mod common;
-
-/// What this binary's fixtures answer resources through: the real surface.
-pub fn resource_port(
-) -> std::sync::Arc<dyn cairn_core::internal::resource_support::port::ResourcePort> {
-    std::sync::Arc::new(cairn_resources::ResourcesHost)
-}
 
 /// The tests `test_litter` runs in a child: this one provisions a project
 /// repository for a file change.
@@ -38,16 +31,17 @@ ctor::declarative::ctor! {
         cairn_common::test_seal::seal_process();
         cairn_checkenv::install_test_identity();
         // cairn-core's test-utils fixtures build their orchestrators with
-        // `resource_support::testing::port()`; here that is the real surface.
-        cairn_core::internal::resource_support::testing::install(std::sync::Arc::new(
-            cairn_resources::ResourcesHost,
-        ));
+        // `surface_testing::surface_ports()`; here that is the real surface.
+        cairn_core::surface_testing::install_surface_ports(cairn_resources::testing::test_surface_ports());
     }
 }
 
 mod artifact_confirm_authority;
 mod artifact_revision_delivery;
 mod authority_protected_document;
+#[cfg(unix)]
+mod batch_relay_reconnect;
+mod callback_fixtures;
 mod coordinator_attention;
 #[path = "../../../cairn-core/tests/main/coordinator_attention_fixtures.rs"]
 mod coordinator_attention_fixtures;
@@ -57,6 +51,8 @@ mod execution_supersession;
 mod execution_supersession_fixtures;
 mod from_core;
 mod grant_revocation;
+#[cfg(unix)]
+mod launch_credentials;
 mod mcp_attachment_resources;
 mod mcp_config_resources;
 mod mcp_file_changes;
@@ -74,12 +70,11 @@ mod mcp_run_execution_fixtures;
 mod mcp_skill_resources;
 mod multi_recipient_messages;
 mod node_scratch_acceptance;
-#[path = "../../../cairn-core/tests/main/node_scratch_acceptance_fixtures.rs"]
 mod node_scratch_acceptance_fixtures;
 mod node_scratch_write;
 mod operator_compact;
 mod pr_actions;
-#[path = "../../../cairn-core/tests/main/pr_actions_fixtures.rs"]
+#[path = "../../../cairn-pr/tests/main/pr_actions_fixtures.rs"]
 mod pr_actions_fixtures;
 mod question_late_answer_resume;
 #[path = "../../../cairn-core/tests/main/question_late_answer_resume_fixtures.rs"]
@@ -87,6 +82,10 @@ mod question_late_answer_resume_fixtures;
 mod queued_direct_messages;
 #[path = "../../../cairn-core/tests/main/queued_direct_messages_fixtures.rs"]
 mod queued_direct_messages_fixtures;
+mod read_fence_grep_parity;
+mod repeat_reads;
+mod run_fence_suspend_resume;
+mod run_fence_suspend_resume_fixtures;
 mod run_ownership_fence;
 mod secret_crossings;
 #[path = "../../../cairn-core/tests/main/secret_crossings_fixtures.rs"]

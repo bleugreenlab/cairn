@@ -155,7 +155,7 @@ mod tests {
             Arc::new(DbState::new(local.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         assert!(orch.credential_store.lock().unwrap().is_none());
@@ -208,7 +208,7 @@ mod tests {
             Arc::new(DbState::new(local.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
         let created_at = chrono::Utc::now().timestamp() - 86_400;

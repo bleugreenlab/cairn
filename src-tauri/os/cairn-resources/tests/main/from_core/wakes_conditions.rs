@@ -82,7 +82,7 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
         db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         worktree.path().to_path_buf(),
-        std::sync::Arc::new(cairn_resources::ResourcesHost),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
     install_evaluator(orch);

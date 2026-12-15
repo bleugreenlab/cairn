@@ -1,9 +1,12 @@
 /// Every site that advances a managed branch, with its source.
 const PUBLICATION_SITES: &[(&str, &str)] = &[
-    ("run", include_str!("../mcp/handlers/run/mod.rs")),
+    (
+        "run",
+        include_str!("../../../cairn-mcp/src/handlers/run/mod.rs"),
+    ),
     (
         "write",
-        include_str!("../mcp/handlers/write/file_mutations.rs"),
+        include_str!("../../../cairn-mcp/src/handlers/write/file_mutations.rs"),
     ),
 ];
 
@@ -11,12 +14,15 @@ const PUBLICATION_SITES: &[(&str, &str)] = &[
 /// push while a remote PR is open on the branch. Each carries every source
 /// file its ladder is spread across.
 const AGENT_COMMIT_VERBS: &[(&str, &[&str])] = &[
-    ("run", &[include_str!("../mcp/handlers/run/mod.rs")]),
+    (
+        "run",
+        &[include_str!("../../../cairn-mcp/src/handlers/run/mod.rs")],
+    ),
     (
         "write",
         &[
-            include_str!("../mcp/handlers/write/mod.rs"),
-            include_str!("../mcp/handlers/write/file_mutations.rs"),
+            include_str!("../../../cairn-mcp/src/handlers/write/mod.rs"),
+            include_str!("../../../cairn-mcp/src/handlers/write/file_mutations.rs"),
         ],
     ),
 ];
@@ -58,13 +64,22 @@ const NON_PUBLISHING_ADVANCERS: &[(&str, &str)] = &[
 ];
 
 const MANAGED_PUSH_TRIGGERS: &[(&str, &str)] = &[
-    ("run", include_str!("../mcp/handlers/run/mod.rs")),
-    ("write", include_str!("../mcp/handlers/write/mod.rs")),
+    (
+        "run",
+        include_str!("../../../cairn-mcp/src/handlers/run/mod.rs"),
+    ),
+    (
+        "write",
+        include_str!("../../../cairn-mcp/src/handlers/write/mod.rs"),
+    ),
     (
         "create-pr resave",
-        include_str!("../pr_data/actions/create_pr.rs"),
+        include_str!("../../../cairn-pr/src/actions/create_pr.rs"),
     ),
-    ("create-pr open", include_str!("../execution/actions.rs")),
+    (
+        "create-pr open",
+        include_str!("../../../cairn-pr/src/action_node.rs"),
+    ),
     (
         "managed publication wrapper",
         include_str!("../orchestrator/base_advance.rs"),
@@ -133,9 +148,9 @@ fn base_advance_publishes_nothing() {
         .unwrap();
     assert_eq!(
         wrapper_home.matches("publish_managed_branch(").count(),
-        2,
-        "base_advance.rs calls `publish_managed_branch` somewhere other than its definition \
-         and `publish_carried_branch`; publish a carry through `publish_carried_branch`, which \
+        3,
+        "base_advance.rs calls `publish_managed_branch` outside the host wrapper and \
+         `publish_carried_branch`; publish a carry through `publish_carried_branch`, which \
          asks `publication_requirement_for_managed_branch`"
     );
     let carry = wrapper_home

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::credential_witness::CredentialMutationGuard;
-use crate::mcp::gateway::{McpToolCatalog, McpToolDef};
+use crate::gateway::{McpToolCatalog, McpToolDef};
 
 const STORE_FILENAME: &str = "mcp_tools.json";
 pub const DEFAULT_TTL_MS: u64 = 5 * 60 * 1_000;

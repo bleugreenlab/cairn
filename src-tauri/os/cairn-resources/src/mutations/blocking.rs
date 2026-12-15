@@ -1,12 +1,12 @@
+use cairn_core::internal::callback::types::{
+    AskUserPayload, CallBranchMode, CallPayload, ChangeItem, McpCallbackRequest, TaskPayload,
+    TaskSessionMode,
+};
 use cairn_core::internal::execution::delegation::{
     DelegatedCallPayload, DelegatedTaskPayload, DelegatedTaskSessionMode, SpawnCallPacketsInput,
     SpawnTaskPacketsInput, TaskSpawnOutcome,
 };
 use cairn_core::internal::execution::jobs::{CallBranchPolicy, CreateChildTaskInput};
-use cairn_core::internal::mcp::types::{
-    AskUserPayload, CallBranchMode, CallPayload, ChangeItem, McpCallbackRequest, TaskPayload,
-    TaskSessionMode,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::blocking::{
     BlockingApplied, BlockingGroupOutcome, BlockingKind, BlockingResult,
@@ -155,13 +155,13 @@ pub(crate) async fn run_blocking_group(
                 None => None,
             };
             let tool_use_id = delivery_tool_use_id(request);
-            let outcome = cairn_core::internal::mcp::handlers::planning::ask_questions_with(
+            let outcome = cairn_core::internal::authorization::prompts::ask_questions_with(
                 orch,
                 request,
                 ask,
                 !mode.blocking,
                 tool_use_id,
-                cairn_core::internal::mcp::handlers::planning::AskExtras {
+                cairn_core::internal::authorization::prompts::AskExtras {
                     context: mode.context.clone(),
                     moot_when,
                     source: mode.source.clone(),
@@ -500,7 +500,7 @@ async fn run_tasks_group(
                 "Task append requires payload with at least subagentType",
             );
         };
-        if let Some(problem) = cairn_core::internal::mcp::types::model_keys_problem(&payload) {
+        if let Some(problem) = cairn_core::internal::callback::types::model_keys_problem(&payload) {
             return BlockingGroupOutcome::refuse_all(
                 indices,
                 format!("Invalid task append payload: {problem}"),
@@ -592,7 +592,7 @@ async fn run_calls_group(
                 .to_string()
                 .into();
         };
-        if let Some(problem) = cairn_core::internal::mcp::types::model_keys_problem(&payload) {
+        if let Some(problem) = cairn_core::internal::callback::types::model_keys_problem(&payload) {
             return format!("Invalid call append payload: {problem}").into();
         }
         let call: CallPayload = match serde_json::from_value(payload) {
@@ -863,7 +863,7 @@ mod non_blocking_question_tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build();
         (orch, local)
@@ -910,7 +910,7 @@ mod non_blocking_question_tests {
             origin: None,
             callback_id: None,
         };
-        let result = cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await;
+        let result = cairn_mcp::handlers::write::handle_write(orch, &request).await;
         serde_json::from_str(&result).unwrap()
     }
 
@@ -966,7 +966,7 @@ mod non_blocking_question_tests {
             "a replay asks no second question"
         );
 
-        cairn_core::internal::mcp::handlers::planning::answer_node_question(
+        cairn_core::internal::authorization::prompts::answer_node_question(
             &orch,
             "prj",
             7,
@@ -1077,10 +1077,8 @@ mod non_blocking_question_tests {
                     origin: None,
                     callback_id: None,
                 };
-                cairn_core::internal::mcp::handlers::issue_resources::handle_read_issue_resource(
-                    &orch, &request,
-                )
-                .await
+                cairn_mcp::handlers::issue_resources::handle_read_issue_resource(&orch, &request)
+                    .await
             }
         };
 
@@ -1185,7 +1183,7 @@ mod non_blocking_question_tests {
             origin: None,
             callback_id: None,
         };
-        let result = cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await;
+        let result = cairn_mcp::handlers::write::handle_write(orch, &request).await;
         serde_json::from_str(&result).unwrap()
     }
 
@@ -1635,7 +1633,7 @@ mod non_blocking_question_tests {
     /// still waits for the answer, the delivery's snapshot already says so.
     #[tokio::test]
     async fn a_blocking_question_is_applied_while_its_call_waits_for_the_answer() {
-        use cairn_core::internal::dispatch::{serve_delivery, Delivery, ItemState};
+        use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, ItemState};
         let (orch, db) = orch_with_db().await;
         seed(&db).await;
         seed_thread(&db).await;
@@ -1742,10 +1740,12 @@ mod non_blocking_question_tests {
     /// finalized.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parked_write_dropped_then_released_settles_with_one_notice() {
-        use cairn_core::internal::dispatch::{
-            finish_delivery, serve_delivery, Delivery, DispatchOutput, DropAction, ItemState,
+        use cairn_core::internal::callback::delivery::{
+            serve_delivery, Delivery, DropAction, ItemState,
         };
+        use cairn_core::internal::callback::dispatch_types::DispatchOutput;
         use cairn_core::internal::security::{Crossing, ObservedSafe};
+        use cairn_mcp::dispatch::finish_delivery;
         let (orch, db) = orch_with_db().await;
         seed(&db).await;
         seed_thread(&db).await;
@@ -1765,7 +1765,7 @@ mod non_blocking_question_tests {
         let asking = {
             let (orch, request) = (orch.clone(), request.clone());
             cairn_common::task::spawn(serve_delivery(delivery.clone(), async move {
-                cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await
+                cairn_mcp::handlers::write::handle_write(&orch, &request).await
             }))
         };
         let mut applied = false;
@@ -1847,14 +1847,15 @@ mod non_blocking_question_tests {
     fn serve_like_transport(
         orch: &Orchestrator,
         request: &McpCallbackRequest,
-        delivery: &Arc<cairn_core::internal::dispatch::Delivery>,
+        delivery: &Arc<cairn_core::internal::callback::delivery::Delivery>,
     ) -> tokio::task::JoinHandle<String> {
-        use cairn_core::internal::dispatch::{finish_delivery, serve_delivery, DispatchOutput};
+        use cairn_core::internal::callback::delivery::serve_delivery;
+        use cairn_core::internal::callback::dispatch_types::DispatchOutput;
         use cairn_core::internal::security::{Crossing, ObservedSafe};
+        use cairn_mcp::dispatch::finish_delivery;
         let (orch, request, served) = (orch.clone(), request.clone(), delivery.clone());
         cairn_common::task::spawn(serve_delivery(delivery.clone(), async move {
-            let content =
-                cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await;
+            let content = cairn_mcp::handlers::write::handle_write(&orch, &request).await;
             let output = ObservedSafe::observe(
                 DispatchOutput {
                     content: content.clone(),
@@ -1868,11 +1869,11 @@ mod non_blocking_question_tests {
     }
 
     fn deadline_answer<T>(
-        raced: cairn_core::internal::dispatch::Raced<T>,
-    ) -> cairn_core::internal::dispatch::DeadlineAnswer {
+        raced: cairn_mcp::dispatch::Raced<T>,
+    ) -> cairn_mcp::dispatch::DeadlineAnswer {
         match raced {
-            cairn_core::internal::dispatch::Raced::AtDeadline(answer) => answer,
-            cairn_core::internal::dispatch::Raced::Finished(_) => {
+            cairn_mcp::dispatch::Raced::AtDeadline(answer) => answer,
+            cairn_mcp::dispatch::Raced::Finished(_) => {
                 panic!("expected the host to answer at the deadline")
             }
         }
@@ -1884,7 +1885,8 @@ mod non_blocking_question_tests {
     /// work reports it in exactly one notice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parked_question_with_a_finite_bound_is_answered_at_it_then_noticed_once() {
-        use cairn_core::internal::dispatch::{race_answer, Delivery, DropAction};
+        use cairn_core::internal::callback::delivery::{Delivery, DropAction};
+        use cairn_mcp::dispatch::race_answer;
         let (orch, db) = orch_with_db().await;
         seed(&db).await;
         seed_thread(&db).await;
@@ -1966,8 +1968,9 @@ mod non_blocking_question_tests {
     /// notice say so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_multi_item_write_at_its_deadline_runs_no_later_item() {
-        use cairn_core::internal::dispatch::{race_answer, Delivery, DropAction};
-        use cairn_core::internal::mcp::handlers::write::replay::{gate_resource_item, ItemPhase};
+        use cairn_core::internal::callback::delivery::{Delivery, DropAction};
+        use cairn_core::internal::callback::write_replay::{gate_resource_item, ItemPhase};
+        use cairn_mcp::dispatch::race_answer;
         let (orch, db) = orch_with_db().await;
         seed(&db).await;
         seed_thread(&db).await;
@@ -2029,7 +2032,8 @@ mod non_blocking_question_tests {
     /// cannot restart it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deadline_while_the_writer_is_held_answers_from_memory_and_runs_nothing() {
-        use cairn_core::internal::dispatch::{race_answer, Delivery};
+        use cairn_core::internal::callback::delivery::Delivery;
+        use cairn_mcp::dispatch::race_answer;
         let (orch, db) = orch_with_db().await;
         seed(&db).await;
         seed_thread(&db).await;
@@ -2119,7 +2123,7 @@ mod non_blocking_question_tests {
         let started = std::time::Instant::now();
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request),
+            cairn_mcp::handlers::write::handle_write(&orch, &request),
         )
         .await
         .expect("the retransmission answers inside its bound, not after 30 s");
@@ -2137,7 +2141,7 @@ mod non_blocking_question_tests {
     /// not gated by it: it applies, and its delivery confirms no record.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_whose_fallback_claim_expires_still_applies_unrecorded() {
-        use cairn_core::internal::dispatch::{serve_delivery, Delivery, ItemState};
+        use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, ItemState};
         let (orch, db) = orch_with_db().await;
         seed(&db).await;
         seed_thread(&db).await;
@@ -2175,7 +2179,7 @@ mod non_blocking_question_tests {
         let write = {
             let (orch, request) = (orch.clone(), request.clone());
             cairn_common::task::spawn(serve_delivery(delivery.clone(), async move {
-                cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await
+                cairn_mcp::handlers::write::handle_write(&orch, &request).await
             }))
         };
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -2207,7 +2211,7 @@ mod non_blocking_question_tests {
         .await;
         assert!(
             late.as_deref().is_none_or(|row| {
-                !cairn_core::internal::mcp::handlers::write::replay::is_pending(row)
+                !cairn_core::internal::callback::write_replay::is_pending(row)
             }),
             "{late:?}"
         );
@@ -2223,7 +2227,7 @@ mod non_blocking_question_tests {
         orch: &Orchestrator,
         request: &McpCallbackRequest,
     ) -> (String, Option<String>) {
-        cairn_core::internal::mcp::handlers::write::replay::fallback_key_for_test(orch, request)
+        cairn_core::internal::callback::write_replay::fallback_key_for_test(orch, request)
             .await
             .expect("a turn-less thread write takes the fallback key")
     }
@@ -2241,7 +2245,7 @@ mod non_blocking_question_tests {
                  VALUES ('th-run', ?1, ?2, ?3, ?4, ?5)",
                 cairn_db::turso::params![
                     key.clone(),
-                    cairn_core::internal::mcp::handlers::write::replay::RESOURCE_PENDING,
+                    cairn_core::internal::callback::write_replay::RESOURCE_PENDING,
                     created_at,
                     digest,
                     request.callback_id.clone()
@@ -2279,7 +2283,7 @@ mod non_blocking_question_tests {
         let started = std::time::Instant::now();
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request),
+            cairn_mcp::handlers::write::handle_write(&orch, &request),
         )
         .await
         .expect("the retransmission answers inside its bound, not after 30 s");
@@ -2299,8 +2303,8 @@ mod non_blocking_question_tests {
     /// the record reads true, and a retransmission replays it at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_row_its_expired_claim_left_late_is_settled_by_the_write() {
-        use cairn_core::internal::dispatch::{serve_delivery, Delivery, ItemState};
-        use cairn_core::internal::mcp::handlers::write::replay;
+        use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, ItemState};
+        use cairn_core::internal::callback::write_replay as replay;
         let (orch, db) = orch_with_db().await;
         seed(&db).await;
         seed_thread(&db).await;
@@ -2341,7 +2345,7 @@ mod non_blocking_question_tests {
         let write = {
             let (orch, request) = (orch.clone(), request.clone());
             cairn_common::task::spawn(serve_delivery(delivery.clone(), async move {
-                cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await
+                cairn_mcp::handlers::write::handle_write(&orch, &request).await
             }))
         };
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -2407,7 +2411,7 @@ mod non_blocking_question_tests {
         let started = std::time::Instant::now();
         let replayed = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            cairn_core::internal::mcp::handlers::write::handle_write(&orch, &retry),
+            cairn_mcp::handlers::write::handle_write(&orch, &retry),
         )
         .await
         .expect("the retransmission replays without waiting out its bound");
@@ -2674,10 +2678,10 @@ mod non_blocking_question_tests {
             .write(|conn| {
                 let process_state = process_state.clone();
                 Box::pin(async move {
-                    cairn_core::internal::mcp::handlers::planning::withdraw_job_prompts_conn(
+                    cairn_core::internal::authorization::prompts::withdraw_job_prompts_conn(
                         conn,
                         "j-th",
-                        cairn_core::internal::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                        cairn_core::internal::authorization::handoff::WithdrawalCause::OperatorStop,
                         9,
                         &process_state,
                     )
@@ -2834,7 +2838,7 @@ mod blocking_group_tests {
         request.run_id = Some("authenticated-run".into());
         assert_eq!(delivery_tool_use_id(&request), Some("asserted-id"));
     }
-    use cairn_core::internal::mcp::types::ChangeMode;
+    use cairn_core::internal::callback::types::ChangeMode;
     use cairn_core::internal::resource_support::blocking::{
         blocking_append_kind, validate_blocking_group,
     };
@@ -2975,7 +2979,7 @@ mod blocking_group_tests {
     /// what replaced it, and so is an empty allotment.
     #[test]
     fn retired_model_keys_in_a_payload_are_refused_with_the_instruction() {
-        use cairn_core::internal::mcp::types::model_keys_problem;
+        use cairn_core::internal::callback::types::model_keys_problem;
         for key in ["tier", "model", "backend", "backendPreference"] {
             model_keys_problem(&serde_json::json!({
                 "subagentType": "Explore", "prompt": "p", key: "lg"

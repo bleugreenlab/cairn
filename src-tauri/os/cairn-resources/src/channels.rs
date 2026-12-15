@@ -6,14 +6,15 @@ use cairn_core::channels::{
     },
     conversation_capabilities, default_project,
     label::{self, Sender},
-    ledger, runtime_status, ConversationAddress, ConversationProvider,
+    ledger, ConversationAddress, ConversationProvider,
 };
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::channels::{
     send_example, ConversationDeliverability, ConversationRow, RUNTIME_DEGRADED, RUNTIME_UP,
 };
 use cairn_core::internal::resource_support::paging::ReadLimits;
+use cairn_mcp::channels::runtime_status;
 use cairn_uri::{parse_uri, CairnResource};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -359,7 +360,7 @@ pub async fn channel_reader(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err(RUN_LESS_REFUSAL.to_string());
     }
-    let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("Only a live thread or issue node reaches channel conversations, and this request's run could not be authenticated: {error}")
@@ -986,11 +987,11 @@ pub async fn operator_read(orch: &Orchestrator, target: &str) -> Result<String, 
 pub async fn operator_write(
     orch: &Orchestrator,
     target: &str,
-    mode: cairn_core::internal::mcp::types::ChangeMode,
+    mode: cairn_core::internal::callback::types::ChangeMode,
     payload: Option<serde_json::Value>,
 ) -> Result<String, String> {
     channels_target(target)?;
-    let item = cairn_core::internal::mcp::types::ChangeItem {
+    let item = cairn_core::internal::callback::types::ChangeItem {
         target: target.to_string(),
         mode,
         payload,
@@ -1850,7 +1851,8 @@ mod tests {
                 .unwrap());
         }
 
-        let (last_error, undelivered) = cairn_core::channels::outbound_status(&db, "discord").await;
+        let (last_error, undelivered) =
+            cairn_core::channels::ledger::outbound_status(&db, "discord").await;
         let rendered = serde_json::to_value(row_for_status(
             ConversationAddress::discord("1", "2").unwrap(),
             "cairn://p/cairn/general".into(),
@@ -2136,7 +2138,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
-            std::sync::Arc::new(crate::ResourcesHost),
+            crate::test_support::test_surface_ports(),
         )
         .build()
     }
@@ -2197,7 +2199,8 @@ mod tests {
         // callback holds it.
         let mut machine = run_less_request(None);
         machine.tool = "read_batch".into();
-        cairn_core::internal::mcp::run_bearer::hold_to_machine_credential(&mut machine).unwrap();
+        cairn_core::internal::callback::run_bearer::hold_to_machine_credential(&mut machine)
+            .unwrap();
         assert!(machine.is_unverified_local());
         for request in [run_less_request(None), machine] {
             let root = render_channels(&orch, &request, &[]).await;

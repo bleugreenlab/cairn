@@ -1,8 +1,8 @@
 //! Moved from cairn-core `mcp/handlers/run/detached.rs` (`tests`).
 
-use cairn_core::internal::mcp::handlers::run::detached::testing::*;
-use cairn_core::internal::mcp::handlers::run::detached::*;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::runs::batches::detached::testing::*;
+use cairn_core::internal::runs::batches::detached::*;
 
 async fn page(orch: &Orchestrator, request_id: &str) -> String {
     cairn_resources::testing::request_lifecycle::read_request(orch, "p", request_id, false)

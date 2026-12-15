@@ -7,8 +7,8 @@
 //! the `default` workspace id, matching what `change create` writes.
 
 use cairn_core::action_configs::queries as action_queries;
-use cairn_core::internal::mcp::handlers::run_context;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::callback::run_context;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::ActionConfig;
 use cairn_uri::{build_action_uri, build_project_action_uri};

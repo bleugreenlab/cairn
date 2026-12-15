@@ -589,7 +589,7 @@ fn test_orchestrator_with_services(
         db_state,
         Arc::new(services),
         config_dir,
-        crate::resource_support::testing::port(),
+        crate::surface_testing::surface_ports(),
     )
     .build()
 }
@@ -3392,8 +3392,8 @@ async fn mute_downgrade_lowers_wake_for_muted_source_only() {
 /// a table here; `cairn_vcs::history::contains` has its own store tests.
 mod rebuild {
     use super::*;
-    use crate::mcp::handlers::branch::CommitRefusal;
     use crate::orchestrator::build_change::BuildChange;
+    use crate::runs::branch::CommitRefusal;
     use futures_util::future::BoxFuture;
     use std::time::Duration;
 

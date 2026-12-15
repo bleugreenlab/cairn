@@ -819,7 +819,7 @@ async fn wait_for_rows_within(
 /// settle. The retry is keyed on those rows, so one that settles before this
 /// looks is still waited past. Returns the attempt's result and what was
 /// waited for; an error only when a wait outlived its bound.
-pub(crate) async fn land_after_regenerations<F, Fut>(
+pub async fn land_after_regenerations<F, Fut>(
     db: &LocalDb,
     project_id: &str,
     branch: &str,
@@ -1000,15 +1000,15 @@ pub(crate) async fn stale_lines(
 /// for whoever called the merge, and `operator`, only when the person who
 /// merged can act on it, as one plain sentence.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MergeNote {
-    pub(crate) agent: String,
-    pub(crate) operator: Option<String>,
+pub struct MergeNote {
+    pub agent: String,
+    pub operator: Option<String>,
 }
 
 /// The commit a merge of `branch` is about to land, read before it lands: a
 /// squash then re-points the bookmark at the landing commit, which no lane ran
 /// on. `None` when the branch has no regeneration for a merge to judge.
-pub(crate) async fn merging_head(
+pub async fn merging_head(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -1032,7 +1032,7 @@ pub(crate) async fn merging_head(
 /// whose lane is still running says so to the caller alone: there is nothing
 /// for the operator to do until it ends. Any other is stale, and the operator
 /// is told in one sentence that `target` may carry stale outputs.
-pub(crate) async fn merge_notes(
+pub async fn merge_notes(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -1126,7 +1126,7 @@ pub(crate) async fn merge_notes(
 
 /// What the PR shows of `branch`'s declared outputs: the hold while one is
 /// regenerating, else the stale lines. `None` when there is nothing to say.
-pub(crate) async fn pull_request_note(
+pub async fn pull_request_note(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -2394,7 +2394,7 @@ impl RegeneratedDelta for FleetDelta {
                 cairn_vcs::MANAGED_IDENTITY_NAME,
                 cairn_vcs::MANAGED_IDENTITY_EMAIL,
             );
-            crate::mcp::handlers::run::publish_and_seal_slot_delta_within(
+            crate::runs::publication::publish_and_seal_slot_delta_within(
                 orch,
                 &self.store_dir,
                 &self.request,

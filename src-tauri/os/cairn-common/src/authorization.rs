@@ -18,7 +18,7 @@
 //! # Layering
 //!
 //! Authorization is **not** runtime containment. The logical namespace fence
-//! (`cairn_core::mcp::handlers::fence`) owns concrete containment: a kernel
+//! (`cairn_core::internal::authorization::fence`) owns concrete containment: a kernel
 //! sandbox denial, a read of a sensitive host path, a write that escapes the
 //! project namespace. Its `Once`/`Session` answers are containment exceptions
 //! for a concrete path, not authority grants, and its `PermissionScope` is a

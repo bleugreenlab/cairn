@@ -975,7 +975,7 @@ mod tests {
         let raw: OperatorRequest =
             serde_json::from_str(&read_request(&orch, id, &params).await.unwrap()).unwrap();
         assert_eq!(raw.facts.as_ref().unwrap().document["generated"], profile);
-        let callback = cairn_core::internal::mcp::types::McpCallbackRequest {
+        let callback = cairn_core::internal::callback::types::McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
             cwd: String::new(),

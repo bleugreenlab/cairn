@@ -64,11 +64,11 @@ use crate::operator_requests::registry::{
     ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer,
 };
 use crate::operator_requests::{self, AcceptedRequestContext};
-use crate::orchestrator::Orchestrator;
-use crate::pr_data::actions::{
-    discard_request_branch, land_request_commit, retire_request_branch, RequestCheckout,
-    RequestLandingError,
+use crate::orchestrator::landing::request_branch::{discard_request_branch, retire_request_branch};
+use crate::orchestrator::landing::transaction::{
+    land_request_commit, RequestCheckout, RequestLandingError,
 };
+use crate::orchestrator::Orchestrator;
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -348,7 +348,7 @@ pub(crate) async fn perform_action(
 /// What a cell outcome says about the command, reduced to what the report
 /// needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Observed {
+pub enum Observed {
     Ran {
         exit_code: Option<i32>,
         timed_out: bool,
@@ -917,13 +917,13 @@ pub(in crate::operator_requests) async fn node_scratch(
 // ─── A declared act that lands its commit ─────────────────────────────────────────────────────────
 
 /// One run of a `lands` act's command.
-pub(crate) struct CommandRun {
-    pub(crate) observed: Observed,
+pub struct CommandRun {
+    pub observed: Observed,
     /// The cell request as placement prepared it: the delta's origin, which
     /// the seal installs it under.
-    pub(crate) request: CellRequest,
+    pub request: CellRequest,
     /// The tracked changes the command made, on the base it ran at.
-    pub(crate) delta: Option<crate::fleet::MutationDelta>,
+    pub delta: Option<crate::fleet::MutationDelta>,
 }
 
 impl CommandRun {
@@ -946,14 +946,14 @@ impl CommandRun {
 /// What [`perform_lands`] needs from outside: one run of the accepted command
 /// at a base, and the live recheck of the acceptance before its landing.
 #[async_trait]
-pub(crate) trait LandsRunner: Send + Sync {
+pub trait LandsRunner: Send + Sync {
     async fn run(&self, orch: &Orchestrator, base: &str) -> CommandRun;
     async fn recheck(&self, orch: &Orchestrator) -> Result<(), String>;
 }
 
 /// How a `lands` attempt ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LandsEnd {
+pub enum LandsEnd {
     /// The act's commit is on the default branch: landed now (`sealed` and
     /// `base` set), or adopted from an earlier attempt of the same act.
     Landed {
@@ -972,18 +972,18 @@ pub(crate) enum LandsEnd {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LandsOutcome {
+pub struct LandsOutcome {
     /// The last run's observation, if the command ran in this attempt.
-    pub(crate) observed: Option<Observed>,
-    pub(crate) runs: u32,
-    pub(crate) end: LandsEnd,
-    pub(crate) notes: Vec<String>,
+    pub observed: Option<Observed>,
+    pub runs: u32,
+    pub end: LandsEnd,
+    pub notes: Vec<String>,
 }
 
 /// Perform a declared `lands` act once accepted and claimed (see the module
 /// doc). Every refusal before a seal leaves nothing; every one after it
 /// discards the sealed branch, which carries this attempt's trailer.
-pub(crate) async fn perform_lands(
+pub async fn perform_lands(
     orch: &Orchestrator,
     attempt_id: &str,
     act: &FencedCommandAct,
@@ -1107,7 +1107,7 @@ async fn lands_loop(
                 delta.base_commit, tip.tip
             ));
         }
-        let sealed = match crate::mcp::handlers::run::seal_request_delta(
+        let sealed = match crate::runs::publication::seal_request_delta(
             orch,
             &tip.store,
             &run.request,
@@ -1120,7 +1120,7 @@ async fn lands_loop(
         {
             Ok(sealed) => sealed,
             // Nothing was sealed, so nothing is discarded before running again.
-            Err(crate::mcp::handlers::run::SealRefusal::BaseMoved(why)) => {
+            Err(crate::runs::publication::SealRefusal::BaseMoved(why)) => {
                 moved = why;
                 continue;
             }
@@ -1218,7 +1218,7 @@ async fn publication_pending(orch: &Orchestrator, project_id: &str, attempt_id: 
         Ok(db) => db,
         Err(_) => return true,
     };
-    crate::pr_data::actions::request_publication_pending(&db, attempt_id)
+    crate::merge_requests::landing_journal::request_publication_pending(&db, attempt_id)
         .await
         .unwrap_or(true)
 }
@@ -2156,22 +2156,20 @@ impl RequestConsumer for FencedCommandConsumer {
                     .await
                     .map_err(|(failure, detail)| Observed::InputRefused(failure, detail))?;
             }
-            let repository = crate::mcp::handlers::branch::project_repository_path(
-                orch,
-                &accepted.act.project_id,
-            )
-            .await
-            .map_err(|error| {
-                let detail = format!("the project repository is unavailable: {error}");
-                if held_inputs {
-                    Observed::InputRefused(
-                        cairn_common::requests::HeldRunInputFailure::CommitUnavailable,
-                        detail,
-                    )
-                } else {
-                    Observed::NotRun(detail)
-                }
-            })?;
+            let repository =
+                crate::runs::branch::project_repository_path(orch, &accepted.act.project_id)
+                    .await
+                    .map_err(|error| {
+                        let detail = format!("the project repository is unavailable: {error}");
+                        if held_inputs {
+                            Observed::InputRefused(
+                                cairn_common::requests::HeldRunInputFailure::CommitUnavailable,
+                                detail,
+                            )
+                        } else {
+                            Observed::NotRun(detail)
+                        }
+                    })?;
             Ok::<_, Observed>((
                 repository,
                 node_scratch(orch, &accepted, &attempt_id).await?,

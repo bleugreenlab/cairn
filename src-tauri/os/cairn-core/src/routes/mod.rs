@@ -17,8 +17,8 @@ pub use definition::{
     parse_definition, ArgumentBinding, Bindable, ChannelDestination, DedupeWindow, NodePosition,
     RouteDefinition, RouteEdge, RouteNode, RouteNodeConfig, RouteSink,
 };
-#[cfg(test)]
-pub(crate) use dispatcher::HANGING_RESPONSE;
+#[cfg(any(test, feature = "test-utils"))]
+pub use dispatcher::HANGING_RESPONSE;
 pub use dispatcher::{
     record_channel_outcome, test_definition, ChannelSubmission, LoggedEvent, RouteContext,
     RouteTestResult, EVENT_PLACEHOLDER,
@@ -57,7 +57,7 @@ tokio::task_local! {
 ///
 /// Producers call this when the fact is decided; sinks must never reconstruct
 /// provenance later from mutable fact fields or ambient identity.
-pub(crate) fn installation_machine_origin(
+pub fn installation_machine_origin(
     orch: &crate::orchestrator::Orchestrator,
 ) -> Result<crate::issues::crud::IssueAuthorship, String> {
     crate::issues::crud::installation_machine_authorship(

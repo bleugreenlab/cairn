@@ -12,8 +12,8 @@ use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::mcp::handlers::run::detached;
 use crate::orchestrator::Orchestrator;
+use crate::runs::batches::detached;
 use crate::storage::{DbError, LocalDb, RowExt};
 
 const HOUR: u64 = 3_600_000;
@@ -470,7 +470,7 @@ async fn blocked(orch: &Orchestrator) -> Result<HashMap<String, Vec<String>>, St
                 continue;
             }
             if detached::placed_here(&batch.request_id)
-                || crate::mcp::handlers::run::adopted::has_open_adoption(&db, &batch.request_id)
+                || crate::runs::batches::adopted::has_open_adoption(&db, &batch.request_id)
                     .await
                     .map_err(|e| e.to_string())?
             {

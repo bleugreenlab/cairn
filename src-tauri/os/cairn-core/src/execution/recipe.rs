@@ -2668,7 +2668,7 @@ mod tests {
             dbs,
             services,
             config_dir.clone(),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build();
 

@@ -1906,9 +1906,9 @@ fn build_available_terminals_section(
     // Show the slug the system would generate so the example is runnable; fall
     // back to a command-derived slug when the name slugifies empty.
     let slug = {
-        let from_name = crate::mcp::handlers::slug::slugify(&first.name);
+        let from_name = crate::execution::terminal_slug::slugify(&first.name);
         if from_name.is_empty() {
-            crate::mcp::handlers::slug::slugify_command(&first.command)
+            crate::execution::terminal_slug::slugify_command(&first.command)
         } else {
             from_name
         }
@@ -3167,7 +3167,7 @@ pub fn start_agent_session(
         .is_some()
     };
     let mcp = crate::config::mcp_setup::runner_stdio_attachment(orch, Some(home_uri.as_str()));
-    let mcp_bearer = Some(crate::mcp::run_bearer::bearer_for_attachment(
+    let mcp_bearer = Some(crate::callback::run_bearer::bearer_for_attachment(
         orch, &mcp, run_id, &home_uri,
     )?);
     log::debug!("start_agent_session: MCP attachment built inline");
@@ -3440,7 +3440,7 @@ pub fn start_agent_session(
                 &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
             );
             if let Some(section) =
-                crate::mcp::handlers::mcp_resources::render_mcp_affordance_block(&mcp_servers)
+                crate::config::mcp_servers::render_mcp_affordance_block(&mcp_servers)
             {
                 if !content.is_empty() {
                     content.push_str("\n\n");
@@ -4358,7 +4358,7 @@ mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -4475,9 +4475,9 @@ mod tests {
                 .as_millis(),
         )
         .unwrap();
-        let catalog = crate::mcp::gateway::McpToolCatalog {
+        let catalog = crate::gateway::McpToolCatalog {
             protocol_version: Some(binding.protocol_version.clone()),
-            tools: vec![crate::mcp::gateway::McpToolDef {
+            tools: vec![crate::gateway::McpToolDef {
                 name: hostile_tool["name"].as_str().unwrap().into(),
                 description: Some(hostile_tool["description"].as_str().unwrap().into()),
                 input_schema: hostile_tool["inputSchema"].clone(),
@@ -5150,7 +5150,7 @@ mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .credential_store(Some(loaded))
         .build();
@@ -5322,11 +5322,11 @@ mod tests {
 
     /// A test reads back only the selection lines naming its own run.
     fn capture_account_selection_log() {
-        crate::test_support::capture_log(ACCOUNT_SELECTION_LOG_TARGET);
+        crate::log_capture::capture_log(ACCOUNT_SELECTION_LOG_TARGET);
     }
 
     fn logged_account_selection(run_id: &str) -> Option<serde_json::Value> {
-        crate::test_support::captured_log(ACCOUNT_SELECTION_LOG_TARGET)
+        crate::log_capture::captured_log(ACCOUNT_SELECTION_LOG_TARGET)
             .iter()
             .filter_map(|line| line.strip_prefix(ACCOUNT_SELECTION_LOG_PREFIX))
             .filter_map(|json| serde_json::from_str::<serde_json::Value>(json).ok())
@@ -6595,9 +6595,9 @@ mod tests {
     /// The messaging section `run_id` gets, and the lines it logged about the
     /// parts it could not gather.
     fn messaging_for(orch: &Orchestrator, run_id: &str) -> (String, Vec<String>) {
-        crate::test_support::capture_log(MESSAGING_CONTEXT_LOG_TARGET);
+        crate::log_capture::capture_log(MESSAGING_CONTEXT_LOG_TARGET);
         let section = build_messaging_context(orch, "proj", Some("i"), run_id);
-        let logged = crate::test_support::captured_log(MESSAGING_CONTEXT_LOG_TARGET)
+        let logged = crate::log_capture::captured_log(MESSAGING_CONTEXT_LOG_TARGET)
             .into_iter()
             .filter(|line| line.contains(run_id))
             .collect();
@@ -6611,13 +6611,13 @@ mod tests {
     /// else, and says which part it cost.
     #[tokio::test]
     async fn a_part_whose_gathering_panics_is_left_out_and_logged() {
-        crate::test_support::capture_log(MESSAGING_CONTEXT_LOG_TARGET);
+        crate::log_capture::capture_log(MESSAGING_CONTEXT_LOG_TARGET);
         let references: Option<Option<String>> = messaging_part("run-cites", "references", async {
             panic!("assertion failed in the engine")
         })
         .await;
         assert!(references.is_none());
-        let logged: Vec<String> = crate::test_support::captured_log(MESSAGING_CONTEXT_LOG_TARGET)
+        let logged: Vec<String> = crate::log_capture::captured_log(MESSAGING_CONTEXT_LOG_TARGET)
             .into_iter()
             .filter(|line| line.contains("run-cites"))
             .collect();

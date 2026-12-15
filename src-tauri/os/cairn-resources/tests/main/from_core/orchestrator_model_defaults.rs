@@ -5,7 +5,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::UpdateSettings;
 
 async fn read(orch: &Orchestrator, uri: &str) -> String {
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

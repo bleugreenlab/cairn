@@ -14,7 +14,7 @@ use cairn_core::config::build_services::BuildServiceConfig;
 use cairn_core::config::keybinds::KeySequence;
 use cairn_core::config::settings;
 use cairn_core::credentials::{ApiProvider, ProviderAuth};
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::served_api;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::UpdateSettings;
@@ -626,7 +626,7 @@ fn write_settings_sections(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::mcp::types::ChangeItem;
+    use cairn_core::internal::callback::types::ChangeItem;
 
     fn validate(keys: &[&str]) -> Result<(), String> {
         validate_settings_keys(keys.iter().copied())

@@ -4,7 +4,7 @@
 use crate::execution::checks::CheckExecutionFailure;
 use crate::execution::checks::SubstrateFailureShape;
 use crate::fleet::{KnownMachinePlatform, PlacementWorkClass, PublicationCustody};
-use crate::mcp::handlers::run::CheckExecResult;
+use crate::runs::batches::checks::CheckExecResult;
 use cairn_common::executor_protocol::PublicationKind;
 use serde_json::Value;
 

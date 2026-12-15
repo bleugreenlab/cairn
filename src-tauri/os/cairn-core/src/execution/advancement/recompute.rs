@@ -444,7 +444,7 @@ mod artifact_present_tests {
             db_state,
             services,
             temp.path().join("config"),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .effect_tx(Some(effect_tx))
         .build();
@@ -1098,25 +1098,18 @@ mod port_gate_tests {
 
 /// A warm provider process must not stand in for a completed work turn.
 ///
-/// Codex (and Claude holding a session open) keeps its process live/warm after a
-/// terminal artifact handoff so the session can take a reply. Counting that run
-/// as work liveness pinned every artifact producer `Running`, and DAG
-/// advancement never dispatched the node downstream of a confirmed Plan or
-/// create-PR. These tests pin both halves of the fact boundary: a warm run never
-/// masks a work outcome, and it still supplies liveness in the real start/resume
-/// gap where there is no outcome to mask.
-#[cfg(test)]
-mod warm_provider_run_tests {
-    use super::{recompute_job, recompute_job_status_conn};
+/// The bundled Build recipe seeded as one execution with a planner and a
+/// builder, for the warm-provider-run tests here and their create-PR
+/// composition test in cairn-resources, which writes through the real MCP host.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod warm_provider_run_testing {
     use crate::db::DbState;
-    use crate::execution::advancement::find_ready_action_nodes;
     use crate::models::{
-        ExecutionSnapshot, JobStatus, RecipeFile, RecipeNodeType, RecipeSnapshot, TriggerContext,
-        TriggerType,
+        ExecutionSnapshot, RecipeFile, RecipeNodeType, RecipeSnapshot, TriggerContext, TriggerType,
     };
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
     use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{DbError, LocalDb, RowExt, SearchIndex};
+    use crate::storage::{DbError, LocalDb, SearchIndex};
     use cairn_db::turso::params;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1126,14 +1119,14 @@ mod warm_provider_run_tests {
     /// The bundled Build recipe as an execution snapshot, plus the node ids
     /// of its two artifact producers and its PR node. `into_recipe` mints fresh
     /// node ids, so nodes are located by role rather than by the YAML's ids.
-    struct Fixture {
-        snapshot: ExecutionSnapshot,
-        planner_node: String,
-        builder_node: String,
-        pr_node: String,
+    pub struct Fixture {
+        pub snapshot: ExecutionSnapshot,
+        pub planner_node: String,
+        pub builder_node: String,
+        pub pr_node: String,
     }
 
-    fn fixture() -> Fixture {
+    pub fn fixture() -> Fixture {
         let recipe = RecipeFile::from_yaml(BUILD)
             .expect("bundled build recipe parses")
             .into_recipe(Some("default".to_string()), None);
@@ -1190,7 +1183,7 @@ mod warm_provider_run_tests {
         }
     }
 
-    async fn test_db(dir: &std::path::Path) -> LocalDb {
+    pub async fn test_db(dir: &std::path::Path) -> LocalDb {
         let db = LocalDb::open_migrated_for_test(dir.join("warm_run.db"))
             .await
             .unwrap();
@@ -1200,7 +1193,7 @@ mod warm_provider_run_tests {
     /// Seed the FK chain and one Build execution carrying both agent jobs:
     /// the planner (`running`, the shape the wedge left behind) and the builder
     /// (`pending`, awaiting the planner's control-out).
-    async fn seed(db: &LocalDb, fx: &Fixture) {
+    pub async fn seed(db: &LocalDb, fx: &Fixture) {
         let snapshot = fx.snapshot.to_json().unwrap();
         let planner_node = fx.planner_node.clone();
         let builder_node = fx.builder_node.clone();
@@ -1226,7 +1219,7 @@ mod warm_provider_run_tests {
 
     /// A work turn on `job`'s session. `end_reason` is the handoff evidence the
     /// wedge hinged on: `complete` + `artifact_handoff` is a finished producer.
-    async fn add_turn(
+    pub async fn add_turn(
         db: &LocalDb,
         job: &str,
         id: &str,
@@ -1276,7 +1269,7 @@ mod warm_provider_run_tests {
 
     /// A provider run row. `live`/`starting` is what `has_active_run_conn` reads;
     /// a warm Codex process parks here long after its turn ends.
-    async fn add_run(db: &LocalDb, job: &str, id: &str, status: &str) {
+    pub async fn add_run(db: &LocalDb, job: &str, id: &str, status: &str) {
         let (job, id, status) = (job.to_string(), id.to_string(), status.to_string());
         db.write(move |conn| {
             let (job, id, status) = (job.clone(), id.clone(), status.clone());
@@ -1299,7 +1292,7 @@ mod warm_provider_run_tests {
         .unwrap();
     }
 
-    async fn add_artifact(db: &LocalDb, job: &str, id: &str, name: &str, confirmed: i64) {
+    pub async fn add_artifact(db: &LocalDb, job: &str, id: &str, name: &str, confirmed: i64) {
         let (job, id, name) = (job.to_string(), id.to_string(), name.to_string());
         db.write(move |conn| {
             let (job, id, name) = (job.clone(), id.clone(), name.clone());
@@ -1317,7 +1310,7 @@ mod warm_provider_run_tests {
         .unwrap();
     }
 
-    async fn set_job_status(db: &LocalDb, job: &str, status: &str) {
+    pub async fn set_job_status(db: &LocalDb, job: &str, status: &str) {
         let (job, status) = (job.to_string(), status.to_string());
         db.write(move |conn| {
             let (job, status) = (job.clone(), status.clone());
@@ -1334,24 +1327,14 @@ mod warm_provider_run_tests {
         .unwrap();
     }
 
-    async fn derived(db: &LocalDb, job: &str) -> JobStatus {
-        let job = job.to_string();
-        db.read(move |conn| {
-            let job = job.clone();
-            Box::pin(async move { recompute_job_status_conn(conn, &job).await })
-        })
-        .await
-        .unwrap()
-    }
-
     /// The receiver is returned alongside the orchestrator only to keep the
     /// effect channel open for the life of the test.
-    type Harness = (
+    pub type Harness = (
         Orchestrator,
         tokio::sync::mpsc::UnboundedReceiver<crate::effects::types::WorkflowEffect>,
     );
 
-    fn orchestrator(db: LocalDb, dir: &std::path::Path) -> Harness {
+    pub fn orchestrator(db: LocalDb, dir: &std::path::Path) -> Harness {
         let search_index = Arc::new(SearchIndex::open_or_create(dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
@@ -1360,11 +1343,36 @@ mod warm_provider_run_tests {
             db_state,
             services,
             dir.join("config"),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .effect_tx(Some(effect_tx))
         .build();
         (orch, effect_rx)
+    }
+}
+
+/// Codex (and Claude holding a session open) keeps its process live/warm after a
+/// terminal artifact handoff so the session can take a reply. Counting that run
+/// as work liveness pinned every artifact producer `Running`, and DAG
+/// advancement never dispatched the node downstream of a confirmed Plan or
+/// create-PR. These tests pin both halves of the fact boundary: a warm run never
+/// masks a work outcome, and it still supplies liveness in the real start/resume
+/// gap where there is no outcome to mask.
+#[cfg(test)]
+mod warm_provider_run_tests {
+    use super::warm_provider_run_testing::*;
+    use super::{recompute_job, recompute_job_status_conn};
+    use crate::models::JobStatus;
+    use crate::storage::{LocalDb, RowExt};
+
+    async fn derived(db: &LocalDb, job: &str) -> JobStatus {
+        let job = job.to_string();
+        db.read(move |conn| {
+            let job = job.clone();
+            Box::pin(async move { recompute_job_status_conn(conn, &job).await })
+        })
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1459,157 +1467,6 @@ mod warm_provider_run_tests {
             ("open", "codex"),
             "the Codex session stays open with its backend id intact"
         );
-    }
-
-    #[tokio::test]
-    async fn warm_run_does_not_hold_an_auto_confirmed_create_pr_open() {
-        // The PR action is owed once the handoff is auto-confirmed. The delivery
-        // builder itself rests Idle after its turn, with its Codex run still live.
-        let temp = tempfile::tempdir().unwrap();
-        let fx = fixture();
-        let db = test_db(temp.path()).await;
-        seed(&db, &fx).await;
-        add_turn(
-            &db,
-            "j-planner",
-            "t-plan",
-            "complete",
-            Some("artifact_handoff"),
-            2,
-        )
-        .await;
-        add_artifact(&db, "j-planner", "a-plan", "plan", 1).await;
-        set_job_status(&db, "j-planner", "complete").await;
-        set_job_status(&db, "j-builder", "running").await;
-        add_turn(
-            &db,
-            "j-builder",
-            "t-build",
-            "complete",
-            Some("artifact_handoff"),
-            4,
-        )
-        .await;
-        db.execute(
-            "UPDATE jobs SET branch = 'agent/builder' WHERE id = 'j-builder'",
-            (),
-        )
-        .await
-        .unwrap();
-        add_run(&db, "j-builder", "r-builder", "live").await;
-        crate::execution::queue::tests::seed_stored_status(&db).await;
-
-        let (orch, _effects) = orchestrator(db, temp.path());
-        // The turn end requests its checks before the recompute, as both
-        // turn-end callers do. A claim on a full line, taken at each step from
-        // there to the owed PR action, never reads the execution as waiting.
-        crate::execution::queue::tests::admit(&orch, "j-builder").await;
-        let spares = |step: &'static str| {
-            crate::execution::queue::tests::assert_a_claim_spares(&orch, "e-1", step)
-        };
-        spares("while the builder's create-PR turn ends").await;
-        let attempt =
-            crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-builder")
-                .unwrap();
-        spares("with the builder's turn-end checks requested").await;
-        let payload =
-            serde_json::json!({"title": "Ship the change", "body": "What changed and why."});
-        let request = crate::mcp::types::McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: temp.path().to_string_lossy().into_owned(),
-            run_id: Some("r-builder".to_string()),
-            tool: "write".to_string(),
-            payload: serde_json::json!({ "changes": [{
-                "target": "cairn:~/create-pr",
-                "mode": "create",
-                "payload": payload,
-            }] }),
-            tool_use_id: None,
-            origin: None,
-            callback_id: None,
-        };
-        // Exercise the local write and its recompute without sending the
-        // deferred prose sync to a forge.
-        crate::mcp::handlers::comments_artifacts::write_artifact_change(
-            &orch,
-            &request,
-            "p",
-            1,
-            1,
-            "builder",
-            None,
-            Some("create-pr"),
-            &payload,
-            false,
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        spares("with the builder idle and the PR action owed").await;
-
-        let builder_status = orch
-            .db
-            .local
-            .query_one(
-                "SELECT status FROM jobs WHERE id = 'j-builder'",
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(builder_status, "idle");
-
-        let ready = find_ready_action_nodes(orch.db.local.clone(), "e-1").unwrap();
-        assert!(
-            ready.iter().any(|node| node.id == fx.pr_node),
-            "the auto-confirmed write makes the pr node ready to dispatch, got {:?}",
-            ready
-                .iter()
-                .map(|n| n.node_type.as_str())
-                .collect::<Vec<_>>()
-        );
-
-        let advance_count = orch
-            .db
-            .local
-            .query_one(
-                "SELECT COUNT(*) FROM effect_outbox WHERE kind = 'advance_dag' AND dedupe_key = 'e-1'",
-                (),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(advance_count, 1, "the artifact write enqueues advancement");
-        for state in ["claimed", "completed"] {
-            crate::execution::checks_turn_end::transition_turn_end_attempt(
-                &orch,
-                "j-builder",
-                &attempt,
-                state,
-                None,
-            )
-            .unwrap();
-            spares(if state == "claimed" {
-                "with the builder's checks claimed and the PR action owed"
-            } else {
-                "with the builder's checks settled and the PR action owed"
-            })
-            .await;
-        }
-
-        let run_status = orch
-            .db
-            .local
-            .query_one(
-                "SELECT status FROM runs WHERE id = 'r-builder'",
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(run_status, "live", "the warm run is left running");
     }
 
     #[tokio::test]
@@ -1730,7 +1587,7 @@ mod resolution_edge_tests {
             db_state,
             services,
             dir.join(format!("config-{name}")),
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .effect_tx(Some(effect_tx))
         .build();

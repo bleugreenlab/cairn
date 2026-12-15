@@ -330,8 +330,8 @@ pub enum ExternalStop {
 }
 
 impl ExternalStop {
-    fn withdrawal_cause(self) -> crate::mcp::handlers::permission::WithdrawalCause {
-        use crate::mcp::handlers::permission::WithdrawalCause;
+    fn withdrawal_cause(self) -> crate::authorization::handoff::WithdrawalCause {
+        use crate::authorization::handoff::WithdrawalCause;
         match self {
             Self::Operator => WithdrawalCause::OperatorStop,
             Self::ProviderChange => WithdrawalCause::ProviderChange,
@@ -412,8 +412,7 @@ fn cancel_owned_waits_for_run(orch: &Orchestrator, run_id: &str, stop: ExternalS
             let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            crate::mcp::handlers::durable_suspend::cancel_run_waits_for_stop(&db, &run_id, cause)
-                .await
+            crate::runs::durable_suspend::cancel_run_waits_for_stop(&db, &run_id, cause).await
         }
     });
     match cancelled {
@@ -1535,7 +1534,7 @@ pub(crate) async fn revoke_for_resolution(
                 }
                 drop(rows);
 
-                let mut forwards = crate::mcp::handlers::planning::MootedForwards::default();
+                let mut forwards = crate::authorization::prompts::MootedForwards::default();
                 let mut rows = conn
                     .query(
                         "SELECT DISTINCT t.job_id FROM prompts p JOIN turns t ON t.id = p.turn_id
@@ -1551,17 +1550,17 @@ pub(crate) async fn revoke_for_resolution(
                 drop(rows);
                 let cause = match resolution {
                     crate::transitions::Resolution::Merged => {
-                        crate::mcp::handlers::permission::WithdrawalCause::IssueMerged
+                        crate::authorization::handoff::WithdrawalCause::IssueMerged
                     }
                     crate::transitions::Resolution::Closed => {
-                        crate::mcp::handlers::permission::WithdrawalCause::IssueClosed
+                        crate::authorization::handoff::WithdrawalCause::IssueClosed
                     }
                     crate::transitions::Resolution::Done => {
-                        crate::mcp::handlers::permission::WithdrawalCause::IssueDone
+                        crate::authorization::handoff::WithdrawalCause::IssueDone
                     }
                 };
                 for job in &prompting {
-                    let (_, mooted) = crate::mcp::handlers::planning::withdraw_job_prompts_conn(
+                    let (_, mooted) = crate::authorization::prompts::withdraw_job_prompts_conn(
                         conn,
                         job,
                         cause,
@@ -1602,7 +1601,7 @@ pub(crate) async fn revoke_for_resolution(
                 }
                 drop(rows);
                 for run in waiting_runs {
-                    crate::mcp::handlers::durable_suspend::cancel_run_waits_conn(
+                    crate::runs::durable_suspend::cancel_run_waits_conn(
                         conn,
                         &run,
                         reason,
@@ -1941,7 +1940,7 @@ pub(crate) fn end_processes_of_cancelled_jobs(
 /// Called only at the provider's acknowledged terminal-tool boundary. Resolution
 /// already revoked authority; the typed cause retained with its transport now
 /// determines final cleanup.
-pub(crate) fn finish_resolution_response(orch: &Orchestrator, run_id: &str) -> bool {
+pub fn finish_resolution_response(orch: &Orchestrator, run_id: &str) -> bool {
     let Some(Some(resolution)) = orch.resolution_responses.lock().unwrap().remove(run_id) else {
         return false;
     };
@@ -2088,10 +2087,10 @@ pub(crate) fn cancel_open_input_and_live_turns_for_job(
                 let process_state = process_state.clone();
                 Box::pin(async move {
                     let now = chrono::Utc::now().timestamp();
-                    let (_, forwards) = crate::mcp::handlers::planning::withdraw_job_prompts_conn(
+                    let (_, forwards) = crate::authorization::prompts::withdraw_job_prompts_conn(
                         conn,
                         &job_id,
-                        crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                        crate::authorization::handoff::WithdrawalCause::OperatorStop,
                         now,
                         &process_state,
                     )
@@ -2112,11 +2111,11 @@ pub(crate) fn cancel_open_input_and_live_turns_for_job(
                     }
                     drop(permission_runs);
                     for run_id in runs {
-                        crate::mcp::handlers::permission::stop_batch_permissions_conn(
+                        crate::authorization::handoff::stop_batch_permissions_conn(
                             conn,
                             &run_id,
                             now,
-                            crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                            crate::authorization::handoff::WithdrawalCause::OperatorStop,
                         )
                         .await?;
                     }
@@ -2621,8 +2620,9 @@ pub(crate) fn finalize_job_terminals(orch: &Orchestrator, job_id: &str) -> usize
     running_terminals_for_job(orch, job_id)
         .into_iter()
         .filter(|(_terminal_id, session_id)| {
-            match crate::mcp::handlers::terminal::finalize_terminal_by_session_id(orch, session_id)
-            {
+            match crate::storage::run_db_blocking(|| {
+                orch.callbacks().stop_terminal_by_session(orch, session_id)
+            }) {
                 Ok(_) => true,
                 Err(error) => {
                     log::warn!("failed to finalize terminal {session_id} of job {job_id}: {error}");

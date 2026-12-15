@@ -392,8 +392,8 @@ pub(crate) fn head_turn_active_sync(db: &LocalDb, job_id: &str) -> bool {
 /// A sub-agent task/batch wait or a dependency wait yields `dependency_wait`,
 /// the agent's own open question/prompt yields `user_input`, its own pending
 /// permission yields `permission`, and a durable `waitFor` or `run` park yields
-/// `wait`. Verify against the writers (`mcp/handlers/planning.rs`,
-/// `mcp/handlers/permission.rs`, `mcp/handlers/durable_suspend.rs`,
+/// `wait`. Verify against the writers (`authorization/prompts.rs`,
+/// `authorization/permission.rs`, `runs/durable_suspend.rs`,
 /// `execution/delegation/runtime/resume.rs`) before extending.
 /// `safety_pause` is deliberately absent: it has no live writer, and a
 /// historical turn carrying it must not hold messages forever.
@@ -445,7 +445,7 @@ pub(crate) enum HeadTurn {
     /// self-suspended"; CAIRN-1876). The one exception is a steered message to
     /// a park on work that runs on by itself, which sets the park aside through
     /// its owner's release path rather than resuming around it
-    /// ([`crate::mcp::handlers::durable_suspend::steer_parked_waits`],
+    /// ([`crate::runs::durable_suspend::steer_parked_waits`],
     /// [`crate::execution::delegation::runtime::release_task_wait_for_message`]). And
     /// the review-check settle probe yields to this work within its bounded
     /// ceiling instead of treating a yielded turn as quiet.
@@ -902,10 +902,9 @@ pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
     let row = head_turn_row(db, job_id).await.ok()??;
     Some(match row.self_suspend_reason()? {
         TurnYieldReason::Wait => {
-            let waits =
-                crate::mcp::handlers::durable_suspend::parked_waits_of_turn(db, job_id, &row.id)
-                    .await
-                    .unwrap_or_default();
+            let waits = crate::runs::durable_suspend::parked_waits_of_turn(db, job_id, &row.id)
+                .await
+                .unwrap_or_default();
             Hold::Wait {
                 labels: waits.labels,
                 supersedable: waits.supersedable,
@@ -1028,7 +1027,7 @@ pub(crate) async fn head_turn_for_job_async(orch: &Orchestrator, job_id: &str) -
 /// message body resolves from the messages row at drain, so this is only the UI
 /// link; `None` when the job can't be resolved (the caller falls back). The
 /// query itself lives in [`crate::jobs::queries::home_uri_for_job`].
-pub(crate) async fn node_uri_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
+pub async fn node_uri_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
     crate::jobs::queries::home_uri_for_job(db, job_id)
         .await
         .ok()
@@ -1267,7 +1266,7 @@ pub(crate) fn queue_system_direct_once(
 /// direct's addressee is its job and a run only provenance, so a job that has
 /// no run yet (a thread session minted for its next turn) still holds the
 /// notice, and its first turn drains it.
-pub(crate) fn queue_system_direct_once_to_job(
+pub fn queue_system_direct_once_to_job(
     orch: &Orchestrator,
     recipient_job_id: &str,
     content: &str,
@@ -1801,10 +1800,10 @@ fn flush_on_idle(
 pub struct MessageRef {
     /// The sender's node URI when it is an agent, else its name (`system`,
     /// `the operator`).
-    pub(crate) from: String,
+    pub from: String,
     /// The message's row: a `messages` id for a direct message, a
     /// `queued_messages` id for an operator's composer message.
-    pub(crate) message_id: String,
+    pub message_id: String,
 }
 
 /// A launch the run queue gave no seat left a queue hold and started nothing:
@@ -1927,10 +1926,10 @@ impl NudgeOutcome {
 /// - A turn in the middle of its calls: each open `run` call whose batch can
 ///   run on detached answers now with its `cairn:~/batches/<id>` handle, and
 ///   each inline `waitFor` or sub-agent task wait ends
-///   ([`crate::mcp::handlers::run::set_aside_open_calls`]). The message is read at
+///   ([`crate::runs::batches::open_calls::set_aside_open_calls`]). The message is read at
 ///   the tool boundary that follows.
 /// - A turn parked on its own `waitFor` calls and `run` batches resumes with
-///   the message ([`crate::mcp::handlers::durable_suspend::steer_parked_waits`]),
+///   the message ([`crate::runs::durable_suspend::steer_parked_waits`]),
 ///   and one parked on its sub-agent tasks is released while they run on
 ///   ([`crate::execution::delegation::runtime::release_task_wait_for_message`]).
 ///   A turn that parks after the message arrived is steered once its park
@@ -1947,14 +1946,14 @@ impl NudgeOutcome {
 ///
 /// Every wake request passes through here; its outcome is reported to the
 /// merge attempt whose task requested it, if any
-/// (`pr_data::actions::merge_metrics`).
+/// (`merge_requests::merge_metrics`).
 pub fn nudge_job_for_urgency(
     orch: &Orchestrator,
     job_id: &str,
     urgency: DeliveryUrgency,
 ) -> Result<NudgeOutcome, String> {
     let outcome = nudge_unobserved(orch, job_id, urgency);
-    crate::pr_data::actions::merge_metrics::note_wake(job_id, &outcome);
+    crate::merge_requests::merge_metrics::note_wake(job_id, &outcome);
     outcome
 }
 
@@ -2026,11 +2025,13 @@ fn nudge_unobserved(
                 waiting_steered_message_sync(&db, job_id),
                 live_run_id.as_deref(),
             ) {
-                (Some(message), Some(run_id)) => crate::mcp::handlers::run::set_aside_open_calls(
-                    orch,
-                    run_id,
-                    &crate::mcp::handlers::run::SetAside::Message(message),
-                ),
+                (Some(message), Some(run_id)) => {
+                    crate::runs::batches::open_calls::set_aside_open_calls(
+                        orch,
+                        run_id,
+                        &crate::runs::batches::open_calls::SetAside::Message(message),
+                    )
+                }
                 _ if urgency == DeliveryUrgency::Steer => {
                     return Ok(NudgeOutcome::QueuedForActiveTurn)
                 }
@@ -2191,10 +2192,7 @@ fn steer_self_suspension(
             TurnYieldReason::Wait => run_db_blocking({
                 let (db, job_id, turn_id) = (db.clone(), job_id.to_string(), turn_id.clone());
                 move || async move {
-                    crate::mcp::handlers::durable_suspend::parked_waits_of_turn(
-                        &db, &job_id, &turn_id,
-                    )
-                    .await
+                    crate::runs::durable_suspend::parked_waits_of_turn(&db, &job_id, &turn_id).await
                 }
             })
             .map(|waits| waits.labels)
@@ -2205,9 +2203,8 @@ fn steer_self_suspension(
     }
     let short = &job_id[..job_id.len().min(8)];
     if reason == TurnYieldReason::Wait {
-        let labels = crate::mcp::handlers::durable_suspend::steer_parked_waits(
-            orch, db, job_id, &turn_id, &message,
-        )?;
+        let labels =
+            crate::runs::durable_suspend::steer_parked_waits(orch, db, job_id, &turn_id, &message)?;
         return Ok(labels.map(|labels| {
             log::info!(
                 "queue_nudge: steered message {} ended job {short}'s parked {}",
@@ -2231,7 +2228,7 @@ fn steer_self_suspension(
 }
 
 /// Find the oldest pending steer for a run's job without consuming it.
-pub(crate) async fn waiting_steered_message_for_run(
+pub async fn waiting_steered_message_for_run(
     orch: &Orchestrator,
     run_id: &str,
 ) -> Result<Option<(String, MessageRef)>, String> {
@@ -2493,7 +2490,7 @@ mod tests {
         let db = orch.db.local.clone();
         seed_run(&db, "run-1", "job-1").await;
         seed_waking_push(&db, "job-1").await;
-        crate::mcp::handlers::durable_suspend::testing::seed_direct(&orch, "queue").await;
+        crate::runs::durable_suspend::testing::seed_direct(&orch, "queue").await;
         db.execute(
             "INSERT INTO queued_messages (id, job_id, content, delivery, created_at, kind)
              VALUES ('q-queue', 'job-1', 'later', 'queue', 0, 'operator'),
@@ -2565,7 +2562,7 @@ mod tests {
             db_state,
             services,
             config_dir,
-            crate::resource_support::testing::port(),
+            crate::surface_testing::surface_ports(),
         )
         .build()
     }
@@ -3376,7 +3373,7 @@ mod tests {
     /// A direct message to `job-1` at `urgency`, stored and pushed the way the
     /// message handler does before it nudges.
     async fn seed_message(orch: &Orchestrator, urgency: &str) {
-        crate::mcp::handlers::durable_suspend::testing::seed_direct(orch, urgency).await;
+        crate::runs::durable_suspend::testing::seed_direct(orch, urgency).await;
     }
 
     /// A turn in the middle of a `run` call: its assistant event issued the

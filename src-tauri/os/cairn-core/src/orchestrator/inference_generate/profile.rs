@@ -52,7 +52,7 @@ pub const STALE: &str =
 static PROFILE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Take the profile turn; hold it across the whole write or confirmation.
-pub(crate) async fn profile_turn() -> tokio::sync::MutexGuard<'static, ()> {
+pub async fn profile_turn() -> tokio::sync::MutexGuard<'static, ()> {
     PROFILE_TURN.lock().await
 }
 
@@ -150,7 +150,7 @@ pub struct PendingBinding {
 /// The profile artifact `job_id`'s agent asked for with `payload`, rendered
 /// by Cairn from its generation's passing trial, and what to bind it to. `None`
 /// when `job_id` runs no generation, so the write is an ordinary one.
-pub(crate) async fn render_for_write(
+pub async fn render_for_write(
     orch: &Orchestrator,
     job_id: &str,
     payload: &Value,
@@ -435,7 +435,7 @@ pub fn render_content(
 
 /// Bind generation `binding.generation` to the profile artifact `artifact_id`
 /// just stored from `binding`, if the draft and its pass still stand.
-pub(crate) async fn bind(
+pub async fn bind(
     orch: &Orchestrator,
     binding: &PendingBinding,
     artifact_id: &str,
@@ -758,9 +758,9 @@ mod tests {
         use std::time::Duration;
 
         use super::super::*;
+        use crate::artifacts::writes::store_artifact;
         use crate::db::DbState;
         use crate::execution::checkpoints::{confirm_gated_artifact, Confirmed, Confirmer};
-        use crate::mcp::handlers::comments_artifacts::store_artifact;
         use crate::orchestrator::inference_generate::launch::AGENT_MODE;
         use crate::orchestrator::inference_generate::promotion::load_owned;
         use crate::orchestrator::inference_generate::{
@@ -810,7 +810,7 @@ requirements:
                 state,
                 Arc::new(TestServicesBuilder::new().build()),
                 root,
-                crate::resource_support::testing::port(),
+                crate::surface_testing::surface_ports(),
             )
             .build();
             let db = &orch.db.local;
