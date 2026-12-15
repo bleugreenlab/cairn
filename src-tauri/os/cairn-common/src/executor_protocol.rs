@@ -11840,6 +11840,12 @@ pub struct LearnedResourceEstimate {
 /// parses, and no frame, field or decline reason changes, so a runner gets
 /// nothing wrong from an older executor or a newer one.
 ///
+/// cairn/9366 does not move the number. A colocated macOS executor lowers the
+/// children it places to standard disk I/O instead of utility. The policy is
+/// set between fork and exec on the executor's own host and never crosses the
+/// link, so a runner gets nothing wrong from an older executor, which simply
+/// keeps its children at utility.
+///
 /// Version 204 (cairn/9344) adds an opt-in exact scratch head requirement to
 /// [`NodeScratchGrant`] and a typed pre-shell refusal if the requirement cannot
 /// be met. An older executor would ignore the requirement and could run with
