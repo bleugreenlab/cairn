@@ -1005,6 +1005,27 @@ pub fn resolve_terminal_locked<'a>(
         if !criteria_nudges.is_empty() {
             crate::orchestrator::wakes::metrics::nudge_all(orch, criteria_nudges);
         }
+        // The resolver passes a child's ownership up only once this row reads
+        // terminal, so the attention the issue's nodes still owe their children
+        // moves now, and each affected child's current review is emitted again
+        // to the audience the resolver names now. A failure leaves it where it
+        // was: the new owner can still confirm, it just is not told.
+        match crate::orchestrator::wakes::hand_off_child_attention(owning_db, issue_id).await {
+            Ok(handoff) => {
+                crate::orchestrator::wakes::metrics::nudge_all(
+                    orch,
+                    handoff
+                        .woken
+                        .into_iter()
+                        .map(|owner| (owner, crate::messages::queued::DeliveryUrgency::Queue))
+                        .collect(),
+                );
+                for child in handoff.reviews_owed {
+                    crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &child).await;
+                }
+            }
+            Err(error) => log::warn!("{issue_uri}: child attention was not handed off: {error}"),
+        }
         // The row is terminal now, which is all an `issue_resolution` gate
         // reads; the settlement below can take minutes on an issue with many
         // sessions, and its waiters need not wait for it.

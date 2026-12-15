@@ -1537,6 +1537,29 @@ pub async fn unbind_receipts(db: &LocalDb, receipt_ids: &[String]) -> DbResult<(
     Ok(())
 }
 
+/// The receipts job `job_id` settled with push `push_id`: the delivery record
+/// a push carries with it when it moves to another recipient.
+pub async fn receipts_for_job_push_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    push_id: &str,
+) -> DbResult<Vec<Receipt>> {
+    let mut rows = conn
+        .query(
+            format!(
+                "SELECT {RECEIPT_COLUMNS} FROM delivery_receipts
+                 WHERE recipient_kind = 'job' AND recipient_id = ?1 AND push_id = ?2"
+            ),
+            cairn_db::turso::params![job_id, push_id],
+        )
+        .await?;
+    let mut receipts = Vec::new();
+    while let Some(row) = rows.next().await? {
+        receipts.push(receipt_from_row(&row)?);
+    }
+    Ok(receipts)
+}
+
 /// Mark receipts `delivered` inside the settlement's own transaction.
 pub async fn settle_receipts_conn(
     conn: &crate::storage::TrackedConnection,

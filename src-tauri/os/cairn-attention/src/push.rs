@@ -1966,6 +1966,13 @@ fn subject_of(key: &str, content_ref: &str) -> Option<Subject> {
     })
 }
 
+/// The issue, as `(canonical project key, number)`, a push's liveness is
+/// decided against: the subject [`resolve_verdict_refs`] would batch it under.
+/// `None` for an informational prefix or a ref that names no issue.
+pub(crate) fn push_subject_issue(key: &str, content_ref: &str) -> Option<(String, i32)> {
+    subject_of(key, content_ref).map(|subject| (subject.project_key, subject.number))
+}
+
 fn text_params(values: &[String]) -> Vec<Value> {
     values.iter().cloned().map(Value::Text).collect()
 }

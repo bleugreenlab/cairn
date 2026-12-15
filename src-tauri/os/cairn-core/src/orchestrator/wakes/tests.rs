@@ -687,6 +687,498 @@ async fn stamp_spawning_node(db: &LocalDb, job_id: &str) {
     .unwrap();
 }
 
+async fn gate_owner_of(db: &LocalDb, issue_id: &str) -> cairn_attention::wakes::GateOwner {
+    let issue_id = issue_id.to_string();
+    db.read(move |conn| {
+        let issue_id = issue_id.clone();
+        Box::pin(async move { super::child::gate_owner_for_child_conn(conn, &issue_id).await })
+    })
+    .await
+    .unwrap()
+}
+
+async fn set_issue_status(db: &LocalDb, issue_id: &str, status: &str) {
+    db.execute(
+        "UPDATE issues SET status = ?2 WHERE id = ?1",
+        params![issue_id.to_string(), status.to_string()],
+    )
+    .await
+    .unwrap();
+}
+
+/// Active thread `thread` > issue `i` (builder `j`, complete, with a session)
+/// > the fixture child, filed by `j`. Returns the thread's session job.
+async fn seed_thread_parent_chain(db: &LocalDb) -> String {
+    seed_job(db).await;
+    db.execute_script(
+        "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+           VALUES('thread','p','general','active','none',1,1);
+         UPDATE issues SET parent_thread_id = 'thread' WHERE id = 'i';",
+    )
+    .await
+    .unwrap();
+    seed_child_issue(db).await;
+    stamp_spawning_node(db, "j").await;
+    crate::threads::ensure_thread_session(db, "thread")
+        .await
+        .unwrap()
+}
+
+/// A planner on the fixture child holding an unanswered question and an
+/// unconfirmed plan, so a `question:` and a `review:` push about the child are
+/// both live.
+async fn seed_child_planner_asking(db: &LocalDb) {
+    db.execute_script(
+        "INSERT INTO jobs(id, project_id, issue_id, status, current_session_id, created_at, updated_at)
+           VALUES('child-job','p','child','running','cs',2,2);
+         INSERT INTO runs(id, project_id, job_id, issue_id, created_at, updated_at)
+           VALUES('child-run','p','child-job','child',2,2);
+         INSERT INTO prompts(id, run_id, questions, response, created_at)
+           VALUES('q','child-run','[]',NULL,2);
+         INSERT INTO artifacts
+           (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed, created_at, updated_at)
+           VALUES('a-plan','child-job','plan',1,'{}',1,'plan',0,2,2);",
+    )
+    .await
+    .unwrap();
+}
+
+const CHILD_QUESTION_KEY: &str = "question:cairn://p/p/2/1/planner/questions/q";
+const CHILD_REVIEW_KEY: &str = "review:cairn://p/p/2";
+
+/// A pending question push and a delivered, unconfirmed review push about the
+/// fixture child, both held by `recipient`.
+async fn seed_child_pushes_on(db: &LocalDb, recipient: &str) {
+    db.execute(
+        "INSERT INTO attention_pushes
+           (id, recipient, content_ref, wake, boundary, \"key\", created_at, delivered_event_id, fingerprint)
+         VALUES ('push-q', ?1, 'cairn://p/p/2/1/planner/questions/q', 'wake', 'event', ?2, 3, NULL, NULL),
+                ('push-r', ?1, 'cairn://p/p/2/1/planner', 'wake', 'turn', ?3, 3, 'event-1', 'head-1')",
+        params![recipient.to_string(), CHILD_QUESTION_KEY, CHILD_REVIEW_KEY],
+    )
+    .await
+    .unwrap();
+}
+
+async fn push_count(db: &LocalDb, filter: &str, recipient: &str) -> i64 {
+    db.query_opt_i64(
+        format!("SELECT COUNT(*) FROM attention_pushes WHERE recipient = ?1 AND {filter}"),
+        params![recipient.to_string()],
+    )
+    .await
+    .unwrap()
+    .unwrap_or(0)
+}
+
+/// A merged parent issue's builder can never run again, so its child's gate
+/// passes to the thread the parent hangs from: routing, the `/wakes`
+/// projection and confirm authority all name the thread, never the builder.
+#[tokio::test(flavor = "current_thread")]
+async fn a_resolved_parents_child_is_owned_by_the_thread_above_it() {
+    use cairn_attention::wakes::GateOwner;
+    let db = migrated_db().await;
+    let session = seed_thread_parent_chain(&db).await;
+    assert_eq!(
+        gate_owner_of(&db, "child").await,
+        GateOwner::Job("j".into()),
+        "while the parent is open its spawner owns the child"
+    );
+
+    set_issue_status(&db, "i", "merged").await;
+    assert_eq!(
+        gate_owner_of(&db, "child").await,
+        GateOwner::Thread("thread".into())
+    );
+    assert_eq!(
+        coordinating_job_for_child_issue(&db, CHILD_URI)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(session.as_str())
+    );
+    assert_eq!(
+        coordinated_children_for_job(&db, &session)
+            .await
+            .unwrap()
+            .open_uris(),
+        vec![CHILD_URI.to_string()],
+        "the thread lists the grandchild it inherited"
+    );
+    assert!(coordinated_children_for_job(&db, "j")
+        .await
+        .unwrap()
+        .open
+        .is_empty());
+
+    let (owner, label) = db
+        .read(|conn| {
+            Box::pin(
+                async move { crate::execution::checkpoints::gate_owner_conn(conn, "child").await },
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(owner, GateOwner::Thread("thread".into()));
+    assert!(
+        label
+            .as_deref()
+            .is_some_and(|label| label.ends_with("/general")),
+        "the gate reads as awaiting the thread: {label:?}"
+    );
+}
+
+/// Past a resolved parent the next issue up answers with the same two layers:
+/// its spawner of the parent when still valid, else its newest live root job.
+#[tokio::test(flavor = "current_thread")]
+async fn a_resolved_parents_child_is_owned_by_the_open_issue_above_it() {
+    use cairn_attention::wakes::GateOwner;
+    let db = migrated_db().await;
+    seed_job(&db).await;
+    db.execute_script(
+        "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
+           VALUES('g','p',3,'G','active','active','none',1,1);
+         INSERT INTO jobs(id, project_id, issue_id, status, current_session_id, started_at, created_at, updated_at)
+           VALUES('g-old','p','g','complete','sg1',1,1,1);
+         INSERT INTO jobs(id, project_id, issue_id, status, current_session_id, started_at, created_at, updated_at)
+           VALUES('g-new','p','g','complete','sg2',5,5,5);
+         UPDATE issues SET parent_issue_id = 'g', status = 'merged' WHERE id = 'i';",
+    )
+    .await
+    .unwrap();
+    seed_child_issue(&db).await;
+    stamp_spawning_node(&db, "j").await;
+    assert_eq!(
+        gate_owner_of(&db, "child").await,
+        GateOwner::Job("g-new".into())
+    );
+
+    db.execute(
+        "UPDATE issues SET parent_job_id = 'g-old' WHERE id = 'i'",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        gate_owner_of(&db, "child").await,
+        GateOwner::Job("g-old".into()),
+        "the parent's own spawner is consulted at its level"
+    );
+}
+
+/// The walk ends at the operator: under a closed thread, above a resolved root,
+/// and around a cyclic ancestry, which must also terminate.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ancestry_with_no_live_owner_ends_at_the_operator() {
+    use cairn_attention::wakes::GateOwner;
+    let db = migrated_db().await;
+    seed_thread_parent_chain(&db).await;
+    set_issue_status(&db, "i", "merged").await;
+    set_thread_status(&db, "closed").await;
+    assert_eq!(gate_owner_of(&db, "child").await, GateOwner::Operator);
+
+    db.execute(
+        "UPDATE issues SET parent_thread_id = NULL WHERE id = 'i'",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        gate_owner_of(&db, "child").await,
+        GateOwner::Operator,
+        "a resolved root parent"
+    );
+
+    db.execute_script(
+        "INSERT INTO issues(id, project_id, number, title, status, progress, attention, parent_issue_id, created_at, updated_at)
+           VALUES('q','p',3,'Q','merged','active','none','i',1,1);
+         UPDATE issues SET parent_issue_id = 'q' WHERE id = 'i';",
+    )
+    .await
+    .unwrap();
+    assert_eq!(gate_owner_of(&db, "child").await, GateOwner::Operator);
+    assert!(coordinated_children_for_job(&db, "j")
+        .await
+        .unwrap()
+        .open
+        .is_empty());
+    assert_eq!(
+        super::child::hand_off_child_attention(&db, "i")
+            .await
+            .unwrap(),
+        Default::default()
+    );
+}
+
+/// An open parent whose only job failed has nothing able to act on it, so its
+/// child's gate passes up just as a resolved parent's does.
+#[tokio::test(flavor = "current_thread")]
+async fn an_open_parent_with_no_live_job_passes_its_child_up() {
+    let db = migrated_db().await;
+    seed_thread_parent_chain(&db).await;
+    db.execute("UPDATE jobs SET status = 'failed' WHERE id = 'j'", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        gate_owner_of(&db, "child").await,
+        cairn_attention::wakes::GateOwner::Thread("thread".into())
+    );
+}
+
+fn handoff(woken: &[&str], reviews_owed: &[&str]) -> cairn_attention::wakes::ChildAttentionHandoff {
+    cairn_attention::wakes::ChildAttentionHandoff {
+        woken: woken.iter().map(|job| job.to_string()).collect(),
+        reviews_owed: reviews_owed.iter().map(|id| id.to_string()).collect(),
+    }
+}
+
+/// Resolving the parent moves the pending question its builder still owes to
+/// the thread that now owns the child and wakes it, names the child whose
+/// review the builder held for re-evaluation, and a second pass moves nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn resolving_a_parent_hands_its_childs_owed_attention_up() {
+    let db = migrated_db().await;
+    let session = seed_thread_parent_chain(&db).await;
+    seed_child_planner_asking(&db).await;
+    seed_child_pushes_on(&db, "j").await;
+    set_issue_status(&db, "i", "merged").await;
+
+    assert_eq!(
+        super::child::hand_off_child_attention(&db, "i")
+            .await
+            .unwrap(),
+        handoff(&[&session], &["child"])
+    );
+    let keys: Vec<String> = crate::orchestrator::attention_push::list_pending(&db, &session)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|push| push.key)
+        .collect();
+    assert_eq!(keys, vec![CHILD_QUESTION_KEY.to_string()]);
+    assert_eq!(
+        push_count(&db, "delivered_event_id IS NULL", "j").await,
+        0,
+        "the builder's undelivered question moved rather than copied"
+    );
+    assert_eq!(
+        push_count(&db, "delivered_event_id IS NOT NULL", "j").await,
+        1,
+        "its delivery history stays"
+    );
+
+    assert_eq!(
+        super::child::hand_off_child_attention(&db, "i")
+            .await
+            .unwrap(),
+        handoff(&[], &["child"])
+    );
+    assert_eq!(push_count(&db, "1", &session).await, 1);
+}
+
+async fn review_rows(db: &LocalDb, recipient: &str) -> Vec<(String, String)> {
+    let recipient = recipient.to_string();
+    db.read(move |conn| {
+        let recipient = recipient.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT COALESCE(fingerprint, ''), wake FROM attention_pushes
+                      WHERE recipient = ?1 AND \"key\" = ?2 ORDER BY rowid",
+                    params![recipient.as_str(), CHILD_REVIEW_KEY],
+                )
+                .await?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await? {
+                out.push((row.text(0)?, row.text(1)?));
+            }
+            Ok(out)
+        })
+    })
+    .await
+    .unwrap()
+}
+
+/// The builder's stored review is neither copied nor trusted: resolution
+/// re-evaluates the child, which emits its current head to the thread at the
+/// level a normal emission reaches it. The builder's muted, passive row says
+/// nothing about the thread, and a same-key row the thread already held at the
+/// same timestamp is superseded by the current head rather than compared.
+#[tokio::test(flavor = "current_thread")]
+async fn a_handoff_re_emits_the_childs_current_review_at_the_new_owners_level() {
+    let db = migrated_db().await;
+    let session = seed_thread_parent_chain(&db).await;
+    seed_child_planner_asking(&db).await;
+    seed_child_pushes_on(&db, "j").await;
+    db.execute_script(
+        "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+           VALUES('child-exec','plan','child','p','running',2,1);
+         UPDATE jobs SET status = 'complete', execution_id = 'child-exec', uri_segment = 'planner',
+                         node_name = 'planner'
+          WHERE id = 'child-job';
+         UPDATE attention_pushes SET wake = 'passive', delivered_event_id = NULL WHERE id = 'push-r';",
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO attention_pushes
+           (id, recipient, content_ref, wake, boundary, \"key\", created_at, fingerprint)
+         VALUES ('push-old', ?1, 'cairn://p/p/2/1/planner', 'passive', 'event', ?2, 3, 'head-0')",
+        params![session.clone(), CHILD_REVIEW_KEY],
+    )
+    .await
+    .unwrap();
+    set_issue_status(&db, "i", "merged").await;
+    let orch = test_orchestrator(db);
+    let db = &orch.db.local;
+
+    let owed = super::child::hand_off_child_attention(db, "i")
+        .await
+        .unwrap();
+    assert_eq!(owed.reviews_owed, vec!["child".to_string()]);
+    for child in &owed.reviews_owed {
+        crate::orchestrator::lifecycle::evaluate_review_readiness(&orch, child).await;
+    }
+    assert_eq!(
+        review_rows(db, &session).await,
+        vec![("artifact:1:2".to_string(), "wake".to_string())]
+    );
+}
+
+/// A question key names one ask: an owner that already holds a row for it is
+/// not handed it again, and the builder's pending copy is dropped.
+#[tokio::test(flavor = "current_thread")]
+async fn a_question_the_new_owner_already_holds_is_not_handed_again() {
+    let db = migrated_db().await;
+    let session = seed_thread_parent_chain(&db).await;
+    seed_child_planner_asking(&db).await;
+    seed_child_pushes_on(&db, "j").await;
+    db.execute(
+        "INSERT INTO attention_pushes
+           (id, recipient, content_ref, wake, boundary, \"key\", created_at, delivered_event_id)
+         VALUES ('push-held', ?1, 'cairn://p/p/2/1/planner/questions/q', 'wake', 'event', ?2, 3, 'event-2')",
+        params![session.clone(), CHILD_QUESTION_KEY],
+    )
+    .await
+    .unwrap();
+    set_issue_status(&db, "i", "merged").await;
+
+    assert_eq!(
+        super::child::hand_off_child_attention(&db, "i")
+            .await
+            .unwrap(),
+        handoff(&[], &["child"])
+    );
+    assert_eq!(push_count(&db, "1", &session).await, 1);
+    assert_eq!(push_count(&db, "delivered_event_id IS NULL", "j").await, 0);
+}
+
+/// The builder's own mute made its question passive; the thread, unmuted, is
+/// woken as a fresh emission would wake it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_passive_question_wakes_an_unmuted_new_owner() {
+    let db = migrated_db().await;
+    let session = seed_thread_parent_chain(&db).await;
+    seed_child_planner_asking(&db).await;
+    seed_child_pushes_on(&db, "j").await;
+    db.execute(
+        "UPDATE attention_pushes SET wake = 'passive' WHERE id = 'push-q'",
+        (),
+    )
+    .await
+    .unwrap();
+    set_issue_status(&db, "i", "merged").await;
+
+    assert_eq!(
+        super::child::hand_off_child_attention(&db, "i")
+            .await
+            .unwrap()
+            .woken,
+        vec![session.clone()]
+    );
+    let pending = crate::orchestrator::attention_push::list_pending(&db, &session)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].wake, Wake::Wake);
+}
+
+/// An owner that unsubscribed from the child is not handed what the next
+/// emission would not bring it; the push stays where it was.
+#[tokio::test(flavor = "current_thread")]
+async fn a_handoff_respects_the_new_owners_unsubscribe() {
+    let db = migrated_db().await;
+    let session = seed_thread_parent_chain(&db).await;
+    seed_child_planner_asking(&db).await;
+    seed_child_pushes_on(&db, "j").await;
+    unsubscribe_matching(&db, &session, "issue", Some(CHILD_URI), "agent")
+        .await
+        .unwrap();
+    set_issue_status(&db, "i", "merged").await;
+
+    assert!(super::child::hand_off_child_attention(&db, "i")
+        .await
+        .unwrap()
+        .woken
+        .is_empty());
+    assert_eq!(push_count(&db, "1", &session).await, 0);
+    assert_eq!(push_count(&db, "delivered_event_id IS NULL", "j").await, 1);
+}
+
+/// Attention stranded on an issue that resolved earlier moves when the next
+/// issue up resolves: the handoff reaches through resolved intermediates.
+#[tokio::test(flavor = "current_thread")]
+async fn resolving_an_ancestor_hands_off_attention_stranded_below_it() {
+    let db = migrated_db().await;
+    seed_job(&db).await;
+    db.execute_script(
+        "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+           VALUES('thread','p','general','active','none',1,1);
+         INSERT INTO issues(id, project_id, number, title, status, progress, attention, parent_thread_id, created_at, updated_at)
+           VALUES('g','p',3,'G','active','active','none','thread',1,1);
+         INSERT INTO jobs(id, project_id, issue_id, status, current_session_id, created_at, updated_at)
+           VALUES('g-job','p','g','complete','sg',1,1);
+         UPDATE issues SET parent_issue_id = 'g', status = 'merged' WHERE id = 'i';
+         INSERT INTO issues(id, project_id, number, title, status, progress, attention, parent_issue_id, created_at, updated_at)
+           VALUES('c1','p',4,'C1','merged','active','none','i',1,1);",
+    )
+    .await
+    .unwrap();
+    seed_child_issue(&db).await;
+    db.execute(
+        "UPDATE issues SET parent_issue_id = 'c1' WHERE id = 'child'",
+        (),
+    )
+    .await
+    .unwrap();
+    seed_child_planner_asking(&db).await;
+    seed_child_pushes_on(&db, "j").await;
+    assert_eq!(
+        gate_owner_of(&db, "child").await,
+        cairn_attention::wakes::GateOwner::Job("g-job".into())
+    );
+
+    set_issue_status(&db, "g", "merged").await;
+    let session = crate::threads::ensure_thread_session(&db, "thread")
+        .await
+        .unwrap();
+    assert_eq!(
+        super::child::hand_off_child_attention(&db, "g")
+            .await
+            .unwrap(),
+        handoff(&[&session], &["child"])
+    );
+    assert_eq!(
+        push_count(
+            &db,
+            "delivered_event_id IS NULL AND retired_at IS NULL",
+            &session
+        )
+        .await,
+        1
+    );
+    assert_eq!(push_count(&db, "delivered_event_id IS NULL", "j").await, 0);
+}
+
 struct QueueableNodeFixture {
     job_id: &'static str,
     run_id: &'static str,

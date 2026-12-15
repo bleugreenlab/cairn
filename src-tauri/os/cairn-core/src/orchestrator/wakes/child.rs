@@ -38,6 +38,22 @@ pub(crate) async fn gate_owner_for_child_conn(
     .await
 }
 
+/// [`cairn_attention::wakes::hand_off_child_attention`] with the application's
+/// recipient host: move what `resolved_issue_id`'s nodes still owe their
+/// children to the children's new owners, naming the owners to nudge and the
+/// children whose review to re-evaluate.
+pub(crate) async fn hand_off_child_attention(
+    db: &crate::storage::LocalDb,
+    resolved_issue_id: &str,
+) -> Result<cairn_attention::wakes::ChildAttentionHandoff, String> {
+    cairn_attention::wakes::hand_off_child_attention(
+        std::sync::Arc::new(crate::attention_host::CoreRecipients),
+        db,
+        resolved_issue_id,
+    )
+    .await
+}
+
 /// The jobs an issue question reaches now, sorted: each recipient the
 /// resolver finds, as its job (a thread as its current session, or
 /// `thread:<id>` when it has none). Tests restate the old watcher list as
