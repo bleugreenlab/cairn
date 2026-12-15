@@ -1934,8 +1934,8 @@ fn started_process_generation(result: ResidencyResult, key: &str) -> Result<u64,
     }
 }
 
-/// Vite is charged no concurrency (`charged_concurrency_units` honours the
-/// zero for this process kind alone); its memory is.
+/// Vite is charged no concurrency (`charged_concurrency_units` honours a
+/// declared zero for no other working kind); its memory is.
 fn vite_reservation() -> ResourceReservation {
     ResourceReservation {
         stated: None,

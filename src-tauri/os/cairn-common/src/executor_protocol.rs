@@ -12030,6 +12030,14 @@ pub struct LearnedResourceEstimate {
 /// granted attempt until told otherwise and retains its result until
 /// acknowledged, so an older executor sees only a frame it is not sent. No
 /// frame or field changes.
+///
+/// cairn/9572 does not move the number. An executor now charges live terminal
+/// and REPL residents no concurrency units, and a service resident that
+/// declares nothing one unit ([`charged_concurrency_units`]). No frame, field
+/// or variant changes: the charge is computed only by the executor, for its
+/// own admission and the room it announces, and the runner reads that room.
+/// An older executor keeps charging each terminal a unit until it updates,
+/// which only makes it more conservative; no runner reads it wrongly.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -20258,8 +20266,9 @@ pub enum ResidentProcessKind {
 pub enum PreviewProcessRole {
     /// The branch's Vite. An idle dev server holds no sustained CPU (under 1%
     /// of a core, measured, `docs/measurements/preview-timings-2026-12.md`),
-    /// so it is the one resident whose declared zero concurrency units stand;
-    /// its memory is still charged.
+    /// so the zero concurrency units it declares stand (no other kind may
+    /// declare below one; see [`charged_concurrency_units`]); its memory is
+    /// still charged.
     Vite,
     /// A preview runner: the shared one built from main, or a branch's own.
     Runner,
@@ -20278,10 +20287,12 @@ pub struct ResidentProcess {
     pub spec: Option<ResidentProcessSpec>,
     pub status: ResidentProcessStatus,
     /// What this process costs the machine while it is live, when the surface
-    /// that started it can honestly declare that. Absent means uncharged: a
-    /// terminal shell and a REPL declare nothing, because an idle prompt and a
-    /// compiling `cargo test` are the same live PTY and only measurement can
-    /// tell them apart. This is the seam that measurement attaches to.
+    /// that started it can honestly declare that. Absent means no memory or
+    /// disk is declared: a terminal shell and a REPL declare nothing, because
+    /// an idle prompt and a compiling `cargo test` are the same live PTY and
+    /// only measurement can tell them apart. Concurrency is charged by kind
+    /// whether or not anything is declared ([`charged_concurrency_units`]).
+    /// This is the seam that measurement attaches to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reservation: Option<ResourceReservation>,
     /// What the process is using now. Filled by the runner from the
@@ -20450,7 +20461,8 @@ impl CellOccupancy {
     /// and its record. It is supplied rather than read off the declared
     /// reservation because a resident's memory is priced by measurement once
     /// the machine has one, and only the machine running it has that
-    /// measurement; disk and concurrency are charged as declared.
+    /// measurement; disk is charged as declared, and concurrency by kind
+    /// ([`charged_concurrency_units`]).
     pub fn resident_reservation(
         &self,
         memory_of: impl Fn(&str, &ResidentProcess) -> u64,
@@ -20465,12 +20477,11 @@ impl CellOccupancy {
             test_phase: None,
         };
         for (key, process) in self.live_processes() {
-            let fallback = ResourceReservation::default();
-            let reservation = process.reservation.as_ref().unwrap_or(&fallback);
+            let reservation = process.reservation.as_ref();
             total.memory_bytes = total.memory_bytes.saturating_add(memory_of(key, process));
             total.disk_growth_bytes = total
                 .disk_growth_bytes
-                .saturating_add(reservation.disk_growth_bytes);
+                .saturating_add(reservation.map_or(0, |r| r.disk_growth_bytes));
             total.concurrency_units = total
                 .concurrency_units
                 .saturating_add(charged_concurrency_units(&process.kind, reservation));
@@ -20479,20 +20490,40 @@ impl CellOccupancy {
     }
 }
 
-/// The concurrency units a live resident is charged: what it declared, but at
-/// least one, except a branch preview's Vite, whose declared zero stands. The
-/// exception is keyed on the process kind main's preview service assigns, so
-/// no other resident can declare its way to a free slot.
+/// The concurrency units a live resident is charged, decided by what kind of
+/// process it is:
+///
+/// - a terminal shell or a REPL is charged nothing, whatever it declares. An
+///   idle prompt and a compiling `cargo test` are the same live PTY, so a
+///   unit charged per PTY would mostly charge idle prompts; memory and disk
+///   govern them instead.
+/// - a branch preview's Vite is charged what it declares (zero from main's
+///   preview service), because an idle dev server holds no sustained CPU.
+/// - every other resident (a preview runner, a service process, a dev
+///   instance, a workflow runtime) is work by definition, and is charged its
+///   declaration with a floor of one unit, one unit when it declares nothing.
+///
+/// The policy is keyed on the kind with no catch-all arm, so no resident can
+/// declare its way to a free slot, a terminal cannot be charged by a
+/// declaration, and a new kind cannot compile without a decision.
 pub fn charged_concurrency_units(
     kind: &ResidentProcessKind,
-    reservation: &ResourceReservation,
+    reservation: Option<&ResourceReservation>,
 ) -> u32 {
+    let declared = reservation.map(|reservation| reservation.concurrency_units);
     match kind {
+        ResidentProcessKind::Terminal { .. } | ResidentProcessKind::Repl { .. } => 0,
         ResidentProcessKind::BranchPreview {
             role: PreviewProcessRole::Vite,
             ..
-        } => reservation.concurrency_units,
-        _ => reservation.concurrency_units.max(1),
+        } => declared.unwrap_or(0),
+        ResidentProcessKind::BranchPreview {
+            role: PreviewProcessRole::Runner,
+            ..
+        }
+        | ResidentProcessKind::Service { .. }
+        | ResidentProcessKind::DevInstance { .. }
+        | ResidentProcessKind::WorkflowRuntime { .. } => declared.unwrap_or(1).max(1),
     }
 }
 
@@ -35703,36 +35734,133 @@ mod tests {
         assert_eq!(occupancy.resident_reservation(|_, _| 64).memory_bytes, 0);
     }
 
-    /// A preview's Vite stands on no concurrency unit while it is charged its
-    /// memory; every other resident declaring zero is still charged one, so
-    /// the zero cannot be claimed by declaring it.
-    #[test]
-    fn only_a_preview_vite_is_charged_the_zero_units_it_declares() {
-        let zero = ResourceReservation {
+    fn declaring_units(concurrency_units: u32) -> ResourceReservation {
+        ResourceReservation {
             stated: None,
             memory_bytes: 2_048,
             disk_growth_bytes: 0,
-            concurrency_units: 0,
+            concurrency_units,
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
             test_phase: None,
-        };
+        }
+    }
+
+    /// Terminals and REPLs are never charged a unit, Vite is charged what it
+    /// declares, and every other kind is floored at one, so a declaration can
+    /// neither free a working resident's slot nor charge an idle prompt.
+    #[test]
+    fn charged_concurrency_units_policy_covers_every_kind() {
         let preview = |role| ResidentProcessKind::BranchPreview {
             branch: "agent/ui".into(),
             role,
         };
-        assert_eq!(
-            charged_concurrency_units(&preview(PreviewProcessRole::Vite), &zero),
-            0
-        );
-        assert_eq!(
-            charged_concurrency_units(&preview(PreviewProcessRole::Runner), &zero),
-            1
-        );
-        assert_eq!(
-            charged_concurrency_units(&ResidentProcessKind::Terminal { slug: "dev".into() }, &zero),
-            1
-        );
+        let cases: [(ResidentProcessKind, [u32; 3]); 7] = [
+            (
+                ResidentProcessKind::Terminal { slug: "dev".into() },
+                [0, 0, 0],
+            ),
+            (ResidentProcessKind::Repl { slug: "py".into() }, [0, 0, 0]),
+            (preview(PreviewProcessRole::Vite), [0, 0, 3]),
+            (preview(PreviewProcessRole::Runner), [1, 1, 3]),
+            (
+                ResidentProcessKind::Service {
+                    name: "axon".into(),
+                    role: "server".into(),
+                },
+                [1, 1, 3],
+            ),
+            (
+                ResidentProcessKind::DevInstance {
+                    source_terminal_session_id: None,
+                },
+                [1, 1, 3],
+            ),
+            (
+                ResidentProcessKind::WorkflowRuntime {
+                    workflow: "review".into(),
+                },
+                [1, 1, 3],
+            ),
+        ];
+        let zero = declaring_units(0);
+        let three = declaring_units(3);
+        for (kind, [undeclared, declared_zero, declared_three]) in cases {
+            assert_eq!(
+                charged_concurrency_units(&kind, None),
+                undeclared,
+                "{kind:?} declaring nothing"
+            );
+            assert_eq!(
+                charged_concurrency_units(&kind, Some(&zero)),
+                declared_zero,
+                "{kind:?} declaring 0"
+            );
+            assert_eq!(
+                charged_concurrency_units(&kind, Some(&three)),
+                declared_three,
+                "{kind:?} declaring 3"
+            );
+        }
+    }
+
+    /// However many terminals and REPLs stand in a cell, idle or declaring a
+    /// unit, they leave its concurrency free; their memory is still charged.
+    #[test]
+    fn idle_terminals_and_repls_leave_concurrency_free() {
+        let running = || ResidentProcessStatus::Running {
+            started_at_unix_ms: 1,
+            process_group_id: None,
+            ownership: None,
+        };
+        let processes = (0..20)
+            .map(|index| {
+                let kind = if index % 2 == 0 {
+                    ResidentProcessKind::Terminal {
+                        slug: format!("t{index}"),
+                    }
+                } else {
+                    ResidentProcessKind::Repl {
+                        slug: format!("r{index}"),
+                    }
+                };
+                let reservation = (index % 3 == 0).then(|| declaring_units(1));
+                (
+                    format!("p{index}"),
+                    ResidentProcess {
+                        recorded_descendants: Vec::new(),
+                        generation: 1,
+                        kind,
+                        spec: None,
+                        status: running(),
+                        reservation,
+                        live_usage: None,
+                        charge: None,
+                    },
+                )
+            })
+            .collect();
+        let occupancy = CellOccupancy {
+            command: None,
+            command_ownership: None,
+            draining: None,
+            processes,
+            clone_source: None,
+        };
+        let charged = occupancy.resident_reservation(|_, _| 10);
+        assert_eq!(charged.concurrency_units, 0);
+        assert_eq!(charged.memory_bytes, 200);
+    }
+
+    /// A preview's Vite stands on no concurrency unit while it is charged its
+    /// memory.
+    #[test]
+    fn a_preview_vite_is_charged_its_memory_and_no_unit() {
+        let zero = declaring_units(0);
+        let preview = |role| ResidentProcessKind::BranchPreview {
+            branch: "agent/ui".into(),
+            role,
+        };
         let running = ResidentProcessStatus::Running {
             started_at_unix_ms: 1,
             process_group_id: None,
