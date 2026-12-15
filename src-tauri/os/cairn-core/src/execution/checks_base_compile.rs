@@ -18,6 +18,14 @@ const PLATFORMS: &[&str] = &["macos", "linux", "windows"];
 const COMPLETE: &str = "idx_check_observations_commit_candidates";
 const PARTIAL: &str = "idx_check_observations_partial_compile";
 
+/// An incomplete row is a candidate only for the compile record it carries,
+/// and a failure recorded with structured diagnostics but no signature is no
+/// record to the scheduler. It is left out in SQL, so it never takes a place
+/// under the query's row bound.
+const PARTIAL_CONDITION: &str = "complete = 0 AND compile_diagnostic_json IS NOT NULL
+    AND NOT (json_extract(compile_diagnostic_json, '$.kind') = 'failed'
+             AND json_extract(compile_diagnostic_json, '$.fingerprint') IS NULL)";
+
 struct Candidate {
     id: String,
     handle: Option<String>,
@@ -72,10 +80,7 @@ async fn candidates(
         Box::pin(async move {
             let queries = [
                 query(COMPLETE, "complete = 1"),
-                query(
-                    PARTIAL,
-                    "complete = 0 AND compile_diagnostic_json IS NOT NULL",
-                ),
+                query(PARTIAL, PARTIAL_CONDITION),
             ];
             let mut found = Vec::new();
             for &lane in MAIN_COMPILE_LANES {
@@ -102,11 +107,15 @@ async fn candidates(
                                     "main compile evidence exceeded the lane bound".into(),
                                 ));
                             }
-                            let evidence = row
+                            let evidence: Option<StoredCompileEvidence> = row
                                 .opt_text(5)?
                                 .map(|json| serde_json::from_str(&json))
                                 .transpose()
                                 .map_err(|e| DbError::Row(e.to_string()))?;
+                            // A complete row's failure recorded with structured
+                            // diagnostics but no signature reads as the NULL it
+                            // would otherwise be: no witness, no recovery pair.
+                            let evidence = evidence.filter(StoredCompileEvidence::has_signature);
                             found.push(Candidate {
                                 id: row.text(0)?,
                                 handle: row.opt_text(1)?,
@@ -154,13 +163,7 @@ mod tests {
         )
         .await
         .unwrap();
-        for (index, condition) in [
-            (COMPLETE, "complete = 1"),
-            (
-                PARTIAL,
-                "complete = 0 AND compile_diagnostic_json IS NOT NULL",
-            ),
-        ] {
+        for (index, condition) in [(COMPLETE, "complete = 1"), (PARTIAL, PARTIAL_CONDITION)] {
             let sql = format!("EXPLAIN QUERY PLAN {}", query(index, condition));
             let lines = db
                 .query_all(
@@ -189,6 +192,54 @@ mod tests {
         assert_eq!(
             found.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
             ["id-99"]
+        );
+    }
+
+    /// A failure recorded with rustc's structured diagnostics and no text
+    /// signature is loaded exactly as a NULL column: an incomplete row is not
+    /// a candidate at all, even past the query's row bound, and a complete one
+    /// carries no evidence.
+    #[tokio::test]
+    async fn a_signature_less_compile_record_loads_as_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("structured-only.db"))
+            .await
+            .unwrap();
+        let structured = r#"{"kind":"failed","command":"bun run check:rust","diagnostics":[{"code":"E0061","message":"m","package":"cairn-core","primary":{"file":"src-tauri/os/cairn-core/src/lib.rs","line":5}}]}"#;
+        let signed = r#"{"kind":"failed","command":"bun run check:rust","fingerprint":{"crates":["cairn-core"],"diagnostics":[]}}"#;
+        db.execute_script(format!(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p','w','Project','cairn','/tmp/repo',1,1);
+             INSERT INTO check_result_observations
+               (id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                environment_fingerprint, exit_code, verdict, complete, reusable,
+                parser_version, result_schema_version, ran_at, duration_ms,
+                cadence, output_tail, verdict_platform, compile_diagnostic_json)
+             VALUES
+               ('complete-structured','p','base','tree','rust-lint','i2','env',1,'failed',1,1,1,1,40000000000,5,'main','','linux','{structured}'),
+               ('partial-signed','p','base','tree','rust-tests','i3','env',101,'failed',0,1,1,1,40000000000,5,'main','','linux','{signed}');
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<1100)
+             INSERT INTO check_result_observations
+               (id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                environment_fingerprint, exit_code, verdict, complete, reusable,
+                parser_version, result_schema_version, ran_at, duration_ms,
+                cadence, output_tail, verdict_platform, compile_diagnostic_json)
+             SELECT 'partial-structured-'||x,'p','base','tree','rust-tests','s'||x,'env',101,'failed',0,1,1,1,40000000000,5,'main','','linux','{structured}' FROM n;"
+        ))
+        .await
+        .unwrap();
+        let found = candidates(&db, "p", &["base".into()], 40_000_000_000)
+            .await
+            .unwrap();
+        let mut rows = found
+            .iter()
+            .map(|row| (row.id.as_str(), row.evidence.is_some()))
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            [("complete-structured", false), ("partial-signed", true)]
         );
     }
 }

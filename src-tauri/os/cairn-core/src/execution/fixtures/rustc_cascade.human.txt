@@ -1,0 +1,46 @@
+    Checking cairn-core v0.1.0 (/work/src-tauri/os/cairn-core)
+error[E0061]: this function takes 2 arguments but 1 argument was supplied
+ --> os/cairn-core/src/lib.rs:5:5
+  |
+5 |     make_key(&record.label)
+  |     ^^^^^^^^--------------- argument #2 of type `u32` is missing
+  |
+note: function defined here
+ --> os/cairn-domain/src/lib.rs:2:8
+  |
+2 | pub fn make_key(name: &str, version: u32) -> String {
+  |        ^^^^^^^^
+help: provide the argument
+  |
+5 |     make_key(&record.label, /* u32 */)
+  |                           +++++++++++
+
+error[E0308]: mismatched types
+ --> os/cairn-core/src/lib.rs:9:19
+  |
+9 |     let id: u32 = record.id;
+  |             ---   ^^^^^^^^^ expected `u32`, found `u64`
+  |             |
+  |             expected due to this
+  |
+help: you can convert a `u64` to a `u32` and panic if the converted value doesn't fit
+  |
+9 |     let id: u32 = record.id.try_into().unwrap();
+  |                            ++++++++++++++++++++
+
+error[E0308]: mismatched types
+  --> os/cairn-core/src/lib.rs:14:24
+   |
+14 |     Vec::with_capacity("eight")
+   |     ------------------ ^^^^^^^ expected `usize`, found `&str`
+   |     |
+   |     arguments to this function are incorrect
+   |
+note: associated function defined here
+  --> /rustc/8bab26f4f68e0e26f0bb7960be334d5b520ea452/library/alloc/src/vec/mod.rs:523:17
+
+Some errors have detailed explanations: E0061, E0308.
+For more information about an error, try `rustc --explain E0061`.
+error: could not compile `cairn-core` (lib) due to 3 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `cairn-core` (lib test) due to 3 previous errors

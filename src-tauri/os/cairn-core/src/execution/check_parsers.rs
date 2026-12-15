@@ -54,6 +54,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::execution::check_evidence::{EvidenceAccounting, Ingestion, NAMED_IDS, RERUN_PASS};
+use crate::execution::checks::{RustcDiagnostic, RustcSpan};
 
 /// Chars of failure detail inlined per failing check into either surface (the
 /// write-cadence inline summary and the turn-end `### Systematic checks`
@@ -203,6 +204,11 @@ pub struct ParsedCheckResult {
     /// parsed test artifact, whatever its producer wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ingestion: Option<Ingestion>,
+    /// rustc's errors with every site they name, from a Rust lane whose
+    /// compile failed (`compileDiagnostics`), as
+    /// [`compile_diagnostics_from_artifact`] admitted them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) compile_diagnostics: Vec<RustcDiagnostic>,
 }
 
 /// What a plan-audit failure's name opens with. The rest is its row's `id`.
@@ -842,6 +848,7 @@ pub(crate) fn parse_check_output(command: &str, output: &str) -> Option<ParsedCh
             phases: None,
             unverified: Some(reason),
             lint_findings: None,
+            compile_diagnostics: Vec::new(),
             plan_audit: None,
             accounting: None,
             ingestion: None,
@@ -1004,6 +1011,67 @@ fn parse_structured_artifact(clean: &str) -> Option<ParsedCheckResult> {
     }
 }
 
+/// The bounds a runner's `compileDiagnostics` is held to, the same as
+/// `COMPILE_DIAGNOSTIC_LIMITS` in `scripts/lib/adapters/clippy.ts`.
+const MAX_COMPILE_DIAGNOSTICS: usize = 200;
+const MAX_SECONDARY_SPANS: usize = 16;
+const MAX_SPAN_PATH_CHARS: usize = 4096;
+
+/// A span whose path names a site in any checkout: worktree-relative or
+/// `<external>/…`, never absolute, a drive, a backslash or a `..` step.
+fn portable_span(span: RustcSpan) -> Option<RustcSpan> {
+    let file = span.file;
+    let portable = !file.is_empty()
+        && file.chars().count() <= MAX_SPAN_PATH_CHARS
+        && !file.starts_with('/')
+        && file.as_bytes().get(1) != Some(&b':')
+        && !file.contains('\\')
+        && !file.split('/').any(|part| part == "..");
+    (portable && span.line > 0).then(|| RustcSpan {
+        file,
+        line: span.line,
+        label: span.label.map(|label| cap_chars(&label, MESSAGE_CHARS)),
+    })
+}
+
+/// The result's `compileDiagnostics`, validated where it crosses into the
+/// core: an entry whose primary site is not portable is dropped, as is any
+/// such secondary site, and every count and string is bounded. A block this
+/// core cannot read is no diagnostics, never a red.
+fn compile_diagnostics_from_artifact(value: &serde_json::Value) -> Vec<RustcDiagnostic> {
+    let Some(entries) = value
+        .get("compileDiagnostics")
+        .and_then(|entries| entries.as_array())
+    else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| serde_json::from_value::<RustcDiagnostic>(entry.clone()).ok())
+        .filter_map(|diagnostic| {
+            Some(RustcDiagnostic {
+                primary: portable_span(diagnostic.primary)?,
+                secondary: diagnostic
+                    .secondary
+                    .into_iter()
+                    .filter_map(portable_span)
+                    .take(MAX_SECONDARY_SPANS)
+                    .collect(),
+                code: diagnostic.code.map(|code| cap_chars(&code, MESSAGE_CHARS)),
+                message: cap_chars(&diagnostic.message, MESSAGE_CHARS),
+                package: diagnostic.package.filter(|name| {
+                    name.len() <= MESSAGE_CHARS
+                        && !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                }),
+            })
+        })
+        .take(MAX_COMPILE_DIAGNOSTICS)
+        .collect()
+}
+
 /// A canonical per-test result. Every count is derived from the rows, so a
 /// writer cannot claim a tally its rows do not carry.
 fn parse_test_artifact(value: &serde_json::Value, parser: &str) -> Option<ParsedCheckResult> {
@@ -1114,6 +1182,7 @@ fn parse_test_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
         failures,
         unverified: None,
         lint_findings: None,
+        compile_diagnostics: compile_diagnostics_from_artifact(value),
     })
 }
 
@@ -1184,6 +1253,7 @@ fn parse_lint_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
         plan_audit: None,
         accounting: None,
         ingestion: None,
+        compile_diagnostics: compile_diagnostics_from_artifact(value),
     })
 }
 
@@ -1229,6 +1299,7 @@ fn parse_tsc(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
         ingestion: None,
@@ -1377,6 +1448,7 @@ fn parse_vitest_json(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
         ingestion: Some(ingestion),
@@ -1485,6 +1557,7 @@ fn parse_vitest_summary(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
         ingestion: Some(ingestion),
@@ -1639,6 +1712,7 @@ fn parse_bun_test(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
         ingestion: Some(ingestion),
@@ -2009,6 +2083,7 @@ fn parse_nextest(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
         ingestion: Some(ingestion),
@@ -2187,6 +2262,7 @@ fn parse_cargo_test(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
         ingestion: Some(ingestion),
@@ -3378,6 +3454,77 @@ real work
     const ESLINT_FIXTURE: &str = include_str!("fixtures/eslint_lint_result.json");
 
     #[test]
+    fn compile_diagnostics_are_read_from_either_result_and_only_portable_sites_cross() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/rustc_cascade.diagnostics.json")).unwrap();
+        let mut expected: Vec<RustcDiagnostic> = serde_json::from_value(fixture.clone()).unwrap();
+        let mut sent = fixture.as_array().unwrap().clone();
+        let entry = |file: &str, line: u32, secondary: serde_json::Value| {
+            serde_json::json!({
+                "code": "E0425", "message": "m", "package": "cairn-core",
+                "primary": {"file": file, "line": line, "label": null},
+                "secondary": secondary,
+            })
+        };
+        for file in ["/work/a.rs", "C:/work/a.rs", "os/../a.rs", "os\\a.rs"] {
+            sent.push(entry(file, 1, serde_json::json!([])));
+        }
+        sent.push(entry("src-tauri/a.rs", 0, serde_json::json!([])));
+        sent.push(serde_json::json!({"code": "E0425"}));
+        // A machine path among the secondary sites drops that site alone.
+        sent.push(entry(
+            "src-tauri/a.rs",
+            3,
+            serde_json::json!([{"file": "/home/b/a.rs", "line": 2, "label": "x"}]),
+        ));
+        expected.push(RustcDiagnostic {
+            code: Some("E0425".into()),
+            message: "m".into(),
+            package: Some("cairn-core".into()),
+            primary: RustcSpan {
+                file: "src-tauri/a.rs".into(),
+                line: 3,
+                label: None,
+            },
+            secondary: Vec::new(),
+        });
+        let test = |diagnostics: serde_json::Value| {
+            serde_json::json!({"schemaVersion": 1, "parser": "nextest", "complete": false,
+                "selection": "filtered", "tests": [], "undeclaredSkips": 0,
+                "compileDiagnostics": diagnostics})
+        };
+        let lint = |diagnostics: serde_json::Value| {
+            serde_json::json!({"schemaVersion": 1, "parser": "rust-lint", "complete": true,
+                "selection": "unknown", "tests": [], "undeclaredSkips": 0,
+                "failures": [{"name": "src-tauri/a.rs:3 E0425", "message": "m"}],
+                "compileDiagnostics": diagnostics})
+        };
+        for (command, artifact) in [
+            (
+                "bun run test:rust",
+                test as fn(serde_json::Value) -> serde_json::Value,
+            ),
+            ("bun run check:rust", lint),
+        ] {
+            let parse = |diagnostics: serde_json::Value| {
+                parse_check_output(
+                    command,
+                    &format!("{}\n", result_line(&artifact(diagnostics).to_string())),
+                )
+                .unwrap()
+            };
+            let read = parse(serde_json::Value::Array(sent.clone()));
+            assert_eq!(read.compile_diagnostics, expected, "{command}");
+            let malformed = parse(serde_json::json!("not a list"));
+            assert!(malformed.compile_diagnostics.is_empty());
+            assert_eq!(
+                (malformed.failed, malformed.complete),
+                (read.failed, read.complete)
+            );
+        }
+    }
+
+    #[test]
     fn an_eslint_result_keeps_its_added_sites_its_tree_set_and_its_baseline() {
         let output = format!("$ bun run check:lint\n{}\n", result_line(ESLINT_FIXTURE));
         let parsed = parse_check_output("bun run check:lint", &output).unwrap();
@@ -4086,6 +4233,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
             }],
             unverified: None,
             lint_findings: None,
+            compile_diagnostics: Vec::new(),
             plan_audit: None,
             accounting: None,
             ingestion: None,
@@ -4114,6 +4262,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
             }],
             unverified: None,
             lint_findings: None,
+            compile_diagnostics: Vec::new(),
             plan_audit: None,
             accounting: None,
             ingestion: None,

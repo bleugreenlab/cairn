@@ -1713,6 +1713,31 @@ pub(crate) struct CompilerDiagnostic {
     pub(crate) labels: std::collections::BTreeSet<String>,
 }
 
+/// One source site of a compile error, as its runner named it: a
+/// worktree-relative path or `<external>/…` (`scripts/lib/adapters/clippy.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RustcSpan {
+    pub(crate) file: String,
+    pub(crate) line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+}
+
+/// A compile error from rustc's JSON, with every site it names: the primary
+/// span, and the secondary spans of the error and of its child notes, where a
+/// broken definition (`function defined here`) lives. It describes a break; the
+/// [`CompileFingerprint`] read from the text is what identifies one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RustcDiagnostic {
+    pub(crate) code: Option<String>,
+    pub(crate) message: String,
+    #[serde(default)]
+    pub(crate) package: Option<String>,
+    pub(crate) primary: RustcSpan,
+    #[serde(default)]
+    pub(crate) secondary: Vec<RustcSpan>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompileFingerprint {
     pub(crate) crates: std::collections::BTreeSet<String>,
@@ -1772,7 +1797,11 @@ pub(crate) const MAIN_COMPILE_LANES: &[&str] = &[
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum StoredCompileEvidence {
     Failed {
-        fingerprint: CompileFingerprint,
+        /// The strict text signature. `None` when only rustc's structured
+        /// diagnostics were readable, e.g. a cascade larger than the text
+        /// shows; such a record is never a hold witness or a recovery pair.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<CompileFingerprint>,
         command: String,
         #[serde(default)]
         cargo_packages: std::collections::BTreeSet<(String, String)>,
@@ -1780,6 +1809,13 @@ pub(crate) enum StoredCompileEvidence {
         /// recorded when the recorder accepted only library failures.
         #[serde(default)]
         targets: CompileTargets,
+        /// rustc's structured errors from the run's result, when it wrote them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        diagnostics: Vec<RustcDiagnostic>,
+        /// Trailing diagnostics left out to keep the record within
+        /// [`MAX_COMPILE_EVIDENCE_BYTES`].
+        #[serde(default, skip_serializing_if = "is_zero")]
+        diagnostics_omitted: usize,
     },
     Passed {
         command: String,
@@ -1788,13 +1824,34 @@ pub(crate) enum StoredCompileEvidence {
     },
 }
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+/// The largest `compile_diagnostic_json` a row stores.
+const MAX_COMPILE_EVIDENCE_BYTES: usize = 64 * 1024;
+
 impl StoredCompileEvidence {
+    /// Whether the record carries what the hold scheduler reads: a pass, or a
+    /// failure with its text signature. A failure with only structured
+    /// diagnostics reads as no record at all.
+    pub(crate) fn has_signature(&self) -> bool {
+        !matches!(
+            self,
+            Self::Failed {
+                fingerprint: None,
+                ..
+            }
+        )
+    }
+
     /// The recorded failure with each crate's target kinds. A row without
     /// kinds was recorded when only `(lib)` failures were accepted, so every
-    /// crate it names failed as a library.
+    /// crate it names failed as a library. A failure without a signature has
+    /// none to give.
     pub(crate) fn failure(&self) -> Option<CompileFailure> {
         let Self::Failed {
-            fingerprint,
+            fingerprint: Some(fingerprint),
             targets,
             ..
         } = self
@@ -1854,23 +1911,66 @@ pub(super) fn main_compile_evidence(
             if parsed.is_some_and(|result| result.is_test_runner() && result.failed > 0) {
                 return None;
             }
-            let CompileFailure {
-                fingerprint,
-                targets,
-            } = compile_failure(output, |path| {
+            let diagnostics = parsed
+                .map(|result| result.compile_diagnostics.clone())
+                .unwrap_or_default();
+            // The signature comes from the text alone. The structured list
+            // rides beside it, or stands alone when the text could not prove a
+            // complete failure (more errors than the lane's report shows).
+            let (fingerprint, targets) = match compile_failure(output, |path| {
                 (path.len() <= 4096).then(|| path.to_string())
-            })?;
+            }) {
+                Some(CompileFailure {
+                    fingerprint,
+                    targets,
+                }) => (Some(fingerprint), targets),
+                None if !diagnostics.is_empty() => (None, CompileTargets::new()),
+                None => return None,
+            };
             StoredCompileEvidence::Failed {
                 fingerprint,
                 command: command.into(),
                 cargo_packages: reported_cargo_packages(output),
                 targets,
+                diagnostics,
+                diagnostics_omitted: 0,
             }
         }
     };
-    serde_json::to_string(&evidence)
-        .ok()
-        .filter(|json| json.len() <= 64 * 1024)
+    bounded_compile_evidence(evidence)
+}
+
+/// The record's JSON within [`MAX_COMPILE_EVIDENCE_BYTES`]. Structured
+/// diagnostics are shed from the end, and counted, before the signature is
+/// given up. With every one shed the count goes too, so a signature that fit
+/// before any list existed still fits; a record left with neither a
+/// signature nor a diagnostic is none.
+fn bounded_compile_evidence(mut evidence: StoredCompileEvidence) -> Option<String> {
+    loop {
+        let json = serde_json::to_string(&evidence).ok()?;
+        if json.len() <= MAX_COMPILE_EVIDENCE_BYTES {
+            return Some(json);
+        }
+        let StoredCompileEvidence::Failed {
+            fingerprint,
+            diagnostics,
+            diagnostics_omitted,
+            ..
+        } = &mut evidence
+        else {
+            return None;
+        };
+        if diagnostics.pop().is_some() {
+            *diagnostics_omitted += 1;
+            if fingerprint.is_none() && diagnostics.is_empty() {
+                return None;
+            }
+        } else if *diagnostics_omitted > 0 {
+            *diagnostics_omitted = 0;
+        } else {
+            return None;
+        }
+    }
 }
 
 /// Cargo progress ties a package name to its measured manifest directory.
@@ -2677,9 +2777,206 @@ note: function defined here
     fn a_row_recorded_without_target_kinds_failed_as_a_library() {
         let legacy = r#"{"kind":"failed","command":"cargo check","fingerprint":{"crates":["cairn-core"],"diagnostics":[]}}"#;
         let evidence: StoredCompileEvidence = serde_json::from_str(legacy).unwrap();
+        assert!(evidence.has_signature());
         assert_eq!(
             evidence.failure().unwrap().targets,
             CompileTargets::from([("cairn-core".into(), [CompileTarget::Lib].into())])
+        );
+        assert!(matches!(
+            evidence,
+            StoredCompileEvidence::Failed { ref diagnostics, diagnostics_omitted: 0, .. }
+                if diagnostics.is_empty()
+        ));
+    }
+
+    /// rustc's real output for one cascade across a three-crate workspace
+    /// (`fixtures/rustc_cascade.cargo.jsonl` names the toolchain): what a
+    /// rust-tests run stores once it relays the rendered diagnostics, the
+    /// human `cargo check` text, and the structured list the runner extracts.
+    const NEXTEST_CASCADE: &str = include_str!("../fixtures/rustc_cascade.nextest.txt");
+    const HUMAN_CASCADE: &str = include_str!("../fixtures/rustc_cascade.human.txt");
+    const CASCADE_DIAGNOSTICS: &str = include_str!("../fixtures/rustc_cascade.diagnostics.json");
+
+    fn cascade_diagnostics() -> Vec<RustcDiagnostic> {
+        serde_json::from_str(CASCADE_DIAGNOSTICS).unwrap()
+    }
+
+    fn parsed_with(parser: &str, diagnostics: &[RustcDiagnostic]) -> ParsedCheckResult {
+        serde_json::from_value(serde_json::json!({
+            "parser": parser, "passed": 0, "failed": 0, "skipped": 0, "failures": [],
+            "compileDiagnostics": diagnostics,
+        }))
+        .unwrap()
+    }
+
+    fn stored(json: &str) -> StoredCompileEvidence {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn the_structured_list_rides_beside_the_text_signature_without_moving_it() {
+        let diagnostics = cascade_diagnostics();
+        let command = "bun run test:rust";
+        let with = main_compile_evidence(
+            "rust-tests",
+            command,
+            Some(101),
+            Some(&parsed_with("nextest", &diagnostics)),
+            NEXTEST_CASCADE,
+        )
+        .unwrap();
+        let without =
+            main_compile_evidence("rust-tests", command, Some(101), None, NEXTEST_CASCADE).unwrap();
+        let (with, without) = (stored(&with), stored(&without));
+        let failure = with
+            .failure()
+            .expect("the relayed text reconciles with its footer");
+        assert_eq!(Some(failure.clone()), without.failure());
+        assert_eq!(
+            failure.targets,
+            CompileTargets::from([("cairn-core".into(), [CompileTarget::Lib].into())])
+        );
+        let StoredCompileEvidence::Failed {
+            diagnostics: kept, ..
+        } = &with
+        else {
+            panic!("a failed record");
+        };
+        assert_eq!(kept, &diagnostics);
+        // E0061's definition, in the crate the change broke, is a child note.
+        assert!(kept[0].secondary.contains(&RustcSpan {
+            file: "src-tauri/os/cairn-domain/src/lib.rs".into(),
+            line: 2,
+            label: Some("function defined here".into()),
+        }));
+    }
+
+    #[test]
+    fn a_failure_with_only_structured_diagnostics_is_recorded_but_never_a_signature() {
+        // cargo printed each error once but counted it for `lib` and `lib
+        // test`, so the text cannot prove a complete failure.
+        assert!(compile_failure(HUMAN_CASCADE, |path| Some(path.into())).is_none());
+        let json = main_compile_evidence(
+            "rust-lint",
+            "bun run check:rust",
+            Some(1),
+            Some(&parsed_with("rust-lint", &cascade_diagnostics())),
+            HUMAN_CASCADE,
+        )
+        .unwrap();
+        assert!(!json.contains("fingerprint"), "{json}");
+        let evidence = stored(&json);
+        assert!(!evidence.has_signature());
+        assert_eq!(evidence.failure(), None);
+        assert!(matches!(
+            &evidence,
+            StoredCompileEvidence::Failed { diagnostics, targets, .. }
+                if diagnostics == &cascade_diagnostics() && targets.is_empty()
+        ));
+        assert_eq!(
+            main_compile_evidence(
+                "rust-lint",
+                "bun run check:rust",
+                Some(1),
+                Some(&parsed_with("rust-lint", &[])),
+                HUMAN_CASCADE,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_plain_text_lane_records_exactly_the_fields_it_always_did() {
+        let json = main_compile_evidence(
+            "macos-compile",
+            "cargo check",
+            Some(101),
+            None,
+            NEXTEST_CASCADE,
+        )
+        .unwrap();
+        let mut keys = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&json)
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "cargo_packages",
+                "command",
+                "fingerprint",
+                "kind",
+                "targets"
+            ]
+        );
+        assert_eq!(serde_json::to_string(&stored(&json)).unwrap(), json);
+    }
+
+    #[test]
+    fn an_oversized_record_sheds_diagnostics_before_its_signature() {
+        let mut big = cascade_diagnostics().remove(0);
+        let many = (0..12)
+            .map(|index| {
+                big.message = format!("{index}{}", "x".repeat(8_000));
+                big.clone()
+            })
+            .collect::<Vec<_>>();
+        let json = main_compile_evidence(
+            "rust-lint",
+            "bun run check:rust",
+            Some(1),
+            Some(&parsed_with("rust-lint", &many)),
+            NEXTEST_CASCADE,
+        )
+        .unwrap();
+        assert!(json.len() <= MAX_COMPILE_EVIDENCE_BYTES);
+        let evidence = stored(&json);
+        assert!(evidence.failure().is_some());
+        let StoredCompileEvidence::Failed {
+            diagnostics,
+            diagnostics_omitted,
+            ..
+        } = &evidence
+        else {
+            panic!("a failed record");
+        };
+        assert!(*diagnostics_omitted > 0);
+        assert_eq!(diagnostics.len() + diagnostics_omitted, many.len());
+        assert_eq!(diagnostics[..], many[..diagnostics.len()]);
+        // A signature that fit by fewer bytes than the omission count costs
+        // is kept as it was recorded before the list existed.
+        let signed =
+            |command: String, diagnostics: Vec<RustcDiagnostic>| StoredCompileEvidence::Failed {
+                fingerprint: stored(&json).failure().map(|failure| failure.fingerprint),
+                command,
+                cargo_packages: Default::default(),
+                targets: CompileTargets::new(),
+                diagnostics,
+                diagnostics_omitted: 0,
+            };
+        let base = serde_json::to_string(&signed(String::new(), Vec::new()))
+            .unwrap()
+            .len();
+        let tight = "c".repeat(MAX_COMPILE_EVIDENCE_BYTES - base - 3);
+        let kept = bounded_compile_evidence(signed(tight.clone(), many.clone())).unwrap();
+        assert_eq!(kept.len(), MAX_COMPILE_EVIDENCE_BYTES - 3);
+        assert_eq!(
+            kept,
+            serde_json::to_string(&signed(tight, Vec::new())).unwrap()
+        );
+        // With no signature to keep, a record that sheds every diagnostic is none.
+        big.message = "x".repeat(MAX_COMPILE_EVIDENCE_BYTES);
+        assert_eq!(
+            main_compile_evidence(
+                "rust-lint",
+                "bun run check:rust",
+                Some(1),
+                Some(&parsed_with("rust-lint", &[big])),
+                HUMAN_CASCADE,
+            ),
+            None
         );
     }
 

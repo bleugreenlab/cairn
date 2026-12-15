@@ -247,6 +247,7 @@ fn assert_only_a_clean_tree_is_reusable(parser: &str, command: &str) {
         plan_audit: None,
         accounting: None,
         ingestion: None,
+        compile_diagnostics: Vec::new(),
     };
     assert!(
         check_reuse_decision(command, None, Some(&lint(Some(Vec::new())))).reusable,

@@ -134,6 +134,7 @@ checks:
     - scripts/rust-cache-env.ts
     - scripts/lib/check-base.ts
     - scripts/lib/extra-inputs.ts
+    - scripts/lib/adapters/clippy.ts
     - scripts/lib/findings.ts
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
@@ -215,6 +216,7 @@ checks:
     - scripts/rust-cache-env.ts
     - scripts/lib/check-base.ts
     - scripts/lib/extra-inputs.ts
+    - scripts/lib/adapters/clippy.ts
     - scripts/lib/findings.ts
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
@@ -299,6 +301,7 @@ checks:
     - scripts/rust-cache-env.ts
     - scripts/lib/check-base.ts
     - scripts/lib/extra-inputs.ts
+    - scripts/lib/adapters/clippy.ts
     - scripts/lib/findings.ts
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts

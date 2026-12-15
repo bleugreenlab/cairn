@@ -529,10 +529,12 @@ note: function defined here
         let output = format!("{SOURCE_ERROR}error: could not compile \x60cairn-core\x60 (lib) due to 1 previous error");
         let failure = compile_failure(&output, |path| Some(path.into())).unwrap();
         serde_json::to_string(&super::super::StoredCompileEvidence::Failed {
-            fingerprint: failure.fingerprint,
+            fingerprint: Some(failure.fingerprint),
             command: MAIN_COMPILE_COMMAND.into(),
             cargo_packages: BTreeSet::new(),
             targets: failure.targets,
+            diagnostics: Vec::new(),
+            diagnostics_omitted: 0,
         })
         .unwrap()
     }
@@ -1581,8 +1583,28 @@ error: script \"check:rust\" exited with code 1
 ";
 
     /// The result file `scripts/check-rust.ts` hands back for 380168: the
-    /// compiler error is the lint result's one failure.
-    const RUST_LINT_380168_RESULT: &str = r#"CAIRN_CHECK_RESULT_JSON={"schemaVersion":1,"parser":"rust-lint","complete":true,"selection":"unknown","tests":[],"undeclaredSkips":0,"failures":[{"name":"src-tauri/os/cairn-resources/src/node.rs:6269 E0425","message":"cannot find function `read_issue` in module `super::super::issue`"}]}"#;
+    /// compiler error is the lint result's one failure, and rustc's structured
+    /// form of it rides beside.
+    const RUST_LINT_380168_RESULT: &str = r#"CAIRN_CHECK_RESULT_JSON={"schemaVersion":1,"parser":"rust-lint","complete":true,"selection":"unknown","tests":[],"undeclaredSkips":0,"failures":[{"name":"src-tauri/os/cairn-resources/src/node.rs:6269 E0425","message":"cannot find function `read_issue` in module `super::super::issue`"}],"compileDiagnostics":[{"code":"E0425","message":"cannot find function `read_issue` in module `super::super::issue`","package":"cairn-resources","primary":{"file":"src-tauri/os/cairn-resources/src/node.rs","line":6269,"label":"not found in `super::super::issue`"},"secondary":[]}]}"#;
+
+    /// The result file `scripts/test-rust-nextest.ts` hands back for 380956's
+    /// compile-blocked run, with rustc's structured form of its error.
+    const RUST_TESTS_380956_RESULT: &str = r#"CAIRN_CHECK_RESULT_JSON={"schemaVersion":1,"parser":"nextest","complete":false,"selection":"full","tests":[],"undeclaredSkips":0,"report":"nextest enumeration: 0 passed, 0 failed, 0 skipped, 0 deferred; 0 filtered skips\nnextest Summary unavailable","accounting":{"version":1,"inventory":{"state":"unavailable","reason":"nextest enumerates its test binaries when it runs; the runner takes no list before the run"},"passes":[{"pass":"full","processes":1,"started":0,"enumerated":{"passed":0,"failed":0,"skipped":0,"deferred":0},"unresolved":0,"unresolvedIds":[],"runner":null,"runnerReconciled":null,"filteredSkips":0,"skipWitnesses":0,"terminalWithoutStart":0,"retried":0,"collectionFailures":0,"stderrOnlyFailures":0}],"transfers":{"selfSkips":0,"ledgerOnlySkips":0,"tierOverlap":0,"rerunSuperseded":0,"rerunDeclined":0},"final":{"passed":0,"failed":0,"skipped":0,"deferred":0,"rows":0,"duplicateIds":0},"blockedBy":"compile"},"compileDiagnostics":[{"code":"E0061","message":"this function takes 4 arguments but 3 arguments were supplied","package":"cairn-core","primary":{"file":"src-tauri/os/cairn-core/src/search/web.rs","line":638,"label":null},"secondary":[{"file":"src-tauri/os/cairn-core/src/search/web.rs","line":642,"label":"argument #4 of type `BodyFormat` is missing"},{"file":"src-tauri/os/cairn-common/src/read.rs","line":617,"label":"associated function defined here"}]}]}"#;
+
+    /// A main rust-lint report of a cascade larger than it shows (as
+    /// `scripts/lib/rust-compile-report.ts` caps it), with the result file's
+    /// structured list of every error. The text proves no complete failure.
+    const RUST_LINT_CASCADE: &str = "\
+❌ clippy: the compile failed; showing compiler diagnostics (12 reported).
+error[E0061]: this function takes 4 arguments but 3 arguments were supplied
+   --> os/cairn-core/src/search/web.rs:638:31
+… 11 more compiler diagnostic(s) not shown
+
+stderr:
+error: could not compile `cairn-core` (lib test) due to 12 previous errors
+error: script \"check:rust\" exited with code 1
+";
+    const RUST_LINT_CASCADE_RESULT: &str = r#"CAIRN_CHECK_RESULT_JSON={"schemaVersion":1,"parser":"rust-lint","complete":true,"selection":"unknown","tests":[],"undeclaredSkips":0,"failures":[{"name":"src-tauri/os/cairn-core/src/search/web.rs:638 E0061","message":"this function takes 4 arguments but 3 arguments were supplied"}],"compileDiagnostics":[{"code":"E0061","message":"this function takes 4 arguments but 3 arguments were supplied","package":"cairn-core","primary":{"file":"src-tauri/os/cairn-core/src/search/web.rs","line":638,"label":null},"secondary":[{"file":"src-tauri/os/cairn-common/src/read.rs","line":617,"label":"associated function defined here"}]}]}"#;
 
     // Observation 380956: main's rust-tests full run at 45c57bf on 12-12, the
     // `cargo test --no-run` compile. As above, only the elided `Compiling`
@@ -2019,13 +2041,31 @@ error: script \"test:rust:full\" exited with code 101
                 plan: lane_plan("rust-tests", "bun run test:rust:full", "linux"),
                 input: "main-rust-tests".into(),
                 exit: 101,
-                output: RUST_TESTS_380956.into(),
+                output: format!("{RUST_TESTS_380956}{RUST_TESTS_380956_RESULT}\n"),
             }],
             "linux",
         )
         .await;
         let (core_break, complete) = stored("rust-tests", c1.clone()).await;
         assert_eq!(complete, 0, "a compile-blocked test run is incomplete");
+        // The incomplete row carries its result's structured list beside the
+        // signature every decision below reads.
+        let recorded: StoredCompileEvidence = serde_json::from_str(
+            &db.query_opt_text(
+                "SELECT compile_diagnostic_json FROM check_result_observations
+                 WHERE check_name='rust-tests' AND commit_sha=?1",
+                (c1.clone(),),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            &recorded,
+            StoredCompileEvidence::Failed { fingerprint: Some(_), diagnostics, .. }
+                if diagnostics[0].secondary[1].file == "src-tauri/os/cairn-common/src/read.rs"
+        ));
         assert_eq!(
             core_break.targets,
             CompileTargets::from([("cairn-core".into(), [CompileTarget::LibTest].into())])
@@ -2040,6 +2080,42 @@ error: script \"test:rust:full\" exited with code 101
             "the note's site in the callee's crate is kept: {:?}",
             diagnostic.sites
         );
+
+        // Main's rust-lint at c1 reporting a cascade larger than its text
+        // shows: the row carries rustc's structured list and no signature,
+        // and it holds nothing.
+        run_lanes(
+            &db,
+            None,
+            CheckConsumer::MainCadence,
+            &c1,
+            "a2",
+            &[FakeLane {
+                plan: lane_plan("rust-lint", "bun run check:rust", "linux"),
+                input: "main-rust-lint-c1-cascade".into(),
+                exit: 1,
+                output: format!("{RUST_LINT_CASCADE}{RUST_LINT_CASCADE_RESULT}\n"),
+            }],
+            "linux",
+        )
+        .await;
+        let cascade: StoredCompileEvidence = serde_json::from_str(
+            &db.query_opt_text(
+                "SELECT compile_diagnostic_json FROM check_result_observations
+                 WHERE check_name='rust-lint' AND commit_sha=?1",
+                (c1.clone(),),
+            )
+            .await
+            .unwrap()
+            .expect("the structured list is recorded where the text proved nothing"),
+        )
+        .unwrap();
+        assert!(!cascade.has_signature());
+        assert!(matches!(
+            &cascade,
+            StoredCompileEvidence::Failed { diagnostics, .. }
+                if diagnostics[0].secondary[0].file == "src-tauri/os/cairn-common/src/read.rs"
+        ));
 
         // Another command's break does not hold rust-lint: which targets
         // clippy enables (a `required-features` test, say) is not modeled.
@@ -2159,6 +2235,24 @@ error: script \"test:rust:full\" exited with code 101
         )
         .await;
         let (resources_break, _) = stored("rust-lint", c2.clone()).await;
+        // The structured list rides beside the signature; every hold below is
+        // decided exactly as it was before rust-lint wrote one.
+        let recorded: StoredCompileEvidence = serde_json::from_str(
+            &db.query_opt_text(
+                "SELECT compile_diagnostic_json FROM check_result_observations
+                 WHERE check_name='rust-lint' AND commit_sha=?1",
+                (c2.clone(),),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            &recorded,
+            StoredCompileEvidence::Failed { fingerprint: Some(_), diagnostics, .. }
+                if diagnostics.len() == 1 && diagnostics[0].package.as_deref() == Some("cairn-resources")
+        ));
         assert_eq!(
             resources_break.targets,
             CompileTargets::from([("cairn-resources".into(), [CompileTarget::LibTest].into())])
@@ -2404,10 +2498,12 @@ error: script \"test:rust:full\" exited with code 101
             );
             let failure = compile_failure(&output, |path| Some(path.into())).unwrap();
             serde_json::to_string(&super::super::StoredCompileEvidence::Failed {
-                fingerprint: failure.fingerprint,
+                fingerprint: Some(failure.fingerprint),
                 command: command.into(),
                 cargo_packages: BTreeSet::new(),
                 targets: failure.targets,
+                diagnostics: Vec::new(),
+                diagnostics_omitted: 0,
             })
             .unwrap()
         };

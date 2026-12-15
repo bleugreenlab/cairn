@@ -1,0 +1,31 @@
+[
+  {
+    "code": "E0061",
+    "message": "this function takes 2 arguments but 1 argument was supplied",
+    "package": "cairn-core",
+    "primary": { "file": "src-tauri/os/cairn-core/src/lib.rs", "line": 5, "label": null },
+    "secondary": [
+      { "file": "src-tauri/os/cairn-core/src/lib.rs", "line": 5, "label": "argument #2 of type `u32` is missing" },
+      { "file": "src-tauri/os/cairn-domain/src/lib.rs", "line": 2, "label": "function defined here" }
+    ]
+  },
+  {
+    "code": "E0308",
+    "message": "mismatched types",
+    "package": "cairn-core",
+    "primary": { "file": "src-tauri/os/cairn-core/src/lib.rs", "line": 9, "label": "expected `u32`, found `u64`" },
+    "secondary": [
+      { "file": "src-tauri/os/cairn-core/src/lib.rs", "line": 9, "label": "expected due to this" }
+    ]
+  },
+  {
+    "code": "E0308",
+    "message": "mismatched types",
+    "package": "cairn-core",
+    "primary": { "file": "src-tauri/os/cairn-core/src/lib.rs", "line": 14, "label": "expected `usize`, found `&str`" },
+    "secondary": [
+      { "file": "src-tauri/os/cairn-core/src/lib.rs", "line": 14, "label": "arguments to this function are incorrect" },
+      { "file": "<external>/library/alloc/src/vec/mod.rs", "line": 523, "label": "associated function defined here" }
+    ]
+  }
+]
