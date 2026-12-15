@@ -242,6 +242,11 @@ impl Fleet {
         let containment_changed =
             advertisement.capabilities.containment != entry.advertisement.capabilities.containment;
         let was_stale = executor_link_status(entry, unix_time_ms()) == ExecutorHealthStatus::Stale;
+        if !entry.colocated
+            && entry.advertisement.identity.display_name != advertisement.identity.display_name
+        {
+            self.remember_remote_advertised_name(executor_id, &advertisement.identity.display_name);
+        }
         entry.advertisement = Arc::new(advertisement);
         entry.last_progress_unix_ms = unix_time_ms();
         update(entry);

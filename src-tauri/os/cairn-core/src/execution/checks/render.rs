@@ -830,7 +830,9 @@ pub(super) fn summary_annotation(o: &CheckOutcome) -> Option<String> {
     } else if let Some(kind) = o.failure_kind {
         // A classified death renders as itself, never a zero-failure assertion
         // count the agent would chase into tests that never failed.
-        if kind == CheckFailureKind::Cancelled {
+        if kind == CheckFailureKind::UnknownExecutorName && !o.output_tail.is_empty() {
+            parts.push(o.output_tail.clone());
+        } else if kind == CheckFailureKind::Cancelled {
             parts.push(
                 o.not_recorded
                     .clone()

@@ -668,7 +668,9 @@ pub(super) async fn record(
 ) -> DbResult<Recorded> {
     if matches!(
         report.verdict,
-        CadenceVerdict::Cancelled { .. } | CadenceVerdict::AwaitingAdoption { .. }
+        CadenceVerdict::Cancelled { .. }
+            | CadenceVerdict::AwaitingAdoption { .. }
+            | CadenceVerdict::ConfigurationWarning { .. }
     ) {
         return Ok(Recorded::default());
     }

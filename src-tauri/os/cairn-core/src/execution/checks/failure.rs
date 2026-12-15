@@ -909,6 +909,8 @@ pub enum CheckExecutionFailure {
     /// failure preceded it. The sentence names what was asked for and what the
     /// fleet has instead.
     NotPlaceable(String),
+    /// The requested executor name does not exist in this runner's fleet.
+    UnknownExecutorName(String),
     /// Submission declined to offer this command to placement because the
     /// project's canonical execution policy does not load in this build, which
     /// refuses every execution in the project. Nothing ran; the sentence names
@@ -966,6 +968,8 @@ pub enum CheckFailureKind {
     /// Nothing ran: this is the absence of a verdict until such a machine
     /// attaches, not a failure of anything.
     NotPlaceable,
+    /// The check pins a name this runner has not enrolled; nothing ran.
+    UnknownExecutorName,
     /// The project's `.cairn/config.yaml` does not load in this build, so
     /// placement refuses every execution in the project and the check was
     /// never offered to it. Like [`Self::NotPlaceable`], the absence of a
@@ -998,6 +1002,7 @@ impl CheckFailureKind {
                 | CheckFailureKind::Capacity
                 | CheckFailureKind::RunnerError
                 | CheckFailureKind::NotPlaceable
+                | CheckFailureKind::UnknownExecutorName
                 | CheckFailureKind::ConfigUnreadable
         )
     }
@@ -1008,7 +1013,9 @@ impl CheckFailureKind {
     pub(crate) fn attempted_nothing(self) -> bool {
         matches!(
             self,
-            CheckFailureKind::NotPlaceable | CheckFailureKind::ConfigUnreadable
+            CheckFailureKind::NotPlaceable
+                | CheckFailureKind::UnknownExecutorName
+                | CheckFailureKind::ConfigUnreadable
         )
     }
 
@@ -1037,6 +1044,7 @@ impl CheckFailureKind {
             CheckFailureKind::Capacity => "capacity",
             CheckFailureKind::RunnerError => "runner_error",
             CheckFailureKind::NotPlaceable => "not_placeable",
+            CheckFailureKind::UnknownExecutorName => "unknown_executor_name",
             CheckFailureKind::ConfigUnreadable => "config_unreadable",
             CheckFailureKind::Cancelled => "cancelled",
             CheckFailureKind::BaseCompileHeld => "base_compile_held",
@@ -1059,6 +1067,7 @@ impl CheckFailureKind {
             "capacity" => Some(CheckFailureKind::Capacity),
             "runner_error" => Some(CheckFailureKind::RunnerError),
             "not_placeable" => Some(CheckFailureKind::NotPlaceable),
+            "unknown_executor_name" => Some(CheckFailureKind::UnknownExecutorName),
             "config_unreadable" => Some(CheckFailureKind::ConfigUnreadable),
             "cancelled" => Some(CheckFailureKind::Cancelled),
             _ => None,
@@ -1090,6 +1099,9 @@ impl CheckFailureKind {
             CheckFailureKind::RunnerError => "test runner failed".to_string(),
             CheckFailureKind::NotPlaceable => {
                 "not placeable — no machine in the fleet can run it".to_string()
+            }
+            CheckFailureKind::UnknownExecutorName => {
+                "Configuration error: unknown executor.name".to_string()
             }
             CheckFailureKind::ConfigUnreadable => {
                 "not run — this build cannot read the project's .cairn/config.yaml".to_string()

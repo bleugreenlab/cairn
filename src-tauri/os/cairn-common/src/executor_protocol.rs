@@ -11922,6 +11922,13 @@ pub struct LearnedResourceEstimate {
 /// executor; it sees that executor's blips as storage failures, as it
 /// always has.
 ///
+/// cairn/9342 does not move the number. The runner uses the display name
+/// already carried in the executor's advertisement to explain an unknown
+/// check pin, and remembers that label after the link drops. The enrolled
+/// name still addresses the machine; the reported label is not an alias.
+/// The refusal is local and precedes placement, so an older executor reads
+/// and sends the same frames with the same meaning.
+///
 /// Version 205 (cairn/9431) carries merge-queue batch lanes (tenet 1547):
 /// the [`PlacementWorkClass::MergeQueue`] class; [`CellRequest::sticky_hold_ms`],
 /// which pins the cell a lane's affinity key claims against idle-ceiling and

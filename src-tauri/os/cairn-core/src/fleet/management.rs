@@ -33,7 +33,7 @@
 //! and removal exceptions additionally require the typed actors derived here;
 //! an anonymous installation's fleet-management gate grants neither authority.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
@@ -1229,21 +1229,88 @@ pub async fn rename(
     reference: &str,
     new_name: &str,
 ) -> Result<RemoteExecutorMutationResult, String> {
+    let (result, _, _) = rename_enrolled(orch, reference, new_name).await?;
+    Ok(result)
+}
+
+async fn rename_enrolled(
+    orch: &Orchestrator,
+    reference: &str,
+    new_name: &str,
+) -> Result<(RemoteExecutorMutationResult, String, String), String> {
     let executor_id = resolve_executor_reference(orch, reference)?;
+    let old_name = public_name(orch, &executor_id);
     let result = orch
         .fleet
         .management()
         .lifecycle()?
         .rename(&executor_id, new_name)
         .await?;
-    crate::fleet::placement_default::follow_rename_everywhere(
-        orch,
-        &executor_id,
-        &public_name(orch, &executor_id),
-    )
-    .await;
+    let canonical_name = public_name(orch, &executor_id);
+    crate::fleet::placement_default::follow_rename_everywhere(orch, &executor_id, &canonical_name)
+        .await;
     let _ = orch.services.emitter.emit_empty(ENROLLMENT_CHANGED_EVENT);
-    Ok(result)
+    Ok((result, old_name, canonical_name))
+}
+
+/// Rename for the resource patch, returning the canonical address and any stale check pins.
+pub async fn rename_with_check_warnings(
+    orch: &Orchestrator,
+    reference: &str,
+    new_name: &str,
+) -> Result<(String, Vec<String>), String> {
+    let (_, old_name, canonical_name) = rename_enrolled(orch, reference, new_name).await?;
+    let warnings = if executor_names_match(&old_name, &canonical_name) {
+        Vec::new()
+    } else {
+        stale_check_pins(orch, &old_name)
+            .await
+            .into_iter()
+            .map(|(project, suite)| {
+                format!("Warning: {project} / {suite} still pins executor.name '{old_name}'; update it to '{canonical_name}'.")
+            })
+            .collect()
+    };
+    Ok((canonical_name, warnings))
+}
+
+async fn stale_check_pins(orch: &Orchestrator, old_name: &str) -> BTreeSet<(String, String)> {
+    let mut pins = BTreeSet::new();
+    for db in orch.db.all_dbs().await {
+        let projects = db
+            .query_all(
+                "SELECT id, key FROM projects WHERE repo_path != '' AND default_branch IS NOT NULL",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await;
+        let projects = match projects {
+            Ok(projects) => projects,
+            Err(error) => {
+                log::warn!("Cannot scan project check pins after executor rename: {error}");
+                continue;
+            }
+        };
+        for (id, key) in projects {
+            let declared = match crate::projects::declared_checks(orch, &id).await {
+                Ok(declared) => declared,
+                Err(error) => {
+                    log::debug!("Cannot inspect {key} check pins after executor rename: {error}");
+                    continue;
+                }
+            };
+            for (suite, check) in declared.checks {
+                if check
+                    .executor
+                    .and_then(|selector| selector.name)
+                    .is_some_and(|pin| executor_names_match(&pin, old_name))
+                {
+                    pins.insert((key.clone(), suite));
+                }
+            }
+        }
+    }
+    pins
 }
 
 /// Remove a machine and revoke its enrollment, once it is empty.

@@ -127,6 +127,45 @@ pub(crate) fn resolve_check_placement(
     }
 }
 
+/// Why a request's own machine name (explicit, or inherited from a batch pin)
+/// cannot be honoured: `unknown_name` says it names no enrolled executor.
+///
+/// Only a configured `executor.name` describes the lane, so only a configured
+/// pin may record the lane's configuration warning. A request's name is the
+/// requester's mistake and is answered to the requester alone.
+pub(crate) fn unknown_request_pin(
+    pin: &CheckPlacementOverride,
+    unknown_name: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let name = pin.selector.name.as_deref()?;
+    let reason = unknown_name(name)?;
+    let origin = match pin.source {
+        CheckSelectorSource::Explicit => "the requested executor",
+        CheckSelectorSource::Inherited => "the batch's executor pin",
+    };
+    Some(format!(
+        "{origin} names no enrolled machine. {reason} The suite's configuration is unaffected."
+    ))
+}
+
+/// [`unknown_request_pin`] for a request name that placement would actually
+/// use. A configured `executor.name` owns the lane's warning, and an inherited
+/// pin the configuration dropped never reaches placement, so neither is the
+/// request's to refuse.
+pub(crate) fn unknown_applied_request_pin(
+    check: &CheckCommand,
+    effective: &EffectiveCheckPlacement,
+    pin: &CheckPlacementOverride,
+    unknown_name: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let configured_name = check.executor.as_ref().and_then(|s| s.name.as_deref());
+    let applied_name = effective.selector.as_ref().and_then(|s| s.name.as_deref());
+    if configured_name.is_some() || applied_name.is_none() {
+        return None;
+    }
+    unknown_request_pin(pin, unknown_name)
+}
+
 /// Refuse an incompatible explicit pin and point to suites that can take it.
 pub(super) fn validate_requested_placement(
     checks: &std::collections::HashMap<String, CheckCommand>,
@@ -296,6 +335,58 @@ mod tests {
             source,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_unknown_request_name_is_refused_by_source_and_an_os_pin_never_is() {
+        let unknown =
+            |name: &str| (name == "typo").then(|| "Unknown executor.name 'typo'.".to_string());
+        let explicit =
+            unknown_request_pin(&name("typo", CheckSelectorSource::Explicit), unknown).unwrap();
+        assert!(
+            explicit.starts_with(
+                "the requested executor names no enrolled machine. Unknown executor.name 'typo'."
+            ),
+            "{explicit}"
+        );
+        let inherited =
+            unknown_request_pin(&name("typo", CheckSelectorSource::Inherited), unknown).unwrap();
+        assert!(
+            inherited.starts_with("the batch's executor pin"),
+            "{inherited}"
+        );
+        assert_eq!(
+            unknown_request_pin(&name("bginf-halo", CheckSelectorSource::Explicit), unknown),
+            None
+        );
+        assert_eq!(
+            unknown_request_pin(&os("linux", CheckSelectorSource::Explicit), |_| Some(
+                "x".into()
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn only_an_applied_request_name_is_the_requests_to_refuse() {
+        let unknown = |name: &str| Some(format!("Unknown executor.name '{name}'."));
+        let applied = |check: &CheckCommand, pin: &CheckPlacementOverride| {
+            let effective = resolve_check_placement("x", check, Some(pin), |_| None).unwrap();
+            unknown_applied_request_pin(check, &effective, pin, unknown)
+        };
+        let open = check("command: x\n");
+        let typo = name("typo", CheckSelectorSource::Explicit);
+        applied(&open, &typo).unwrap();
+        applied(&open, &name("typo", CheckSelectorSource::Inherited)).unwrap();
+        // The configured name owns the lane's warning, even when the request repeats it.
+        let pinned = check("command: x\nexecutor:\n  name: typo\n");
+        assert_eq!(applied(&pinned, &typo), None);
+        // An inherited name the configuration dropped never reached placement.
+        let other = check("command: x\nexecutor:\n  name: bgsrv\n");
+        assert_eq!(
+            applied(&other, &name("typo", CheckSelectorSource::Inherited)),
+            None
+        );
     }
 
     #[test]

@@ -1016,13 +1016,29 @@ impl From<CheckResultCacheEntry> for LaneRow {
 /// selected nothing says nothing about inputs another run already judged, so it
 /// must not turn a recorded pass red, or a red into silence. Within one class
 /// the newest row wins, and arrival order breaks ties. Only when no row answers
-/// does the newest attempt stand alone, rendered as itself.
+/// does the newest attempt stand alone, rendered as itself. An unknown
+/// executor pin is an exception: until a newer answer is recorded, a past
+/// verdict must not stand in for the currently invalid placement contract.
+/// Only a configured `executor.name` records that row; a request's own unknown
+/// name is refused at filing and answered without one
+/// (`check_placement::unknown_request_pin`), so a one-off typo cannot hide the
+/// lane's verdict.
 pub(crate) fn select_lane_row(
     rows: impl IntoIterator<Item = CheckResultCacheEntry>,
 ) -> Option<LaneRow> {
     let mut best: Option<(bool, CheckResultCacheEntry)> = None;
     let mut newest_attempt: Option<CheckResultCacheEntry> = None;
+    let mut configuration_warning: Option<CheckResultCacheEntry> = None;
     for row in rows {
+        if row_kind_is(&row, CheckFailureKind::UnknownExecutorName) {
+            if configuration_warning
+                .as_ref()
+                .is_none_or(|warning| warning.ran_at < row.ran_at)
+            {
+                configuration_warning = Some(row);
+            }
+            continue;
+        }
         let answers = entry_existence(&row).answers_the_lane();
         if !answers
             && newest_attempt
@@ -1037,6 +1053,12 @@ pub(crate) fn select_lane_row(
         if outranks {
             best = Some((answers, row));
         }
+    }
+    if let Some(warning) = configuration_warning.filter(|warning| {
+        best.as_ref()
+            .is_none_or(|(_, row)| warning.ran_at >= row.ran_at)
+    }) {
+        return Some(warning.into());
     }
     let (answers, row) = best?;
     let newer_attempt = newest_attempt.filter(|attempt| answers && attempt.ran_at > row.ran_at);
@@ -3434,6 +3456,8 @@ async fn project_compile_holds(
         // A hold replaces the inherited cache answer, not work actually
         // running or a newer independent verdict on this tree.
         if status.state == NodeCheckState::Running
+            || status.failure_kind.as_deref()
+                == Some(CheckFailureKind::UnknownExecutorName.as_str())
             || (matches!(
                 status.state,
                 NodeCheckState::Passed | NodeCheckState::Failed
@@ -3867,6 +3891,12 @@ pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<Strin
     }
     // Checked ahead of suppression: a head row that was bounded earlier and is
     // now not attempted at all says the newer, more useful thing.
+    if status.failure_kind.as_deref() == Some(CheckFailureKind::UnknownExecutorName.as_str()) {
+        return Some(annotation_with_notice(
+            configuration_warning(status.output_tail.as_deref()).to_string(),
+            status,
+        ));
+    }
     if status.failure_kind.as_deref() == Some(CheckFailureKind::NotPlaceable.as_str()) {
         return Some(annotation_with_notice(
             not_placeable_annotation(status.output_tail.as_deref()),
@@ -4122,6 +4152,13 @@ fn not_placeable_annotation(output_tail: Option<&str>) -> String {
 const UNREADABLE_CONFIG_ANNOTATION: &str =
     "not run — this build cannot read the project's .cairn/config.yaml; runs once it loads";
 
+fn configuration_warning(output_tail: Option<&str>) -> &str {
+    output_tail
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or("Configuration error: unknown executor.name")
+}
+
 fn row_kind_is(row: &CheckResultCacheEntry, kind: CheckFailureKind) -> bool {
     row.failure_kind.as_deref() == Some(kind.as_str())
 }
@@ -4237,9 +4274,10 @@ async fn wake_compile_holds(
             .is_some_and(|check| check.when == CheckWhen::Review);
         let answered = lanes.iter().any(|lane| {
             &lane.row.check_name == name
-                && record
-                    .held_at_ms
-                    .is_some_and(|held_at| lane.row.ran_at >= held_at)
+                && (row_kind_is(&lane.row, CheckFailureKind::UnknownExecutorName)
+                    || record
+                        .held_at_ms
+                        .is_some_and(|held_at| lane.row.ran_at >= held_at))
         });
         if !review || answered || held.iter().any(|(lane, _)| lane == name) {
             continue;
@@ -4469,12 +4507,15 @@ pub(crate) fn format_check_wake_body(
     let mut not_applicable: Vec<String> = Vec::new();
     let mut unplaceable: Vec<String> = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
+    let mut configuration_warnings = Vec::new();
     for lane in &lanes {
         let row = &lane.row;
         // Never offered to placement: listed by why, apart from every bucket
         // that counts a run.
         if row_attempted_nothing(row) {
-            if row_kind_is(row, CheckFailureKind::ConfigUnreadable) {
+            if row_kind_is(row, CheckFailureKind::UnknownExecutorName) {
+                configuration_warnings.push(row);
+            } else if row_kind_is(row, CheckFailureKind::ConfigUnreadable) {
                 unreadable.push(row.check_name.clone());
             } else {
                 unplaceable.push(row.check_name.clone());
@@ -4611,6 +4652,13 @@ pub(crate) fn format_check_wake_body(
         out.push_str(&format!(
             "\n- not applicable (nothing in their domain changed): {}",
             join_capped(&not_applicable, WAKE_ROLLUP_NAMES)
+        ));
+    }
+    for row in configuration_warnings {
+        out.push_str(&format!(
+            "\n- ⚠ {}: {}",
+            row.check_name,
+            configuration_warning(Some(&row.output_tail)),
         ));
     }
     for (names, why) in [
@@ -5858,6 +5906,31 @@ mod tests {
         );
         let annotation = format_status_annotation(&status).unwrap_or_default();
         (status.state, annotation)
+    }
+
+    #[test]
+    fn unknown_executor_name_is_a_warning_and_does_not_borrow_an_older_green() {
+        let mut green = verdict_row("lint", true);
+        green.ran_at = 1;
+        let cause =
+            "Configuration error: Unknown executor.name 'old-name'. Enrolled names: new-name.";
+        let mut warning = died_row("lint", CheckFailureKind::UnknownExecutorName, 2);
+        warning.output_tail = cause.into();
+        let lane = select_lane_row([green.clone(), warning.clone()]).unwrap();
+        assert_eq!(lane.row, warning);
+        assert_eq!(
+            annotate(&warning),
+            (NodeCheckState::Unverified, cause.to_string())
+        );
+        let rollup = wake([warning.clone()]).unwrap();
+        assert!(rollup.contains(cause), "{rollup}");
+        assert!(rollup.contains("no lane holds a verdict"), "{rollup}");
+        assert!(!rollup.contains("not placeable"), "{rollup}");
+        green.ran_at = 3;
+        assert_eq!(
+            select_lane_row([green.clone(), warning]).unwrap().row,
+            green
+        );
     }
 
     /// The cairn/4820 shape: a passing rust-lint row once rendered

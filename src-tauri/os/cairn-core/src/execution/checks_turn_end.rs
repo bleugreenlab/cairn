@@ -1694,6 +1694,14 @@ async fn deliver_turn_check_outcomes(
     // and because it re-executes on every evaluation, it asks repeatedly. That is
     // the loop this cadence kept generating (CAIRN-3245).
     let notice = TurnCheckNotice::of(tree_hash, outcomes);
+    // A warning is passive and independent of the verdict notice. It must
+    // neither impersonate a recovery nor hide an actual red-to-green change.
+    let warning_delivery = if let Some(warning) = configuration_warning_notice(outcomes) {
+        let key = format!("turn-checks-configuration:{checks_uri}");
+        Some(persist_check_delivery_under(db, recipient, checks_uri, &key, &warning, true).await?)
+    } else {
+        None
+    };
     if !notice.red
         && outcomes
             .iter()
@@ -1717,7 +1725,20 @@ async fn deliver_turn_check_outcomes(
             wake,
         });
     }
-    let (delivery, wake) = persist_turn_check_delivery(db, recipient, checks_uri, &notice).await?;
+    let has_verdict = notice.red || outcomes.iter().any(|outcome| outcome.passed);
+    let (delivery, wake) = if !has_verdict && warning_delivery.is_some() {
+        // No verdict from any lane: leave the latest actionable notice alone.
+        (TurnCheckDelivery::Suppress, None)
+    } else {
+        persist_turn_check_delivery(db, recipient, checks_uri, &notice).await?
+    };
+    let (delivery, wake) = match (delivery, warning_delivery) {
+        (TurnCheckDelivery::Suppress, Some((TurnCheckDelivery::Deliver(_), warning_wake))) => (
+            TurnCheckDelivery::Deliver("configuration warning"),
+            warning_wake,
+        ),
+        (delivery, _) => (delivery, wake),
+    };
     Ok(TurnCheckOutcomeDelivery {
         any_genuine_failed: notice.red,
         fingerprint: notice.state,
@@ -1796,6 +1817,25 @@ async fn held_notice(
         news: identity,
         red: false,
     }
+}
+
+fn configuration_warning_notice(outcomes: &[CheckOutcome]) -> Option<TurnCheckNotice> {
+    let mut warnings: Vec<_> = outcomes
+        .iter()
+        .filter(|outcome| outcome.failure_kind == Some(CheckFailureKind::UnknownExecutorName))
+        .map(|outcome| (outcome.name.as_str(), outcome.output_tail.as_str()))
+        .collect();
+    if warnings.is_empty() {
+        return None;
+    }
+    warnings.sort_unstable();
+    let payload = serde_json::to_vec(&warnings).ok()?;
+    let identity = format!("sha256:{:x}", Sha256::digest(payload));
+    Some(TurnCheckNotice {
+        state: Some(identity.clone()),
+        news: Some(identity),
+        red: false,
+    })
 }
 
 async fn persist_turn_check_delivery(
@@ -3018,7 +3058,12 @@ async fn run_turn_end_checks_inner(
             .await,
         )
         .collect();
-    // Asked of the fleet out here for the same reason the scopes are.
+    let unknown_pins: std::collections::HashSet<String> = plans
+        .iter()
+        .filter(|plan| review_executor_pin_warning(orch, cache_checks.get(&plan.name)).is_some())
+        .map(|plan| plan.name.clone())
+        .collect();
+    // A name refusal is not a candidate for an admission compile hold.
     let compile_gate = crate::execution::checks_base_compile::ReviewCompileGate {
         db: owning_db.clone(),
         project: coords.project_id.clone(),
@@ -3028,7 +3073,11 @@ async fn run_turn_end_checks_inner(
         head: sealed_commit.clone(),
         proofs: compile_proofs,
     };
-    let early_holds = compile_gate.refresh().await;
+    let mut early_gate = compile_gate.clone();
+    early_gate
+        .proofs
+        .retain(|name, _| !unknown_pins.contains(name));
+    let early_holds = early_gate.refresh().await;
     let (held_plans, plans): (Vec<_>, Vec<_>) = plans
         .into_iter()
         .partition(|plan| early_holds.contains_key(&plan.name));
@@ -3036,18 +3085,40 @@ async fn run_turn_end_checks_inner(
         .iter()
         .filter(|plan| {
             let check = cache_checks.get(&plan.name);
-            orch.fleet
-                .unplaceable_reason(
-                    check.and_then(|check| check.executor.as_ref()),
-                    &check
-                        .map(crate::execution::check_identity::verdict_platforms)
-                        .unwrap_or_default(),
-                )
-                .is_some()
+            unknown_pins.contains(&plan.name)
+                || orch
+                    .fleet
+                    .unplaceable_reason(
+                        check.and_then(|check| check.executor.as_ref()),
+                        &check
+                            .map(crate::execution::check_identity::verdict_platforms)
+                            .unwrap_or_default(),
+                    )
+                    .is_some()
         })
         .map(|plan| plan.name.clone())
         .collect();
+    let same_base_tree = tree_matches_base && held_plans.is_empty();
+    let cache_revision = governing_revision.clone();
     let cache_filtered = tokio::task::spawn_blocking(move || {
+        let refresh_pins = pending_executor_pin_refreshes(
+            &cache_db,
+            &cache_project_id,
+            &cache_checks,
+            crate::execution::cache::HeadVerdictKeys {
+                tree_hash: &cache_tree_hash,
+                input_hashes: &cache_input_hashes,
+                job_id: &cache_job_id,
+                commit_sha: &cache_commit,
+                base_commit: None,
+                base_lint: None,
+                earlier_builds: &[],
+                governing_revision: &cache_revision,
+                expected_toolchain: "",
+            },
+        );
+        let mut cache_unplaceable = cache_unplaceable;
+        cache_unplaceable.extend(refresh_pins.iter().cloned());
         let (mut runnable, suppressed) = hold_back_suppressed(
             &cache_db,
             &cache_project_id,
@@ -3063,11 +3134,11 @@ async fn run_turn_end_checks_inner(
             let input_hash = cache_input_hashes[&plan.name].clone();
             (plan, input_hash)
         }));
-        (runnable, suppressed)
+        (runnable, suppressed, refresh_pins)
     })
     .await
     .map_err(|error| format!("turn-end cache planning task failed: {error}"))?;
-    let (cache_filtered, suppressed) = cache_filtered;
+    let (cache_filtered, suppressed, refresh_pins) = cache_filtered;
     if !suppressed.is_empty() {
         log::warn!(
             "turn-end checks for job {}: running none of [{}] \u{2014} infrastructure-suppressed \
@@ -3077,9 +3148,9 @@ async fn run_turn_end_checks_inner(
             crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND
         );
     }
-    let to_run = match turn_end_launch(
+    let mut to_run = match turn_end_launch(
         cache_filtered,
-        tree_matches_base && early_holds.is_empty(),
+        same_base_tree,
         workspace_policy.is_some(),
     ) {
         TurnEndLaunch::Launch(plans) => plans,
@@ -3143,9 +3214,19 @@ async fn run_turn_end_checks_inner(
     // held back here is exactly a lane the engine will report from reuse.
     let covered_db = db.clone();
     let covered_project = coords.project_id.clone();
-    let covered_lanes = to_run.clone();
     let covered_revision = governing_revision.clone();
-    let refreshed_holds = compile_gate.refresh().await;
+    let mut reuse_gate = compile_gate.clone();
+    for (plan, _) in &mut to_run {
+        if let Some(warning) = review_executor_pin_warning(orch, checks.get(&plan.name)) {
+            reuse_gate.proofs.remove(&plan.name);
+            plan.reuse_refusal = Some(warning);
+        } else if refresh_pins.contains(&plan.name) {
+            plan.reuse_refusal =
+                Some("the executor name is known again; refreshing the lane".into());
+        }
+    }
+    let refreshed_holds = reuse_gate.refresh().await;
+    let covered_lanes = to_run.clone();
     let submit = tokio::task::spawn_blocking(move || {
         lanes_to_submit(&covered_lanes, |plan, input_hash| {
             !refreshed_holds.contains_key(&plan.name)
@@ -3868,6 +3949,61 @@ pub(crate) fn review_check_placement_question(
     }
 }
 
+/// When a name is restored without a configuration edit, a fresh answer at
+/// this head clears its old warning. Reusing an older green would leave the
+/// warning standing: a reuse alias is not fresh evidence.
+fn pending_executor_pin_refreshes(
+    db: &std::sync::Arc<LocalDb>,
+    project: &str,
+    checks: &std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
+    head: crate::execution::cache::HeadVerdictKeys<'_>,
+) -> std::collections::HashSet<String> {
+    let pinned_inputs: std::collections::HashMap<_, _> = head
+        .input_hashes
+        .iter()
+        .filter(|(name, _)| {
+            checks
+                .get(*name)
+                .and_then(|check| check.executor.as_ref())
+                .and_then(|selector| selector.name.as_ref())
+                .is_some()
+        })
+        .map(|(name, input)| (name.clone(), input.clone()))
+        .collect();
+    if pinned_inputs.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let head = crate::execution::cache::HeadVerdictKeys {
+        input_hashes: &pinned_inputs,
+        ..head
+    };
+    let rows = crate::execution::checks::head_verdicts(db.clone(), project, checks, head);
+    match rows {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|lane| {
+                lane.row.failure_kind.as_deref()
+                    == Some(CheckFailureKind::UnknownExecutorName.as_str())
+            })
+            .map(|lane| lane.row.check_name)
+            .collect(),
+        Err(error) => {
+            log::warn!("turn-end checks: cannot read prior executor pin warnings: {error}");
+            pinned_inputs.into_keys().collect()
+        }
+    }
+}
+
+fn review_executor_pin_warning(
+    orch: &Orchestrator,
+    check: Option<&crate::config::project_settings::CheckCommand>,
+) -> Option<String> {
+    crate::execution::checks::unknown_executor_name_warning(
+        &orch.fleet,
+        check.and_then(|check| check.executor.as_ref()),
+    )
+}
+
 /// The suppression scope sets a review wave for `job_id` at `commit` reads and
 /// charges, one per placement question, in order.
 ///
@@ -4478,6 +4614,14 @@ fn push_check_lines(
     for status in statuses {
         let existence = lane_existence(status, cadence.unwrap_or_default());
         match existence {
+            Some(LaneExistence::Died { kind })
+                if kind == CheckFailureKind::UnknownExecutorName.as_str() =>
+            {
+                if let Some(annotation) = format_status_annotation(status) {
+                    out.push_str(&format!("- ⚠ {}: {annotation}\n", status.name));
+                }
+                continue;
+            }
             Some(LaneExistence::Died { .. }) => {
                 let annotation = format_status_annotation(status)
                     .map(|a| format!(" \u{2014} {a}"))
@@ -5198,9 +5342,10 @@ impl ReviewGroupRecorder {
                 Err(crate::execution::checks::CheckExecutionFailure::Substrate(failure)) => {
                     failure.diagnostic().to_string()
                 }
-                Err(crate::execution::checks::CheckExecutionFailure::Process(error)) => {
-                    error.clone()
-                }
+                Err(
+                    crate::execution::checks::CheckExecutionFailure::Process(error)
+                    | crate::execution::checks::CheckExecutionFailure::UnknownExecutorName(error),
+                ) => error.clone(),
                 Err(error) => format!("{error:?}"),
             };
             let path = self
@@ -6919,6 +7064,25 @@ mod tests {
         assert!(s.contains("assertion failed: left == right"));
     }
 
+    #[test]
+    fn unknown_executor_name_is_not_a_turn_end_red_or_infrastructure_signal() {
+        let kind = CheckFailureKind::UnknownExecutorName;
+        let cause =
+            "Configuration error: Unknown executor.name 'old-name'. Enrolled names: new-name.";
+        let warning = outcome("lint", false, Some(kind), cause);
+        let outcomes = [warning];
+        assert!(!TurnCheckNotice::of("tree", &outcomes).red);
+        assert!(!reports_fresh_infrastructure(&outcomes));
+        assert!(configuration_warning_notice(&outcomes).is_some());
+        let mut lane = status("lint", NodeCheckState::Unverified);
+        lane.failure_kind = Some(kind.as_str().into());
+        lane.output_tail = Some(cause.into());
+        let section = format_checks_section(&[lane], WaveCadence::default()).unwrap();
+        assert!(section.contains(cause), "{section}");
+        assert!(!section.contains("died"), "{section}");
+        assert!(!section.contains("breaker"), "{section}");
+    }
+
     /// A run that ended without a verdict is not a red, and a tripped breaker
     /// says so rather than replaying the last failure as one.
     #[test]
@@ -8016,6 +8180,14 @@ pinBumps:
         let key = format!("turn-checks:{uri}");
         let lint = || outcome("lint", true, None, "");
         let green = || outcome("rust-tests", true, None, "");
+        let warning = || {
+            outcome(
+                "pinned-lint",
+                false,
+                Some(CheckFailureKind::UnknownExecutorName),
+                "Configuration error: Unknown executor.name 'old-lint'.",
+            )
+        };
 
         let steps: Vec<(&str, Vec<CheckOutcome>, attention_push::Wake)> = vec![
             (
@@ -8055,13 +8227,18 @@ pinBumps:
                 attention_push::Wake::Wake,
             ),
             (
-                "the lane recovered",
-                vec![green(), lint()],
+                "a configuration warning alone cannot recover a red",
+                vec![warning()],
+                attention_push::Wake::Passive,
+            ),
+            (
+                "the lane recovered alongside the warning",
+                vec![green(), lint(), warning()],
                 attention_push::Wake::Wake,
             ),
             (
-                "green after green",
-                vec![green(), lint()],
+                "green after green with the same warning",
+                vec![green(), lint(), warning()],
                 attention_push::Wake::Passive,
             ),
         ];
@@ -8087,8 +8264,21 @@ pinBumps:
                 "{label}; decisions so far:\n{}",
                 trace.join("\n")
             );
-            for push in attention_push::list_pending(&db, "job").await.unwrap() {
-                assert_eq!(push.key, key);
+            let pushes = attention_push::list_pending(&db, "job").await.unwrap();
+            assert_eq!(
+                pushes.len(),
+                1,
+                "{label}: the warning is deduplicated independently"
+            );
+            let warning_only = outcomes.len() == 1
+                && outcomes[0].failure_kind == Some(CheckFailureKind::UnknownExecutorName);
+            for push in pushes {
+                if warning_only {
+                    assert_eq!(push.key, format!("turn-checks-configuration:{uri}"));
+                } else {
+                    assert_eq!(push.key, key);
+                }
+                assert_eq!(push.wake, *expected);
                 attention_push::stamp_delivered(
                     &db,
                     std::slice::from_ref(&push.id),

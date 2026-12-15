@@ -845,7 +845,14 @@ fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
             .get("cause")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("Cairn recorded no cause for this failure.");
-        let headline = match no_verdict.get("kind").and_then(serde_json::Value::as_str) {
+        let kind = no_verdict.get("kind").and_then(serde_json::Value::as_str);
+        if kind == Some("unknown_executor_name") {
+            return Ok((
+                format!("⚠ {suite} did not run at {short_commit}.\n{cause}"),
+                false,
+            ));
+        }
+        let headline = match kind {
             Some("suppressed") => {
                 let after = no_verdict
                     .get("afterFailures")
@@ -2558,6 +2565,31 @@ mod tests {
             !summary.contains('✗'),
             "a run with no verdict must not render as a red against the tree: {summary}"
         );
+    }
+
+    #[test]
+    fn check_run_response_shows_an_unknown_executor_pin_as_unattempted() {
+        let (summary, passed) = render_check_run_response(
+            &serde_json::json!({
+                "ok": true,
+                "result": {
+                    "checkName": "rust-tests",
+                    "commitSha": "1234567890abcdef",
+                    "disposition": "fresh",
+                    "passed": false,
+                    "noVerdict": {
+                        "kind": "unknown_executor_name",
+                        "cause": "Configuration error: Unknown executor.name 'fedora'."
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!passed);
+        assert!(summary.contains("rust-tests did not run"));
+        assert!(summary.contains("Configuration error: Unknown executor.name 'fedora'."));
+        assert!(!summary.contains("cache miss") && !summary.contains('✗'));
     }
 
     /// cairn/4650: a run killed by a signal, or one whose selection matched

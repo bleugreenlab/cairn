@@ -485,7 +485,7 @@ pub(crate) fn failure_verdict(target: &str, failure: &CheckExecutionFailure) -> 
             failure.shape(),
             failure.diagnostic()
         )),
-        CheckExecutionFailure::Process(error) => LegVerdict::Failed(error.clone()),
+        CheckExecutionFailure::Process(error) | CheckExecutionFailure::UnknownExecutorName(error) => LegVerdict::Failed(error.clone()),
         CheckExecutionFailure::Suppressed(_) => LegVerdict::Failed(
             "submission declined: this leg's retry budget at this commit is spent".into(),
         ),

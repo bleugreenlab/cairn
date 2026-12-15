@@ -2923,7 +2923,15 @@ async fn attempt_lane(
         );
         MainChain::from_log(context.commit)
     });
-    let coverage = if matches!(
+    let placement = contract.cadence_placement();
+    let unknown_pin = crate::execution::checks::unknown_executor_name_warning(
+        &orch.fleet,
+        placement.selector.as_ref(),
+    )
+    .is_some();
+    let coverage = if unknown_pin {
+        Ok(None)
+    } else if matches!(
         context.governing_revision,
         ConfigRevision::WorkspaceCommit { .. }
     ) {
@@ -2995,7 +3003,7 @@ async fn attempt_lane(
     // The merge queue's filtered batch run checked this landing: the merge's
     // whole-suite run waits for a later trigger. A receipt is never coverage,
     // and an unreadable one runs the lane.
-    if context.trigger == Trigger::Merge {
+    if !unknown_pin && context.trigger == Trigger::Merge {
         match cairn_db::storage::check_promotions::filtered_receipt_on(
             &db,
             context.project_id,
@@ -3021,7 +3029,7 @@ async fn attempt_lane(
             ),
         }
     }
-    if contract.cadence_deferred(&orch.fleet) {
+    if !unknown_pin && contract.cadence_deferred(&orch.fleet) {
         return LaneAttempt::Deferred;
     }
     // A deliberate deferral is silent; an actual run announces before it waits.
@@ -3044,7 +3052,6 @@ async fn attempt_lane(
         crate::fleet::unix_time_ms()
     };
     let short = short_commit(context.commit);
-    let placement = contract.cadence_placement();
     // Configuration publication may reuse an unchanged sealed projection; ordinary
     // detector passes still require a fresh answer. Never consult live source state.
     let retry = !contract.cadence_inputs_reusable()
@@ -3136,6 +3143,9 @@ async fn attempt_lane(
             },
             false,
         );
+    }
+    if let Some(warning) = cadence_configuration_warning(result.no_verdict.as_ref()) {
+        return attempt(warning, false);
     }
     // A run without a verdict can still have recorded its row, and recording a
     // main row enqueued an `observation:` incident source in the same
@@ -3429,6 +3439,7 @@ async fn try_report_lane(
         CadenceVerdict::Cancelled { .. } | CadenceVerdict::AwaitingAdoption { .. } => {
             log::info!("{content}")
         }
+        CadenceVerdict::ConfigurationWarning { .. } => log::warn!("{content}"),
         CadenceVerdict::NoVerdict { .. } | CadenceVerdict::Death { .. } => {
             log::error!("{content}")
         }
@@ -3799,6 +3810,12 @@ fn observe(
         }
         CadenceVerdict::NoVerdict { cause, .. } => ("no-verdict", cause),
         CadenceVerdict::Death { cause, .. } => ("death", cause),
+        CadenceVerdict::ConfigurationWarning { cause } => {
+            return Observed::Unobserved {
+                identity: format!("configuration-warning\n{cause}"),
+                reminds: false,
+            };
+        }
         CadenceVerdict::AwaitingAdoption { request_id, .. } => {
             return Observed::Unobserved {
                 identity: format!("awaiting-adoption\n{request_id}"),
@@ -4402,9 +4419,9 @@ fn unobserved_line(report: &CadenceReport<'_>, wake: Wake) -> String {
         CadenceVerdict::Cancelled {
             stopped_at_unix_ms, ..
         } => format!("cancelled by restart at {}", stamp(*stopped_at_unix_ms)),
-        CadenceVerdict::AwaitingAdoption { .. } | CadenceVerdict::Complete(_) => {
-            outcome_summary(report.kind, report.verdict)
-        }
+        CadenceVerdict::ConfigurationWarning { .. }
+        | CadenceVerdict::AwaitingAdoption { .. }
+        | CadenceVerdict::Complete(_) => outcome_summary(report.kind, report.verdict),
     };
     match wake {
         Wake::StillHeld { since_ms } => format!(
@@ -4684,6 +4701,17 @@ impl CadenceRow {
     }
 }
 
+fn cadence_configuration_warning(
+    no_verdict: Option<&crate::execution::checks::ManualCheckNoVerdict>,
+) -> Option<CadenceVerdict> {
+    let no_verdict = no_verdict?;
+    (no_verdict.kind == CheckFailureKind::UnknownExecutorName.as_str()).then(|| {
+        CadenceVerdict::ConfigurationWarning {
+            cause: no_verdict.cause.clone(),
+        }
+    })
+}
+
 /// What a lane's attempt amounts to.
 #[derive(Clone, Debug)]
 pub(crate) enum CadenceVerdict {
@@ -4702,6 +4730,8 @@ pub(crate) enum CadenceVerdict {
         row: Option<CadenceRow>,
         cause: String,
     },
+    /// The declared executor name is unknown; no work was attempted.
+    ConfigurationWarning { cause: String },
     /// A remote lane survived shutdown and owes its answer to the next runner.
     AwaitingAdoption {
         machine: String,
@@ -4723,7 +4753,9 @@ impl CadenceVerdict {
             CadenceVerdict::NoVerdict { row, .. } | CadenceVerdict::Death { row, .. } => {
                 row.as_ref()
             }
-            CadenceVerdict::Cancelled { .. } | CadenceVerdict::AwaitingAdoption { .. } => None,
+            CadenceVerdict::Cancelled { .. }
+            | CadenceVerdict::AwaitingAdoption { .. }
+            | CadenceVerdict::ConfigurationWarning { .. } => None,
         }
     }
     fn is_complete(&self) -> bool {
@@ -7035,6 +7067,7 @@ fn outcome_summary(kind: LaneVerdict, verdict: &CadenceVerdict) -> String {
         CadenceVerdict::Complete(row) => headline_clause(row, kind),
         CadenceVerdict::NoVerdict { .. } => "did not complete (no-verdict)".to_string(),
         CadenceVerdict::Death { .. } => "did not complete (death)".to_string(),
+        CadenceVerdict::ConfigurationWarning { cause } => cause.clone(),
         CadenceVerdict::Cancelled { .. } => "cancelled by restart".to_string(),
         CadenceVerdict::AwaitingAdoption { machine, request_id, stopped_at_unix_ms } => format!(
             "the runner stopped at {} while this lane ran on {machine} (request {request_id}); awaiting adoption",
@@ -8457,6 +8490,12 @@ pub(crate) fn render_report(report: &CadenceReport<'_>) -> String {
     let mut out = String::new();
     match report.verdict {
         CadenceVerdict::Complete(row) => render_complete(&mut out, report, row),
+        CadenceVerdict::ConfigurationWarning { cause } => {
+            out.push_str(&format!(
+                "**MAIN CADENCE · {} · {}** — no verdict; not run.\n\n{cause}\n",
+                report.check, report.platform,
+            ));
+        }
         CadenceVerdict::AwaitingAdoption { .. } => {
             out.push_str(&format!(
                 "**MAIN CADENCE · {} · {}** — {}.\n",
@@ -8511,7 +8550,8 @@ fn render_still_held(report: &CadenceReport<'_>, since_ms: i64) -> String {
         CadenceVerdict::Death { cause, .. } => ("death", cause),
         CadenceVerdict::Complete(_)
         | CadenceVerdict::Cancelled { .. }
-        | CadenceVerdict::AwaitingAdoption { .. } => return render_report(report),
+        | CadenceVerdict::AwaitingAdoption { .. }
+        | CadenceVerdict::ConfigurationWarning { .. } => return render_report(report),
     };
     let tip = report
         .commit
@@ -12542,6 +12582,52 @@ mod tests {
             1,
             "missing capacity must file its lane incident"
         );
+    }
+
+    #[tokio::test]
+    async fn main_cadence_reports_unknown_executor_name_without_an_incident_or_verdict() {
+        let root = tempfile::tempdir().unwrap();
+        let (orch, db) = notifying_orchestrator(&root).await;
+        orch.fleet
+            .declare_enrolled_remote("win", "win", "windows", "x86_64");
+        let lane = CadenceLane {
+            platform: "windows".into(),
+            ..linux_lane()
+        };
+        let tip = tip("p", "tip");
+        let context = tip.context(Trigger::Startup);
+        run_resolved_lane(
+            &orch,
+            db.clone(),
+            &context,
+            &lane,
+            Ok(CheckContractSnapshot::for_cadence_test_with_pin(
+                &orch,
+                "windows",
+                Some("old-win"),
+            )),
+        )
+        .await;
+        let outcomes = last_outcomes(&orch, "p");
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0]
+            .summary
+            .starts_with("Configuration error: Unknown executor.name 'old-win'"));
+        assert!(outcomes[0].summary.contains("win"));
+        assert!(outcomes[0].row.is_none());
+        for table in [
+            "check_result_observations",
+            "main_incident_sources",
+            "main_incidents",
+        ] {
+            assert_eq!(
+                db.query_one(format!("SELECT COUNT(*) FROM {table}"), (), |r| r.i64(0))
+                    .await
+                    .unwrap(),
+                0,
+                "{table}",
+            );
+        }
     }
 
     #[tokio::test]

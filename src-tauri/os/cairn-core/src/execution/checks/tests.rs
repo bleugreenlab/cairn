@@ -9217,7 +9217,8 @@ async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_
         "unverified",
         "a terminal non-verdict"
     );
-    format_check_summary(&[wave("commit-a").await], &HashMap::new(), &HashMap::new());
+    let summary = format_check_summary(&[wave("commit-a").await], &HashMap::new(), &HashMap::new());
+    assert!(!summary.contains("Configuration error:"), "{summary}");
     assert_eq!(count_rows(&db, ROWS).await, 1, "one row for the commit");
     assert_eq!(
         count_rows(&db, OBSERVATIONS).await,
@@ -9241,6 +9242,153 @@ async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_
     );
     assert!(outcome.passed);
     assert_eq!(outcome.failure_kind, None);
+}
+
+#[tokio::test]
+async fn unknown_executor_pin_refuses_before_reservation_and_recovers_after_correction() {
+    let db = cache_db().await;
+    let fleet = crate::fleet::Fleet::default();
+    let mut item = batch_item("bunx tsc --noEmit", CheckResourceClass::Shared);
+    let lane = plan("frontend", &item.command);
+    let governing = ConfigRevision::InTreeCommit("commit-target".into());
+    let commit = CheckRunCommit {
+        evaluated: "commit-target",
+        governing_revision: &governing,
+    };
+    fleet.declare_enrolled_remote(
+        "halo-id",
+        "bginf-halo",
+        &lane.verdict_platforms[0],
+        "x86_64",
+    );
+    item.name = lane.name.clone();
+    item.verdict_platforms = lane.verdict_platforms.clone();
+    let mut old = reusable_observation(current_check_environment_fingerprint());
+    old.verdict_environment_hash = Some(effective_verdict_environment_hash(&lane, &[]));
+    record_fresh_check_observation(db.clone(), old).unwrap();
+    assert!(
+        !needs_execution(
+            db.clone(),
+            "project-a",
+            &governing,
+            &lane,
+            "ih-frontend",
+            &[],
+        ),
+        "the unguarded lane would borrow the old green"
+    );
+
+    let executions = Arc::new(AtomicUsize::new(0));
+    let snapshots: Arc<std::sync::Mutex<Vec<Vec<CheckStatusEntry>>>> = Arc::default();
+    let wave = |pin: &'static str, key: &'static str| {
+        let mut item = item.clone();
+        item.executor = Some(ExecutorSelector {
+            name: Some(pin.into()),
+            ..Default::default()
+        });
+        let mut lane = lane.clone();
+        lane.reuse_refusal = unknown_executor_name_warning(&fleet, item.executor.as_ref());
+        let plans = vec![(lane, key.into())];
+        let (db, snapshots, executions) = (db.clone(), snapshots.clone(), executions.clone());
+        let fleet = &fleet;
+        async move {
+            let coordinates = sealed_coordinates(commit, "tree-target", &plans);
+            run_planned_checks_with_board(
+                db.clone(),
+                "project-a",
+                commit,
+                "tree-target",
+                "job-a",
+                &plans,
+                &coordinates,
+                &head_infra_scopes(1, "job-a", commit.evaluated),
+                "turn-checks:job-a",
+                &CheckProducer::new(CheckConsumer::TurnEnd, "unknown-pin"),
+                CheckExecMode::Shared,
+                None,
+                None,
+                &[],
+                false,
+                move |_, _, _| {
+                    let mut items = vec![item.clone()];
+                    let refusal = refuse_unplaceable_items(fleet, &mut items).remove(&0);
+                    if refusal.is_some() {
+                        assert!(
+                            items.is_empty(),
+                            "unknown pins must never reach reservation"
+                        );
+                    }
+                    let executions = executions.clone();
+                    async move {
+                        refusal.unwrap_or_else(|| {
+                            executions.fetch_add(1, Ordering::SeqCst);
+                            exec_ok(Some(0), "checked").map_err(Into::into)
+                        })
+                    }
+                },
+                move |checks| snapshots.lock().unwrap().push(checks),
+            )
+            .await
+            .remove(0)
+        }
+    };
+    for _ in 0..2 {
+        let outcome = wave("fedora", "ih-frontend").await;
+        assert_eq!(
+            outcome.failure_kind,
+            Some(CheckFailureKind::UnknownExecutorName)
+        );
+        assert!(!outcome.cached && !outcome.is_genuine_failure());
+        let summary = format_check_summary(&[outcome], &HashMap::new(), &HashMap::new());
+        assert!(
+            summary.contains("⚠ frontend (Configuration error: Unknown executor.name 'fedora'"),
+            "{summary}"
+        );
+    }
+    {
+        let seen = snapshots.lock().unwrap();
+        assert_eq!(seen.last().unwrap()[0].state, "unverified");
+        assert!(seen.last().unwrap()[0]
+            .annotation
+            .as_deref()
+            .unwrap()
+            .contains("Configuration error:"));
+        assert!(!seen
+            .iter()
+            .flatten()
+            .any(|entry| matches!(entry.state.as_str(), "passed" | "failed")));
+    }
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM check_result_cache WHERE failure_kind = 'unknown_executor_name' AND environment_fingerprint = 'infra:5:job-a:commit-target'").await, 1);
+    assert_eq!(
+        count_rows(
+            &db,
+            "SELECT COUNT(*) FROM check_result_observations WHERE commit_sha = 'commit-target'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count_rows(
+            &db,
+            "SELECT COALESCE(SUM(infra_failure_streak), 0) FROM check_result_cache"
+        )
+        .await,
+        0
+    );
+    let rows = frontend_head_verdicts(db.clone(), "tree-target", "job-a", "commit-target");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].failure_kind.as_deref(),
+        Some("unknown_executor_name")
+    );
+    assert!(rows[0]
+        .output_tail
+        .contains("Configuration error: Unknown executor.name 'fedora'"));
+
+    let corrected = wave("bginf-halo", "corrected-ih").await;
+    assert!(corrected.passed && !corrected.cached);
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
 }
 
 /// cairn/4982, the case that starts from history. A lane that reached the

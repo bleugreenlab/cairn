@@ -638,16 +638,23 @@ pub(super) async fn dispatch(
                 }
                 // Renaming last: it moves the address the other controls were
                 // just addressed by, so doing it first would strand them.
+                let mut warnings = Vec::new();
                 if let Some(new_name) = &request.new_name {
-                    let result = management::rename(orch, name, new_name)
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?;
+                    let (canonical_name, check_warnings) =
+                        management::rename_with_check_warnings(orch, name, new_name)
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
                     applied.push(format!(
-                        "renamed to {} — placement requests must use the new name; cairn://executors/{} is the address now",
-                        result.display_name, new_name
+                        "renamed to {canonical_name} — placement requests must use the enrolled name; cairn://executors/{canonical_name} is the address now"
                     ));
+                    warnings = check_warnings;
                 }
-                format!("{name}: {}", applied.join("; "))
+                let mut summary = format!("{name}: {}", applied.join("; "));
+                for warning in warnings {
+                    summary.push('\n');
+                    summary.push_str(&warning);
+                }
+                summary
             }
         }
         (CairnResource::Executor { name }, ChangeMode::Delete) => {
@@ -736,6 +743,177 @@ fn preview_removal_drains(config_dir: &std::path::Path, executor_id: &str) -> Re
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::super::issue_mutation_tests::{apply, change_item};
+    use super::*;
+    use cairn_common::executor_protocol::RemotePlatform;
+    use cairn_config::fleet::{RemoteExecutorConfig, RemoteExecutorDeclaration};
+    use cairn_vcs::jj::testing::{git, init_project, resolve_jj};
+    use management::{EnrollmentProgress, RemoteExecutorLifecycle, RemoteExecutorMutationResult};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    struct RenameLifecycle(PathBuf);
+
+    #[async_trait::async_trait]
+    impl RemoteExecutorLifecycle for RenameLifecycle {
+        async fn add(
+            &self,
+            _: RemoteExecutorDeclaration,
+            _: EnrollmentProgress,
+        ) -> Result<RemoteExecutorMutationResult, String> {
+            unreachable!("rename must not enroll a machine")
+        }
+
+        async fn remove(
+            &self,
+            _: &str,
+            _: bool,
+            _: &management::RemovalApplication,
+        ) -> Result<RemoteExecutorMutationResult, String> {
+            unreachable!("rename must not remove a machine")
+        }
+
+        async fn rename(
+            &self,
+            executor_id: &str,
+            new_name: &str,
+        ) -> Result<RemoteExecutorMutationResult, String> {
+            assert_eq!(executor_id, "stable-id");
+            if new_name == "rejected" {
+                return Err("rename rejected by lifecycle".into());
+            }
+            let config = cairn_core::config::settings::mutate_fleet(
+                &self.0,
+                |fleet| {
+                    let config = fleet.remote_executors.get_mut(executor_id).unwrap();
+                    config.display_name = new_name.into();
+                    Ok(config.clone())
+                },
+                |_| {},
+            )?;
+            Ok(RemoteExecutorMutationResult {
+                display_name: config.display_name.clone(),
+                config: Some(config),
+                os: None,
+                arch: None,
+                attach_state: "offline".into(),
+                left_on_host: None,
+            })
+        }
+    }
+
+    async fn register_project(orch: &Orchestrator, key: &str, repo: &Path) {
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+                 VALUES (?1, 'default', ?1, ?1, ?2, 'main', 1, 1)",
+                (key.to_string(), repo.to_string_lossy().into_owned()),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_patch_warns_only_for_checks_pinning_the_old_name() {
+        let orch = crate::test_support::bare_orchestrator().await;
+        let remote = RemoteExecutorConfig {
+            host: "executor.example.invalid".into(),
+            ssh_user: "runner".into(),
+            platform: RemotePlatform::LinuxX86_64,
+            binary_path: "/home/runner/.local/bin/cairn-exec".into(),
+            cairn_home: "/home/runner/.cairn-exec".into(),
+            executor_id: "stable-id".into(),
+            device_id: "stable-device".into(),
+            display_name: "fedora".into(),
+            project_ids: Vec::new(),
+            bootstrapped_at_unix_ms: None,
+            legacy_retired_at_unix_ms: None,
+            legacy_tunnel_port: None,
+            extra_ssh_args: Vec::new(),
+        };
+        management::mutate_fleet(&orch, |fleet| {
+            fleet
+                .remote_executors
+                .insert(remote.executor_id.clone(), remote);
+            Ok(())
+        })
+        .unwrap();
+        orch.fleet
+            .management()
+            .install(Arc::new(RenameLifecycle(orch.config_dir.clone())));
+
+        let root = tempfile::tempdir().unwrap();
+        let jj_bin = resolve_jj().expect("provisioned real jj required");
+        let jj = cairn_core::internal::jj::environment(&jj_bin, &orch.config_dir);
+        let mut configs = Vec::new();
+        for (key, checks) in [
+            (
+                "zeta",
+                "  build:\n    command: echo build\n    executor: {name: fedora}\n",
+            ),
+            (
+                "alpha",
+                concat!(
+                    "  rust:\n    command: echo rust\n    executor: {name: fedora}\n",
+                    "  lint:\n    command: echo lint\n    executor: {name: Fedora}\n",
+                    "  windows:\n    command: echo windows\n    executor: {os: windows}\n",
+                    "  other:\n    command: echo other\n    executor: {name: another}\n",
+                ),
+            ),
+        ] {
+            let repo = root.path().join(key);
+            std::fs::create_dir(&repo).unwrap();
+            init_project(&repo);
+            let path = repo.join(".cairn/config.yaml");
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            let yaml = format!("checks:\n{checks}");
+            std::fs::write(&path, &yaml).unwrap();
+            git(&repo, &["add", ".cairn/config.yaml"]);
+            git(&repo, &["commit", "-qm", "declare checks"]);
+            let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, &repo);
+            cairn_core::internal::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+            register_project(&orch, key, &repo).await;
+            cairn_core::projects::library_trust::trust_for_test(&orch.db.local, key).await;
+            configs.push((path, yaml));
+        }
+        register_project(&orch, "unreadable", &root.path().join("missing")).await;
+
+        let patch = |new_name| {
+            change_item(
+                "cairn://executors/stable-id",
+                ChangeMode::Patch,
+                Some(json!({"newName": new_name})),
+            )
+        };
+        let no_op = apply(&orch, &patch("Fedora")).await.unwrap();
+        assert!(!no_op.contains("Warning:"), "{no_op}");
+        let rejected = apply(&orch, &patch("rejected")).await.unwrap_err();
+        assert_eq!(rejected.error, "rename rejected by lifecycle");
+
+        let summary = apply(&orch, &patch("Bginf-Halo")).await.unwrap();
+        let mut lines = summary.lines();
+        assert!(lines
+            .next()
+            .unwrap()
+            .contains("cairn://executors/bginf-halo"));
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            [
+                "Warning: alpha / lint still pins executor.name 'fedora'; update it to 'bginf-halo'.",
+                "Warning: alpha / rust still pins executor.name 'fedora'; update it to 'bginf-halo'.",
+                "Warning: zeta / build still pins executor.name 'fedora'; update it to 'bginf-halo'.",
+            ]
+        );
+        for (path, original) in configs {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        }
+    }
 }
 
 #[cfg(test)]

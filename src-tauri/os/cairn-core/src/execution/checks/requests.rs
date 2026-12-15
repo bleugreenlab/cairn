@@ -830,6 +830,16 @@ async fn validate_filing_placement(
     revision: &ManualCheckRevision,
 ) -> Result<(), String> {
     use crate::runs::branch::RevisionAuthority;
+    // A name the fleet has never enrolled is refused whatever the pin's source:
+    // filed, it would only reach the lane as a configuration warning the
+    // suite's own configuration never earned.
+    if let Some(refusal) = spec.placement.as_ref().and_then(|pin| {
+        crate::execution::check_placement::unknown_request_pin(pin, |name| {
+            orch.fleet.unknown_executor_name_diagnostic(name)
+        })
+    }) {
+        return Err(format!("Nothing was filed: {refusal}"));
+    }
     let Some(pin) = spec
         .placement
         .as_ref()
@@ -2894,7 +2904,11 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
             if let Some(unmet) = &result.placement_unmet {
                 format!("no verdict for the requested placement: {unmet}")
             } else if let Some(no_verdict) = &result.no_verdict {
-                format!("no verdict ({}): {}", no_verdict.kind, no_verdict.cause)
+                if no_verdict.kind == super::CheckFailureKind::UnknownExecutorName.as_str() {
+                    no_verdict.cause.clone()
+                } else {
+                    format!("no verdict ({}): {}", no_verdict.kind, no_verdict.cause)
+                }
             } else if result.disposition == super::RECORDED_DISPOSITION && result.passed {
                 // Only a whole-suite green answers a request from the record,
                 // and it is never presented as a run of the request's own

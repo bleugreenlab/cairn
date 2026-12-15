@@ -14,7 +14,9 @@ pub(super) async fn capture(
 ) -> DbResult<Option<String>> {
     if matches!(
         verdict,
-        CadenceVerdict::Cancelled { .. } | CadenceVerdict::AwaitingAdoption { .. }
+        CadenceVerdict::Cancelled { .. }
+            | CadenceVerdict::AwaitingAdoption { .. }
+            | CadenceVerdict::ConfigurationWarning { .. }
     ) {
         return Ok(None);
     }

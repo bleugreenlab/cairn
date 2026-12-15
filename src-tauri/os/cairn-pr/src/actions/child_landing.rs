@@ -430,6 +430,12 @@ async fn validate(
         cairn_core::execution::checks::ReviewTreeGateResult::InfrastructureFailure(error) => Err(
             format!("Combined-tree verification infrastructure failure: {error}. Retry the merge."),
         ),
+        cairn_core::execution::checks::ReviewTreeGateResult::ConfigurationWarning {
+            name,
+            warning,
+        } => Err(format!(
+            "Combined-tree check '{name}' did not run. {warning}"
+        )),
         cairn_core::execution::checks::ReviewTreeGateResult::Cancelled(detail) => Err(format!(
             "Combined-tree verification was cancelled ({detail}); retry the merge."
         )),

@@ -1415,18 +1415,20 @@ pub(super) async fn run_owned_write_wave(
     origin: Option<bool>,
 ) -> Option<String> {
     let phase_marks = progress.clone();
-    // Keep the phase driver's large state out of every supervising future.
-    let summary = Box::pin(drive_write_wave(
-        orch,
-        run_context,
-        cwd,
-        sealed_resolution,
-        progress,
-        claims,
-        ticket,
-        only_suite,
-        origin,
-    ))
+    // Construct the phase driver's large future outside this poll frame.
+    let summary = off_frame(|| {
+        drive_write_wave(
+            orch,
+            run_context,
+            cwd,
+            sealed_resolution,
+            progress,
+            claims,
+            ticket,
+            only_suite,
+            origin,
+        )
+    })
     .await;
     let completing = std::time::Instant::now();
     complete_owned_write_wave(orch, run_context, ticket, summary.as_deref()).await;
@@ -1718,6 +1720,14 @@ pub(super) async fn drive_write_wave(
         })
         .collect();
     let cell_env = slot_check_env(jj.shell_env());
+    let unknown_name = |plan: &CheckPlan| {
+        unknown_executor_name_warning(
+            &orch.fleet,
+            checks
+                .get(&plan.name)
+                .and_then(|check| check.executor.as_ref()),
+        )
+    };
     let saved_transport = transport.clone();
     let mut process_env = write_check_transport_env(&cell_env, transport);
     // Reuse follows the suite's declared trust set, not the environment of the
@@ -1732,6 +1742,7 @@ pub(super) async fn drive_write_wave(
                 .enumerate()
                 .filter_map(|(index, (plan, input_hash))| {
                     (only_suite.is_some()
+                        || unknown_name(plan).is_some()
                         || needs_execution(
                             orch.db.local.clone(),
                             &run_context.project_id,
@@ -1822,7 +1833,7 @@ pub(super) async fn drive_write_wave(
         (!miss_indices.is_empty()).then(|| "preparing check request".to_string()),
     );
     for (index, (plan, input_hash)) in keyed.iter().enumerate() {
-        if miss_indices.contains(&index) {
+        if miss_indices.contains(&index) || unknown_name(plan).is_some() {
             continue;
         }
         if let Ok(Some(hit)) = get_check_result(
@@ -2307,6 +2318,19 @@ pub(super) async fn drive_write_wave(
     #[cfg(test)]
     if CRASH_AFTER_RECORD.lock().unwrap().remove(&wave_id) {
         panic!("simulated runner loss after final fixer observations, before verifier successors");
+    }
+    // A recorded verdict cannot answer a check whose current pin is unknown.
+    // Keep this runner-local fact out of the durable plan and reusable key.
+    for (index, (plan, _)) in keyed.iter_mut().enumerate() {
+        if let Some(warning) = unknown_name(plan) {
+            plan.reuse_refusal = Some(warning.clone());
+            if !matches!(ran.get(&index), Some(Ok(_))) {
+                ran.insert(
+                    index,
+                    Err(CheckExecutionFailure::UnknownExecutorName(warning)),
+                );
+            }
+        }
     }
     let ran = Arc::new(std::sync::Mutex::new(ran));
     let lane_wave_id = wave_id.clone();

@@ -178,6 +178,7 @@ pub(crate) use planning::submit_planned_check;
 pub(crate) use planning::submit_planned_fix;
 pub(crate) use planning::submit_regeneration_lease;
 pub(crate) use planning::submit_turn_end_check_with_compile_gate;
+pub(crate) use planning::unknown_executor_name_warning;
 pub use planning::BranchAdvance;
 pub(crate) use planning::CheckPlacementQuestion;
 pub(crate) use planning::CheckRunCommit;
@@ -2387,6 +2388,11 @@ pub struct CheckOutcome {
 
 impl CheckOutcome {
     pub(crate) fn base_compile_held(name: String, line: String) -> Self {
+        Self::not_attempted(name, CheckFailureKind::BaseCompileHeld, line)
+    }
+
+    /// A lane that was never offered to placement, for a `kind` that names why.
+    pub(crate) fn not_attempted(name: String, kind: CheckFailureKind, line: String) -> Self {
         Self {
             consumer_guard: None,
             cancelled: None,
@@ -2394,7 +2400,7 @@ impl CheckOutcome {
             name,
             passed: false,
             exit_code: None,
-            failure_kind: Some(CheckFailureKind::BaseCompileHeld),
+            failure_kind: Some(kind),
             parsed: None,
             output_tail: line,
             cached: false,
@@ -3454,6 +3460,13 @@ pub(crate) async fn head_verdicts_conn(
         let Some(check) = checks.get(name) else {
             continue;
         };
+        if by_name.get(name).is_some_and(|lane| {
+            lane.row.failure_kind.as_deref() == Some(CheckFailureKind::UnknownExecutorName.as_str())
+        }) {
+            // This head's refusal describes the current lane contract, not an
+            // unsuccessful attempt to execute a reusable verdict.
+            continue;
+        }
         let reused = reusable_verdict_for_check_conn(
             conn,
             project_id,

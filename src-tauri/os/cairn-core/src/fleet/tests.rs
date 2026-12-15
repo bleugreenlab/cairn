@@ -21369,6 +21369,91 @@ fn main_check_capacity_defers_when_every_candidate_is_leased_or_operator_drained
     );
 }
 
+#[test]
+fn executor_pins_use_enrolled_names_and_remember_advertised_labels() {
+    let fleet = Fleet::default();
+    fleet.declare_enrolled_remote("halo-id", "bginf-halo", "linux", "x86_64");
+    fleet.declare_enrolled_remote("bbs-id", "bbs", "linux", "x86_64");
+    let (_, mut entry) = fleet_entry("halo-id", "linux", 0, &[]);
+    Arc::make_mut(&mut entry.advertisement)
+        .identity
+        .display_name = "fedora".into();
+    let generation = fleet
+        .attach_advertised_executor(
+            ExecutorHello::current(Arc::unwrap_or_clone(entry.advertisement)),
+            entry.sender,
+            false,
+        )
+        .unwrap();
+
+    let pin = |name: &str| ExecutorSelector {
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let reason = |name: &str| fleet.unplaceable_reason(Some(&pin(name)), &[]);
+    let expected = UnplaceableReason::UnknownExecutorName {
+        requested: "fedora".into(),
+        enrolled: vec!["bbs".into(), "bginf-halo".into(), "local".into()],
+        reporting: vec!["bginf-halo".into()],
+    };
+    assert_eq!(reason("fedora"), Some(expected));
+    assert_eq!(
+        fleet.unknown_executor_name_diagnostic("fedora").as_deref(),
+        Some("Unknown executor.name 'fedora'. Enrolled names: bbs, bginf-halo, local. 'fedora' is advertised by 'bginf-halo'; use the enrolled name.")
+    );
+    assert!(matches!(
+        reason("bbs-id"),
+        Some(UnplaceableReason::UnknownExecutorName { reporting, .. }) if reporting.is_empty()
+    ));
+    assert_eq!(reason("BGINF-HALO"), None);
+    assert_eq!(reason("bbs"), None);
+    assert_eq!(fleet.unknown_executor_name_diagnostic("local"), None);
+    assert!(matches!(
+        fleet.unplaceable_reason(Some(&pin("bginf-halo")), &["windows".into()]),
+        Some(UnplaceableReason::NoCapableMachine(_))
+    ));
+    let mut config = FleetConfig::default();
+    let operator = cairn_common::identity::PrincipalRef::Human {
+        issuer: "test".into(),
+        subject: "operator".into(),
+        organization: None,
+    };
+    config
+        .drains
+        .impose_operator("halo-id", &operator, "maintenance", &[], 1)
+        .unwrap();
+    fleet.publish_drain_projection(&config);
+    assert!(fleet.check_candidates_intentionally_held(Some(&pin("bginf-halo")), &[]));
+    assert_eq!(reason("bginf-halo"), None, "drains do not erase a name");
+    assert!(
+        !matches_selector(
+            fleet.lock_connections().get("halo-id").unwrap(),
+            &pin("fedora"),
+        ),
+        "the advertised name is not a placement alias"
+    );
+
+    let mut update = fleet
+        .lock_connections()
+        .get("halo-id")
+        .unwrap()
+        .advertisement
+        .as_ref()
+        .clone();
+    update.identity.display_name = "new-fedora".into();
+    assert!(fleet.update_advertisement_with("halo-id", generation, update, |_| {}));
+    assert!(
+        matches!(reason("fedora"), Some(UnplaceableReason::UnknownExecutorName { reporting, .. }) if reporting.is_empty())
+    );
+    let before_detach = reason("new-fedora");
+    assert!(
+        matches!(&before_detach, Some(UnplaceableReason::UnknownExecutorName { reporting, .. }) if reporting == &["bginf-halo"])
+    );
+    assert!(fleet.disconnect_advertised_executor("halo-id", generation));
+    assert_eq!(reason("new-fedora"), before_detach);
+    assert_eq!(reason("bginf-halo"), None);
+}
+
 fn rust_selector() -> ExecutorSelector {
     ExecutorSelector {
         required_toolchains: vec!["rust".into()],
@@ -21379,9 +21464,10 @@ fn rust_selector() -> ExecutorSelector {
 #[test]
 fn a_platform_no_known_machine_runs_is_unplaceable() {
     let fleet = windows_check_fleet();
-    fleet
-        .unplaceable_reason(Some(&rust_selector()), &["windows".to_string()])
-        .expect("no machine on windows is attached or enrolled");
+    assert!(matches!(
+        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()]),
+        Some(UnplaceableReason::NoCapableMachine(_))
+    ));
 }
 
 /// An enrolled machine that is not attached is a wait, not an absence: what it
@@ -21405,9 +21491,10 @@ fn an_attached_machine_on_the_platform_without_the_toolchain_leaves_it_unplaceab
         .toolchains
         .clear();
     fleet.lock_connections().insert(id, windows);
-    fleet
-        .unplaceable_reason(Some(&rust_selector()), &["windows".to_string()])
-        .expect("the only windows machine advertises no rust");
+    assert!(matches!(
+        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()]),
+        Some(UnplaceableReason::NoCapableMachine(_))
+    ));
 }
 
 #[test]

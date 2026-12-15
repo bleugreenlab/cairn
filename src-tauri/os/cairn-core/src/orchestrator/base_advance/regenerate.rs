@@ -2353,7 +2353,8 @@ fn lane_platforms(
 
 fn describe_failure(failure: &CheckExecutionFailure) -> String {
     match failure {
-        CheckExecutionFailure::NotPlaceable(why) => why.clone(),
+        CheckExecutionFailure::NotPlaceable(why)
+        | CheckExecutionFailure::UnknownExecutorName(why) => why.clone(),
         CheckExecutionFailure::Process(error) => error.clone(),
         CheckExecutionFailure::Substrate(failure) => format!(
             "the substrate failed ({:?}): {}",

@@ -130,7 +130,14 @@ pub(crate) async fn list_check_results_for_inputs_conn(
         let answered = current.as_ref().is_some_and(|lane| {
             crate::execution::checks_status::entry_existence(&lane.row).answers_the_lane()
         });
-        if answered {
+        if answered
+            || current.as_ref().is_some_and(|lane| {
+                lane.row.failure_kind.as_deref()
+                    == Some(
+                        crate::execution::checks::CheckFailureKind::UnknownExecutorName.as_str(),
+                    )
+            })
+        {
             out.extend(current);
             continue;
         }

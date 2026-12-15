@@ -678,16 +678,17 @@ pub(crate) async fn file_planned_check_request(
     phase: WriteLanePhase,
 ) -> Result<PlannedCheckBatchOutcome, String> {
     let project_id = request.project_id.clone();
-    // Request admission has its own state machine; do not embed it in each
-    // phase future and, transitively, in the write-wave driver.
-    let filed = Box::pin(file_check_request(
-        orch,
-        CheckRequestInput::Planned {
-            key: key.to_string(),
-            request: Box::new(request),
-            phase,
-        },
-    ))
+    // Construct admission's state machine outside the write phase's poll frame.
+    let filed = cairn_platform::stack::off_frame(|| {
+        file_check_request(
+            orch,
+            CheckRequestInput::Planned {
+                key: key.to_string(),
+                request: Box::new(request),
+                phase,
+            },
+        )
+    })
     .await?;
     let db = request_db(orch, &project_id).await?;
     let mut settled = subscribe_settlements();

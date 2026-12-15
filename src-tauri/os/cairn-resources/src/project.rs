@@ -2244,6 +2244,17 @@ async fn render_declared_checks(
              To change them, commit that file on a branch and merge it (docs/checks.md).\n\n"
         )),
     }
+    render_declared_check_list(&mut out, &declared, |name| {
+        orch.fleet.unknown_executor_name_diagnostic(name)
+    });
+    out
+}
+
+fn render_declared_check_list(
+    out: &mut String,
+    declared: &cairn_core::projects::DeclaredProjectChecks,
+    unknown_name_diagnostic: impl Fn(&str) -> Option<String>,
+) {
     let mut names: Vec<_> = declared.checks.keys().collect();
     names.sort();
     for name in names {
@@ -2257,6 +2268,14 @@ async fn render_declared_checks(
         if let Some(full) = &check.full_command {
             out.push_str(&format!("; fullCommand `{full}`"));
         }
+        if let Some(diagnostic) = check
+            .executor
+            .as_ref()
+            .and_then(|selector| selector.name.as_deref())
+            .and_then(&unknown_name_diagnostic)
+        {
+            out.push_str(&format!("\n  - **Configuration error:** {diagnostic}"));
+        }
         out.push('\n');
     }
     for (name, unsupported) in &declared.unsupported_checks {
@@ -2269,7 +2288,50 @@ async fn render_declared_checks(
         out.push_str("None.\n");
     }
     out.push('\n');
-    out
+}
+
+#[cfg(test)]
+mod declared_check_list_tests {
+    use super::render_declared_check_list;
+    use cairn_core::projects::DeclaredProjectChecks;
+
+    #[test]
+    fn warns_only_beside_the_check_pinned_to_an_unknown_executor() {
+        let declared = DeclaredProjectChecks {
+            branch: "main".into(),
+            commit: "abc123".into(),
+            governing_revision: None,
+            checks: serde_yaml::from_str(
+                "offline: {command: check, executor: {name: bginf-halo}}\n\
+                 platform: {command: check, executor: {os: windows}}\n\
+                 stale: {command: check, executor: {name: fedora}}\n\
+                 unpinned: {command: check}\n",
+            )
+            .unwrap(),
+            unsupported_checks: Default::default(),
+            unsupported_declarations: Default::default(),
+            local_unsupported_declarations: None,
+            local_error: None,
+        };
+        let diagnostic =
+            "Unknown executor.name 'fedora'. Enrolled names: bginf-halo. 'fedora' is advertised by 'bginf-halo'; use the enrolled name.";
+        let mut rendered = String::new();
+        render_declared_check_list(&mut rendered, &declared, |name| match name {
+            "fedora" => Some(diagnostic.into()),
+            "bginf-halo" => None, // Enrolled even while offline.
+            _ => panic!("unexpected executor name {name}"),
+        });
+        let lines: Vec<_> = rendered.lines().collect();
+        assert!(lines[0].starts_with("- `offline`"));
+        assert!(lines[1].starts_with("- `platform`"));
+        assert!(lines[2].starts_with("- `stale`"));
+        assert_eq!(
+            lines[3],
+            format!("  - **Configuration error:** {diagnostic}")
+        );
+        assert!(lines[4].starts_with("- `unpinned`"));
+        assert_eq!(rendered.matches("Configuration error").count(), 1);
+    }
 }
 
 #[cfg(test)]

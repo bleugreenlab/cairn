@@ -1362,9 +1362,12 @@ pub(super) fn manual_configured_check_result(
 /// [`row_existence`]: crate::execution::checks_status::row_existence
 pub(super) fn manual_check_no_verdict(outcome: &CheckOutcome) -> Option<ManualCheckNoVerdict> {
     use crate::execution::checks_status::{row_existence, LaneExistence};
-    if outcome.failure_kind == Some(CheckFailureKind::BaseCompileHeld) {
+    if let Some(
+        kind @ (CheckFailureKind::BaseCompileHeld | CheckFailureKind::UnknownExecutorName),
+    ) = outcome.failure_kind
+    {
         return Some(ManualCheckNoVerdict {
-            kind: CheckFailureKind::BaseCompileHeld.as_str().into(),
+            kind: kind.as_str().into(),
             after_failures: None,
             cause: outcome.output_tail.clone(),
         });
@@ -1608,9 +1611,18 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         .await
         .map_err(|error| error.to_string())?;
     let job_id = contract.context.job_id.clone();
+    let request_pin_refusal = request_pin_refusal(orch, placement.as_ref(), &contract);
     if let Some(handle) = check_request {
         record_request_resolution(&db, handle, &contract).await?;
-        if answer_from_record && !retry {
+        if let Some(refusal) = request_pin_refusal {
+            return Ok(request_pin_refused_result(check_name, contract, refusal));
+        }
+        let unknown_pin = super::planning::unknown_executor_name_warning(
+            &orch.fleet,
+            contract.placement.selector.as_ref(),
+        )
+        .is_some();
+        if answer_from_record && !retry && !unknown_pin {
             if let Some(result) = recorded_red_at_commit(orch, db.clone(), &contract).await {
                 note_recorded_disposition(&db, handle, &contract.context.project_id).await;
                 return Ok(result);
@@ -1622,7 +1634,11 @@ pub(crate) async fn run_manual_configured_check_with_progress(
                 return Ok(result);
             }
         }
-        super::requests::note_at_resolution(orch, &db, handle).await;
+        if !unknown_pin {
+            super::requests::note_at_resolution(orch, &db, handle).await;
+        }
+    } else if let Some(refusal) = request_pin_refusal {
+        return Ok(request_pin_refused_result(check_name, contract, refusal));
     }
     execute_check_contract(
         orch,
@@ -1648,6 +1664,48 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     )
     .await
     .map_err(Into::into)
+}
+
+/// Filing refuses an unknown request name, so this answers only a name that
+/// stopped being enrolled after filing (a rename or removal in between).
+fn request_pin_refusal(
+    orch: &Orchestrator,
+    pin: Option<&crate::execution::check_placement::CheckPlacementOverride>,
+    contract: &CheckContractSnapshot,
+) -> Option<String> {
+    crate::execution::check_placement::unknown_applied_request_pin(
+        &contract.configured_check,
+        &contract.placement,
+        pin?,
+        |name| orch.fleet.unknown_executor_name_diagnostic(name),
+    )
+}
+
+/// The request's own no-verdict answer for an unknown request name. Nothing is
+/// offered to placement or recorded for the lane, so the suite's standing
+/// verdict at this head is untouched.
+fn request_pin_refused_result(
+    check_name: &str,
+    contract: CheckContractSnapshot,
+    refusal: String,
+) -> ManualConfiguredCheckResult {
+    let context = contract.context;
+    let mut result = manual_configured_check_result(
+        check_name,
+        &context.project_key,
+        context.commit_sha,
+        context.tree_hash,
+        context.input_hash,
+        Some(contract.plan.command.as_str()),
+        CheckOutcome::not_attempted(
+            check_name.to_string(),
+            CheckFailureKind::UnknownExecutorName,
+            format!("Nothing was run: {refusal}"),
+        ),
+    );
+    result.placement_note = contract.placement.note;
+    result.capture = contract.capture;
+    result
 }
 
 /// [`ManualConfiguredCheckResult::disposition`] of a request answered by a red
@@ -2426,7 +2484,12 @@ pub(crate) async fn execute_check_contract(
     let related = contract.related;
     let placement = contract.placement;
     let context = contract.context;
-    let plan = contract.plan;
+    let mut plan = contract.plan;
+    if let Some(warning) =
+        super::planning::unknown_executor_name_warning(&orch.fleet, placement.selector.as_ref())
+    {
+        plan.reuse_refusal = Some(warning);
+    }
     let keyed = vec![(plan.clone(), context.input_hash.clone())];
     let sealed_coordinates = vec![contract.sealed_coordinate];
     let progress_notify = progress.clone();
@@ -2622,11 +2685,17 @@ pub(super) fn enrich_manual_check_result(
         result.runtime = (!runtime.is_empty())
             .then(|| crate::execution::check_identity::runtime_label(&runtime));
     }
-    result.placement_unmet = unmet_placement(
-        placement,
-        result.executor.as_ref(),
-        result.verdict_platform.as_deref(),
-    );
+    if !result
+        .no_verdict
+        .as_ref()
+        .is_some_and(|no_verdict| no_verdict.kind == CheckFailureKind::UnknownExecutorName.as_str())
+    {
+        result.placement_unmet = unmet_placement(
+            placement,
+            result.executor.as_ref(),
+            result.verdict_platform.as_deref(),
+        );
+    }
     if result.placement_unmet.is_some() {
         result.disposition = "unmet".into();
     }
@@ -2724,15 +2793,24 @@ pub(crate) async fn recover_manual_check_result(
 #[cfg(test)]
 impl CheckContractSnapshot {
     pub(crate) fn for_cadence_test(orch: &Orchestrator, platform: &str) -> Self {
+        Self::for_cadence_test_with_pin(orch, platform, None)
+    }
+
+    pub(crate) fn for_cadence_test_with_pin(
+        orch: &Orchestrator,
+        platform: &str,
+        pin: Option<&str>,
+    ) -> Self {
         let configured_check: CheckCommand =
             serde_yaml::from_str("command: echo checked\n").unwrap();
         let placement = crate::execution::check_placement::EffectiveCheckPlacement {
             selector: Some(cairn_common::executor_protocol::ExecutorSelector {
+                name: pin.map(str::to_string),
                 os: Some(platform.into()),
                 ..Default::default()
             }),
             verdict_platforms: vec![platform.into()],
-            executor_name: None,
+            executor_name: pin.map(str::to_string),
             note: None,
         };
         Self {
@@ -2793,6 +2871,34 @@ impl CheckContractSnapshot {
 #[cfg(test)]
 mod sealed_recovery_tests {
     use super::*;
+
+    #[test]
+    fn unknown_executor_name_is_a_manual_and_request_no_verdict() {
+        let cause =
+            "Configuration error: Unknown executor.name 'old-name'. Enrolled names: new-name.";
+        let mut outcome = CheckOutcome::base_compile_held("lint".into(), cause.into());
+        outcome.failure_kind = Some(CheckFailureKind::UnknownExecutorName);
+        let result = manual_configured_check_result(
+            "lint",
+            "proj",
+            "commit".into(),
+            "tree".into(),
+            "input".into(),
+            None,
+            outcome,
+        );
+        assert_eq!(result.exit_code, None);
+        assert_eq!(result.observation_id, None);
+        assert!(!result.passed && !result.reusable);
+        let no_verdict = result.no_verdict.as_ref().unwrap();
+        assert_eq!(no_verdict.kind, "unknown_executor_name");
+        assert_eq!(no_verdict.cause, cause);
+        assert_eq!(no_verdict.after_failures, None);
+        let answer = super::super::requests::CheckRequestAnswer::Complete {
+            result: Box::new(result),
+        };
+        assert_eq!(super::super::requests::verdict_words(&answer), cause);
+    }
 
     #[test]
     fn manual_recovery_context_preserves_workspace_revision_and_legacy_unknown() {

@@ -521,6 +521,7 @@ pub(crate) async fn execute_job_verdict(
             // diagnostic instead of pointing at an operator-only log.
             CheckExecutionFailure::Suppressed(suppressed) => suppressed_check_message(&suppressed),
             CheckExecutionFailure::NotPlaceable(reason)
+            | CheckExecutionFailure::UnknownExecutorName(reason)
             | CheckExecutionFailure::ConfigUnreadable(reason) => reason,
             CheckExecutionFailure::LeftRunning(attempt) => left_running_message(&attempt),
             CheckExecutionFailure::Cancelled(cause) => format!(
@@ -929,13 +930,19 @@ pub(crate) fn refuse_unplaceable_items(
 ) -> HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>> {
     let mut refused = HashMap::new();
     items.retain(|item| {
-        match fleet.unplaceable_reason(item.executor.as_ref(), &item.verdict_platforms) {
-            Some(reason) => {
-                refused.insert(item.index, Err(CheckExecutionFailure::NotPlaceable(reason)));
-                false
-            }
-            None => true,
-        }
+        use crate::fleet::UnplaceableReason;
+        let failure =
+            match fleet.unplaceable_reason(item.executor.as_ref(), &item.verdict_platforms) {
+                Some(UnplaceableReason::NoCapableMachine(reason)) => {
+                    CheckExecutionFailure::NotPlaceable(reason)
+                }
+                Some(reason @ UnplaceableReason::UnknownExecutorName { .. }) => {
+                    CheckExecutionFailure::UnknownExecutorName(configuration_error(reason))
+                }
+                None => return true,
+            };
+        refused.insert(item.index, Err(failure));
+        false
     });
     refused
 }
@@ -1144,6 +1151,10 @@ pub(crate) async fn submit_turn_end_check_with_compile_gate(
     gate: &crate::execution::checks_base_compile::ReviewCompileGate,
 ) -> Result<Option<CheckOutcome>, String> {
     debug_assert_eq!(request.producer.consumer, CheckConsumer::TurnEnd);
+    if unknown_executor_name_warning(&orch.fleet, request.item.executor.as_ref()).is_some() {
+        submit_planned_check(orch, request).await?;
+        return Ok(None);
+    }
     let name = &request.item.name;
     let mut gate = gate.clone();
     if let Some(proof) = gate.proofs.get_mut(name) {
@@ -2561,6 +2572,21 @@ where
                         board.transition(index, "unverified", summary_annotation(&outcome));
                         return (index, outcome);
                     }
+                    Err(CheckExecutionFailure::UnknownExecutorName(warning)) => {
+                        let outcome = record_unattempted_check(
+                            db,
+                            project_id,
+                            commit,
+                            tree_hash,
+                            job_id,
+                            &plan.name,
+                            input_hash,
+                            CheckFailureKind::UnknownExecutorName,
+                            warning,
+                        );
+                        board.transition(index, "unverified", summary_annotation(&outcome));
+                        return (index, outcome);
+                    }
                     // Never offered to placement either: the project's config
                     // does not load in this build.
                     Err(CheckExecutionFailure::ConfigUnreadable(refusal)) => {
@@ -2640,6 +2666,7 @@ where
                     Err(
                         CheckExecutionFailure::Suppressed(_)
                         | CheckExecutionFailure::NotPlaceable(_)
+                        | CheckExecutionFailure::UnknownExecutorName(_)
                         | CheckExecutionFailure::ConfigUnreadable(_)
                         | CheckExecutionFailure::Cancelled(_)
                         | CheckExecutionFailure::LeftRunning(_),
@@ -3690,6 +3717,20 @@ pub(super) fn record_unreadable_config_check(
     )
 }
 
+pub(crate) fn unknown_executor_name_warning(
+    fleet: &crate::fleet::Fleet,
+    selector: Option<&ExecutorSelector>,
+) -> Option<String> {
+    let name = selector?.name.as_deref().filter(|name| !name.is_empty())?;
+    fleet
+        .unknown_executor_name_diagnostic(name)
+        .map(configuration_error)
+}
+
+fn configuration_error(reason: impl std::fmt::Display) -> String {
+    format!("Configuration error: {reason}")
+}
+
 /// Record a lane submission that was never offered to placement, as a `kind`
 /// for which [`CheckFailureKind::attempted_nothing`] holds.
 ///
@@ -3851,6 +3892,9 @@ pub(super) async fn submit_review_check(
     request: CellRequest,
     mut recording_plan: CheckAdoptionRecordingPlan,
 ) -> Result<CheckExecResult, CheckExecutionFailure> {
+    if let Some(warning) = unknown_executor_name_warning(&orch.fleet, request.executor.as_ref()) {
+        return Err(CheckExecutionFailure::UnknownExecutorName(warning));
+    }
     let build_service = orch.build_service_diagnostic_snapshot("sccache");
     if let Some(failure) = active_build_service_failure(&build_service) {
         return Err(CheckExecutionFailure::Substrate(
@@ -3916,6 +3960,11 @@ pub enum ReviewTreeGateResult {
         detail: String,
     },
     InfrastructureFailure(String),
+    /// A gate could not run because its declared executor name is unknown.
+    ConfigurationWarning {
+        name: String,
+        warning: String,
+    },
     /// Cairn cancelled a gating check before it produced a verdict, naming
     /// which check and why. Neither a red nor a substrate failure: the tree
     /// was not judged, so the caller asks again rather than refusing it.
@@ -4284,6 +4333,11 @@ pub(super) async fn run_prospective_tree_checks(
                 execution_seq: Some(coords.exec_seq),
                 node_kind: Some(coords.node_segment),
             });
+    for ((plan, _), selector) in keyed.iter_mut().zip(&executors) {
+        if let Some(warning) = unknown_executor_name_warning(&orch.fleet, selector.as_ref()) {
+            plan.reuse_refusal = Some(warning);
+        }
+    }
     let keyed_ref = &keyed;
     let outcomes = {
         let execution_env = env.clone();
@@ -4397,6 +4451,12 @@ pub(super) fn review_tree_gate_result(outcomes: Vec<CheckOutcome>) -> ReviewTree
                 )
             });
             continue;
+        }
+        if outcome.failure_kind == Some(CheckFailureKind::UnknownExecutorName) {
+            return ReviewTreeGateResult::ConfigurationWarning {
+                name: outcome.name,
+                warning: outcome.output_tail,
+            };
         }
         if outcome
             .failure_kind

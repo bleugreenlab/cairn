@@ -34,6 +34,52 @@ use cairn_common::executor_protocol::PeerFeature;
 use cairn_config::fleet::{MachineRole, PlacementStance, COLOCATED_EXECUTOR_ID};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UnplaceableReason {
+    NoCapableMachine(String),
+    UnknownExecutorName {
+        requested: String,
+        enrolled: Vec<String>,
+        reporting: Vec<String>,
+    },
+}
+
+impl std::fmt::Display for UnplaceableReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoCapableMachine(reason) => f.write_str(reason),
+            Self::UnknownExecutorName {
+                requested,
+                enrolled,
+                reporting,
+            } => {
+                write!(
+                    f,
+                    "Unknown executor.name '{requested}'. Enrolled names: {}.",
+                    enrolled.join(", ")
+                )?;
+                if !reporting.is_empty() {
+                    let names = reporting
+                        .iter()
+                        .map(|name| format!("'{name}'"))
+                        .collect::<Vec<_>>();
+                    let instruction = if reporting.len() == 1 {
+                        "use the enrolled name"
+                    } else {
+                        "use the intended enrolled name"
+                    };
+                    write!(
+                        f,
+                        " '{requested}' is advertised by {}; {instruction}.",
+                        names.join(", ")
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// How long a machine has to answer an offer before its entry goes back to
 /// the queue for another machine.
 ///
@@ -605,6 +651,45 @@ impl Fleet {
             })
     }
 
+    /// Warn about an explicit executor.name pin in this runner's fleet, independent of availability.
+    pub fn unknown_executor_name_diagnostic(&self, name: &str) -> Option<String> {
+        self.unknown_executor_name(name)
+            .map(|reason| reason.to_string())
+    }
+
+    fn unknown_executor_name(&self, requested: &str) -> Option<UnplaceableReason> {
+        if requested.is_empty() || executor_names_match(requested, LOCAL_EXECUTOR_NAME) {
+            return None;
+        }
+        let enrolled = self.enrolled_remotes.lock().unwrap();
+        if enrolled
+            .values()
+            .any(|record| executor_names_match(requested, &record.name))
+        {
+            return None;
+        }
+        let names = enrolled
+            .values()
+            .filter_map(|record| super::normalize_executor_name(&record.name))
+            .chain(std::iter::once(LOCAL_EXECUTOR_NAME.to_string()))
+            .collect::<std::collections::BTreeSet<_>>();
+        let reporting = enrolled
+            .values()
+            .filter(|record| {
+                record
+                    .last_reported_name
+                    .as_deref()
+                    .is_some_and(|name| executor_names_match(requested, name))
+            })
+            .filter_map(|record| super::normalize_executor_name(&record.name))
+            .collect::<std::collections::BTreeSet<_>>();
+        Some(UnplaceableReason::UnknownExecutorName {
+            requested: requested.to_string(),
+            enrolled: names.into_iter().collect(),
+            reporting: reporting.into_iter().collect(),
+        })
+    }
+
     /// Why no machine this fleet knows of could ever take work that asks for
     /// `selector` and counts its verdict from `verdict_platforms`, or `None`
     /// while one could.
@@ -626,8 +711,14 @@ impl Fleet {
         &self,
         selector: Option<&ExecutorSelector>,
         verdict_platforms: &[String],
-    ) -> Option<String> {
+    ) -> Option<UnplaceableReason> {
         let selector = selector.filter(|selector| !selector.is_empty());
+        if let Some(reason) = selector
+            .and_then(|selector| selector.name.as_deref())
+            .and_then(|name| self.unknown_executor_name(name))
+        {
+            return Some(reason);
+        }
         if selector.is_none() && verdict_platforms.is_empty() {
             return None;
         }
@@ -723,9 +814,9 @@ impl Fleet {
         } else {
             known.join(", ")
         };
-        Some(format!(
+        Some(UnplaceableReason::NoCapableMachine(format!(
             "No machine enrolled in this fleet, attached or not, satisfies {wanted}. Known machines: {known}."
-        ))
+        )))
     }
 
     /// A stable identity for the capability set this scope can reach right now.

@@ -205,6 +205,7 @@ impl Default for LinkStallBounds {
 #[derive(Debug, Clone)]
 pub(super) struct EnrolledRemoteRecord {
     pub(super) name: String,
+    pub(super) last_reported_name: Option<String>,
     pub(super) os: String,
     pub(super) arch: String,
     pub(super) link: RemoteLinkState,
@@ -522,6 +523,12 @@ impl Fleet {
             // publishes the residents, for the same reason as the role.
             connection.model_residents =
                 self.model_residents_named(&executor_public_name(&connection));
+            if !colocated {
+                self.remember_remote_advertised_name(
+                    &executor_id,
+                    &connection.advertisement.identity.display_name,
+                );
+            }
             connections
                 .insert(executor_id.clone(), connection)
                 .map(|previous| previous.generation)
@@ -1132,6 +1139,7 @@ impl Fleet {
                 .entry(executor_id.to_string())
                 .or_insert_with(|| EnrolledRemoteRecord {
                     name: name.to_string(),
+                    last_reported_name: None,
                     os: os.to_string(),
                     arch: arch.to_string(),
                     // Enrolled and not connected, with nothing yet said about
@@ -1167,9 +1175,21 @@ impl Fleet {
         if let Some(entry) = self.lock_connections().get_mut(executor_id) {
             if !entry.colocated {
                 entry.identity.display_name = name.to_string();
+                self.remember_remote_advertised_name(
+                    executor_id,
+                    &entry.advertisement.identity.display_name,
+                );
             }
         }
         self.enrollment_gate_changed.notify_waiters();
+    }
+
+    /// Keep the last reported label across disconnects, without making it a
+    /// placement alias. Call under the connection lock to order advertisements.
+    pub(super) fn remember_remote_advertised_name(&self, executor_id: &str, name: &str) {
+        if let Some(record) = self.enrolled_remotes.lock().unwrap().get_mut(executor_id) {
+            record.last_reported_name = Some(name.to_owned());
+        }
     }
 
     /// The name this runner enrolled `executor_id` under, when it is an

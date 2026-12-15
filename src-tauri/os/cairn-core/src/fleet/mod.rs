@@ -145,6 +145,8 @@ mod requirements;
 mod residency_routes;
 mod selection;
 
+pub(crate) use selection::UnplaceableReason;
+
 use colocated::require_colocated_population;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use colocated::PendingTreeAdoptionResult;

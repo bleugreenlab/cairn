@@ -1123,7 +1123,7 @@ pub(super) const BOUNDED_REARM_CANDIDATES_SQL: &str = concat!(
                         FROM latest
                        WHERE recency = 1
                          AND failure_kind IN ('capacity', 'infrastructure', 'not_placeable',
-                                              'config_unreadable')
+                                              'config_unreadable', 'unknown_executor_name')
                          AND ran_at <= (unixepoch() - ?1) * 1000
                          AND (
                            SELECT t.state FROM turns t
@@ -1184,6 +1184,7 @@ async fn bounded_rearm_candidates_in_db(
 /// The fact depends on how the lane failed:
 ///
 /// - `config_unreadable`: the project's config loads now.
+/// - `unknown_executor_name`: the pin is now a known name or has been removed.
 /// - `not_placeable`: a machine that could take the lane has attached or
 ///   enrolled.
 /// - `capacity`: room has appeared on the machines the wave would ask
@@ -1286,6 +1287,17 @@ pub(super) async fn bounded_candidate_is_due(
                     &config.source(),
                 )
                 .is_ok()));
+    }
+    if candidate.failure_kind
+        == crate::execution::checks::CheckFailureKind::UnknownExecutorName.as_str()
+    {
+        return Ok(check.is_some_and(|check| {
+            crate::execution::checks::unknown_executor_name_warning(
+                &orch.fleet,
+                check.executor.as_ref(),
+            )
+            .is_none()
+        }));
     }
     if candidate.failure_kind == crate::execution::checks::CheckFailureKind::NotPlaceable.as_str() {
         // A check the commit no longer declares has nothing for a wave to run.
