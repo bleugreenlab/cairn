@@ -1,45 +1,61 @@
-//! Pooled Codex app-server for ephemeral calls (CAIRN-2549).
+//! The one pool of shared Codex app-servers (CAIRN-2549, cairn/9382).
 //!
-//! Ordinary Codex node/task sessions keep one app-server process each. Ephemeral
-//! CALLS instead share a long-lived app-server: each call is a lightweight
-//! `thread/start` on it, so a deep-research workflow fanning ~40 calls uses ONE
-//! process (N threads) instead of N processes. Each server's messages are
-//! routed to the owning call's reader by the facet's [`ThreadRouter`]; what
-//! this module adds is the pool's keys and lifecycle, and the
-//! `threadId -> run_id` map the host uses to attribute each pooled call's MCP
-//! tool results and `cairn:~/` targets to the right run.
+//! A shared app-server hosts many threads. Each thread is held by one
+//! [`PooledAttachment`]: an ephemeral call or completion holds its thread for
+//! one turn ([`AttachmentKind::OneShot`]); a durable session holds its thread
+//! across turns until its run is torn down ([`AttachmentKind::Session`]).
+//! Ordinary node and task launches do not select this pool yet; the session
+//! kind is reached through the same open, router and reader every pooled call
+//! uses. Each server's messages are routed to the attachment's reader by the
+//! facet's [`ThreadRouter`]; this module adds the pool's keys, the per-thread
+//! lifecycle, the run bindings the host uses to attribute a thread's MCP tool
+//! calls, liveness, and what happens when a server is lost.
 //!
-//! Isolation invariants (see CAIRN-2549):
-//! - A per-call `RunHandle` carries a NULL child, so kill/stop/finalize never
-//!   signal the shared process; only `turn/interrupt` aborts one call's turn.
+//! Ownership is three-layered and never inferred from one another:
+//! - A server is one process, named by an id never reused within this process
+//!   ([`PooledAppServer::id`]); that id is the server's generation.
+//! - An attachment is one owner's hold on one thread on one server, named by
+//!   its route's generation ([`AttachmentIdentity`]). Only the attachment
+//!   that holds a thread can revoke its binding, remove its route, or have
+//!   its release send anything, so a stale guard, reader or finalizer never
+//!   reaches a successor's thread.
+//! - A turn is the provider turn the attachment's reader tracks in its
+//!   current-turn cell; a session's attachment outlives every turn.
+//!
+//! Isolation invariants:
+//! - A pooled run's `RunHandle` carries a NULL child, so kill/stop/finalize
+//!   never signal the shared process; only `turn/interrupt` aborts one turn.
 //! - The pool lives here, NOT in `process_state.processes`, so warm-process GC
 //!   never evicts it.
-//! - When the shared app-server dies the dispatcher fails EVERY in-flight call
-//!   through the normal error path (fail-closed, so parked workflow awaits
-//!   resolve) and drops the pool entry so the next call respawns a fresh one.
+//! - A thread is let go by [`PooledAttachment::release`]: at once its binding
+//!   ends and its route goes; then, on the server's release worker, an active
+//!   goal is paused, its live turn and any goal turn spawned before the pause
+//!   are interrupted, and it is unsubscribed, in that order, because
+//!   unsubscribing leaves a running turn running and an active goal starting
+//!   new ones ([`release_thread`]). Until Codex confirms the unsubscribe the
+//!   thread cannot be attached again on that server: a delayed release must
+//!   never act on a newer owner's turns. An unconfirmed release is retried by
+//!   the sweep and held against the server, and a server collecting them is
+//!   drained without touching its other threads.
+//! - A server is probed with `thread/loaded/list`, bounded at
+//!   [`PROBE_DEADLINE`]: on a suspect operation and every [`SWEEP_INTERVAL`]
+//!   while it holds anything. Concurrent checks share one probe. Only
+//!   [`UNRESPONSIVE_AFTER`] consecutive failures restart it; a slow or stuck
+//!   thread on a server that answers is never a reason to. The probe's answer
+//!   also confirms when a released thread has really unloaded.
+//! - A server's loss (its process exited, or it stopped answering and was
+//!   killed) is handled once, however many of EOF, probe and reader report
+//!   it: the server leaves lookup and its credential dies before its bound
+//!   attachments are handed to [`PoolHost::server_lost`], so a successor can
+//!   start and nothing issued to the lost server speaks for anything.
 //! - A key names the Codex release its server runs ([`versioned_key`]). When
-//!   the managed Codex swaps releases,
-//!   [`CodexAppServerPool::retire_versions_except`] takes older servers out of
-//!   lookup; each is shut down once its last call deregisters, so in-flight
-//!   calls finish on the release they started on.
-//! - Each server has an id of its own, distinct from its key, so a credential
-//!   issued to one server's `cairn-cmd` speaks for that server's threads alone
-//!   ([`CodexAppServerPool::binding_for_server_thread`]) and dies with it
-//!   ([`PoolHost::server_closed`]), even when a successor takes its key.
-//! - That credential outlives every run it serves, so a run's bindings end when
-//!   the run does ([`CodexAppServerPool::release_run`]), whatever its reader is
-//!   still doing.
-//! - A thread is let go by [`PooledCall::release`]: its binding ends, an
-//!   active goal is paused, its live turn and any goal turn spawned before
-//!   the pause are interrupted, and it is unsubscribed, in that order,
-//!   because unsubscribing leaves a running turn running and an active goal
-//!   starting new ones ([`release_thread`]). Codex unloads
-//!   it only after its unload delay (30 minutes upstream), so the server
-//!   remembers when each thread was released ([`PoolSnapshot`]).
+//!   the managed Codex swaps releases, older servers leave lookup and shut
+//!   down once their last thread is let go; that is planned cleanup, not a
+//!   loss.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
@@ -47,14 +63,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use cairn_models::codex::app_server::AppServerClient;
-use cairn_models::codex::thread_router::{Scoped, ThreadRouter};
-use cairn_models::session::codex::thread::release_thread;
+use cairn_models::codex::thread_router::{RouteOwner, RouteTaken, Scoped, ThreadRouter};
+use cairn_models::session::codex::thread::{loaded_threads_within, release_thread_owing};
 use cairn_models::wire::codex_app_server::Notification;
-
-/// How long a released thread is reported as awaiting unload. Codex unloads
-/// an unsubscribed idle thread after 30 minutes; past this a thread still
-/// listed is overdue, which only a liveness check can say.
-const AWAITING_UNLOAD_HORIZON: Duration = Duration::from_secs(35 * 60);
 
 /// How long the release worker waits for each answer. A server that has
 /// stopped answering keeps its pipe open, so without this one stuck thread
@@ -62,25 +73,43 @@ const AWAITING_UNLOAD_HORIZON: Duration = Duration::from_secs(35 * 60);
 /// timeout.
 const RELEASE_STEP: Duration = Duration::from_secs(3);
 
+/// How long a liveness probe waits for `thread/loaded/list`.
+pub const PROBE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Consecutive failed probes, on one server, that declare it unresponsive.
+pub const UNRESPONSIVE_AFTER: u32 = 2;
+
+/// How often the sweep probes each occupied server and retries the releases
+/// Codex never confirmed.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Unconfirmed releases one server may hold before it is drained: taken out
+/// of lookup and shut down once its other threads are let go.
+const UNCERTAIN_DRAIN_AT: usize = 3;
+
 /// Upper bounds, in milliseconds, of the `thread/start` latency buckets; the
 /// last bucket counts everything slower.
 pub const THREAD_START_BUCKETS_MS: [u64; 7] = [5, 25, 100, 500, 2_000, 10_000, 60_000];
-/// Application actions for a pool's shared identity and disconnected runs.
+
+/// Application actions for a pool's shared identity and its lost attachments.
 pub trait PoolHost: Send + Sync {
     fn refresh_tokens(&self, client: &AppServerClient, request_id: &Value);
-    fn disconnected(&self, run_ids: &[String]);
     /// What a call whose turn fails is told about a token request this pool
     /// refused on its shared login, while that refusal stands.
     fn standing_token_refusal(&self) -> Option<String>;
-    /// The server with this id has closed: whatever was issued to it for its
-    /// lifetime alone ends here.
+    /// The server with this id has closed, planned or not: whatever was
+    /// issued to it for its lifetime alone ends here.
     fn server_closed(&self, server_id: &str);
+    /// The server was lost while attachments still held threads on it. Called
+    /// once per server, after it has left lookup and [`Self::server_closed`]
+    /// has run, outside every pool lock.
+    fn server_lost(&self, loss: ServerLoss);
 }
 
 /// Auth-identity fingerprint keying the pool.
 ///
 /// The Codex app-server process carries no OS fence (`AppServerClient::spawn`
-/// sets no sandbox) and each call thread passes its own `cwd` in thread/turn
+/// sets no sandbox) and each thread passes its own `cwd` in thread/turn
 /// params, so worktree/cwd is deliberately NOT part of the key: N scratch-dir
 /// fan-out calls under one identity share ONE app-server. Auth, however, is
 /// process-global (`account/login/start` runs once per app-server), so distinct
@@ -115,50 +144,172 @@ fn next_server_id() -> String {
     )
 }
 
-/// The authenticated run bound to a pooled call's thread.
+/// How long an attachment holds its thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachmentKind {
+    /// A call or completion: its first terminal turn ends it.
+    OneShot,
+    /// A durable session: it holds its thread across turns until its run is
+    /// torn down, and its reader survives each turn's completion.
+    Session,
+}
+
+/// Exactly which hold on which thread an attachment is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentIdentity {
+    /// The server's id, never reused within this process: its generation.
+    pub server_id: String,
+    pub thread_id: String,
+    /// The attachment's route generation on its server.
+    pub generation: u64,
+    pub kind: AttachmentKind,
+    /// The run the thread's tool calls speak for; `None` for a completion,
+    /// which has no tools.
+    pub run_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// The authenticated run bound to a pooled thread.
 ///
 /// Process cwd is deliberately absent: repository identity and logical file
 /// resolution come from the run. Each Codex thread still receives its own cwd in
 /// its thread parameters, but that OS residence is not callback authority.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallBinding {
     pub run_id: String,
+    /// The attachment generation the binding belongs to.
+    pub generation: u64,
 }
 
-/// One long-lived app-server hosting N ephemeral call threads.
-pub struct PooledAppServer {
-    /// This server's own id, never reused within the process.
-    id: String,
-    /// Routes each `params.threadId` message to the owning call's reader, and
-    /// hands pool-scoped ones (the token refresh) to the pool's [`PoolHost`].
-    router: Arc<ThreadRouter>,
-    /// `threadId -> run_id`. Read by the host (`binding_for_thread`) to map a
-    /// pooled tool call's `_meta.threadId` back to its authenticated run.
-    thread_runs: Arc<Mutex<HashMap<String, CallBinding>>>,
-    /// Out of lookup: shut down when its last call deregisters.
-    retiring: AtomicBool,
-    /// The pool's shared identity, which answers the server's token requests.
-    host: Arc<dyn PoolHost>,
-    /// Its key's digest ([`key_digest`]): telemetry never sees the key.
-    key_digest: String,
-    created_at: Instant,
-    stats: Arc<Mutex<ServerStats>>,
-    /// The queue of this server's release worker, started by its first
-    /// release. The worker alone writes a release's requests, so a server
-    /// that stops reading its stdin blocks that one thread, never a stop.
-    releaser: Mutex<Option<crossbeam_channel::Sender<ReleaseJob>>>,
+/// Why a server was lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServerLossCause {
+    /// Its process exited, or its pipe closed, while threads were held.
+    Exited,
+    /// It stopped answering its liveness probe and was killed.
+    Unresponsive,
 }
+
+impl ServerLossCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exited => "exited",
+            Self::Unresponsive => "unresponsive",
+        }
+    }
+}
+
+/// What the launcher of a session attachment keeps with it so the thread can
+/// be resumed on a successor if its server is lost: the pool carries it and
+/// hands it back in [`LostAttachment::recovery`], never reading it.
+pub type RecoveryContext = Arc<dyn std::any::Any + Send + Sync>;
+
+/// One bound attachment a lost server held.
+#[derive(Clone)]
+pub struct LostAttachment {
+    pub identity: AttachmentIdentity,
+    /// The provider turn its reader was tracking when the server was lost.
+    pub live_turn: Option<String>,
+    pub recovery: Option<RecoveryContext>,
+}
+
+impl std::fmt::Debug for LostAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LostAttachment")
+            .field("identity", &self.identity)
+            .field("live_turn", &self.live_turn)
+            .field("recovery", &self.recovery.is_some())
+            .finish()
+    }
+}
+
+/// A server's loss, as its host is told it once.
+#[derive(Clone, Debug)]
+pub struct ServerLoss {
+    pub server_id: String,
+    pub key: PoolKey,
+    pub cause: ServerLossCause,
+    pub attachments: Vec<LostAttachment>,
+}
+
+/// Why a thread could not be attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachRefused {
+    /// Another attachment holds the thread on this server.
+    Held(RouteTaken),
+    /// The thread's release on this server is still pending or was never
+    /// confirmed; it may not be attached again until it is.
+    ReleasePending { thread_id: String },
+    /// The server is lost or closed.
+    ServerGone,
+}
+
+impl std::fmt::Display for AttachRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held(taken) => taken.fmt(f),
+            Self::ReleasePending { thread_id } => write!(
+                f,
+                "Codex thread {thread_id} is still being released on this server"
+            ),
+            Self::ServerGone => write!(f, "the pooled Codex server is gone"),
+        }
+    }
+}
+
+/// The lifecycle of one thread on one server.
+enum ThreadSlot {
+    /// Reserved across an open's protocol calls, before any route exists.
+    Reserved { reservation: u64 },
+    Attached {
+        identity: AttachmentIdentity,
+        current_turn: Arc<Mutex<Option<String>>>,
+        /// Whether the run binding still speaks for the run; finalization
+        /// ends it while the reader winds down.
+        bound: bool,
+        recovery: Option<RecoveryContext>,
+    },
+    /// Its release is queued or running on the release worker.
+    Releasing { generation: u64 },
+    /// Codex never confirmed the release; retried by the sweep, each retry
+    /// still owing what the last left unconfirmed.
+    Uncertain { generation: u64, owed: Owed },
+}
+
+/// What a release still owes its thread: the turn whose interrupt went
+/// unconfirmed, and whether the search for a goal turn spawned before the
+/// pause is still to be done. A retry carries it, so a goal that now reads
+/// paused cannot let a running turn slip through.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Owed {
+    turn: Option<String>,
+    search_spawned: bool,
+}
+
+type Threads = Arc<Mutex<HashMap<String, ThreadSlot>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The generation an open that never attached releases under: no route ever
+/// has it, so it names no attachment.
+const UNATTACHED: u64 = 0;
 
 /// One unit of work for a server's release worker.
 enum ReleaseJob {
     Release {
-        /// The server's router, which says whether a newer owner has
-        /// routed the thread since; its client sends the release.
+        server: Weak<PooledAppServer>,
         router: Arc<ThreadRouter>,
+        threads: Threads,
         thread_id: String,
-        live_turn: Option<String>,
+        generation: u64,
+        owed: Owed,
         step: Duration,
-        state: Arc<Mutex<ReleaseState>>,
         stats: Arc<Mutex<ServerStats>>,
     },
     /// Answered once every job queued before it has run.
@@ -169,11 +320,13 @@ enum ReleaseJob {
 /// answer, then record whether Codex confirmed the unsubscribe.
 fn run_release_job(job: ReleaseJob) {
     let ReleaseJob::Release {
+        server,
         router,
+        threads,
         thread_id,
-        live_turn,
+        generation,
+        owed,
         step,
-        state,
         stats,
     } = job
     else {
@@ -182,57 +335,179 @@ fn run_release_job(job: ReleaseJob) {
         }
         return;
     };
-    // The release dropped its own route before queueing this job, so a route
-    // for the thread now is a newer owner's.
-    let outcome = release_thread(
+    let still_ours = || {
+        matches!(
+            lock(&threads).get(&thread_id),
+            Some(ThreadSlot::Releasing { generation: g }) if *g == generation
+        )
+    };
+    // The slot fences the thread until this job settles it, so a newer owner
+    // cannot have attached; the check stays so the search for a spawned goal
+    // turn could never interrupt one.
+    let outcome = release_thread_owing(
         &router.client(),
         &thread_id,
-        live_turn.as_deref(),
+        owed.turn.as_deref(),
         step,
-        &|| router.is_routed(&thread_id),
+        &|| !still_ours(),
+        owed.search_spawned,
     );
+    let still_owed = Owed {
+        turn: owed.turn.filter(|_| outcome.live_turn_unresolved),
+        search_spawned: outcome.search_unresolved,
+    };
     if let Err(error) = &outcome.goal_paused {
         log::warn!(
             "codex pool: pausing thread {thread_id}'s goal before its release failed: {error}"
         );
     }
-    let unsubscribed = outcome.unsubscribed;
     let now = Instant::now();
-    let outcome = {
-        let mut stats = stats.lock().unwrap_or_else(|e| e.into_inner());
+    let uncertain = {
+        let mut slots = lock(&threads);
+        let mut stats = lock(&stats);
         stats.last_activity = Some(now);
-        match unsubscribed {
+        let ours = matches!(
+            slots.get(&thread_id),
+            Some(ThreadSlot::Releasing { generation: g }) if *g == generation
+        );
+        // Unsubscribing stops neither a turn nor a goal: the thread is safe
+        // to hand on only once every control step is confirmed too.
+        let unsubscribed = match &outcome.unsubscribed {
+            Ok(_) if !outcome.control_confirmed => Err(
+                "the unsubscribe was confirmed, but its goal pause or turn interrupt was not"
+                    .to_string(),
+            ),
+            other => other.clone(),
+        };
+        match &unsubscribed {
             Ok(status) => {
                 log::debug!("codex pool: released thread {thread_id} ({status:?})");
+                if ours {
+                    slots.remove(&thread_id);
+                }
                 stats.uncertain.remove(&thread_id);
-                // Past the horizon a thread is no longer reported, so it need
-                // not be kept; pruning here bounds the map between snapshots.
-                stats
-                    .released
-                    .retain(|_, at| now.duration_since(*at) < AWAITING_UNLOAD_HORIZON);
-                stats.released.insert(thread_id, now);
-                ReleaseState::Released
+                stats.released.insert(thread_id.clone(), now);
             }
             Err(error) => {
                 log::warn!("codex pool: unsubscribing thread {thread_id} failed: {error}");
-                stats.uncertain.insert(thread_id, now);
-                ReleaseState::Uncertain
+                if ours {
+                    slots.insert(
+                        thread_id.clone(),
+                        ThreadSlot::Uncertain {
+                            generation,
+                            owed: still_owed,
+                        },
+                    );
+                }
+                stats.uncertain.insert(thread_id.clone(), now);
             }
         }
+        slots
+            .values()
+            .filter(|slot| matches!(slot, ThreadSlot::Uncertain { .. }))
+            .count()
     };
-    *state.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
+    if let Some(server) = server.upgrade() {
+        if uncertain >= UNCERTAIN_DRAIN_AT {
+            server.drain("unconfirmed releases keep recurring");
+        }
+        // A retiring server waits for its releases to finish before it is
+        // shut down, so a goal is paused before the process goes.
+        server.close_if_drained();
+    }
 }
 
 #[derive(Default)]
 struct ServerStats {
     last_activity: Option<Instant>,
-    /// Threads released here, with when, until Codex should have unloaded them.
+    /// Threads whose unsubscribe Codex confirmed, with when, until a probe
+    /// confirms the server no longer holds them loaded.
     released: HashMap<String, Instant>,
     /// Threads whose unsubscribe went unanswered, with when: they may still
-    /// be subscribed, and their next release retries.
+    /// be subscribed, and the sweep retries them.
     uncertain: HashMap<String, Instant>,
+    /// Releases a probe has since confirmed unloaded.
+    confirmed_unloads: u64,
+    /// Seconds from the most recent confirmed unsubscribe to the probe that
+    /// confirmed its unload: what release tracking is calibrated from.
+    last_unload_after_secs: Option<u64>,
     /// `thread/start` latencies, bucketed by [`THREAD_START_BUCKETS_MS`].
     thread_starts: [u64; THREAD_START_BUCKETS_MS.len() + 1],
+}
+
+/// What a probe found.
+#[derive(Clone, Debug)]
+enum ProbeAnswer {
+    Loaded(Vec<String>),
+    Failed(String),
+}
+
+/// One probe in flight, shared by every check that arrives while it runs.
+struct Probe {
+    deadline: Instant,
+    state: Mutex<ProbeState>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct ProbeState {
+    answer: Option<ProbeAnswer>,
+    /// What the server's health was once this probe was counted; set once.
+    verdict: Option<Liveness>,
+}
+
+#[derive(Default)]
+struct Health {
+    consecutive_failures: u32,
+    in_flight: Option<Arc<Probe>>,
+    probes: u64,
+    last_latency_ms: Option<u64>,
+}
+
+/// A server's liveness, as one probe established it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Liveness {
+    /// It answered; these are the threads it holds loaded.
+    Responsive { loaded: Vec<String> },
+    /// It did not answer this probe, but has not failed enough in a row to
+    /// be declared lost.
+    Suspect { consecutive_failures: u32 },
+    /// It is lost: dead, or unresponsive and now killed.
+    Lost,
+}
+
+/// One long-lived app-server hosting threads for calls and sessions.
+pub struct PooledAppServer {
+    /// This server's own id, never reused within the process.
+    id: String,
+    key: PoolKey,
+    /// Routes each `params.threadId` message to the owning attachment's
+    /// reader, and hands pool-scoped ones (the token refresh) to the pool's
+    /// [`PoolHost`].
+    router: Arc<ThreadRouter>,
+    /// Every thread this server holds or is letting go, by thread id.
+    threads: Threads,
+    next_reservation: AtomicU64,
+    /// Out of lookup: shut down when its last thread is let go.
+    retiring: AtomicBool,
+    /// Set once, by whichever of EOF, probe or reader reports the loss first.
+    lost: AtomicBool,
+    /// Why the server is being taken down, recorded once before it is.
+    loss_cause: Mutex<Option<ServerLossCause>>,
+    /// The pool's shared identity, which answers the server's token requests.
+    host: Arc<dyn PoolHost>,
+    pool: Weak<CodexAppServerPool>,
+    /// Its key's digest ([`key_digest`]): telemetry never sees the key.
+    key_digest: String,
+    created_at: Instant,
+    stats: Arc<Mutex<ServerStats>>,
+    health: Mutex<Health>,
+    /// One resume of a lost server's thread at a time on this server.
+    resume_gate: Mutex<()>,
+    /// The queue of this server's release worker, started by its first
+    /// release. The worker alone writes a release's requests, so a server
+    /// that stops reading its stdin blocks that one thread, never a stop.
+    releaser: Mutex<Option<crossbeam_channel::Sender<ReleaseJob>>>,
 }
 
 impl PooledAppServer {
@@ -240,26 +515,57 @@ impl PooledAppServer {
         id: String,
         key: &str,
         router: Arc<ThreadRouter>,
-        thread_runs: Arc<Mutex<HashMap<String, CallBinding>>>,
         host: Arc<dyn PoolHost>,
+        pool: Weak<CodexAppServerPool>,
     ) -> Self {
         Self {
             id,
+            key: key.to_string(),
             router,
-            thread_runs,
+            threads: Arc::default(),
+            next_reservation: AtomicU64::new(1),
             retiring: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            loss_cause: Mutex::new(None),
             host,
+            pool,
             key_digest: key_digest(key),
             created_at: Instant::now(),
             stats: Arc::new(Mutex::new(ServerStats::default())),
+            health: Mutex::new(Health::default()),
+            resume_gate: Mutex::new(()),
             releaser: Mutex::new(None),
         }
     }
 
+    /// Build a server around `client` and start routing it. Its dispatcher
+    /// reports the channel's close to the server itself, so EOF reaches the
+    /// same once-only loss handling as a failed probe.
+    fn start(
+        id: String,
+        key: &str,
+        client: Arc<AppServerClient>,
+        host: Arc<dyn PoolHost>,
+        pool: Weak<CodexAppServerPool>,
+    ) -> Arc<Self> {
+        let scoped_host = host.clone();
+        let router = ThreadRouter::new(client, move |client, message| {
+            Self::scoped(scoped_host.as_ref(), client, message)
+        });
+        let server = Arc::new(Self::new(id, key, router.clone(), host, pool));
+        let weak = Arc::downgrade(&server);
+        router.dispatch(move || {
+            if let Some(server) = weak.upgrade() {
+                server.channel_closed();
+            }
+        });
+        server
+    }
+
     /// Hand `job` to this server's release worker, starting it if need be.
-    /// The worker holds no reference to the server, so it ends with it.
+    /// The worker holds no strong reference to the server, so it ends with it.
     fn queue_release(&self, job: ReleaseJob) {
-        let mut releaser = self.releaser.lock().unwrap_or_else(|e| e.into_inner());
+        let mut releaser = lock(&self.releaser);
         if releaser.is_none() {
             let (sender, jobs) = crossbeam_channel::unbounded::<ReleaseJob>();
             let started = std::thread::Builder::new()
@@ -285,12 +591,31 @@ impl PooledAppServer {
         }
     }
 
+    fn release_job(
+        self: &Arc<Self>,
+        thread_id: &str,
+        generation: u64,
+        owed: Owed,
+        step: Duration,
+    ) -> ReleaseJob {
+        ReleaseJob::Release {
+            server: Arc::downgrade(self),
+            router: self.router.clone(),
+            threads: self.threads.clone(),
+            thread_id: thread_id.to_string(),
+            generation,
+            owed,
+            step,
+            stats: self.stats.clone(),
+        }
+    }
+
     /// Wait at most `within` for every release queued here so far to have
     /// been sent and answered or given up. Answers whether they all were.
     pub fn settle_releases(&self, within: Duration) -> bool {
         let (done, settled) = crossbeam_channel::bounded(1);
         {
-            let releaser = self.releaser.lock().unwrap_or_else(|e| e.into_inner());
+            let releaser = lock(&self.releaser);
             match releaser.as_ref() {
                 Some(sender) => {
                     if sender.send(ReleaseJob::Settle(done)).is_err() {
@@ -303,12 +628,8 @@ impl PooledAppServer {
         settled.recv_timeout(within).is_ok()
     }
 
-    fn stats(&self) -> std::sync::MutexGuard<'_, ServerStats> {
-        self.stats.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn touch(&self) {
-        self.stats().last_activity = Some(Instant::now());
+        lock(&self.stats).last_activity = Some(Instant::now());
     }
 
     /// Count one `thread/start` that took `elapsed` on this server.
@@ -318,7 +639,7 @@ impl PooledAppServer {
             .iter()
             .position(|bound| ms <= *bound)
             .unwrap_or(THREAD_START_BUCKETS_MS.len());
-        let mut stats = self.stats();
+        let mut stats = lock(&self.stats);
         stats.thread_starts[bucket] += 1;
         stats.last_activity = Some(Instant::now());
     }
@@ -333,10 +654,26 @@ impl PooledAppServer {
     /// What this server looks like now.
     fn snapshot(&self, retiring: bool) -> PooledServerSnapshot {
         let now = Instant::now();
-        let mut stats = self.stats();
-        stats
-            .released
-            .retain(|_, at| now.duration_since(*at) < AWAITING_UNLOAD_HORIZON);
+        let (live_threads, sessions, releasing) = {
+            let slots = lock(&self.threads);
+            let attached = || {
+                slots.values().filter_map(|slot| match slot {
+                    ThreadSlot::Attached { identity, .. } => Some(identity.kind),
+                    _ => None,
+                })
+            };
+            (
+                attached().count(),
+                attached()
+                    .filter(|kind| *kind == AttachmentKind::Session)
+                    .count(),
+                slots
+                    .values()
+                    .filter(|slot| matches!(slot, ThreadSlot::Releasing { .. }))
+                    .count(),
+            )
+        };
+        let stats = lock(&self.stats);
         let mut awaiting_unload: Vec<ReleasedThread> = stats
             .released
             .iter()
@@ -348,6 +685,7 @@ impl PooledAppServer {
         awaiting_unload.sort_by_key(|thread| thread.released_secs_ago);
         let mut release_uncertain: Vec<String> = stats.uncertain.keys().cloned().collect();
         release_uncertain.sort();
+        let health = lock(&self.health);
         PooledServerSnapshot {
             server_id: self.id.clone(),
             key_digest: self.key_digest.clone(),
@@ -356,9 +694,15 @@ impl PooledAppServer {
             idle_secs: stats
                 .last_activity
                 .map(|at| now.duration_since(at).as_secs()),
-            live_threads: self.router.routed_count(),
+            live_threads,
+            sessions,
+            releasing,
             awaiting_unload,
             release_uncertain,
+            confirmed_unloads: stats.confirmed_unloads,
+            last_unload_after_secs: stats.last_unload_after_secs,
+            consecutive_probe_failures: health.consecutive_failures,
+            last_probe_ms: health.last_latency_ms,
             thread_start_buckets_ms: THREAD_START_BUCKETS_MS.to_vec(),
             thread_start_counts: stats.thread_starts.to_vec(),
             retiring,
@@ -366,7 +710,8 @@ impl PooledAppServer {
         }
     }
 
-    /// This server's id: what its `cairn-cmd`'s credential is scoped to.
+    /// This server's id: what its `cairn-cmd`'s credential is scoped to, and
+    /// its generation.
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -377,57 +722,366 @@ impl PooledAppServer {
         self.router.clone()
     }
 
-    /// Register a call thread before `turn/start`, so its first tool call routes
-    /// to the authenticated run, and return its notification receiver.
-    pub fn register_call(&self, thread_id: &str, run_id: &str) -> Receiver<Value> {
-        self.touch();
-        self.thread_runs.lock().unwrap().insert(
-            thread_id.to_string(),
-            CallBinding {
-                run_id: run_id.to_string(),
-            },
-        );
-        self.router.route(thread_id)
+    pub fn is_closed(&self) -> bool {
+        self.router.is_closed()
     }
 
-    /// Register a one-shot completion's thread before `turn/start` and return
-    /// its notification receiver.
-    ///
-    /// Unlike [`Self::register_call`] there is no run to bind: a completion
-    /// has no tools, so a tool call carrying its `threadId` finds no binding
-    /// and fails closed, and a pool death reaches it only by closing this
-    /// channel, never as a run [`PoolHost::disconnected`] must fail.
-    pub fn register_completion(&self, thread_id: &str) -> Receiver<Value> {
-        self.touch();
-        self.router.route(thread_id)
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 
-    /// Drop a call thread's routing entries. Idempotent: the reader calls it on
-    /// exit and a crash-teardown may have already removed it.
-    ///
-    /// The run binding goes only with a live route. When the server dies the
-    /// router closes every route first, and each reader then unwinds through
-    /// here; its binding must survive that, so the death callback can still
-    /// find and fail its run.
-    fn deregister_call(&self, thread_id: &str) {
-        if self.router.deregister(thread_id) {
-            self.thread_runs.lock().unwrap().remove(thread_id);
+    /// Hold `thread_id` on this server across the protocol calls that open
+    /// it, so no release of it can run and no other owner can take it
+    /// meanwhile. Refused while another attachment holds it, while its
+    /// release is pending or unconfirmed, and on a lost server.
+    pub fn reserve(self: &Arc<Self>, thread_id: &str) -> Result<ThreadReservation, AttachRefused> {
+        if self.is_lost() || self.is_closed() {
+            return Err(AttachRefused::ServerGone);
         }
-        self.close_if_drained();
+        let reservation = self.next_reservation.fetch_add(1, Ordering::Relaxed);
+        let mut slots = lock(&self.threads);
+        match slots.get(thread_id) {
+            None => {}
+            Some(ThreadSlot::Releasing { .. } | ThreadSlot::Uncertain { .. }) => {
+                return Err(AttachRefused::ReleasePending {
+                    thread_id: thread_id.to_string(),
+                })
+            }
+            Some(ThreadSlot::Reserved { .. } | ThreadSlot::Attached { .. }) => {
+                return Err(AttachRefused::Held(RouteTaken {
+                    thread_id: thread_id.to_string(),
+                }))
+            }
+        }
+        slots.insert(thread_id.to_string(), ThreadSlot::Reserved { reservation });
+        Ok(ThreadReservation {
+            server: self.clone(),
+            thread_id: thread_id.to_string(),
+            reservation,
+            opened: false,
+            settled: false,
+        })
     }
 
-    /// Shut the process down if it is retiring and no call is left on it.
-    /// The router decides "no call left" under the same lock a registration
-    /// takes, so a call that races the retirement gets a closed channel and
-    /// fails as it would on a server death, never a channel nobody serves.
+    /// [`Self::reserve`] then [`ThreadReservation::attach`]: for a thread
+    /// the server has just opened under a fresh id.
+    pub fn attach(
+        self: &Arc<Self>,
+        thread_id: &str,
+        kind: AttachmentKind,
+        run_id: Option<&str>,
+        session_id: Option<&str>,
+        current_turn: Arc<Mutex<Option<String>>>,
+    ) -> Result<(PooledAttachment, Receiver<Value>), AttachRefused> {
+        let mut reservation = self.reserve(thread_id)?;
+        reservation.opened();
+        reservation.attach(kind, run_id, session_id, current_turn)
+    }
+
+    /// The run bound to `thread_id` here, while its attachment holds it.
+    fn binding(&self, thread_id: &str) -> Option<CallBinding> {
+        match lock(&self.threads).get(thread_id) {
+            Some(ThreadSlot::Attached {
+                identity,
+                bound: true,
+                ..
+            }) => identity.run_id.as_ref().map(|run_id| CallBinding {
+                run_id: run_id.clone(),
+                generation: identity.generation,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Shut the process down if it is retiring and nothing is in progress on
+    /// it: no thread reserved, attached or being released. The thread slots
+    /// are held while the router decides "none routed" under the lock a route
+    /// takes, so an open racing the retirement is refused or keeps the server
+    /// up, and a release queued before the last route went finishes its
+    /// pause, interrupt and unsubscribe before the process is stopped. A
+    /// thread whose release went unconfirmed does not hold the server up:
+    /// the process's exit lets it go for certain.
     fn close_if_drained(&self) {
-        if self.retiring.load(Ordering::SeqCst) && self.router.close_if_idle() {
+        if !self.retiring.load(Ordering::SeqCst) {
+            return;
+        }
+        let slots = lock(&self.threads);
+        let busy = slots
+            .values()
+            .any(|slot| !matches!(slot, ThreadSlot::Uncertain { .. }));
+        if !busy && self.router.close_if_idle() {
+            drop(slots);
             self.router.client().shutdown();
         }
     }
 
-    pub fn is_closed(&self) -> bool {
-        self.router.is_closed()
+    /// Take this server out of lookup without touching a thread on it: it
+    /// serves what it holds and shuts down once they are let go.
+    fn drain(self: &Arc<Self>, why: &str) {
+        if self.retiring.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        log::warn!("codex pool: draining server {}: {why}", self.id);
+        if let Some(pool) = self.pool.upgrade() {
+            pool.move_to_retiring(self);
+        }
+        self.close_if_drained();
+    }
+
+    /// Retry, now, every release on this server Codex never confirmed.
+    pub fn retry_uncertain_releases(self: &Arc<Self>) {
+        let retry: Vec<(String, u64, Owed)> = {
+            let mut slots = lock(&self.threads);
+            slots
+                .iter_mut()
+                .filter_map(|(thread_id, slot)| match slot {
+                    ThreadSlot::Uncertain { generation, owed } => {
+                        let retry = (thread_id.clone(), *generation, std::mem::take(owed));
+                        *slot = ThreadSlot::Releasing {
+                            generation: retry.1,
+                        };
+                        Some(retry)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        for (thread_id, generation, owed) in retry {
+            let job = self.release_job(&thread_id, generation, owed, RELEASE_STEP);
+            self.queue_release(job);
+        }
+    }
+
+    /// Whether this server holds anything a sweep should look after.
+    fn occupied(&self) -> bool {
+        !lock(&self.threads).is_empty() || !lock(&self.stats).released.is_empty()
+    }
+
+    /// Probe the server with `thread/loaded/list`, bounded at
+    /// [`PROBE_DEADLINE`]. A check that arrives while a probe is in flight
+    /// waits for that probe rather than sending another. A server failing
+    /// [`UNRESPONSIVE_AFTER`] probes in a row is killed and handled as lost.
+    pub fn check_health(self: &Arc<Self>) -> Liveness {
+        self.check_health_within(PROBE_DEADLINE)
+    }
+
+    fn check_health_within(self: &Arc<Self>, deadline: Duration) -> Liveness {
+        if self.is_lost() {
+            return Liveness::Lost;
+        }
+        let probe = {
+            let mut health = lock(&self.health);
+            match &health.in_flight {
+                Some(probe) => probe.clone(),
+                None => {
+                    let probe = Arc::new(Probe {
+                        deadline: Instant::now() + deadline,
+                        state: Mutex::new(ProbeState::default()),
+                        done: Condvar::new(),
+                    });
+                    health.in_flight = Some(probe.clone());
+                    health.probes += 1;
+                    self.spawn_probe(probe.clone());
+                    probe
+                }
+            }
+        };
+        let started = Instant::now();
+        let verdict = {
+            let mut state = lock(&probe.state);
+            while state.answer.is_none() {
+                let now = Instant::now();
+                if now >= probe.deadline {
+                    state.answer = Some(ProbeAnswer::Failed(format!(
+                        "thread/loaded/list gave no answer within {}s",
+                        deadline.as_secs()
+                    )));
+                    break;
+                }
+                state = probe
+                    .done
+                    .wait_timeout(state, probe.deadline - now)
+                    .map(|(guard, _)| guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+            }
+            if state.verdict.is_none() {
+                let answer = state.answer.clone().expect("answered above");
+                state.verdict = Some(self.count_probe(&probe, answer, started.elapsed()));
+            }
+            state.verdict.clone().expect("counted above")
+        };
+        if let Liveness::Suspect {
+            consecutive_failures,
+        } = verdict
+        {
+            if consecutive_failures >= UNRESPONSIVE_AFTER {
+                self.declare_unresponsive();
+                return Liveness::Lost;
+            }
+        }
+        verdict
+    }
+
+    /// Run `probe` on a thread of its own: a server that has stopped reading
+    /// can block its write, which must hold up no caller.
+    fn spawn_probe(&self, probe: Arc<Probe>) {
+        let client = self.router.client();
+        let spawned = std::thread::Builder::new()
+            .name(format!("{}-probe", self.id))
+            .spawn(move || {
+                let answer = match loaded_threads_within(&client, probe.deadline) {
+                    Ok(loaded) => ProbeAnswer::Loaded(loaded),
+                    Err(error) => ProbeAnswer::Failed(error),
+                };
+                let mut state = lock(&probe.state);
+                if state.answer.is_none() {
+                    state.answer = Some(answer);
+                }
+                probe.done.notify_all();
+            });
+        if let Err(error) = spawned {
+            log::warn!("codex pool: could not start a probe: {error}");
+        }
+    }
+
+    /// Count one settled probe against this server's health, once.
+    fn count_probe(&self, probe: &Arc<Probe>, answer: ProbeAnswer, elapsed: Duration) -> Liveness {
+        let mut health = lock(&self.health);
+        if health
+            .in_flight
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, probe))
+        {
+            health.in_flight = None;
+        }
+        if self.is_lost() {
+            return Liveness::Lost;
+        }
+        match answer {
+            ProbeAnswer::Loaded(loaded) => {
+                health.consecutive_failures = 0;
+                health.last_latency_ms = Some(elapsed.as_millis() as u64);
+                drop(health);
+                self.reconcile_unloads(&loaded);
+                Liveness::Responsive { loaded }
+            }
+            ProbeAnswer::Failed(error) => {
+                health.consecutive_failures += 1;
+                log::warn!(
+                    "codex pool: server {} failed its liveness probe ({} in a row): {error}",
+                    self.id,
+                    health.consecutive_failures
+                );
+                Liveness::Suspect {
+                    consecutive_failures: health.consecutive_failures,
+                }
+            }
+        }
+    }
+
+    /// A released thread the server no longer lists is confirmed unloaded.
+    fn reconcile_unloads(&self, loaded: &[String]) {
+        let now = Instant::now();
+        let mut stats = lock(&self.stats);
+        let unloaded: Vec<(String, Instant)> = stats
+            .released
+            .iter()
+            .filter(|(thread_id, _)| !loaded.contains(thread_id))
+            .map(|(thread_id, at)| (thread_id.clone(), *at))
+            .collect();
+        for (thread_id, released_at) in unloaded {
+            stats.released.remove(&thread_id);
+            stats.confirmed_unloads += 1;
+            stats.last_unload_after_secs = Some(now.duration_since(released_at).as_secs());
+        }
+    }
+
+    /// The server stopped answering: kill it, and handle it as lost. The
+    /// child (and its process group) is killed before the writer is touched,
+    /// so a write blocked on a server that stopped reading cannot hold this
+    /// up ([`AppServerClient::shutdown`]).
+    fn declare_unresponsive(self: &Arc<Self>) {
+        lock(&self.loss_cause).get_or_insert(ServerLossCause::Unresponsive);
+        self.router.client().shutdown();
+        self.handle_loss();
+    }
+
+    /// The router's channel closed: the process exited, or it was shut down.
+    fn channel_closed(self: &Arc<Self>) {
+        self.handle_loss();
+    }
+
+    /// Everything a server's end does, once: fence it, snapshot the
+    /// attachments still bound on it, close its routes, revoke what was
+    /// issued to it, take it out of lookup, and only then tell the host of
+    /// the attachments it lost. A retired server shut down once drained is
+    /// closed, not lost, and holds none.
+    fn handle_loss(self: &Arc<Self>) {
+        if self.lost.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let cause = lock(&self.loss_cause).unwrap_or(ServerLossCause::Exited);
+        let attachments: Vec<LostAttachment> = {
+            let mut slots = lock(&self.threads);
+            let lost = slots
+                .drain()
+                .filter_map(|(_, slot)| match slot {
+                    ThreadSlot::Attached {
+                        identity,
+                        current_turn,
+                        bound: true,
+                        recovery,
+                    } => Some(LostAttachment {
+                        live_turn: lock(&current_turn).clone(),
+                        identity,
+                        recovery,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            lost
+        };
+        self.router.close();
+        self.host.server_closed(&self.id);
+        if let Some(pool) = self.pool.upgrade() {
+            pool.remove_server(self);
+        }
+        // A process that exited released whatever it held loaded.
+        lock(&self.stats).released.clear();
+        if attachments.is_empty() {
+            log::info!("codex pool: server {} closed", self.id);
+            return;
+        }
+        log::warn!(
+            "codex pool: server {} lost ({}) holding {} attachment(s)",
+            self.id,
+            cause.as_str(),
+            attachments.len()
+        );
+        self.host.server_lost(ServerLoss {
+            server_id: self.id.clone(),
+            key: self.key.clone(),
+            cause,
+            attachments,
+        });
+    }
+
+    /// The one resume of a lost server's thread this server serves at a
+    /// time, waited for until `deadline`.
+    pub fn resume_permit(&self, deadline: Instant) -> Option<MutexGuard<'_, ()>> {
+        loop {
+            match self.resume_gate.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Some(poisoned.into_inner())
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() >= deadline || self.is_lost() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// A pool-scoped message (one with no threadId): the token refresh is
@@ -449,69 +1103,194 @@ impl PooledAppServer {
     }
 
     #[cfg(test)]
-    fn close_all_calls_for_test(&self) {
-        self.router.close();
+    fn for_test(client: Arc<AppServerClient>) -> Arc<Self> {
+        Self::for_test_hosted(client, Arc::new(TestPoolHost::default()))
     }
 
     #[cfg(test)]
-    fn for_test(client: Arc<AppServerClient>) -> Arc<Self> {
-        let host: Arc<dyn PoolHost> = Arc::new(TestPoolHost);
+    fn for_test_hosted(client: Arc<AppServerClient>, host: Arc<dyn PoolHost>) -> Arc<Self> {
+        Self::for_test_in(client, host, "test-identity", Weak::new())
+    }
+
+    /// A server in `pool` under `key`, routed by a router the test feeds.
+    #[cfg(test)]
+    fn for_test_in(
+        client: Arc<AppServerClient>,
+        host: Arc<dyn PoolHost>,
+        key: &str,
+        pool: Weak<CodexAppServerPool>,
+    ) -> Arc<Self> {
         let scoped_host = host.clone();
         Arc::new(Self::new(
             next_server_id(),
-            "test-identity",
+            key,
             ThreadRouter::new(client, move |client, message| {
                 Self::scoped(scoped_host.as_ref(), client, message)
             }),
-            Arc::new(Mutex::new(HashMap::new())),
             host,
+            pool,
         ))
     }
 }
 
-/// A pooled thread's handle, held by whoever reads it and by its run's
-/// process handle. The thread is released ([`Self::release`]) when its reader
-/// closes, when its run is torn down, or when the last holder drops it,
-/// whichever comes first. Once released or queued, later releases do
-/// nothing; a release whose unsubscribe went unanswered is retried by the
-/// next.
-pub struct PooledCall {
+/// A thread held on its server across the protocol calls that open it.
+/// Attaching it publishes its route and binding; dropping it unattached
+/// frees the thread, releasing it on the server if it had been opened there.
+pub struct ThreadReservation {
     server: Arc<PooledAppServer>,
     thread_id: String,
-    /// The thread's live provider turn, as its reader tracks it.
-    current_turn: Arc<Mutex<Option<String>>>,
-    state: Arc<Mutex<ReleaseState>>,
+    reservation: u64,
+    opened: bool,
+    settled: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReleaseState {
-    Held,
-    /// Unbound and unrouted; its requests wait on the release worker.
-    Queued,
-    Released,
-    /// Unbound, but Codex never confirmed the unsubscribe.
-    Uncertain,
-}
-
-impl PooledCall {
-    pub fn new(server: Arc<PooledAppServer>, thread_id: String) -> Self {
-        Self {
-            server,
-            thread_id,
-            current_turn: Arc::new(Mutex::new(None)),
-            state: Arc::new(Mutex::new(ReleaseState::Held)),
-        }
+impl ThreadReservation {
+    /// The server now holds the thread subscribed for this reservation, so
+    /// an open that fails from here must let it go there.
+    pub fn opened(&mut self) {
+        self.opened = true;
     }
 
-    /// Track the thread's live turn through `current_turn`, the cell its
-    /// reader keeps, so a release interrupts a turn still running.
-    pub fn tracking_turn(mut self, current_turn: Arc<Mutex<Option<String>>>) -> Self {
-        self.current_turn = current_turn;
-        self
+    /// Publish the thread's route and run binding, before its first turn, so
+    /// its first notification and its first tool call reach this owner.
+    pub fn attach(
+        mut self,
+        kind: AttachmentKind,
+        run_id: Option<&str>,
+        session_id: Option<&str>,
+        current_turn: Arc<Mutex<Option<String>>>,
+    ) -> Result<(PooledAttachment, Receiver<Value>), AttachRefused> {
+        let server = self.server.clone();
+        let mut slots = lock(&server.threads);
+        // A closed router would grant a route whose channel is already dead.
+        if !matches!(
+            slots.get(&self.thread_id),
+            Some(ThreadSlot::Reserved { reservation }) if *reservation == self.reservation
+        ) || server.is_lost()
+            || server.is_closed()
+        {
+            return Err(AttachRefused::ServerGone);
+        }
+        let (receiver, route) = server.router.route(&self.thread_id).map_err(|taken| {
+            // A route nobody reserved: never replace it.
+            AttachRefused::Held(taken)
+        })?;
+        let identity = AttachmentIdentity {
+            server_id: server.id.clone(),
+            thread_id: self.thread_id.clone(),
+            generation: route.generation(),
+            kind,
+            run_id: run_id.map(str::to_string),
+            session_id: session_id.map(str::to_string),
+        };
+        slots.insert(
+            self.thread_id.clone(),
+            ThreadSlot::Attached {
+                identity: identity.clone(),
+                current_turn,
+                bound: true,
+                recovery: None,
+            },
+        );
+        drop(slots);
+        self.settled = true;
+        server.touch();
+        Ok((
+            PooledAttachment {
+                server,
+                identity,
+                route,
+            },
+            receiver,
+        ))
+    }
+}
+
+impl Drop for ThreadReservation {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let server = &self.server;
+        let release = {
+            let mut slots = lock(&server.threads);
+            if !matches!(
+                slots.get(&self.thread_id),
+                Some(ThreadSlot::Reserved { reservation }) if *reservation == self.reservation
+            ) {
+                return;
+            }
+            if self.opened && !server.is_lost() {
+                slots.insert(
+                    self.thread_id.clone(),
+                    ThreadSlot::Releasing {
+                        generation: UNATTACHED,
+                    },
+                );
+                true
+            } else {
+                slots.remove(&self.thread_id);
+                false
+            }
+        };
+        if release {
+            let job =
+                server.release_job(&self.thread_id, UNATTACHED, Owed::default(), RELEASE_STEP);
+            server.queue_release(job);
+        }
+    }
+}
+
+/// One owner's hold on one pooled thread, held by its reader and by its run's
+/// process handle. The thread is released ([`Self::release`]) when its run is
+/// torn down, when a one-shot reader closes, or when the last holder drops
+/// it, whichever comes first. Only the attachment that holds the thread can
+/// release it: an older one finds the thread no longer its own and does
+/// nothing.
+pub struct PooledAttachment {
+    server: Arc<PooledAppServer>,
+    identity: AttachmentIdentity,
+    route: RouteOwner,
+}
+
+impl PooledAttachment {
+    pub fn identity(&self) -> &AttachmentIdentity {
+        &self.identity
+    }
+
+    pub fn kind(&self) -> AttachmentKind {
+        self.identity.kind
     }
 
     pub fn thread_id(&self) -> &str {
-        &self.thread_id
+        &self.identity.thread_id
+    }
+
+    pub fn server(&self) -> &Arc<PooledAppServer> {
+        &self.server
+    }
+
+    /// Keep `recovery` with this attachment for as long as it holds its
+    /// thread, to be handed back if the server is lost.
+    pub fn keep_for_recovery(&self, context: RecoveryContext) {
+        if let Some(ThreadSlot::Attached {
+            identity, recovery, ..
+        }) = lock(&self.server.threads).get_mut(&self.identity.thread_id)
+        {
+            if identity.generation == self.identity.generation {
+                *recovery = Some(context);
+            }
+        }
+    }
+
+    /// Whether this attachment still holds its thread on a live server.
+    pub fn is_current(&self) -> bool {
+        !self.server.is_lost()
+            && matches!(
+                lock(&self.server.threads).get(&self.identity.thread_id),
+                Some(ThreadSlot::Attached { identity, .. })
+                    if identity.generation == self.identity.generation
+            )
     }
 
     /// Let the thread go on its server. Here, at once: end its run binding,
@@ -525,62 +1304,77 @@ impl PooledCall {
     /// promptly even when the server has stopped reading its stdin; only the
     /// worker waits, each answer for at most [`RELEASE_STEP`]. An unanswered
     /// unsubscribe leaves the thread uncertain
-    /// ([`PooledServerSnapshot::release_uncertain`]) and the next release
-    /// retries it.
+    /// ([`PooledServerSnapshot::release_uncertain`]); this attachment's next
+    /// release, or the sweep, retries it.
     ///
-    /// On a server that has died nothing is sent and the binding stays, so
-    /// the death callback can still find and fail the run it belongs to.
+    /// On a server that has died nothing is sent and nothing is removed: the
+    /// loss owns its bound attachments.
     pub fn release(&self) {
         self.release_within(RELEASE_STEP);
     }
 
     fn release_within(&self, step: Duration) {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*state, ReleaseState::Released | ReleaseState::Queued) {
-                return;
-            }
-            *state = ReleaseState::Queued;
-        }
         let server = &self.server;
-        if server.is_closed() {
-            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = ReleaseState::Released;
-            server.deregister_call(&self.thread_id);
+        if server.is_closed() || server.is_lost() {
             return;
         }
+        let owed = {
+            let mut slots = lock(&server.threads);
+            let owed = match slots.get_mut(&self.identity.thread_id) {
+                Some(ThreadSlot::Attached {
+                    identity,
+                    current_turn,
+                    ..
+                }) if identity.generation == self.identity.generation => Owed {
+                    turn: lock(current_turn).clone(),
+                    search_spawned: false,
+                },
+                Some(ThreadSlot::Uncertain { generation, owed })
+                    if *generation == self.identity.generation =>
+                {
+                    std::mem::take(owed)
+                }
+                // Released already, or held by a newer owner.
+                _ => return,
+            };
+            slots.insert(
+                self.identity.thread_id.clone(),
+                ThreadSlot::Releasing {
+                    generation: self.identity.generation,
+                },
+            );
+            owed
+        };
+        // Unrouted before the worker can run, and the slot fences the thread
+        // until the worker settles it.
         server
-            .thread_runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.thread_id);
-        // Unrouted before the worker can run, so a route it finds for this
-        // thread is a newer owner's, whose turns the release leaves alone.
-        server.router.deregister(&self.thread_id);
-        server.queue_release(ReleaseJob::Release {
-            router: server.router.clone(),
-            thread_id: self.thread_id.clone(),
-            live_turn: self.current_turn.lock().ok().and_then(|turn| turn.clone()),
+            .router
+            .deregister(&self.identity.thread_id, self.route);
+        let job = server.release_job(
+            &self.identity.thread_id,
+            self.identity.generation,
+            owed,
             step,
-            state: self.state.clone(),
-            stats: server.stats.clone(),
-        });
+        );
+        server.queue_release(job);
         server.close_if_drained();
     }
 
     /// The pool's standing token-request refusal ([`PoolHost::standing_token_refusal`]):
-    /// a call's own reader never sees the token request, which the pool answers.
+    /// a pooled thread's own reader never sees the token request, which the
+    /// pool answers.
     pub fn standing_token_refusal(&self) -> Option<String> {
         self.server.host.standing_token_refusal()
     }
 }
 
-impl Drop for PooledCall {
+impl Drop for PooledAttachment {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-/// One released thread, not yet past [`AWAITING_UNLOAD_HORIZON`].
+/// One released thread, not yet confirmed unloaded.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleasedThread {
@@ -600,13 +1394,24 @@ pub struct PooledServerSnapshot {
     pub age_secs: u64,
     /// Since a thread last opened, started or was released here.
     pub idle_secs: Option<u64>,
-    /// Threads routed on the server now.
+    /// Threads attached on the server now.
     pub live_threads: usize,
-    /// Released threads Codex should still be holding loaded.
+    /// Of those, the durable sessions.
+    pub sessions: usize,
+    /// Threads whose release is queued or running.
+    pub releasing: usize,
+    /// Released threads (unsubscribe confirmed) the server has not yet been
+    /// seen to unload.
     pub awaiting_unload: Vec<ReleasedThread>,
     /// Released threads whose unsubscribe went unanswered: they may still be
-    /// subscribed until a later release confirms it.
+    /// subscribed until a retry confirms it.
     pub release_uncertain: Vec<String>,
+    /// Releases a probe has confirmed unloaded.
+    pub confirmed_unloads: u64,
+    /// How long the last confirmed unload took after its unsubscribe.
+    pub last_unload_after_secs: Option<u64>,
+    pub consecutive_probe_failures: u32,
+    pub last_probe_ms: Option<u64>,
     /// Upper bounds of the `thread/start` latency buckets, in milliseconds.
     pub thread_start_buckets_ms: Vec<u64>,
     /// Counts per bucket; one more entry than the bounds, for slower starts.
@@ -640,40 +1445,50 @@ pub struct CodexAppServerPool {
     /// double-login the same app-server. Entries nobody holds are dropped at
     /// the next acquisition; a lock someone holds or waits on never is.
     init_locks: Mutex<HashMap<PoolKey, Arc<Mutex<()>>>>,
-    /// Out of lookup, still serving the calls that started on them.
+    /// Out of lookup, still serving the threads that started on them.
     retiring: Mutex<Vec<Arc<PooledAppServer>>>,
+    /// Whether the background sweep has been started.
+    sweeping: AtomicBool,
 }
 
 impl CodexAppServerPool {
     #[cfg(test)]
     fn additional_resident_process_units(&self, key: &PoolKey) -> u32 {
-        u32::from(!self.pools.lock().unwrap().contains_key(key))
+        u32::from(!lock(&self.pools).contains_key(key))
     }
 
     #[cfg(test)]
     fn insert_test_server(&self, key: PoolKey, server: Arc<PooledAppServer>) {
-        self.pools.lock().unwrap().insert(key, server);
+        lock(&self.pools).insert(key, server);
+    }
+
+    /// Every server, in lookup and retiring.
+    fn servers(&self) -> Vec<Arc<PooledAppServer>> {
+        let mut servers: Vec<Arc<PooledAppServer>> = lock(&self.pools).values().cloned().collect();
+        servers.extend(lock(&self.retiring).iter().cloned());
+        servers
     }
 
     /// Every server this pool holds, in lookup and retiring.
     pub fn snapshot(&self) -> PoolSnapshot {
-        let mut servers: Vec<PooledServerSnapshot> = {
-            let pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
-            pools
-                .values()
-                .map(|server| server.snapshot(false))
-                .collect()
-        };
-        let retiring = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
-        servers.extend(retiring.iter().map(|server| server.snapshot(true)));
+        let in_lookup: Vec<Arc<PooledAppServer>> = lock(&self.pools).values().cloned().collect();
+        let retiring: Vec<Arc<PooledAppServer>> = lock(&self.retiring).clone();
+        let mut servers: Vec<PooledServerSnapshot> = in_lookup
+            .iter()
+            .map(|server| server.snapshot(false))
+            .chain(retiring.iter().map(|server| server.snapshot(true)))
+            .collect();
         servers.sort_by(|a, b| a.server_id.cmp(&b.server_id));
         PoolSnapshot { servers }
     }
 
-    /// Map a pooled call's `threadId` (from `_meta.threadId`) to its owning run. A `threadId` is a globally-unique Codex uuid, so a
-    /// linear scan across the (few) live pools is correct and cheap.
+    /// Map a pooled thread's `threadId` (from `_meta.threadId`) to its owning
+    /// run. A `threadId` is a globally-unique Codex uuid, so a linear scan
+    /// across the (few) live servers is correct and cheap.
     pub fn binding_for_thread(&self, thread_id: &str) -> Option<CallBinding> {
-        self.find_binding(|_| true, thread_id)
+        self.servers()
+            .iter()
+            .find_map(|server| server.binding(thread_id))
     }
 
     /// [`Self::binding_for_thread`], answered only from the server with id
@@ -684,28 +1499,10 @@ impl CodexAppServerPool {
         server_id: &str,
         thread_id: &str,
     ) -> Option<CallBinding> {
-        self.find_binding(
-            |server| server.id == server_id && !server.is_closed(),
-            thread_id,
-        )
-    }
-
-    fn find_binding(
-        &self,
-        on: impl Fn(&PooledAppServer) -> bool,
-        thread_id: &str,
-    ) -> Option<CallBinding> {
-        let pools = self.pools.lock().ok()?;
-        let retiring = self.retiring.lock().ok()?;
-        for server in pools.values().chain(retiring.iter()) {
-            if !on(server) {
-                continue;
-            }
-            if let Some(binding) = server.thread_runs.lock().ok()?.get(thread_id) {
-                return Some(binding.clone());
-            }
-        }
-        None
+        self.servers()
+            .iter()
+            .filter(|server| server.id == server_id && !server.is_closed() && !server.is_lost())
+            .find_map(|server| server.binding(thread_id))
     }
 
     /// End every binding `run_id` holds, on any server, retiring ones included.
@@ -713,25 +1510,28 @@ impl CodexAppServerPool {
     ///
     /// Called when the run finalizes. Only the bindings go: the threads' routes
     /// stay for their readers to wind down, and a server death after this has
-    /// nothing left to fail for a run that has already ended.
+    /// nothing left to report for a run that has already ended.
     pub fn release_run(&self, run_id: &str) {
-        let pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
-        let retiring = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
-        for server in pools.values().chain(retiring.iter()) {
-            server
-                .thread_runs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, binding| binding.run_id != run_id);
+        for server in self.servers() {
+            for slot in lock(&server.threads).values_mut() {
+                if let ThreadSlot::Attached {
+                    identity, bound, ..
+                } = slot
+                {
+                    if identity.run_id.as_deref() == Some(run_id) {
+                        *bound = false;
+                    }
+                }
+            }
         }
     }
 
     /// Take every server not on Codex `current` out of lookup, so the next
-    /// call starts one on `current`. Each retired server is shut down now if
-    /// it is idle, else when its last call deregisters.
+    /// thread starts one on `current`. Each retired server is shut down now if
+    /// it is idle, else when its last thread is let go.
     pub fn retire_versions_except(&self, current: &str) {
         let retired: Vec<Arc<PooledAppServer>> = {
-            let mut pools = self.pools.lock().unwrap();
+            let mut pools = lock(&self.pools);
             let stale: Vec<PoolKey> = pools
                 .keys()
                 .filter(|key| key_version(key) != Some(current))
@@ -744,13 +1544,72 @@ impl CodexAppServerPool {
             server.retiring.store(true, Ordering::SeqCst);
             server.close_if_drained();
             if !server.is_closed() {
-                self.retiring.lock().unwrap().push(server);
+                lock(&self.retiring).push(server);
             }
         }
-        self.retiring
-            .lock()
-            .unwrap()
-            .retain(|server| !server.is_closed());
+        lock(&self.retiring).retain(|server| !server.is_closed());
+    }
+
+    /// Move `server` from lookup to retiring, if it is in lookup.
+    fn move_to_retiring(&self, server: &Arc<PooledAppServer>) {
+        let removed = {
+            let mut pools = lock(&self.pools);
+            let ours = pools
+                .get(&server.key)
+                .is_some_and(|current| Arc::ptr_eq(current, server));
+            ours.then(|| pools.remove(&server.key)).flatten()
+        };
+        if let Some(server) = removed {
+            lock(&self.retiring).push(server);
+        }
+    }
+
+    /// Forget `server`, whether it is still in lookup or retiring. Matched by
+    /// identity, so a lost server's late report never removes a newer server
+    /// that took its key.
+    fn remove_server(&self, server: &PooledAppServer) {
+        let ours = |candidate: &Arc<PooledAppServer>| std::ptr::eq(candidate.as_ref(), server);
+        {
+            let mut pools = lock(&self.pools);
+            if pools.get(&server.key).is_some_and(ours) {
+                pools.remove(&server.key);
+            }
+        }
+        lock(&self.retiring).retain(|candidate| !ours(candidate));
+    }
+
+    /// Look after every occupied server once: retry the releases Codex never
+    /// confirmed, then probe it, which confirms unloads and finds a server
+    /// that has stopped answering.
+    pub fn sweep(&self) {
+        for server in self.servers() {
+            if server.is_lost() || !server.occupied() {
+                continue;
+            }
+            server.retry_uncertain_releases();
+            let _ = server.check_health();
+        }
+    }
+
+    /// Start the background sweep, once, on a thread that ends with the pool.
+    fn start_sweeper(self: &Arc<Self>) {
+        if self.sweeping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let pool = Arc::downgrade(self);
+        let started = std::thread::Builder::new()
+            .name("codex-pool-sweep".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(SWEEP_INTERVAL);
+                let Some(pool) = pool.upgrade() else {
+                    return;
+                };
+                pool.sweep();
+            });
+        if let Err(error) = started {
+            self.sweeping.store(false, Ordering::SeqCst);
+            log::error!("codex pool: could not start its sweep: {error}");
+        }
     }
 
     /// Get-or-spawn the app-server for `key`. `build` performs the full spawn +
@@ -764,761 +1623,53 @@ impl CodexAppServerPool {
         key: &PoolKey,
         build: impl FnOnce(&str) -> Result<(Arc<AppServerClient>, Arc<dyn PoolHost>), String>,
     ) -> Result<Arc<PooledAppServer>, String> {
-        if let Some(existing) = self.pools.lock().unwrap().get(key).cloned() {
+        if let Some(existing) = lock(&self.pools).get(key).cloned() {
             return Ok(existing);
         }
         // Serialize first-caller construction for this key. The lock guards no
         // data, so a `build` that panicked under it leaves nothing to distrust:
         // poison is ignored rather than wedging the key for good.
         let init_lock = {
-            let mut locks = self.init_locks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut locks = lock(&self.init_locks);
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             locks.entry(key.clone()).or_default().clone()
         };
-        let _guard = init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock(&init_lock);
         // Another caller may have finished building while we waited.
-        if let Some(existing) = self.pools.lock().unwrap().get(key).cloned() {
+        if let Some(existing) = lock(&self.pools).get(key).cloned() {
             return Ok(existing);
         }
         let id = next_server_id();
         let (client, host) = build(&id)?;
-        let thread_runs = Arc::new(Mutex::new(HashMap::new()));
-        let closed =
-            self.on_server_closed(key.clone(), id.clone(), thread_runs.clone(), host.clone());
-        let scoped_host = host.clone();
-        let router = ThreadRouter::start(
-            client,
-            move |client, message| PooledAppServer::scoped(scoped_host.as_ref(), client, message),
-            closed,
-        );
-        let server = Arc::new(PooledAppServer::new(id, key, router, thread_runs, host));
-        self.pools
-            .lock()
-            .unwrap()
-            .insert(key.clone(), server.clone());
+        let server = PooledAppServer::start(id, key, client, host, Arc::downgrade(self));
+        lock(&self.pools).insert(key.clone(), server.clone());
+        self.start_sweeper();
         Ok(server)
-    }
-
-    /// Forget the server whose run map is `thread_runs`, whether it is still
-    /// in lookup under `key` or retiring. Matched by identity, so a retired
-    /// server's death never removes a newer server that took its key.
-    fn remove_pool(&self, key: &PoolKey, thread_runs: &Arc<Mutex<HashMap<String, CallBinding>>>) {
-        let ours = |server: &Arc<PooledAppServer>| Arc::ptr_eq(&server.thread_runs, thread_runs);
-        let mut pools = self.pools.lock().unwrap();
-        if pools.get(key).is_some_and(ours) {
-            pools.remove(key);
-        }
-        drop(pools);
-        self.retiring.lock().unwrap().retain(|server| !ours(server));
-    }
-
-    /// What the pool does when a server's channel closes (the app-server
-    /// died, or a retired server was shut down). The router has already
-    /// closed every per-call channel, so each blocked reader exits (no leaked
-    /// threads) while its run binding stays (see
-    /// `PooledAppServer::deregister_call`). Every in-flight call is then
-    /// failed through the normal error path so parked workflow awaits resolve
-    /// (never hang), and the pool entry is dropped so the next call spawns a
-    /// fresh app-server.
-    fn on_server_closed(
-        self: &Arc<Self>,
-        key: PoolKey,
-        server_id: String,
-        thread_runs: Arc<Mutex<HashMap<String, CallBinding>>>,
-        host: Arc<dyn PoolHost>,
-    ) -> impl FnOnce() + Send + 'static {
-        let pool = self.clone();
-        move || {
-            host.server_closed(&server_id);
-            let runs: Vec<String> = thread_runs
-                .lock()
-                .map(|m| m.values().map(|b| b.run_id.clone()).collect())
-                .unwrap_or_default();
-            log::warn!(
-                "codex pooled app-server (key {}) closed; failing {} in-flight call(s)",
-                key,
-                runs.len()
-            );
-            host.disconnected(&runs);
-            pool.remove_pool(&key, &thread_runs);
-        }
     }
 }
 
 #[cfg(test)]
-struct TestPoolHost;
+#[derive(Default)]
+struct TestPoolHost {
+    closed: Mutex<Vec<String>>,
+    lost: Mutex<Vec<ServerLoss>>,
+}
 #[cfg(test)]
 impl PoolHost for TestPoolHost {
     fn refresh_tokens(&self, _client: &AppServerClient, _id: &Value) {
         panic!("unexpected refresh");
     }
-    fn disconnected(&self, _runs: &[String]) {}
     fn standing_token_refusal(&self) -> Option<String> {
         None
     }
-    fn server_closed(&self, _server_id: &str) {}
+    fn server_closed(&self, server_id: &str) {
+        lock(&self.closed).push(server_id.to_string());
+    }
+    fn server_lost(&self, loss: ServerLoss) {
+        lock(&self.lost).push(loss);
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scripted_client() -> Arc<AppServerClient> {
-        Arc::new(AppServerClient::for_test_scripted(
-            Vec::new(),
-            Arc::new(Mutex::new(Vec::new())),
-        ))
-    }
-
-    /// A build that panics under its key's init lock must not leave the key
-    /// unusable, nor the lock behind once nobody holds it.
-    #[test]
-    fn a_panicking_build_does_not_wedge_its_key() {
-        let pool = Arc::new(CodexAppServerPool::default());
-        let key = versioned_key("a", Some("1.0.0"));
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = pool.ensure(&key, |_| panic!("build panicked"));
-        }));
-        assert!(panicked.is_err());
-
-        let refused = pool.ensure(&key, |_| Err("refused".to_string()));
-        assert_eq!(refused.err().as_deref(), Some("refused"));
-        let _ = pool.ensure(&versioned_key("b", Some("1.0.0")), |_| {
-            Err("refused".to_string())
-        });
-        assert!(
-            pool.init_locks.lock().unwrap().len() <= 1,
-            "unheld init locks are pruned"
-        );
-    }
-
-    fn notification(thread_id: &str, method: &str) -> Value {
-        serde_json::json!({ "method": method, "params": { "threadId": thread_id } })
-    }
-
-    // Demux #2: the host maps a pooled call's threadId back to its authenticated
-    // run, registered before turn/start and cleared on deregister.
-    #[test]
-    fn binding_for_thread_maps_run_and_clears_on_deregister() {
-        let pool = CodexAppServerPool::default();
-        assert_eq!(
-            pool.additional_resident_process_units(&"identity-a".to_string()),
-            1
-        );
-        let server = PooledAppServer::for_test(scripted_client());
-        pool.insert_test_server("identity-a".to_string(), server.clone());
-        assert_eq!(
-            pool.additional_resident_process_units(&"identity-a".to_string()),
-            0,
-            "reusing an existing app-server must not charge another process"
-        );
-
-        let _rx = server.register_call("thread-1", "run-1");
-        server.register_call("thread-2", "run-2");
-
-        let b1 = pool
-            .binding_for_thread("thread-1")
-            .expect("thread-1 binding");
-        assert_eq!(b1.run_id, "run-1");
-        let b2 = pool
-            .binding_for_thread("thread-2")
-            .expect("thread-2 binding");
-        assert_eq!(b2.run_id, "run-2");
-        assert!(pool.binding_for_thread("thread-unknown").is_none());
-
-        server.deregister_call("thread-1");
-        assert!(pool.binding_for_thread("thread-1").is_none());
-        assert_eq!(
-            pool.binding_for_thread("thread-2").map(|b| b.run_id),
-            Some("run-2".to_string())
-        );
-    }
-
-    // Demux #1: a notification carrying threadId lands only on the owning call's
-    // per-call reader channel; the other call's channel stays empty.
-    #[test]
-    fn deliver_routes_notifications_by_thread_id() {
-        let server = PooledAppServer::for_test(scripted_client());
-        let rx_a = server.register_call("thread-a", "run-a");
-        let rx_b = server.register_call("thread-b", "run-b");
-
-        server.deliver(notification("thread-a", "item/agentMessage/delta"));
-        server.deliver(notification("thread-b", "turn/completed"));
-        server.deliver(notification("thread-a", "turn/completed"));
-
-        let a1 = rx_a.try_recv().expect("first message for thread-a");
-        assert_eq!(
-            a1.pointer("/params/threadId").and_then(Value::as_str),
-            Some("thread-a")
-        );
-        assert_eq!(
-            a1.get("method").and_then(Value::as_str),
-            Some("item/agentMessage/delta")
-        );
-        assert_eq!(
-            rx_a.try_recv()
-                .expect("second message for thread-a")
-                .get("method")
-                .and_then(Value::as_str),
-            Some("turn/completed")
-        );
-        assert!(rx_a.try_recv().is_err(), "thread-a channel drained");
-
-        assert_eq!(
-            rx_b.try_recv()
-                .expect("message for thread-b")
-                .get("method")
-                .and_then(Value::as_str),
-            Some("turn/completed")
-        );
-        assert!(rx_b.try_recv().is_err(), "thread-b channel drained");
-    }
-
-    // A one-shot completion's thread routes its own notifications but binds no
-    // run: a stray tool call on it resolves to nothing, a pool death closes its
-    // channel, and dropping its guard removes it.
-    #[test]
-    fn a_completion_routes_without_a_run_binding_and_cleans_up_on_drop() {
-        let pool = CodexAppServerPool::default();
-        let server = PooledAppServer::for_test(scripted_client());
-        pool.insert_test_server("identity-a".to_string(), server.clone());
-
-        let rx = server.register_completion("thread-c");
-        assert!(pool.binding_for_thread("thread-c").is_none());
-        server.deliver(notification("thread-c", "turn/completed"));
-        assert!(rx.try_recv().is_ok(), "its notifications still route");
-
-        server.close_all_calls_for_test();
-        assert!(matches!(rx.recv(), Err(crossbeam_channel::RecvError)));
-
-        let rx = server.register_completion("thread-d");
-        drop(PooledCall::new(server.clone(), "thread-d".to_string()));
-        assert!(
-            matches!(rx.recv(), Err(crossbeam_channel::RecvError)),
-            "dropping the guard deregisters the thread"
-        );
-        assert!(!server.router.is_routed("thread-d"));
-    }
-
-    // A server death closes every route before the pool fails its runs. A
-    // reader that unwinds through its guard in between must not erase its run
-    // binding, or that run would never be failed; a call that ends on a live
-    // route still clears its binding.
-    #[test]
-    fn a_route_closed_by_the_server_s_death_keeps_its_run_binding() {
-        let pool = CodexAppServerPool::default();
-        let server = PooledAppServer::for_test(scripted_client());
-        pool.insert_test_server("identity-a".to_string(), server.clone());
-        let _done = server.register_call("thread-done", "run-done");
-        let _live = server.register_call("thread-live", "run-live");
-
-        drop(PooledCall::new(server.clone(), "thread-done".to_string()));
-        assert!(pool.binding_for_thread("thread-done").is_none());
-
-        server.close_all_calls_for_test();
-        drop(PooledCall::new(server.clone(), "thread-live".to_string()));
-        assert_eq!(
-            pool.binding_for_thread("thread-live").map(|b| b.run_id),
-            Some("run-live".to_string())
-        );
-    }
-
-    // A server-scoped lookup answers only for that server's own threads: a
-    // credential issued to one pooled server cannot reach a call on another,
-    // and nothing answers for a server once it has closed.
-    #[test]
-    fn a_server_scoped_lookup_sees_only_that_server_s_threads() {
-        let pool = CodexAppServerPool::default();
-        let a = PooledAppServer::for_test(scripted_client());
-        let b = PooledAppServer::for_test(scripted_client());
-        assert_ne!(a.id(), b.id());
-        pool.insert_test_server("identity-a".to_string(), a.clone());
-        pool.insert_test_server("identity-b".to_string(), b.clone());
-        let _on_a = a.register_call("thread-a", "run-a");
-        let _on_b = b.register_call("thread-b", "run-b");
-
-        assert_eq!(
-            pool.binding_for_server_thread(a.id(), "thread-a")
-                .map(|binding| binding.run_id),
-            Some("run-a".to_string())
-        );
-        assert!(pool.binding_for_server_thread(a.id(), "thread-b").is_none());
-        assert!(pool
-            .binding_for_server_thread("codex-pool-unknown", "thread-a")
-            .is_none());
-
-        a.close_all_calls_for_test();
-        assert!(
-            pool.binding_for_server_thread(a.id(), "thread-a").is_none(),
-            "a closed server's credential speaks for nothing"
-        );
-    }
-
-    // A pooled server's credential outlives every run it serves, so a finalized
-    // run's threads stop resolving on every server, retiring ones included, while
-    // its neighbours and its threads' routes stay.
-    #[test]
-    fn releasing_a_run_ends_its_bindings_and_nothing_else() {
-        let pool = CodexAppServerPool::default();
-        let live = PooledAppServer::for_test(scripted_client());
-        let retiring = PooledAppServer::for_test(scripted_client());
-        pool.insert_test_server("identity-a".to_string(), live.clone());
-        pool.retiring.lock().unwrap().push(retiring.clone());
-        let _a = live.register_call("thread-a", "run-ended");
-        let _b = live.register_call("thread-b", "run-other");
-        let _c = retiring.register_call("thread-c", "run-ended");
-
-        pool.release_run("run-ended");
-
-        for thread in ["thread-a", "thread-c"] {
-            assert!(pool.binding_for_thread(thread).is_none(), "{thread}");
-        }
-        assert!(pool
-            .binding_for_server_thread(live.id(), "thread-a")
-            .is_none());
-        assert_eq!(
-            pool.binding_for_thread("thread-b").map(|b| b.run_id),
-            Some("run-other".to_string())
-        );
-        assert!(live.router.is_routed("thread-a"), "its reader winds down");
-
-        pool.release_run("run-ended");
-    }
-
-    // After a swap, a drained old server is shut down at once, a busy one
-    // keeps serving (and attributing) its calls until the last deregisters,
-    // and the server on the current release is left alone.
-    #[test]
-    fn retiring_closes_old_servers_once_drained_and_keeps_the_current_one() {
-        let pool = CodexAppServerPool::default();
-        let idle_old = PooledAppServer::for_test(scripted_client());
-        let busy_old = PooledAppServer::for_test(scripted_client());
-        let current = PooledAppServer::for_test(scripted_client());
-        pool.insert_test_server(versioned_key("a", Some("1.0.0")), idle_old.clone());
-        pool.insert_test_server(versioned_key("b", None), busy_old.clone());
-        pool.insert_test_server(versioned_key("a", Some("2.0.0")), current.clone());
-        let _rx = busy_old.register_call("thread-old", "run-old");
-
-        pool.retire_versions_except("2.0.0");
-
-        assert!(idle_old.is_closed());
-        assert!(!busy_old.is_closed());
-        assert!(!current.is_closed());
-        let keys: Vec<PoolKey> = pool.pools.lock().unwrap().keys().cloned().collect();
-        assert_eq!(keys, vec![versioned_key("a", Some("2.0.0"))]);
-        assert_eq!(
-            pool.binding_for_thread("thread-old").map(|b| b.run_id),
-            Some("run-old".to_string()),
-            "a retiring server still attributes its calls"
-        );
-
-        drop(PooledCall::new(busy_old.clone(), "thread-old".to_string()));
-        assert!(busy_old.is_closed());
-        let late = busy_old.register_completion("thread-late");
-        assert!(
-            matches!(late.recv(), Err(crossbeam_channel::RecvError)),
-            "a call that reaches a closed server fails closed"
-        );
-        assert!(!current.is_closed());
-    }
-
-    // Releasing a thread interrupts its live turn, ends its binding, and only
-    // then unsubscribes it, because unsubscribing leaves a running turn
-    // running; a second release sends nothing. The snapshot then reports the
-    // thread as awaiting unload and names its key only by digest.
-    #[test]
-    fn release_interrupts_unbinds_then_unsubscribes_once() {
-        let thread_runs: Arc<Mutex<HashMap<String, CallBinding>>> = Arc::default();
-        let bound_at_unsubscribe = Arc::new(Mutex::new(Vec::new()));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let client = {
-            let thread_runs = thread_runs.clone();
-            let bound = bound_at_unsubscribe.clone();
-            Arc::new(AppServerClient::for_test_responding(
-                move |request| match request["method"].as_str() {
-                    Some("thread/goal/get") => {
-                        let thread = request["params"]["threadId"].as_str().unwrap();
-                        let goal = (thread == "thread-busy").then(|| {
-                            serde_json::json!({
-                                "threadId": thread, "objective": "keep going", "status": "active",
-                                "tokenBudget": null, "tokensUsed": 0, "timeUsedSeconds": 0,
-                                "createdAt": 0, "updatedAt": 0
-                            })
-                        });
-                        Ok(serde_json::json!({ "result": { "goal": goal } }))
-                    }
-                    Some("thread/goal/set") => Ok(serde_json::json!({ "result": {} })),
-                    Some("turn/interrupt") => Ok(serde_json::json!({ "result": {} })),
-                    Some("thread/unsubscribe") => {
-                        let thread = request["params"]["threadId"].as_str().unwrap();
-                        bound
-                            .lock()
-                            .unwrap()
-                            .push(thread_runs.lock().unwrap().contains_key(thread));
-                        Ok(serde_json::json!({ "result": { "status": "unsubscribed" } }))
-                    }
-                    other => Err(format!("unexpected request {other:?}")),
-                },
-                requests.clone(),
-            ))
-        };
-        let host: Arc<dyn PoolHost> = Arc::new(TestPoolHost);
-        let server = Arc::new(PooledAppServer::new(
-            next_server_id(),
-            "codex-oauth:secret-account@codex-1.0.0",
-            ThreadRouter::new(client, |_, _| Scoped::Passed),
-            thread_runs,
-            host,
-        ));
-        let pool = CodexAppServerPool::default();
-        pool.insert_test_server("codex-oauth:secret-account".to_string(), server.clone());
-        let _busy = server.register_call("thread-busy", "run-busy");
-        let _idle = server.register_call("thread-idle", "run-idle");
-
-        let busy = PooledCall::new(server.clone(), "thread-busy".to_string())
-            .tracking_turn(Arc::new(Mutex::new(Some("turn-1".to_string()))));
-        busy.release();
-        busy.release();
-        PooledCall::new(server.clone(), "thread-idle".to_string()).release();
-        assert!(server.settle_releases(Duration::from_secs(5)));
-
-        let sent: Vec<(String, Value)> = requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|request| {
-                (
-                    request["method"].as_str().unwrap_or_default().to_string(),
-                    request["params"].clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            sent,
-            vec![
-                (
-                    "thread/goal/get".to_string(),
-                    serde_json::json!({ "threadId": "thread-busy" })
-                ),
-                (
-                    "thread/goal/set".to_string(),
-                    serde_json::json!({ "threadId": "thread-busy", "status": "paused" })
-                ),
-                (
-                    "turn/interrupt".to_string(),
-                    serde_json::json!({ "threadId": "thread-busy", "turnId": "turn-1" })
-                ),
-                (
-                    "thread/unsubscribe".to_string(),
-                    serde_json::json!({ "threadId": "thread-busy" })
-                ),
-                (
-                    "thread/goal/get".to_string(),
-                    serde_json::json!({ "threadId": "thread-idle" })
-                ),
-                (
-                    "thread/unsubscribe".to_string(),
-                    serde_json::json!({ "threadId": "thread-idle" })
-                ),
-            ],
-            "only an active goal is paused and a live turn interrupted, each before the unsubscribe, and each thread is released once"
-        );
-        assert_eq!(
-            *bound_at_unsubscribe.lock().unwrap(),
-            vec![false, false],
-            "the binding ends before the unsubscribe"
-        );
-        assert!(pool.binding_for_thread("thread-busy").is_none());
-        assert!(!server.router.is_routed("thread-busy"));
-
-        let snapshot = pool.snapshot();
-        let only = &snapshot.servers[0];
-        assert_eq!(only.live_threads, 0);
-        let mut awaiting: Vec<&str> = only
-            .awaiting_unload
-            .iter()
-            .map(|thread| thread.thread_id.as_str())
-            .collect();
-        awaiting.sort();
-        assert_eq!(awaiting, vec!["thread-busy", "thread-idle"]);
-        assert_eq!(only.key_digest.len(), 12);
-        let rendered = serde_json::to_string(&snapshot).unwrap();
-        assert!(!rendered.contains("secret-account"), "{rendered}");
-    }
-
-    fn active_goal(thread: &str) -> Value {
-        serde_json::json!({
-            "threadId": thread, "objective": "keep going", "status": "active",
-            "tokenBudget": null, "tokensUsed": 0, "timeUsedSeconds": 0,
-            "createdAt": 0, "updatedAt": 0
-        })
-    }
-
-    /// Each request's method, with the turn it names if it names one.
-    fn sent_turns(requests: &Mutex<Vec<Value>>) -> Vec<(String, Option<String>)> {
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|request| {
-                (
-                    request["method"].as_str().unwrap_or_default().to_string(),
-                    request["params"]["turnId"].as_str().map(str::to_string),
-                )
-            })
-            .collect()
-    }
-
-    // A goal turn Codex spawned just before the pause is one the reader never
-    // named: the live turn it cached has already ended. Right after the
-    // pause the server may not list the spawned turn yet, so the release
-    // keeps reading until it appears, and interrupts it before unsubscribing.
-    #[test]
-    fn release_interrupts_a_goal_turn_that_appears_after_the_pause() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let reads = Arc::new(AtomicU64::new(0));
-        let client = {
-            let reads = reads.clone();
-            Arc::new(AppServerClient::for_test_responding(
-                move |request| match request["method"].as_str() {
-                    Some("thread/goal/get") => {
-                        Ok(serde_json::json!({ "result": { "goal": active_goal("thread-goal") } }))
-                    }
-                    Some("thread/goal/set") => Ok(serde_json::json!({ "result": {} })),
-                    Some("thread/read") => {
-                        let ended = serde_json::json!({ "id": "turn-1", "status": "completed" });
-                        let turns = if reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                            serde_json::json!([ended])
-                        } else {
-                            serde_json::json!([ended, { "id": "turn-goal", "status": "inProgress" }])
-                        };
-                        Ok(serde_json::json!({
-                            "result": { "thread": { "id": "thread-goal", "turns": turns } }
-                        }))
-                    }
-                    Some("turn/interrupt") => match request["params"]["turnId"].as_str() {
-                        Some("turn-goal") => Ok(serde_json::json!({ "result": {} })),
-                        _ => Err(serde_json::json!({
-                            "code": -32600, "message": "no active turn to interrupt"
-                        })
-                        .to_string()),
-                    },
-                    Some("thread/unsubscribe") => {
-                        Ok(serde_json::json!({ "result": { "status": "unsubscribed" } }))
-                    }
-                    other => Err(format!("unexpected request {other:?}")),
-                },
-                requests.clone(),
-            ))
-        };
-        let server = PooledAppServer::for_test(client.clone());
-        let _rx = server.register_call("thread-goal", "run-goal");
-        let call = PooledCall::new(server.clone(), "thread-goal".to_string())
-            .tracking_turn(Arc::new(Mutex::new(Some("turn-1".to_string()))));
-
-        call.release();
-        assert!(server.settle_releases(Duration::from_secs(10)));
-
-        let turn = |turn: &str| Some(turn.to_string());
-        assert_eq!(
-            sent_turns(&requests),
-            vec![
-                ("thread/goal/get".to_string(), None),
-                ("thread/goal/set".to_string(), None),
-                ("turn/interrupt".to_string(), turn("turn-1")),
-                ("thread/read".to_string(), None),
-                ("thread/read".to_string(), None),
-                ("turn/interrupt".to_string(), turn("turn-goal")),
-                ("thread/unsubscribe".to_string(), None),
-            ],
-            "the spawned goal turn is found once listed and interrupted before the unsubscribe"
-        );
-        assert_eq!(
-            requests.lock().unwrap()[3]["params"],
-            serde_json::json!({ "threadId": "thread-goal", "includeTurns": true })
-        );
-        assert_eq!(
-            client.take_interrupt_cause("turn-goal"),
-            Some(cairn_models::interface::session::InterruptCause::ThreadRelease)
-        );
-        assert_eq!(
-            server.snapshot(false).awaiting_unload[0].thread_id,
-            "thread-goal"
-        );
-    }
-
-    // Once a newer owner has routed a released thread, a turn the release
-    // finds running may be that owner's, so it is not interrupted.
-    #[test]
-    fn release_leaves_a_newer_owner_s_turn_alone() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let router: Arc<Mutex<Option<Arc<ThreadRouter>>>> = Arc::default();
-        let client = {
-            let router = router.clone();
-            Arc::new(AppServerClient::for_test_responding(
-                move |request| match request["method"].as_str() {
-                    Some("thread/goal/get") => Ok(
-                        serde_json::json!({ "result": { "goal": active_goal("thread-shared") } }),
-                    ),
-                    Some("thread/goal/set") => {
-                        // The newer owner opens the thread while the release runs.
-                        if let Some(router) = router.lock().unwrap().as_ref() {
-                            drop(router.route("thread-shared"));
-                        }
-                        Ok(serde_json::json!({ "result": {} }))
-                    }
-                    Some("thread/read") => Ok(serde_json::json!({
-                        "result": { "thread": { "id": "thread-shared", "turns": [
-                            { "id": "turn-newer", "status": "inProgress" }
-                        ] } }
-                    })),
-                    Some("thread/unsubscribe") => {
-                        Ok(serde_json::json!({ "result": { "status": "unsubscribed" } }))
-                    }
-                    other => Err(format!("unexpected request {other:?}")),
-                },
-                requests.clone(),
-            ))
-        };
-        let server = PooledAppServer::for_test(client);
-        *router.lock().unwrap() = Some(server.router());
-        let _rx = server.register_call("thread-shared", "run-old");
-
-        PooledCall::new(server.clone(), "thread-shared".to_string()).release();
-        assert!(server.settle_releases(Duration::from_secs(10)));
-
-        let methods: Vec<String> = sent_turns(&requests)
-            .into_iter()
-            .map(|(method, _)| method)
-            .collect();
-        assert_eq!(
-            methods,
-            [
-                "thread/goal/get",
-                "thread/goal/set",
-                "thread/read",
-                "thread/unsubscribe"
-            ],
-            "the newer owner's running turn is not interrupted"
-        );
-    }
-
-    // A server that stops answering keeps its pipe open, so every request of
-    // a release would otherwise wait out the full request timeout. Each is
-    // bounded instead: the binding still ends, the thread is reported
-    // uncertain, and the next release retries rather than doing nothing.
-    #[test]
-    fn a_silent_server_bounds_the_release_and_leaves_it_retryable() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let server =
-            PooledAppServer::for_test(Arc::new(AppServerClient::for_test_silent(requests.clone())));
-        let pool = CodexAppServerPool::default();
-        pool.insert_test_server("identity-a".to_string(), server.clone());
-        let _rx = server.register_call("thread-stuck", "run-stuck");
-        let call = PooledCall::new(server.clone(), "thread-stuck".to_string())
-            .tracking_turn(Arc::new(Mutex::new(Some("turn-1".to_string()))));
-
-        call.release_within(Duration::from_millis(100));
-        assert!(pool.binding_for_thread("thread-stuck").is_none());
-        assert!(!server.router.is_routed("thread-stuck"));
-        assert!(server.settle_releases(Duration::from_secs(5)));
-        let snapshot = server.snapshot(false);
-        assert_eq!(snapshot.release_uncertain, vec!["thread-stuck".to_string()]);
-        assert!(snapshot.awaiting_unload.is_empty());
-
-        let sent = requests.lock().unwrap().len();
-        call.release_within(Duration::from_millis(50));
-        assert!(server.settle_releases(Duration::from_secs(5)));
-        assert!(
-            requests.lock().unwrap().len() > sent,
-            "an unconfirmed release is retried"
-        );
-    }
-
-    // A server that stops reading its stdin blocks every write to it. A
-    // release writes nothing itself, so it still returns at once with the
-    // binding and route gone; the server's one release worker waits on the
-    // pipe instead, the later release queued behind it, and both are
-    // reported unconfirmed once the pipe gives way.
-    #[test]
-    fn a_server_that_stops_reading_cannot_hold_up_a_release() {
-        let (unblock, gate) = crossbeam_channel::bounded::<()>(0);
-        let server = PooledAppServer::for_test(Arc::new(AppServerClient::for_test_unread(gate)));
-        let pool = CodexAppServerPool::default();
-        pool.insert_test_server("identity-a".to_string(), server.clone());
-        let _a = server.register_call("thread-a", "run-a");
-        let _b = server.register_call("thread-b", "run-b");
-
-        let calls: Vec<PooledCall> = ["thread-a", "thread-b"]
-            .into_iter()
-            .map(|thread| {
-                let call = PooledCall::new(server.clone(), thread.to_string())
-                    .tracking_turn(Arc::new(Mutex::new(Some("turn-1".to_string()))));
-                call.release();
-                call
-            })
-            .collect();
-        for thread in ["thread-a", "thread-b"] {
-            assert!(pool.binding_for_thread(thread).is_none(), "{thread}");
-            assert!(!server.router.is_routed(thread), "{thread}");
-        }
-        assert!(
-            !server.settle_releases(Duration::from_millis(200)),
-            "the worker is still blocked on the unread pipe"
-        );
-
-        drop(unblock);
-        assert!(server.settle_releases(Duration::from_secs(5)));
-        assert_eq!(
-            server.snapshot(false).release_uncertain,
-            vec!["thread-a".to_string(), "thread-b".to_string()]
-        );
-        drop(calls);
-    }
-
-    // The last release on a retiring server shuts it down on the caller's
-    // thread. With an earlier release's worker blocked in a write the server
-    // never reads, that shutdown must still return: it cannot wait on the
-    // writer the blocked worker holds.
-    #[test]
-    fn the_last_release_on_a_retiring_server_returns_while_a_write_is_blocked() {
-        let (unblock, gate) = crossbeam_channel::bounded::<()>(0);
-        let server = PooledAppServer::for_test(Arc::new(AppServerClient::for_test_unread(gate)));
-        let _a = server.register_call("thread-a", "run-a");
-        let _b = server.register_call("thread-b", "run-b");
-        server.retiring.store(true, Ordering::SeqCst);
-
-        let a = PooledCall::new(server.clone(), "thread-a".to_string());
-        a.release();
-        assert!(
-            !server.settle_releases(Duration::from_millis(200)),
-            "A's release worker is blocked in its write"
-        );
-        assert!(!server.is_closed(), "B's route still holds the server open");
-
-        let b = PooledCall::new(server.clone(), "thread-b".to_string());
-        b.release();
-        assert!(
-            server.is_closed(),
-            "the drained retiring server is shut down"
-        );
-
-        drop(unblock);
-        assert!(server.settle_releases(Duration::from_secs(5)));
-        drop((a, b));
-    }
-
-    // A notification for a thread that already finalized is dropped, not routed
-    // to some other call.
-    #[test]
-    fn deliver_drops_notifications_for_unknown_threads() {
-        let server = PooledAppServer::for_test(scripted_client());
-        let rx = server.register_call("thread-live", "run-live");
-
-        server.deliver(notification("thread-gone", "turn/completed"));
-        assert!(
-            rx.try_recv().is_err(),
-            "a message for an unknown thread must not reach a live call"
-        );
-    }
-}
+#[path = "pool_tests.rs"]
+mod tests;

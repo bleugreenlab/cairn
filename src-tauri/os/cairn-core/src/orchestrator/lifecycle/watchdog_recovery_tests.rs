@@ -3644,6 +3644,245 @@ async fn codex_post_tool_fixture(
     (orch, identity, process)
 }
 
+/// Make run `run` a pooled session: its handle holds a session attachment
+/// for `native-thread` on a recording pooled server, tracking
+/// `provider-turn`. Answers the requests that server receives.
+fn pool_the_run(orch: &Orchestrator) -> Arc<Mutex<Vec<serde_json::Value>>> {
+    let (server, stream, requests) =
+        crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
+    std::mem::forget(stream);
+    let (attachment, notifications) = server
+        .attach(
+            "native-thread",
+            crate::backends::codex::pool::AttachmentKind::Session,
+            Some("run"),
+            Some("session"),
+            Arc::new(Mutex::new(Some("provider-turn".into()))),
+        )
+        .unwrap();
+    std::mem::forget(notifications);
+    orch.process_state
+        .set_pooled_attachment_for_test("run", Arc::new(attachment));
+    requests
+}
+
+fn unsubscribes(requests: &Mutex<Vec<serde_json::Value>>) -> usize {
+    requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request["method"] == "thread/unsubscribe")
+        .count()
+}
+
+/// Run `act` on another thread once the pooled watchdog has its interrupt
+/// unanswered and is waiting out its evidence window, then recover. The
+/// interrupt goes unacknowledged at `EXACT_INTERRUPT_ACK_TIMEOUT` (5 s), and
+/// the window runs 5 s past that, so the racer acts in the middle of it.
+fn recover_racing(
+    orch: &Orchestrator,
+    identity: &WatchdogIdentity,
+    act: impl FnOnce(Orchestrator) + Send + 'static,
+) -> Result<ProviderWatchdogRecovery, String> {
+    let racer = orch.clone();
+    let race = std::thread::spawn(move || {
+        std::thread::sleep(
+            cairn_models::interface::session::EXACT_INTERRUPT_ACK_TIMEOUT
+                + std::time::Duration::from_millis(1500),
+        );
+        act(racer);
+    });
+    let recovery = recover_provider_watchdog(orch, identity, 300);
+    race.join().unwrap();
+    recovery
+}
+
+fn settle_turn_for_race(orch: &Orchestrator, sql: &'static str) {
+    let db = orch.db.local.clone();
+    crate::storage::run_db_blocking(move || async move {
+        db.execute_batch(sql)
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .unwrap();
+    orch.process_state.set_current_turn_id("run", None);
+}
+
+fn assert_no_successor(
+    recovery: &Result<ProviderWatchdogRecovery, String>,
+    process: &ScriptedCodexProcess,
+    expected_reason: &str,
+) {
+    let state = format!("recovery={recovery:?}; requests={:?}", process.methods());
+    match recovery {
+        Ok(ProviderWatchdogRecovery::Recovered {
+            reason,
+            successor: None,
+        }) if reason == expected_reason => {}
+        _ => panic!("expected a stand-down ({expected_reason}) with no successor: {state}"),
+    }
+    assert_eq!(process.count("turn/start"), 0, "{state}");
+}
+
+/// A Stop lands while the pooled watchdog waits for evidence: the run is no
+/// longer the one it interrupted, so it stands down. The Stop released the
+/// thread, once; the watchdog released nothing and started nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_pooled_evidence_window_stands_the_watchdog_down() {
+    let (orch, identity, process) = codex_post_tool_fixture(
+        "watchdog-pooled-stop-race",
+        CodexGoal::None,
+        CodexInterruptReply::NeverEndsTurn,
+    )
+    .await;
+    let pool = pool_the_run(&orch);
+
+    let recovery = recover_racing(&orch, &identity, |orch| {
+        crate::orchestrator::lifecycle::kill_session_with_reason(
+            &orch,
+            "run",
+            "user_stop",
+            crate::orchestrator::lifecycle::TerminalPolicy::Finalize,
+        )
+        .unwrap();
+    });
+
+    assert_no_successor(
+        &recovery,
+        &process,
+        "codex_pooled_turn_settled_by_another_owner",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(unsubscribes(&pool), 1, "released once, by the Stop");
+}
+
+/// The server-loss recovery settles the turn first: its settlement is not
+/// the watchdog's evidence, and only the loss recovery decides what follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_settling_the_turn_first_stands_the_pooled_watchdog_down() {
+    let (orch, identity, process) = codex_post_tool_fixture(
+        "watchdog-pooled-loss-race",
+        CodexGoal::None,
+        CodexInterruptReply::NeverEndsTurn,
+    )
+    .await;
+    let pool = pool_the_run(&orch);
+
+    let recovery = recover_racing(&orch, &identity, |orch| {
+        settle_turn_for_race(
+            &orch,
+            "UPDATE turns SET state = 'interrupted', end_reason = 'codex_server_lost' WHERE id = 'turn';",
+        );
+    });
+
+    assert_no_successor(
+        &recovery,
+        &process,
+        "codex_pooled_turn_settled_by_another_owner",
+    );
+    assert_eq!(unsubscribes(&pool), 0, "the watchdog released nothing");
+}
+
+/// The turn ends by its own reader, but the job moved on meanwhile: a newer
+/// turn is its head. The successor is never started over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_head_during_the_pooled_evidence_window_gets_no_successor() {
+    let (orch, identity, process) = codex_post_tool_fixture(
+        "watchdog-pooled-head-race",
+        CodexGoal::None,
+        CodexInterruptReply::NeverEndsTurn,
+    )
+    .await;
+    let pool = pool_the_run(&orch);
+
+    let recovery = recover_racing(&orch, &identity, |orch| {
+        settle_turn_for_race(
+            &orch,
+            "INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('turn-newer', 'job', 'session', 'run', 2, 'running', 'follow_up', 2, 2);
+             UPDATE jobs SET current_turn_id = 'turn-newer' WHERE id = 'job';
+             UPDATE turns SET state = 'interrupted' WHERE id = 'turn';",
+        );
+    });
+
+    assert_no_successor(
+        &recovery,
+        &process,
+        "watchdog_target_advanced_during_recovery",
+    );
+    assert_eq!(unsubscribes(&pool), 0, "the watchdog released nothing");
+}
+
+/// The turn ends by its own reader as its job ends: nothing continues it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_job_during_the_pooled_evidence_window_gets_no_successor() {
+    let (orch, identity, process) = codex_post_tool_fixture(
+        "watchdog-pooled-ended-race",
+        CodexGoal::None,
+        CodexInterruptReply::NeverEndsTurn,
+    )
+    .await;
+    let pool = pool_the_run(&orch);
+
+    let recovery = recover_racing(&orch, &identity, |orch| {
+        settle_turn_for_race(
+            &orch,
+            "UPDATE turns SET state = 'interrupted' WHERE id = 'turn';
+             UPDATE jobs SET status = 'cancelled' WHERE id = 'job';",
+        );
+    });
+
+    assert_no_successor(
+        &recovery,
+        &process,
+        "watchdog_target_advanced_during_recovery",
+    );
+    assert_eq!(unsubscribes(&pool), 0, "the watchdog released nothing");
+}
+
+/// No evidence ever comes, on a server that answers: the watchdog lets that
+/// one thread go, once, ends the run `codex_pooled_interrupt_unconfirmed`,
+/// and starts nothing; the job waits for Continue.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_pooled_interrupt_escalates_once_without_a_successor() {
+    let (orch, identity, process) = codex_post_tool_fixture(
+        "watchdog-pooled-escalation",
+        CodexGoal::None,
+        CodexInterruptReply::NeverEndsTurn,
+    )
+    .await;
+    let pool = pool_the_run(&orch);
+
+    let recovery = recover_provider_watchdog(&orch, &identity, 300);
+
+    let state = format!("recovery={recovery:?}; requests={:?}", process.methods());
+    assert_eq!(
+        recovery,
+        Ok(ProviderWatchdogRecovery::PreservedUncertain {
+            reason: "codex_pooled_interrupt_unconfirmed".into()
+        }),
+        "{state}"
+    );
+    assert_eq!(process.count("turn/start"), 0, "{state}");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(unsubscribes(&pool), 1, "the one thread was let go once");
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt(
+                "SELECT end_reason FROM turns WHERE id = 'turn'",
+                (),
+                |row| row.opt_text(0),
+            )
+            .await
+            .unwrap()
+            .flatten()
+            .as_deref(),
+        Some("codex_pooled_interrupt_unconfirmed"),
+        "{state}"
+    );
+}
+
 async fn new_turns(orch: &Orchestrator) -> (i64, Option<String>, Option<String>) {
     orch.db
         .local

@@ -1438,6 +1438,10 @@ pub(crate) async fn describe_cut(db: &crate::storage::LocalDb, turn_id: &str) ->
         }
         "provider_failure" => "its provider failed the turn",
         "crash" => "its agent process ended without finishing the turn",
+        "codex_server_lost" => "its shared Codex server was lost mid-turn",
+        "codex_server_lost_tool_outstanding" => {
+            "its shared Codex server was lost mid-turn with a tool call in flight"
+        }
         "watchdog_recovery" => {
             "Cairn's provider watchdog cut its turn, and a host restart ended the recovery \
              that would have continued it"

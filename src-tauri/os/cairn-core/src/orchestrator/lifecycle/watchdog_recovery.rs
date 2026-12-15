@@ -732,18 +732,36 @@ fn recover_claimed_watchdog_turn(
     }
     let settled_without_successor =
         target.turn_state == "complete" && target.job_status == "complete";
+    // A pooled session's shared server is no process boundary: every phase
+    // ends the exact turn and continues on the same thread, never by ending
+    // a process its neighbours share.
+    let pooled_session = orch
+        .process_state
+        .pooled_attachment(&identity.run_id)
+        .filter(|attachment| {
+            attachment.kind() == crate::backends::codex::pool::AttachmentKind::Session
+        });
     if retry_terminal.is_none()
         && outage.is_none()
-        && phase == WatchdogPhase::PostToolContinuation
+        && (phase == WatchdogPhase::PostToolContinuation || pooled_session.is_some())
         && !settled_without_successor
     {
         use cairn_models::interface::session::{ExactTurnInterrupt, ExactTurnInterruptError};
-        match crate::backends::stdin::interrupt_exact_turn(
+        // Who owns the turn as the interrupt goes out: evidence counts only
+        // while that same registration and attachment still hold it.
+        let pooled_owner = pooled_session.as_ref().and_then(|attachment| {
+            orch.process_state
+                .capture_process_identity(&identity.run_id)
+                .map(|registration| (registration, attachment.identity().clone()))
+        });
+        let interrupted = crate::backends::stdin::interrupt_exact_turn(
             &orch.process_state,
             &identity.run_id,
             &identity.provider_turn_id,
             cairn_models::interface::session::InterruptCause::WatchdogPostTool,
-        ) {
+        );
+        let interrupt_returned = std::time::Instant::now();
+        match interrupted {
             // This session cannot end one exact turn: end its process below.
             Err(ExactTurnInterruptError::Unsupported) => {}
             Ok(outcome) => {
@@ -806,10 +824,27 @@ fn recover_claimed_watchdog_turn(
                     Some(reason),
                     Some(serde_json::json!({
                         "error": error.to_string(),
-                        "fallback": "end_process"
+                        "fallback": if pooled_session.is_some() {
+                            "await_terminal_evidence"
+                        } else {
+                            "end_process"
+                        }
                     })),
                     now,
                 );
+                if let (Some(attachment), Some(owner)) = (&pooled_session, &pooled_owner) {
+                    return pooled_interrupt_unconfirmed(
+                        orch,
+                        db,
+                        identity,
+                        claimed_at,
+                        &target,
+                        attachment,
+                        owner,
+                        interrupt_returned + POOLED_INTERRUPT_EVIDENCE_WINDOW,
+                        now,
+                    );
+                }
                 // Nothing but this recovery would ever continue the job: no
                 // provider resumes a turn left in doubt, and a Codex goal does
                 // not continue after an interrupt (pinned by the codex-contract
@@ -1335,6 +1370,260 @@ fn continue_after_exact_interrupt(
         launch_guard,
         now,
     )
+}
+
+/// How long past the bounded interrupt attempt a pooled turn whose interrupt
+/// went unconfirmed may take to show it ended before recovery escalates.
+const POOLED_INTERRUPT_EVIDENCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a pooled turn's settlement establishes for the watchdog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TerminalEvidence {
+    /// The turn's own reader, under the registration and attachment that
+    /// owned the turn when it was interrupted, settled it from the provider's
+    /// terminal, observed at this Unix-millisecond time before the deadline.
+    Exact(i64),
+    /// Someone else settled the turn or took the run: the loss of its server
+    /// (a loss reason, or a fenced registration), a teardown, a reattach.
+    /// That owner decides what follows, never the watchdog.
+    OtherOwner,
+    /// Nothing settled it before the deadline, or it was first seen settled
+    /// after.
+    None,
+}
+
+/// Wait until `deadline` for exact terminal evidence that `turn_id` ended.
+/// A pooled turn's reader settles it only on the provider's terminal
+/// notification for it, so a terminal row its run no longer tracks, seen
+/// while `owner` (the registration and attachment that held the turn when
+/// it was interrupted) still holds the run, is that terminal's witness. A
+/// missing row, a row still running, or a turn its run still tracks is none.
+pub(super) fn await_exact_terminal(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    run_id: &str,
+    turn_id: &str,
+    owner: &(
+        crate::agent_process::process::ProcessIdentity,
+        crate::backends::codex::pool::AttachmentIdentity,
+    ),
+    deadline: std::time::Instant,
+) -> Result<TerminalEvidence, String> {
+    let (registration, attachment) = owner;
+    loop {
+        let owned = orch.process_state.is_process_identity_current(registration)
+            && orch
+                .process_state
+                .pooled_attachment(run_id)
+                .is_some_and(|current| current.identity() == attachment);
+        if !owned {
+            return Ok(TerminalEvidence::OtherOwner);
+        }
+        let row = run_db_blocking({
+            let db = db.clone();
+            let turn_id = turn_id.to_string();
+            move || async move {
+                db.query_opt(
+                    "SELECT state, end_reason FROM turns WHERE id = ?1",
+                    (turn_id,),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .map_err(|error| error.to_string())
+            }
+        })?;
+        let tracked = orch.process_state.get_current_turn_id(run_id).as_deref() == Some(turn_id);
+        if let Some((state, end_reason)) = row.filter(|_| !tracked) {
+            if !matches!(state.as_str(), "running" | "pending") {
+                let by_loss = end_reason
+                    .as_deref()
+                    .and_then(|reason| reason.parse::<crate::models::TurnEndReason>().ok())
+                    .is_some_and(|reason| {
+                        matches!(
+                            reason,
+                            crate::models::TurnEndReason::CodexServerLost
+                                | crate::models::TurnEndReason::CodexServerLostToolOutstanding
+                                | crate::models::TurnEndReason::CodexPooledResumeFailed
+                        )
+                    });
+                if by_loss {
+                    return Ok(TerminalEvidence::OtherOwner);
+                }
+                return Ok(if std::time::Instant::now() <= deadline {
+                    TerminalEvidence::Exact(chrono::Utc::now().timestamp_millis())
+                } else {
+                    TerminalEvidence::None
+                });
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(TerminalEvidence::None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20).min(deadline - now));
+    }
+}
+
+/// The interrupt of a pooled session's exact turn went unanswered.
+/// Answering says nothing about the turn, so recovery waits until
+/// `evidence_deadline` (the bounded interrupt attempt plus
+/// [`POOLED_INTERRUPT_EVIDENCE_WINDOW`]) for the turn's own exact terminal
+/// evidence, and starts no successor over a turn that may still be running.
+/// Without it, a server that no longer answers is lost and its loss recovery
+/// owns the turn; on one that answers, recovery lets go of this one thread
+/// (never the server, never a neighbour), ends the run
+/// `codex_pooled_interrupt_unconfirmed`, and gives up visibly so a person
+/// decides to Continue. Nothing restarts it on its own.
+#[allow(clippy::too_many_arguments)]
+fn pooled_interrupt_unconfirmed(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    identity: &WatchdogIdentity,
+    claimed_at: i64,
+    target: &CurrentRecoveryTarget,
+    attachment: &Arc<crate::backends::codex::pool::PooledAttachment>,
+    owner: &(
+        crate::agent_process::process::ProcessIdentity,
+        crate::backends::codex::pool::AttachmentIdentity,
+    ),
+    evidence_deadline: std::time::Instant,
+    now: i64,
+) -> Result<ProviderWatchdogRecovery, String> {
+    let stand_down = |db: Arc<LocalDb>| -> Result<ProviderWatchdogRecovery, String> {
+        let reason = "codex_pooled_turn_settled_by_another_owner";
+        finish_recovery(db, identity, claimed_at, reason, None, now)?;
+        Ok(ProviderWatchdogRecovery::Recovered {
+            reason: reason.to_string(),
+            successor: None,
+        })
+    };
+    match await_exact_terminal(
+        orch,
+        db.clone(),
+        &identity.run_id,
+        &target.cairn_turn_id,
+        owner,
+        evidence_deadline,
+    )? {
+        TerminalEvidence::OtherOwner => return stand_down(db),
+        TerminalEvidence::None => {}
+        TerminalEvidence::Exact(observed) => {
+            if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {
+                return Ok(ProviderWatchdogRecovery::LostClaim);
+            }
+            // The interrupt itself went unanswered; the turn's own settlement,
+            // seen at `observed`, is the evidence it ended under it. The
+            // continuation is the one an acknowledged interrupt takes: a
+            // successor on the same thread (`AlreadyTerminal` would mean the
+            // turn ended by itself and start none).
+            return continue_after_exact_interrupt(
+                orch,
+                db,
+                identity,
+                claimed_at,
+                target,
+                cairn_models::interface::session::ExactTurnInterrupt::Acknowledged {
+                    interrupt_response_at_ms: observed,
+                    terminal_observed_at_ms: observed,
+                },
+                now,
+            );
+        }
+    }
+    if attachment.server().check_health() == crate::backends::codex::pool::Liveness::Lost {
+        let reason = "codex_pooled_server_lost";
+        record_lifecycle(
+            db.clone(),
+            identity,
+            WatchdogLifecycleKind::TerminalizationFailed,
+            Some(reason),
+            Some(serde_json::json!({ "outcome": "server_loss_recovery_owns_the_turn" })),
+            now,
+        );
+        finish_recovery(db, identity, claimed_at, reason, None, now)?;
+        return Ok(ProviderWatchdogRecovery::Recovered {
+            reason: reason.to_string(),
+            successor: None,
+        });
+    }
+    let reason = super::CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON;
+    // The claim, the target and the exact attachment are checked and the
+    // thread let go under one hold of the launch lock, so nothing can take
+    // the run between the check and the release.
+    let launch_lock = orch.job_launch_lock(&target.job_id);
+    let guard = launch_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {
+        return Ok(ProviderWatchdogRecovery::LostClaim);
+    }
+    let (registration, attachment_identity) = owner;
+    if !orch.process_state.is_process_identity_current(registration)
+        || orch
+            .process_state
+            .pooled_attachment(&identity.run_id)
+            .is_none_or(|current| current.identity() != attachment_identity)
+    {
+        drop(guard);
+        return stand_down(db);
+    }
+    match current_recovery_target(db.clone(), identity, claimed_at) {
+        Ok(Some(current)) if current.cairn_turn_id == target.cairn_turn_id => {}
+        Ok(_) => {
+            let reason = "watchdog_target_no_longer_current";
+            drop(guard);
+            finish_recovery(db, identity, claimed_at, reason, None, now)?;
+            return Ok(ProviderWatchdogRecovery::Recovered {
+                reason: reason.to_string(),
+                successor: None,
+            });
+        }
+        Err(error) => {
+            drop(guard);
+            give_up_recovery(
+                db,
+                identity,
+                claimed_at,
+                "watchdog_target_validation_failed",
+                Some(target),
+                None,
+                now,
+            )?;
+            return Err(error);
+        }
+    }
+    // The exact attachment is let go here, under the lock that proved it is
+    // still the run's: the thread is released once, by its owner. The run
+    // is then ended outside the lock, because its finalization takes the
+    // lock itself; its teardown finds the thread already released.
+    attachment.release();
+    drop(guard);
+    if let Err(error) =
+        kill_session_with_reason(orch, &identity.run_id, reason, TerminalPolicy::Keep)
+    {
+        give_up_recovery(
+            db,
+            identity,
+            claimed_at,
+            reason,
+            Some(target),
+            Some(&error),
+            now,
+        )?;
+        return Err(error);
+    }
+    record_lifecycle(
+        db.clone(),
+        identity,
+        WatchdogLifecycleKind::TerminalizationSucceeded,
+        Some(reason),
+        Some(serde_json::json!({ "outcome": "pooled_thread_released_awaiting_continue" })),
+        now,
+    );
+    give_up_recovery(db, identity, claimed_at, reason, Some(target), None, now)?;
+    Ok(ProviderWatchdogRecovery::PreservedUncertain {
+        reason: reason.to_string(),
+    })
 }
 
 /// Launch the successor turn that continues a recovered job, under the launch

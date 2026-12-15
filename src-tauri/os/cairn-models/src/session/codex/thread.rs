@@ -235,6 +235,18 @@ pub struct ReleaseOutcome {
     pub goal_paused: Result<bool, String>,
     /// The turns interrupted while still running, the live turn included.
     pub interrupted: Vec<String>,
+    /// Whether every control step is known to have taken hold: the goal
+    /// pause answered, the live turn's interrupt answered or found no active
+    /// turn, and the search for a spawned goal turn completed. Unsubscribing
+    /// stops neither a turn nor a goal, so a confirmed unsubscribe alone does
+    /// not make the thread safe to hand to another owner.
+    pub control_confirmed: bool,
+    /// The live turn's interrupt went unconfirmed: a retry must interrupt it
+    /// again.
+    pub live_turn_unresolved: bool,
+    /// The search for a goal turn spawned before the pause did not complete:
+    /// a retry must search again, even once the goal reads paused.
+    pub search_unresolved: bool,
     pub unsubscribed: Result<ThreadUnsubscribeStatus, String>,
 }
 
@@ -261,61 +273,102 @@ pub fn release_thread(
     step: Duration,
     superseded: &dyn Fn() -> bool,
 ) -> ReleaseOutcome {
+    release_thread_owing(client, thread_id, live_turn, step, superseded, false)
+}
+
+/// [`release_thread`] for a release that is retrying one that went
+/// unconfirmed: `live_turn` is the turn it still owes an interrupt, and
+/// `search_spawned` says it still owes the search for a goal turn spawned
+/// before the pause, which a goal that now reads paused would otherwise skip.
+pub fn release_thread_owing(
+    client: &AppServerClient,
+    thread_id: &str,
+    live_turn: Option<&str>,
+    step: Duration,
+    superseded: &dyn Fn() -> bool,
+    search_spawned: bool,
+) -> ReleaseOutcome {
     let goal_paused = pause_active_goal(client, thread_id, step);
-    let mut interrupted: Vec<String> = live_turn
-        .filter(|turn| interrupt_for_release(client, thread_id, turn, step))
-        .map(str::to_string)
-        .into_iter()
-        .collect();
-    if goal_paused == Ok(true) && interrupted.is_empty() {
-        interrupted = stop_spawned_goal_turn(client, thread_id, step, superseded);
+    let mut live_turn_unresolved = false;
+    let mut interrupted = Vec::new();
+    if let Some(turn) = live_turn {
+        match interrupt_for_release(client, thread_id, turn, step) {
+            ReleaseInterrupt::Interrupted => interrupted.push(turn.to_string()),
+            ReleaseInterrupt::NotRunning => {}
+            ReleaseInterrupt::Unconfirmed => live_turn_unresolved = true,
+        }
+    }
+    // A pause that went unanswered may still have taken hold, after a goal
+    // turn spawned: search now, and keep the search owed, since this release
+    // cannot prove the goal had not spawned one before it paused.
+    let pause_ambiguous = goal_paused.is_err();
+    let mut search_unresolved = pause_ambiguous;
+    if (goal_paused == Ok(true) || pause_ambiguous || search_spawned) && interrupted.is_empty() {
+        let (spawned, confirmed) = stop_spawned_goal_turn(client, thread_id, step, superseded);
+        interrupted = spawned;
+        search_unresolved |= !confirmed;
     }
     let unsubscribed = unsubscribe_thread_within(client, thread_id, Instant::now() + step);
     ReleaseOutcome {
+        control_confirmed: goal_paused.is_ok() && !live_turn_unresolved && !search_unresolved,
         goal_paused,
         interrupted,
+        live_turn_unresolved,
+        search_unresolved,
         unsubscribed,
     }
 }
 
-/// Interrupt `turn_id` for a release, and say whether it was still running.
+/// What interrupting one turn for a release established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseInterrupt {
+    Interrupted,
+    /// Codex said the turn is not the active one: nothing to stop.
+    NotRunning,
+    /// No answer, or another failure: the turn may still be running.
+    Unconfirmed,
+}
+
+/// Interrupt `turn_id` for a release.
 fn interrupt_for_release(
     client: &AppServerClient,
     thread_id: &str,
     turn_id: &str,
     step: Duration,
-) -> bool {
+) -> ReleaseInterrupt {
     match client.interrupt_turn(
         thread_id,
         turn_id,
         InterruptCause::ThreadRelease,
         Some(Instant::now() + step),
     ) {
-        Ok(_) => true,
+        Ok(_) => ReleaseInterrupt::Interrupted,
+        Err(error) if is_no_active_turn_error(&error) => ReleaseInterrupt::NotRunning,
         Err(error) => {
-            if !is_no_active_turn_error(&error) {
-                log::warn!("codex release: interrupting turn {turn_id} on thread {thread_id} failed: {error}");
-            }
-            false
+            log::warn!(
+                "codex release: interrupting turn {turn_id} on thread {thread_id} failed: {error}"
+            );
+            ReleaseInterrupt::Unconfirmed
         }
     }
 }
 
 /// Find the goal turn Codex spawned on `thread_id` before its goal paused,
-/// and interrupt it; see [`release_thread`].
+/// and interrupt it; see [`release_thread`]. Answers the turns interrupted
+/// and whether the search reached a confirmed end.
 fn stop_spawned_goal_turn(
     client: &AppServerClient,
     thread_id: &str,
     step: Duration,
     superseded: &dyn Fn() -> bool,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let settled = Instant::now() + SPAWNED_GOAL_TURN_SETTLE;
     loop {
         let running = match turns_in_progress_within(client, thread_id, Instant::now() + step) {
             Ok(running) => running,
             Err(error) => {
                 log::warn!("codex release: reading thread {thread_id}'s turns after pausing its goal failed: {error}");
-                return Vec::new();
+                return (Vec::new(), false);
             }
         };
         // Checked after the read: a turn it found began before any newer
@@ -324,23 +377,29 @@ fn stop_spawned_goal_turn(
             log::info!(
                 "codex release: thread {thread_id} has a newer owner; leaving its turns to it"
             );
-            return Vec::new();
+            return (Vec::new(), true);
         }
         if !running.is_empty() {
-            return running
+            let mut confirmed = true;
+            let stopped = running
                 .into_iter()
-                .filter(|turn| {
-                    let stopped = interrupt_for_release(client, thread_id, turn, step);
-                    if stopped {
+                .filter(|turn| match interrupt_for_release(client, thread_id, turn, step) {
+                    ReleaseInterrupt::Interrupted => {
                         log::info!("codex release: interrupted goal turn {turn} that thread {thread_id} spawned before its goal paused");
+                        true
                     }
-                    stopped
+                    ReleaseInterrupt::NotRunning => false,
+                    ReleaseInterrupt::Unconfirmed => {
+                        confirmed = false;
+                        false
+                    }
                 })
                 .collect();
+            return (stopped, confirmed);
         }
         let now = Instant::now();
         if now >= settled {
-            return Vec::new();
+            return (Vec::new(), true);
         }
         std::thread::sleep(SPAWNED_GOAL_TURN_POLL.min(settled - now));
     }
@@ -350,6 +409,23 @@ fn stop_spawned_goal_turn(
 /// server-wide permit, so it answers while threads are busy: what a liveness
 /// probe asks.
 pub fn loaded_threads(client: &AppServerClient) -> Result<Vec<String>, String> {
+    loaded_threads_until(client, None)
+}
+
+/// [`loaded_threads`], every page given up at `deadline`: the pool's liveness
+/// probe, which must say "no answer" in bounded time on a server that has
+/// stopped answering.
+pub fn loaded_threads_within(
+    client: &AppServerClient,
+    deadline: Instant,
+) -> Result<Vec<String>, String> {
+    loaded_threads_until(client, Some(deadline))
+}
+
+fn loaded_threads_until(
+    client: &AppServerClient,
+    deadline: Option<Instant>,
+) -> Result<Vec<String>, String> {
     let mut threads = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -357,7 +433,10 @@ pub fn loaded_threads(client: &AppServerClient) -> Result<Vec<String>, String> {
         if let Some(cursor) = &cursor {
             params["cursor"] = serde_json::json!(cursor);
         }
-        let response = client.send_request("thread/loaded/list", params)?;
+        let response = match deadline {
+            Some(deadline) => client.send_request_within("thread/loaded/list", params, deadline)?,
+            None => client.send_request("thread/loaded/list", params)?,
+        };
         let page = parse_response::<ThreadLoadedListResponse>("thread/loaded/list", response)?;
         threads.extend(page.data);
         match page.next_cursor {
@@ -365,6 +444,51 @@ pub fn loaded_threads(client: &AppServerClient) -> Result<Vec<String>, String> {
             _ => return Ok(threads),
         }
     }
+}
+
+/// Resume `thread_id` on a server that succeeded one that died, with its
+/// native goal paused first. A goal left active continues on its own the
+/// moment the thread is resumed, a turn nobody asked for; the pinned Codex
+/// accepts the pause for a thread it has not loaded yet (the codex-contract
+/// probe `pool_active_goal_paused_before_resume_after_server_loss`), so the
+/// pause is sent before `thread/resume` and the resume is never sent if the
+/// pause fails. Unlike [`resume_thread`]'s clear, the goal survives: an
+/// operator's Continue reactivates it.
+///
+/// Every request is given up at `deadline`. Answers the `thread/resume`
+/// response and whether a goal was paused.
+pub fn resume_with_goal_paused(
+    client: &AppServerClient,
+    thread_id: &str,
+    resume_params: serde_json::Value,
+    deadline: Instant,
+) -> Result<(serde_json::Value, bool), String> {
+    let current = client.send_request_within(
+        "thread/goal/get",
+        serde_json::json!({ "threadId": thread_id }),
+        deadline,
+    )?;
+    let active = parse_response::<GoalResponse>("thread/goal/get", current)?
+        .goal
+        .is_some_and(|goal| goal.status == GoalStatus::Active);
+    if active {
+        client.send_request_within(
+            "thread/goal/set",
+            serde_json::json!({ "threadId": thread_id, "status": GoalStatus::Paused }),
+            deadline,
+        )?;
+    }
+    let resumed = client.send_request_within("thread/resume", resume_params, deadline)?;
+    let resumed_id = resumed
+        .get("thread")
+        .and_then(|thread| thread.get("id"))
+        .and_then(serde_json::Value::as_str);
+    if resumed_id != Some(thread_id) {
+        return Err(format!(
+            "Codex resumed thread {resumed_id:?}, not the recovered thread {thread_id}"
+        ));
+    }
+    Ok((resumed, active))
 }
 
 pub fn resume_thread(
@@ -576,6 +700,56 @@ mod tests {
             "tokenBudget": token_budget, "tokensUsed": 7, "timeUsedSeconds": 8,
             "createdAt": 1, "updatedAt": 2
         })
+    }
+
+    /// Recovery on a successor pauses an active goal before the resume is
+    /// sent, never clears it, and sends no resume when the pause fails.
+    #[test]
+    fn a_recovery_resume_pauses_an_active_goal_before_resuming() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let client = AppServerClient::for_test_scripted(
+            vec![
+                Ok(json!({"result": {"goal": goal("keep going", "active", None)}})),
+                Ok(json!({"result": {}})),
+                Ok(json!({"result": {"thread": {"id": "thread-1"}}})),
+            ],
+            Arc::clone(&requests),
+        );
+        let (_, paused) = resume_with_goal_paused(
+            &client,
+            "thread-1",
+            json!({"threadId": "thread-1"}),
+            deadline,
+        )
+        .unwrap();
+        assert!(paused);
+        assert_eq!(
+            request_methods(&requests),
+            ["thread/goal/get", "thread/goal/set", "thread/resume"]
+        );
+        assert_eq!(requests.lock().unwrap()[1]["params"]["status"], "paused");
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let client = AppServerClient::for_test_scripted(
+            vec![
+                Ok(json!({"result": {"goal": goal("keep going", "active", None)}})),
+                Err("goal store unavailable".to_string()),
+            ],
+            Arc::clone(&requests),
+        );
+        assert!(resume_with_goal_paused(
+            &client,
+            "thread-1",
+            json!({"threadId": "thread-1"}),
+            deadline
+        )
+        .is_err());
+        assert_eq!(
+            request_methods(&requests),
+            ["thread/goal/get", "thread/goal/set"],
+            "no resume follows a failed pause"
+        );
     }
 
     /// A thread pruned from the Codex home answers `thread/goal/get` with

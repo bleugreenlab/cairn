@@ -77,6 +77,18 @@ pub fn what_happened(cuts: &CutTurns) -> String {
         Some(TurnEndReason::ProviderRetryTerminal) => {
             format!("the provider's retries ran out on {turns}")
         }
+        Some(TurnEndReason::CodexServerLost) => {
+            format!("the shared Codex server serving {turns} was lost")
+        }
+        Some(TurnEndReason::CodexServerLostToolOutstanding) => {
+            format!("the shared Codex server serving {turns} was lost with a tool call in flight")
+        }
+        Some(TurnEndReason::CodexPooledInterruptUnconfirmed) => {
+            format!("the watchdog could not confirm it had stopped {turns}")
+        }
+        Some(TurnEndReason::CodexPooledResumeFailed) => {
+            format!("its session could not be resumed after {turns} lost their Codex server")
+        }
         _ => format!("{turns} were each cut off mid-work{silence}"),
     }
 }
@@ -96,6 +108,16 @@ pub fn cut_by(cuts: &CutTurns) -> &'static str {
         TurnEndReason::ProviderInterrupt => "the provider interrupted it",
         TurnEndReason::WatchdogRecovery => "the watchdog cut it",
         TurnEndReason::ProviderRetryTerminal => "the provider's retries ran out",
+        TurnEndReason::CodexServerLost => "its shared Codex server was lost",
+        TurnEndReason::CodexServerLostToolOutstanding => {
+            "its shared Codex server was lost with a tool call in flight"
+        }
+        TurnEndReason::CodexPooledInterruptUnconfirmed => {
+            "the watchdog could not confirm it had stopped"
+        }
+        TurnEndReason::CodexPooledResumeFailed => {
+            "its session could not be resumed after its Codex server was lost"
+        }
         _ => "it was cut off mid-work",
     }
 }
@@ -167,6 +189,16 @@ pub fn your_last_turn_was_cut(cuts: &CutTurns) -> String {
         TurnEndReason::RunnerOutageRecovery => "cut off when your runner went down",
         TurnEndReason::ProviderInterrupt => "interrupted by the provider",
         TurnEndReason::ProviderRetryTerminal => "ended when the provider's retries ran out",
+        TurnEndReason::CodexServerLost => "cut off when its shared Codex server was lost",
+        TurnEndReason::CodexServerLostToolOutstanding => {
+            "cut off when its shared Codex server was lost with a tool call in flight, whose effect is unknown"
+        }
+        TurnEndReason::CodexPooledInterruptUnconfirmed => {
+            "cut off by the watchdog, which could not confirm the turn had stopped"
+        }
+        TurnEndReason::CodexPooledResumeFailed => {
+            "cut off when its Codex server was lost, and your session could not be resumed"
+        }
         _ => "cut off by the watchdog",
     };
     format!(
@@ -187,6 +219,14 @@ pub fn cut_after_result(cuts: &CutTurns) -> &'static str {
         }
         TurnEndReason::ProviderRetryTerminal => {
             "; its last turn after that ended when the provider's retries ran out"
+        }
+        TurnEndReason::CodexServerLost
+        | TurnEndReason::CodexServerLostToolOutstanding
+        | TurnEndReason::CodexPooledResumeFailed => {
+            "; its last turn after that lost its shared Codex server and was not continued"
+        }
+        TurnEndReason::CodexPooledInterruptUnconfirmed => {
+            "; its last turn after that was cut by the watchdog and not continued"
         }
         _ => "; its last turn after that was cut by the watchdog and not continued",
     }

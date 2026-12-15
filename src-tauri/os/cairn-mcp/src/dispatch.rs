@@ -1578,9 +1578,10 @@ mod generation_scope_tests {
             cairn_core::internal::backends::codex::pool::testing::recording_server(
                 orch.codex_pool(),
             );
-        let _agent = server.register_call("thread-agent", "r-agent");
-        let _second = server.register_call("thread-second", "r-second");
-        let _builder = server.register_call("thread-builder", "r-builder");
+        use cairn_core::internal::backends::codex::pool::testing::attach_call;
+        let _agent = attach_call(&server, "thread-agent", "r-agent", None);
+        let _second = attach_call(&server, "thread-second", "r-second", None);
+        let _builder = attach_call(&server, "thread-builder", "r-builder", None);
         let pooled = |thread: &str, run: &str, tool: &str, payload: Value| {
             let mut call = request(run, tool, payload);
             call.thread_id = Some(thread.into());

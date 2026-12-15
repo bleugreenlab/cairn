@@ -1485,7 +1485,8 @@ mod tests {
     fn a_pool_request_is_attributed_to_its_thread_s_run() {
         let (pools, server, _stream) = live_pooled_server();
         let book = RunBearerBook::default();
-        let _call = server.register_call("thread-a", "run-a");
+        let _call =
+            crate::backends::codex::pool::testing::attach_call(&server, "thread-a", "run-a", None);
 
         let mut own = pool_thread_request("thread-a");
         bind_request_to_pool_thread(&pools, &book, &mut own, server.id()).unwrap();
@@ -1510,8 +1511,9 @@ mod tests {
     fn a_pool_request_for_a_finalized_run_is_refused() {
         let (pools, server, _stream) = live_pooled_server();
         let book = RunBearerBook::default();
-        let _ended = server.register_call("thread-ended", "run-ended");
-        let _other = server.register_call("thread-other", "run-other");
+        use crate::backends::codex::pool::testing::attach_call;
+        let _ended = attach_call(&server, "thread-ended", "run-ended", None);
+        let _other = attach_call(&server, "thread-other", "run-other", None);
 
         book.revoke_run("run-ended", "finalized (exited)");
 

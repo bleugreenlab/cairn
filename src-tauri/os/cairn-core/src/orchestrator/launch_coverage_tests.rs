@@ -174,6 +174,10 @@ fn claude_one_shot_output(spec: &SessionSpec) -> Vec<u8> {
 
 /// Answers a tool-free Codex turn on the shared server's notification stream,
 /// the way the app-server would: the final message, usage, completion.
+/// How many one-shot Codex threads the scripted provider has opened; each is
+/// named by its number.
+static ONE_SHOT_THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct ScriptedCodexTurn {
     recorder: Arc<Recorder>,
     thread_id: String,
@@ -516,10 +520,17 @@ impl SessionProvider for RecordingCodex {
             );
             self.0.record("codex:tool_free");
             self.0.scratch_cwds.lock().unwrap().push(spec.cwd.clone());
+            // Codex names every thread it opens afresh, and a pooled server
+            // fences a thread id until its release is confirmed, so each
+            // one-shot thread here has its own id too.
+            let thread_id = format!(
+                "codex-one-shot-{}",
+                ONE_SHOT_THREADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            );
             return Ok(LaunchedSession {
                 control: Box::new(ScriptedCodexTurn {
                     recorder: self.0.clone(),
-                    thread_id: "codex-one-shot".to_string(),
+                    thread_id: thread_id.clone(),
                     answer: if spec.output_schema.is_some() {
                         SCHEMA_ANSWER
                     } else {
@@ -532,7 +543,7 @@ impl SessionProvider for RecordingCodex {
                     current_turn: Arc::new(Mutex::new(None)),
                 },
                 process: Arc::new(Mutex::new(None)),
-                facts: facts(&spec, "codex", "codex-one-shot", host),
+                facts: facts(&spec, "codex", &thread_id, host),
             });
         }
         Ok(LaunchedSession {
@@ -1590,11 +1601,12 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     ] {
         assert!(recorder.saw(call), "never saw {call}");
     }
-    assert_eq!(
-        orch.codex_pool
-            .binding_for_thread("codex-one-shot")
-            .map(|b| b.run_id),
-        None,
+    let issued = ONE_SHOT_THREADS.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (0..issued).all(|n| orch
+            .codex_pool
+            .binding_for_thread(&format!("codex-one-shot-{n}"))
+            .is_none()),
         "a one-shot binds no run"
     );
 

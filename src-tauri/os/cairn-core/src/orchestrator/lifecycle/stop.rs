@@ -2919,6 +2919,10 @@ pub(crate) fn kill_cut_off_reason(exit_reason: &str) -> Option<TurnEndReason> {
         // Agrees with the boot sweep's writer, which settled the run's turns
         // `host_restart` before this kill began.
         RUNNER_SHUTDOWN_EXIT_REASON => Some(TurnEndReason::HostRestart),
+        CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON => {
+            Some(TurnEndReason::CodexPooledInterruptUnconfirmed)
+        }
+        CODEX_POOLED_RESUME_FAILED_EXIT_REASON => Some(TurnEndReason::CodexPooledResumeFailed),
         _ => None,
     }
 }
@@ -2927,6 +2931,16 @@ pub(crate) fn kill_cut_off_reason(exit_reason: &str) -> Option<TurnEndReason> {
 /// down. Distinguishes "we stopped it" from the blanket `crash` that startup
 /// reconciliation would otherwise invent for the same row.
 pub const RUNNER_SHUTDOWN_EXIT_REASON: &str = "runner_shutdown";
+
+/// The exit reason of a pooled Codex run the watchdog let go after its
+/// interrupt on a responsive server went unconfirmed. Not a crash: nothing
+/// relaunches it on its own.
+pub const CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON: &str =
+    "codex_pooled_interrupt_unconfirmed";
+
+/// The exit reason of a pooled Codex session that could not be resumed on a
+/// successor after its server was lost. Not a crash: nothing relaunches it.
+pub const CODEX_POOLED_RESUME_FAILED_EXIT_REASON: &str = "codex_pooled_resume_failed";
 
 /// What a host's agent teardown accomplished: enough for the caller's one log
 /// line, and for a test to assert on.

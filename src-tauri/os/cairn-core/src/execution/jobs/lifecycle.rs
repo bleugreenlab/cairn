@@ -3698,14 +3698,38 @@ fn continue_job_launch_locked(
                 .await
                 .map_err(|error| error.to_string())
         })?
-        .is_some_and(|(turn_reason, run_reason)| {
-            turn_reason.as_deref() == Some("provider_retry_terminal")
-                || run_reason
-                    .as_deref()
-                    .is_some_and(crate::orchestrator::lifecycle::is_codex_retry_terminal_reason)
+        .and_then(|(turn_reason, run_reason)| {
+            let held = turn_reason
+                .as_deref()
+                .and_then(|reason| reason.parse::<crate::models::TurnEndReason>().ok())
+                .filter(crate::models::TurnEndReason::awaits_explicit_continue);
+            match held {
+                Some(crate::models::TurnEndReason::ProviderRetryTerminal) => {
+                    Some("Codex retries ended")
+                }
+                Some(_) => Some("its Codex session was interrupted and waits for Continue"),
+                None => match run_reason.as_deref() {
+                    Some(reason)
+                        if crate::orchestrator::lifecycle::is_codex_retry_terminal_reason(
+                            reason,
+                        ) =>
+                    {
+                        Some("Codex retries ended")
+                    }
+                    // A pooled session that could not be resumed, or whose
+                    // interrupt went unconfirmed, ended its run so.
+                    Some(
+                        crate::orchestrator::lifecycle::CODEX_POOLED_RESUME_FAILED_EXIT_REASON
+                        | crate::orchestrator::lifecycle::CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON,
+                    ) => Some("its Codex session was interrupted and waits for Continue"),
+                    _ => None,
+                },
+            }
         });
-        if retry_terminal {
-            return Err("Codex retries ended; this job requires an explicit continuation.".into());
+        if let Some(why) = retry_terminal {
+            return Err(format!(
+                "{why}; this job requires an explicit continuation."
+            ));
         }
     }
     let unsafe_reseed = matches!(continuation_intent, ContinuationIntent::Normal)

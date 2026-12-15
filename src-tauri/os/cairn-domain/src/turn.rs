@@ -199,6 +199,22 @@ pub enum TurnEndReason {
     /// that wait aside: the tasks run on, their results reach the job as a
     /// notice, and the job continues with the message.
     SetAsideForMessage,
+    /// The shared Codex app-server serving the turn's pooled thread was lost
+    /// (it exited, or stopped answering and was killed). The session resumes
+    /// on a successor server; whether a turn follows on its own is the
+    /// recovery's call (none while a tool call was outstanding).
+    CodexServerLost,
+    /// [`Self::CodexServerLost`] while a tool call was outstanding, so whether
+    /// it took effect is unknown. Only an explicit Continue (or closing the
+    /// job) ends the wait; no system continuation may follow it.
+    CodexServerLostToolOutstanding,
+    /// The watchdog interrupted a pooled Codex turn on a server that still
+    /// answers, and no terminal evidence followed. Its thread was let go and
+    /// the job waits for an explicit Continue.
+    CodexPooledInterruptUnconfirmed,
+    /// A pooled Codex session could not be resumed on a successor after its
+    /// server was lost. The job waits for an explicit Continue.
+    CodexPooledResumeFailed,
 }
 
 impl TurnEndReason {
@@ -212,6 +228,23 @@ impl TurnEndReason {
                 | Self::RunnerOutageRecovery
                 | Self::ProviderInterrupt
                 | Self::ProviderRetryTerminal
+                | Self::CodexServerLost
+                | Self::CodexServerLostToolOutstanding
+                | Self::CodexPooledInterruptUnconfirmed
+                | Self::CodexPooledResumeFailed
+        )
+    }
+
+    /// A turn after which only an explicit continuation (an addressed message
+    /// or the operator's Continue) may start the job again: nothing the system
+    /// raises on its own.
+    pub fn awaits_explicit_continue(&self) -> bool {
+        matches!(
+            self,
+            Self::ProviderRetryTerminal
+                | Self::CodexServerLostToolOutstanding
+                | Self::CodexPooledInterruptUnconfirmed
+                | Self::CodexPooledResumeFailed
         )
     }
 
@@ -253,6 +286,14 @@ impl std::fmt::Display for TurnEndReason {
             TurnEndReason::ProviderInterrupt => write!(f, "provider_interrupt"),
             TurnEndReason::ProviderRetryTerminal => write!(f, "provider_retry_terminal"),
             TurnEndReason::SetAsideForMessage => write!(f, "set_aside_for_message"),
+            TurnEndReason::CodexServerLost => write!(f, "codex_server_lost"),
+            TurnEndReason::CodexServerLostToolOutstanding => {
+                write!(f, "codex_server_lost_tool_outstanding")
+            }
+            TurnEndReason::CodexPooledInterruptUnconfirmed => {
+                write!(f, "codex_pooled_interrupt_unconfirmed")
+            }
+            TurnEndReason::CodexPooledResumeFailed => write!(f, "codex_pooled_resume_failed"),
         }
     }
 }
@@ -282,6 +323,14 @@ impl std::str::FromStr for TurnEndReason {
             "provider_interrupt" => Ok(TurnEndReason::ProviderInterrupt),
             "provider_retry_terminal" => Ok(TurnEndReason::ProviderRetryTerminal),
             "set_aside_for_message" => Ok(TurnEndReason::SetAsideForMessage),
+            "codex_server_lost" => Ok(TurnEndReason::CodexServerLost),
+            "codex_server_lost_tool_outstanding" => {
+                Ok(TurnEndReason::CodexServerLostToolOutstanding)
+            }
+            "codex_pooled_interrupt_unconfirmed" => {
+                Ok(TurnEndReason::CodexPooledInterruptUnconfirmed)
+            }
+            "codex_pooled_resume_failed" => Ok(TurnEndReason::CodexPooledResumeFailed),
             _ => Err(format!("Unknown turn end reason: {}", s)),
         }
     }

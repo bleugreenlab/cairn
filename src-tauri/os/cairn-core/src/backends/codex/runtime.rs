@@ -587,7 +587,7 @@ impl CodexBackend {
         run_db: Arc<LocalDb>,
         client: Arc<AppServerClient>,
         oauth_state: Option<Arc<Mutex<CodexAuthState>>>,
-        cleanup: Option<Arc<super::pool::PooledCall>>,
+        cleanup: Option<Arc<super::pool::PooledAttachment>>,
     ) -> CodexRuntime {
         codex_runtime(
             super::super::transcript_host::SessionTranscriptHost {
@@ -618,9 +618,13 @@ impl CodexBackend {
         oauth_state: Option<Arc<Mutex<CodexAuthState>>>,
         backend_key: String,
         run_db: Arc<LocalDb>,
-        cleanup: Option<Arc<super::pool::PooledCall>>,
+        cleanup: Option<Arc<super::pool::PooledAttachment>>,
     ) {
-        let ephemeral = cleanup.is_some();
+        // Only a one-shot attachment ends at its first terminal turn; a pooled
+        // session's reader, like a dedicated one's, outlives its turns.
+        let ephemeral = cleanup
+            .as_ref()
+            .is_some_and(|attachment| attachment.kind() == super::pool::AttachmentKind::OneShot);
         let host = Self::session_runtime(
             orch,
             run_id,
@@ -652,7 +656,7 @@ pub(super) fn codex_runtime(
     session: super::super::transcript_host::SessionTranscriptHost,
     client: Option<Arc<AppServerClient>>,
     oauth_state: Option<Arc<Mutex<CodexAuthState>>>,
-    cleanup: Option<Arc<super::pool::PooledCall>>,
+    cleanup: Option<Arc<super::pool::PooledAttachment>>,
 ) -> CodexRuntime {
     CodexRuntime {
         process_state: session.orch.process_state.clone(),
@@ -706,7 +710,7 @@ struct CodexReaderHost {
     session: super::super::transcript_host::SessionTranscriptHost,
     client: Option<Arc<AppServerClient>>,
     oauth_state: Option<Arc<Mutex<CodexAuthState>>>,
-    cleanup: Mutex<Option<Arc<super::pool::PooledCall>>>,
+    cleanup: Mutex<Option<Arc<super::pool::PooledAttachment>>>,
 }
 impl CodexReaderHost {
     /// Cairn's notice for a token request it refused this session, while the
@@ -1032,6 +1036,10 @@ impl CodexHost for CodexReaderHost {
         );
     }
 
+    /// No reader serves the thread any more, so it is let go. For a session
+    /// whose route closed because it was released or its server was lost,
+    /// this does nothing: only the attachment that holds a thread releases
+    /// it, and a lost server's attachments belong to its loss.
     fn reader_closed(&self) {
         if let Some(cleanup) = self.cleanup.lock().unwrap().take() {
             cleanup.release();
@@ -1166,9 +1174,14 @@ mod tests {
             Arc::new(Mutex::new(Vec::new())),
         ));
         let router = ThreadRouter::new(client.clone(), |_, _| Scoped::Passed);
-        let old_reader = router.route("native-thread");
-        let corrected_reader = router.route("native-thread");
-        assert!(old_reader.recv().is_err(), "old reader route was replaced");
+        let (old_reader, old_owner) = router.route("native-thread").unwrap();
+        assert!(
+            router.route("native-thread").is_err(),
+            "a live route is never replaced"
+        );
+        assert!(router.deregister("native-thread", old_owner));
+        let (corrected_reader, _) = router.route("native-thread").unwrap();
+        assert!(old_reader.recv().is_err(), "the old reader's route is gone");
         let item = |turn: &str, text: &str| {
             json!({
                 "method": "item/completed",

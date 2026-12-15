@@ -370,8 +370,9 @@ pub struct RunHandle {
     leader: Option<ProcessAnchor>,
     /// Set for a thread on a shared Codex app-server, whose `child` is None:
     /// tearing this run down releases the thread there instead of signalling
-    /// a process.
-    pub pooled_thread: Option<Arc<crate::backends::codex::pool::PooledCall>>,
+    /// a process. Every teardown branches on this, never on how the run was
+    /// selected for the pool.
+    pub pooled_thread: Option<Arc<crate::backends::codex::pool::PooledAttachment>>,
 }
 
 /// Durable admission identity carried by a dedicated ordinary process.
@@ -2247,6 +2248,96 @@ impl AgentProcessState {
             processes.remove(&identity.run_id)
         };
         handle.is_some_and(Self::stop_removed_handle)
+    }
+
+    /// Give `run_id`'s registered handle `attachment` as its pooled thread,
+    /// as a pooled launch registers one.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_pooled_attachment_for_test(
+        &self,
+        run_id: &str,
+        attachment: Arc<crate::backends::codex::pool::PooledAttachment>,
+    ) {
+        if let Some(handle) = self.processes.lock().unwrap().get_mut(run_id) {
+            handle.pooled_thread = Some(attachment);
+        }
+    }
+
+    /// The pooled thread `run_id`'s handle holds now, if any.
+    pub fn pooled_attachment(
+        &self,
+        run_id: &str,
+    ) -> Option<Arc<crate::backends::codex::pool::PooledAttachment>> {
+        self.processes
+            .lock()
+            .ok()?
+            .get(run_id)?
+            .pooled_thread
+            .clone()
+    }
+
+    /// Retire `run_id`'s current registration if it still holds the pooled
+    /// attachment `lost`: a new generation is issued for the same handle, so
+    /// everything the lost server's reader captured (its registration, turn
+    /// owners, a buffered goal turn start) stops being current and can admit
+    /// nothing. Answers whether the run held `lost`.
+    pub fn fence_pooled_registration(
+        &self,
+        run_id: &str,
+        lost: &crate::backends::codex::pool::AttachmentIdentity,
+    ) -> bool {
+        let Ok(mut processes) = self.processes.lock() else {
+            return false;
+        };
+        if processes
+            .get(run_id)
+            .and_then(|handle| handle.pooled_thread.as_ref())
+            .is_none_or(|current| current.identity() != lost)
+        {
+            return false;
+        }
+        processes.next_generation = processes
+            .next_generation
+            .checked_add(1)
+            .expect("run registration generations exhausted");
+        let generation = processes.next_generation;
+        processes.generations.insert(run_id.to_string(), generation);
+        processes.structure = processes.structure.wrapping_add(1);
+        true
+    }
+
+    /// Move `run_id` onto `attachment`, a successor server's hold on its
+    /// thread, with `control` speaking to that server, but only while the run
+    /// still holds the attachment named `lost`. A run torn down, relaunched or
+    /// already moved meanwhile is left alone, and the caller lets the
+    /// successor attachment go. The loss already fenced the registration
+    /// ([`Self::fence_pooled_registration`]); the successor's reader captures
+    /// the current one.
+    pub fn replace_pooled_attachment(
+        &self,
+        run_id: &str,
+        lost: &crate::backends::codex::pool::AttachmentIdentity,
+        attachment: Arc<crate::backends::codex::pool::PooledAttachment>,
+        control: Box<dyn cairn_models::interface::session::SessionControl>,
+    ) -> bool {
+        let Ok(mut processes) = self.processes.lock() else {
+            return false;
+        };
+        let Some(handle) = processes.get_mut(run_id) else {
+            return false;
+        };
+        if handle
+            .pooled_thread
+            .as_ref()
+            .is_none_or(|current| current.identity() != lost)
+        {
+            return false;
+        }
+        handle.pooled_thread = Some(attachment);
+        if let Ok(mut slot) = handle.control.lock() {
+            *slot = Some(control);
+        }
+        true
     }
 
     fn stop_removed_handle(handle: RunHandle) -> bool {

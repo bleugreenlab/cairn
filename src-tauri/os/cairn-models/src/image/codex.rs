@@ -420,7 +420,10 @@ impl Worker {
         // Routed before the turn starts, so none of its messages are dropped;
         // `watch` keeps the channel to follow a turn that ends badly.
         let thread_dir = self.codex_home.join("generated_images").join(&thread_id);
-        let (notifications, route) = self.server.register(&thread_id);
+        let (notifications, route) = self
+            .server
+            .register(&thread_id)
+            .map_err(|taken| ImageWireError::Transport(taken.to_string()))?;
         let watch = notifications.clone();
         // Checked again after setup: a call that answered while the thread
         // was opening must not start a turn, which would spend the account's

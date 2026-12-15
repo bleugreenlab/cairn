@@ -27,6 +27,7 @@ mod child_unhanded;
 mod child_unresumed;
 pub mod common;
 mod finalize;
+mod pooled_loss;
 mod process_lifetime;
 #[cfg(test)]
 mod process_lifetime_tests;
@@ -50,6 +51,8 @@ mod unowned_running_tests;
 mod warm_eviction_tests;
 mod watchdog_notice;
 mod watchdog_recovery;
+
+pub use pooled_loss::recover_pooled_sessions;
 
 pub use backend_turn::{
     apply_claude_artifact_handoff, apply_claude_turn_completion, apply_codex_turn_completion,
@@ -116,8 +119,9 @@ pub use stop::{
     stop_active_turn_for_run, stop_agents_for_host_shutdown, stop_call, stop_job,
     stop_job_for_resolution, stop_job_for_resolution_preserving_run, stop_session, stop_workflow,
     suspend_run_for_durable_wait, suspend_run_for_durable_wait_after_handoff, ExternalStop,
-    HostShutdownStops, ParkSlots, StopOrigin, TerminalPolicy, RUNNER_SHUTDOWN_EXIT_REASON,
-    SUSPEND_HANDOFF_GRACE,
+    HostShutdownStops, ParkSlots, StopOrigin, TerminalPolicy,
+    CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON, CODEX_POOLED_RESUME_FAILED_EXIT_REASON,
+    RUNNER_SHUTDOWN_EXIT_REASON, SUSPEND_HANDOFF_GRACE,
 };
 pub use unanswered_calls::settle_late_set_aside;
 #[cfg(test)]

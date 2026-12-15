@@ -858,16 +858,14 @@ async fn killing_a_pooled_run_releases_its_thread_and_spares_the_server() {
     let orch = test_orchestrator(db);
     let (server, _stream, requests) =
         crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
-    let _call = server.register_call("thread-pooled", "run-pooled");
-    let _neighbour = server.register_call("thread-neighbour", "run-neighbour");
+    use crate::backends::codex::pool::testing::attach_call;
+    let (call, _rx) = attach_call(&server, "thread-pooled", "run-pooled", Some("turn-live"));
+    let _neighbour = attach_call(&server, "thread-neighbour", "run-neighbour", None);
     let mut handle = crate::agent_process::process::RunHandle::test_handle(
         Some("session-pooled"),
         Some("job-pooled"),
     );
-    handle.pooled_thread = Some(Arc::new(
-        crate::backends::codex::pool::PooledCall::new(server.clone(), "thread-pooled".into())
-            .tracking_turn(Arc::new(Mutex::new(Some("turn-live".into())))),
-    ));
+    handle.pooled_thread = Some(call);
     orch.process_state
         .processes
         .lock()
@@ -932,10 +930,11 @@ async fn stop_and_remove_releases_a_pooled_thread_its_reader_still_holds() {
     let orch = test_orchestrator(db);
     let (server, _stream, requests) =
         crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
-    let _call = server.register_call("thread-held", "run-held");
-    let thread = Arc::new(
-        crate::backends::codex::pool::PooledCall::new(server.clone(), "thread-held".into())
-            .tracking_turn(Arc::new(Mutex::new(Some("turn-live".into())))),
+    let (thread, _rx) = crate::backends::codex::pool::testing::attach_call(
+        &server,
+        "thread-held",
+        "run-held",
+        Some("turn-live"),
     );
     let reader_holds = thread.clone();
     let mut handle = RunHandle::test_handle(Some("session-held"), Some("job-held"));
@@ -969,6 +968,367 @@ async fn stop_and_remove_releases_a_pooled_thread_its_reader_still_holds() {
         "the reader's drop sends nothing more"
     );
 }
+/// A session attachment on `server` for `run`, as a pooled session launch
+/// attaches one, and a handle holding it registered for the run.
+fn register_pooled_session(
+    orch: &Orchestrator,
+    server: &Arc<crate::backends::codex::pool::PooledAppServer>,
+    run: &str,
+    job: &str,
+    thread: &str,
+) -> crate::backends::codex::pool::AttachmentIdentity {
+    let (attachment, _notifications) = server
+        .attach(
+            thread,
+            crate::backends::codex::pool::AttachmentKind::Session,
+            Some(run),
+            Some("sess-attn"),
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap();
+    let identity = attachment.identity().clone();
+    let mut handle = RunHandle::test_handle(Some("sess-attn"), Some(job));
+    handle.pooled_thread = Some(Arc::new(attachment));
+    orch.process_state
+        .processes
+        .lock()
+        .unwrap()
+        .register(run.into(), handle);
+    identity
+}
+
+/// A loss reported for an attachment the run no longer holds (it moved to
+/// another thread, or was relaunched) is stale: nothing about the run or its
+/// turn changes.
+#[tokio::test]
+async fn a_lost_server_leaves_a_session_its_run_no_longer_holds_alone() {
+    let db = test_db().await;
+    seed_top_level_run(&db, "run-pooled", "job-pooled", "turn-pooled", "none").await;
+    let orch = test_orchestrator(db);
+    let (server, _stream, _requests) =
+        crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
+    let (old, _rx) = server
+        .attach(
+            "thread-old",
+            crate::backends::codex::pool::AttachmentKind::Session,
+            Some("run-pooled"),
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap();
+    register_pooled_session(&orch, &server, "run-pooled", "job-pooled", "thread-now");
+    orch.process_state
+        .set_current_turn_id("run-pooled", Some("turn-pooled"));
+
+    let outcome = super::pooled_loss::recover_session_with(
+        &orch,
+        crate::backends::codex::pool::ServerLossCause::Exited,
+        &crate::backends::codex::pool::LostAttachment {
+            identity: old.identity().clone(),
+            live_turn: Some("provider-turn".into()),
+            recovery: None,
+        },
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+        |_| panic!("a stale loss resumes nothing"),
+    );
+
+    assert_eq!(outcome, super::pooled_loss::SessionRecovery::Stale);
+    assert_eq!(turn_state(&orch, "turn-pooled").await, "running");
+    assert!(orch.process_state.pooled_attachment("run-pooled").is_some());
+}
+
+/// A turn in flight when its pooled server is lost is never reported as
+/// finished: it ends `codex_server_lost`. A session that then cannot be
+/// resumed ends `codex_pooled_resume_failed`, which nothing relaunches, so
+/// the job waits for an explicit Continue.
+#[tokio::test]
+async fn a_lost_server_ends_the_turn_in_flight_and_an_unresumable_session_waits_for_continue() {
+    let db = test_db().await;
+    seed_top_level_run(&db, "run-pooled", "job-pooled", "turn-pooled", "none").await;
+    let orch = test_orchestrator(db);
+    let (server, _stream, _requests) =
+        crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
+    let identity =
+        register_pooled_session(&orch, &server, "run-pooled", "job-pooled", "thread-lost");
+    orch.process_state
+        .set_current_turn_id("run-pooled", Some("turn-pooled"));
+
+    // The resume never answers in time; its result, arriving after the
+    // deadline, must install nothing.
+    let (late, late_rx) = crossbeam_channel::bounded(1);
+    let started = std::time::Instant::now();
+    let outcome = super::pooled_loss::recover_session_with(
+        &orch,
+        crate::backends::codex::pool::ServerLossCause::Unresponsive,
+        &crate::backends::codex::pool::LostAttachment {
+            identity,
+            live_turn: Some("provider-turn".into()),
+            recovery: None,
+        },
+        started + std::time::Duration::from_millis(300),
+        move |gate| {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            let _ = late.send(gate.commit(|| true));
+            Err("answered too late".to_string())
+        },
+    );
+
+    let super::pooled_loss::SessionRecovery::Failed { reason } = outcome else {
+        panic!("a resume past its deadline must fail: {outcome:?}");
+    };
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(850),
+        "the failure is published at the deadline, not when the stalled resume returns"
+    );
+    assert!(reason.contains("unresponsive"), "{reason}");
+    assert!(
+        !late_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        "the late result is fenced"
+    );
+    assert_eq!(turn_state(&orch, "turn-pooled").await, "interrupted");
+    assert_eq!(
+        scalar_text(
+            &orch,
+            "SELECT end_reason FROM turns WHERE id = ?1",
+            "turn-pooled"
+        )
+        .await,
+        Some("codex_server_lost".into()),
+        "the turn keeps the reason it was settled with"
+    );
+    assert_eq!(
+        scalar_text(
+            &orch,
+            "SELECT exit_reason FROM runs WHERE id = ?1",
+            "run-pooled"
+        )
+        .await,
+        Some(super::CODEX_POOLED_RESUME_FAILED_EXIT_REASON.into())
+    );
+    assert!(
+        orch.process_state.pooled_attachment("run-pooled").is_none(),
+        "the run was ended"
+    );
+    assert!(!server.is_closed(), "the shared server is never stopped");
+}
+
+/// An idle session that is resumed starts no turn, and the lost server's
+/// reader can admit nothing afterwards: the run's registration was fenced.
+#[tokio::test]
+async fn a_lost_idle_session_resumes_without_a_turn_and_fences_the_old_reader() {
+    let db = test_db().await;
+    seed_top_level_run(&db, "run-pooled", "job-pooled", "turn-pooled", "none").await;
+    let orch = test_orchestrator(db);
+    let (server, _stream, _requests) =
+        crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
+    let identity =
+        register_pooled_session(&orch, &server, "run-pooled", "job-pooled", "thread-idle");
+    let before = orch
+        .process_state
+        .capture_process_identity("run-pooled")
+        .unwrap();
+
+    let resumed = identity.clone();
+    let outcome = super::pooled_loss::recover_session_with(
+        &orch,
+        crate::backends::codex::pool::ServerLossCause::Exited,
+        &crate::backends::codex::pool::LostAttachment {
+            identity,
+            live_turn: None,
+            recovery: None,
+        },
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+        move |gate| {
+            assert!(gate.commit(|| true));
+            Ok(crate::backends::codex::Reattached::Resumed {
+                goal_paused: true,
+                attachment: resumed,
+            })
+        },
+    );
+
+    assert_eq!(
+        outcome,
+        super::pooled_loss::SessionRecovery::Resumed {
+            interrupted: super::pooled_loss::Interrupted::Idle,
+            continued: false,
+        }
+    );
+    assert!(
+        !orch.process_state.is_process_identity_current(&before),
+        "the lost server's reader holds a retired registration"
+    );
+    assert!(orch
+        .process_state
+        .capture_process_identity("run-pooled")
+        .is_some());
+    assert_eq!(turn_state(&orch, "turn-pooled").await, "running");
+}
+
+/// The automatic successor is reserved against the interrupted head: when the
+/// job moved on between the resume and the successor (here an explicit
+/// Continue made a newer turn its head), recovery stands down and launches
+/// nothing.
+#[tokio::test]
+async fn a_lost_turn_s_successor_stands_down_when_the_head_moved_after_the_resume() {
+    let db = test_db().await;
+    seed_top_level_run(&db, "run-pooled", "job-pooled", "turn-pooled", "none").await;
+    let orch = test_orchestrator(db);
+    let (server, _stream, _requests) =
+        crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
+    let identity =
+        register_pooled_session(&orch, &server, "run-pooled", "job-pooled", "thread-lost");
+    orch.process_state
+        .set_current_turn_id("run-pooled", Some("turn-pooled"));
+    let local = orch.db.local.clone();
+    let resumed = identity.clone();
+
+    let outcome = super::pooled_loss::recover_session_with(
+        &orch,
+        crate::backends::codex::pool::ServerLossCause::Exited,
+        &crate::backends::codex::pool::LostAttachment {
+            identity,
+            live_turn: Some("provider-turn".into()),
+            recovery: None,
+        },
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+        move |gate| {
+            assert!(gate.commit(|| true));
+            // Between the resume and the successor, the job moves on.
+            crate::storage::run_db_blocking(move || async move {
+                local
+                    .write(|conn| {
+                        Box::pin(async move {
+                            conn.execute("INSERT INTO turns (id, session_id, job_id, run_id, sequence, state, start_reason, created_at, updated_at) VALUES ('turn-newer','sess-attn','job-pooled','run-pooled',2,'running','follow_up',2,2)", ()).await?;
+                            conn.execute("UPDATE jobs SET current_turn_id = 'turn-newer' WHERE id = 'job-pooled'", ()).await?;
+                            Ok::<_, DbError>(())
+                        })
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+            Ok(crate::backends::codex::Reattached::Resumed {
+                goal_paused: false,
+                attachment: resumed,
+            })
+        },
+    );
+
+    assert_eq!(
+        outcome,
+        super::pooled_loss::SessionRecovery::Resumed {
+            interrupted: super::pooled_loss::Interrupted::Turn {
+                turn_id: "turn-pooled".into(),
+                tool_outstanding: false,
+            },
+            continued: false,
+        }
+    );
+    assert_eq!(
+        scalar_text(
+            &orch,
+            "SELECT CAST(COUNT(*) AS TEXT) FROM runs WHERE job_id = ?1",
+            "job-pooled"
+        )
+        .await,
+        Some("1".into()),
+        "no successor run was launched"
+    );
+}
+
+/// Exact terminal evidence for a watched pooled turn is its own reader having
+/// settled it, under the registration and attachment that held it when it
+/// was interrupted. A missing row, a running turn, or one its run still
+/// tracks is none. A settlement by the server-loss recovery (a loss reason,
+/// or the registration it fenced) is another owner's: the watchdog stands
+/// down rather than start a successor.
+#[tokio::test]
+async fn exact_terminal_evidence_is_the_owning_reader_s_settlement_only() {
+    use super::watchdog_recovery::{await_exact_terminal, TerminalEvidence};
+    use std::time::{Duration, Instant};
+    let db = test_db().await;
+    seed_top_level_run(&db, "run-pooled", "job-pooled", "turn-pooled", "none").await;
+    let orch = test_orchestrator(db);
+    let (server, _stream, _requests) =
+        crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
+    let attachment =
+        register_pooled_session(&orch, &server, "run-pooled", "job-pooled", "thread-w");
+    let owner = (
+        orch.process_state
+            .capture_process_identity("run-pooled")
+            .unwrap(),
+        attachment.clone(),
+    );
+    let db = orch.db.local.clone();
+    let evidence = |turn: &str| {
+        await_exact_terminal(
+            &orch,
+            db.clone(),
+            "run-pooled",
+            turn,
+            &owner,
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap()
+    };
+    let settle = |end_reason: Option<&'static str>| {
+        let db = db.clone();
+        async move {
+            db.write(move |conn| {
+                Box::pin(async move {
+                    conn.execute(
+                        "UPDATE turns SET state = 'interrupted', end_reason = ?1 WHERE id = 'turn-pooled'",
+                        (end_reason,),
+                    )
+                    .await?;
+                    Ok::<_, DbError>(())
+                })
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    assert_eq!(evidence("turn-missing"), TerminalEvidence::None);
+    assert_eq!(
+        evidence("turn-pooled"),
+        TerminalEvidence::None,
+        "a running turn is no evidence"
+    );
+    orch.process_state
+        .set_current_turn_id("run-pooled", Some("turn-pooled"));
+    settle(Some("watchdog_recovery")).await;
+    assert_eq!(
+        evidence("turn-pooled"),
+        TerminalEvidence::None,
+        "a turn its run still tracks is not settled by its reader"
+    );
+    orch.process_state.set_current_turn_id("run-pooled", None);
+    assert!(matches!(
+        evidence("turn-pooled"),
+        TerminalEvidence::Exact(_)
+    ));
+
+    settle(Some("codex_server_lost")).await;
+    assert_eq!(
+        evidence("turn-pooled"),
+        TerminalEvidence::OtherOwner,
+        "the loss recovery settled it"
+    );
+    settle(Some("watchdog_recovery")).await;
+    assert!(orch
+        .process_state
+        .fence_pooled_registration("run-pooled", &attachment));
+    assert_eq!(
+        evidence("turn-pooled"),
+        TerminalEvidence::OtherOwner,
+        "the loss fenced the registration that owned the turn"
+    );
+}
+
 /// A pooled Codex server's bearer outlives every run it serves, so finalizing a
 /// run is what stops that bearer speaking for it: its threads stop resolving,
 /// the moment it finalizes, while its neighbour on the same server keeps going.
@@ -978,8 +1338,9 @@ async fn finalize_ends_the_run_s_pooled_thread_bindings() {
     seed_top_level_run(&db, "run-pooled", "job-pooled", "turn-pooled", "none").await;
     let orch = test_orchestrator(db);
     let (server, _stream) = crate::backends::codex::pool::testing::live_server(&orch.codex_pool);
-    let _ended = server.register_call("thread-ended", "run-pooled");
-    let _other = server.register_call("thread-other", "run-other");
+    use crate::backends::codex::pool::testing::attach_call;
+    let _ended = attach_call(&server, "thread-ended", "run-pooled", None);
+    let _other = attach_call(&server, "thread-other", "run-other", None);
     let bind = |thread: &str| {
         let mut request = crate::callback::types::McpCallbackRequest {
             thread_id: Some(thread.into()),

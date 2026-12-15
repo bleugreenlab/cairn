@@ -23,6 +23,12 @@
 //! When the server's channel closes (the process died) the router closes every
 //! route, so each reader blocked on its channel unwinds, and then tells the
 //! owner once.
+//!
+//! A route belongs to whoever took it. Taking a route hands back a
+//! [`RouteOwner`], unique on its router, and only that owner can remove the
+//! route; a live route is never replaced. So a guard, reader or release that
+//! outlives its turn on a thread can never close the channel of the owner that
+//! holds the thread after it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -47,9 +53,43 @@ pub enum Scoped {
 
 type ScopedHandler = Box<dyn Fn(&AppServerClient, &Value) -> Scoped + Send + Sync>;
 
+/// Who holds a thread's route: issued when the route is taken, never twice on
+/// one router. Its number is the route's generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RouteOwner(u64);
+
+impl RouteOwner {
+    pub fn generation(self) -> u64 {
+        self.0
+    }
+}
+
+/// A thread was asked to be routed while a live owner already holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteTaken {
+    pub thread_id: String,
+}
+
+impl std::fmt::Display for RouteTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Codex thread {} is already routed to a live owner on this server",
+            self.thread_id
+        )
+    }
+}
+
+impl std::error::Error for RouteTaken {}
+
+struct Route {
+    owner: RouteOwner,
+    sender: Sender<Value>,
+}
+
 #[derive(Default)]
 struct Routes {
-    senders: HashMap<String, Sender<Value>>,
+    senders: HashMap<String, Route>,
     /// An owned router's owner: every message no route claims and the scoped
     /// handler passed. `None` on a router that drops and declines them.
     owner: Option<Sender<Value>>,
@@ -57,6 +97,11 @@ struct Routes {
     /// that gets a channel that is already closed, so its reader never waits
     /// on a server that is gone.
     closed: bool,
+    /// The last [`RouteOwner`] issued.
+    issued: u64,
+    /// Whether a dispatcher reads the server's channel. There is never more
+    /// than one: a second would compete for messages and reorder them.
+    dispatched: bool,
 }
 
 /// Routes one app-server's messages to its threads by `params.threadId`.
@@ -98,7 +143,22 @@ impl ThreadRouter {
         (router, events)
     }
 
-    fn dispatch(self: &Arc<Self>, closed: impl FnOnce() + Send + 'static) {
+    /// Start routing the server's channel on a dispatcher thread, for a
+    /// router made with [`Self::new`] whose owner needed the router before
+    /// it could say what to do when the channel closes. `closed` runs once,
+    /// after every route has been closed.
+    ///
+    /// # Panics
+    /// If the router already has a dispatcher.
+    pub fn dispatch(self: &Arc<Self>, closed: impl FnOnce() + Send + 'static) {
+        {
+            let mut routes = self.routes.lock().unwrap();
+            assert!(
+                !routes.dispatched,
+                "a Codex thread router has exactly one dispatcher"
+            );
+            routes.dispatched = true;
+        }
         let notifications = self.client.notifications();
         let dispatcher = self.clone();
         thread::spawn(move || {
@@ -131,44 +191,77 @@ impl ThreadRouter {
 
     /// Route `thread_id`'s notifications to a channel of its own. Register
     /// before `turn/start`; dropping the route deregisters it.
-    pub fn register(self: &Arc<Self>, thread_id: &str) -> (Receiver<Value>, ThreadRoute) {
-        let receiver = self.route(thread_id);
+    pub fn register(
+        self: &Arc<Self>,
+        thread_id: &str,
+    ) -> Result<(Receiver<Value>, ThreadRoute), RouteTaken> {
+        let (receiver, owner) = self.route(thread_id)?;
         let route = ThreadRoute {
             router: self.clone(),
             thread_id: thread_id.to_string(),
+            owner,
         };
-        (receiver, route)
+        Ok((receiver, route))
     }
 
     /// Route `thread_id` without a guard; the caller owes a
-    /// [`Self::deregister`]. Prefer [`Self::register`].
-    pub fn route(&self, thread_id: &str) -> Receiver<Value> {
+    /// [`Self::deregister`] with the owner this returns. Prefer
+    /// [`Self::register`].
+    ///
+    /// Refused while another owner holds the thread. On a router whose server
+    /// has died the route is granted with a channel that is already closed, so
+    /// its reader never waits on a server that is gone.
+    pub fn route(&self, thread_id: &str) -> Result<(Receiver<Value>, RouteOwner), RouteTaken> {
         let (sender, receiver) = unbounded();
         let mut routes = self.routes.lock().unwrap();
-        if !routes.closed {
-            routes.senders.insert(thread_id.to_string(), sender);
+        if routes.senders.contains_key(thread_id) {
+            return Err(RouteTaken {
+                thread_id: thread_id.to_string(),
+            });
         }
-        receiver
+        routes.issued += 1;
+        let owner = RouteOwner(routes.issued);
+        if !routes.closed {
+            routes
+                .senders
+                .insert(thread_id.to_string(), Route { owner, sender });
+        }
+        Ok((receiver, owner))
     }
 
-    /// Stop routing `thread_id`, closing its channel. Says whether it was
-    /// still routed: `false` once the thread was deregistered, or once the
-    /// server's death closed every route.
-    pub fn deregister(&self, thread_id: &str) -> bool {
+    /// Stop routing `thread_id` for `owner`, closing its channel. Says whether
+    /// `owner` still held it: `false` once the thread was deregistered, once
+    /// the server's death closed every route, or when another owner holds the
+    /// thread now, whose route is left alone.
+    pub fn deregister(&self, thread_id: &str, owner: RouteOwner) -> bool {
+        let mut routes = self.routes.lock().unwrap();
+        if routes
+            .senders
+            .get(thread_id)
+            .is_some_and(|route| route.owner == owner)
+        {
+            routes.senders.remove(thread_id);
+            return true;
+        }
+        false
+    }
+
+    /// Who holds `thread_id`'s route now.
+    pub fn owner_of(&self, thread_id: &str) -> Option<RouteOwner> {
         self.routes
             .lock()
             .unwrap()
             .senders
-            .remove(thread_id)
-            .is_some()
+            .get(thread_id)
+            .map(|route| route.owner)
     }
 
-    /// Whether `thread_id` is routed now.
     /// How many threads are routed now.
     pub fn routed_count(&self) -> usize {
         self.routes.lock().unwrap().senders.len()
     }
 
+    /// Whether `thread_id` is routed now.
     pub fn is_routed(&self, thread_id: &str) -> bool {
         self.routes.lock().unwrap().senders.contains_key(thread_id)
     }
@@ -223,7 +316,13 @@ impl ThreadRouter {
             }
             return;
         };
-        let sender = self.routes.lock().unwrap().senders.get(&thread_id).cloned();
+        let sender = self
+            .routes
+            .lock()
+            .unwrap()
+            .senders
+            .get(&thread_id)
+            .map(|route| route.sender.clone());
         match sender {
             Some(sender) => {
                 let _ = sender.send(message);
@@ -267,17 +366,22 @@ impl ThreadRouter {
 pub struct ThreadRoute {
     router: Arc<ThreadRouter>,
     thread_id: String,
+    owner: RouteOwner,
 }
 
 impl ThreadRoute {
     pub fn thread_id(&self) -> &str {
         &self.thread_id
     }
+
+    pub fn owner(&self) -> RouteOwner {
+        self.owner
+    }
 }
 
 impl Drop for ThreadRoute {
     fn drop(&mut self) {
-        self.router.deregister(&self.thread_id);
+        self.router.deregister(&self.thread_id, self.owner);
     }
 }
 
@@ -318,8 +422,8 @@ mod tests {
     fn each_thread_receives_only_its_own_messages() {
         let (client, _) = scripted();
         let router = ThreadRouter::new(client, passing);
-        let (rx_a, _a) = router.register("thread-a");
-        let (rx_b, _b) = router.register("thread-b");
+        let (rx_a, _a) = router.register("thread-a").unwrap();
+        let (rx_b, _b) = router.register("thread-b").unwrap();
 
         router.deliver(notification("thread-a", "item/agentMessage/delta"));
         router.deliver(notification("thread-b", "turn/completed"));
@@ -341,7 +445,7 @@ mod tests {
     fn a_message_for_an_unknown_thread_is_dropped_and_a_request_declined() {
         let (client, sent) = scripted();
         let router = ThreadRouter::new(client, passing);
-        let (rx, _route) = router.register("thread-live");
+        let (rx, _route) = router.register("thread-live").unwrap();
 
         router.deliver(notification("thread-gone", "turn/completed"));
         router.deliver(json!({
@@ -361,29 +465,62 @@ mod tests {
     fn closing_disconnects_every_receiver_and_later_registrations() {
         let (client, _) = scripted();
         let router = ThreadRouter::new(client, passing);
-        let (rx_a, _a) = router.register("thread-a");
-        let (rx_b, _b) = router.register("thread-b");
+        let (rx_a, a) = router.register("thread-a").unwrap();
+        let (rx_b, _b) = router.register("thread-b").unwrap();
 
         router.close();
 
         assert!(matches!(rx_a.recv(), Err(crossbeam_channel::RecvError)));
         assert!(matches!(rx_b.recv(), Err(crossbeam_channel::RecvError)));
-        let (late, _late) = router.register("thread-late");
+        let (late, _late) = router.register("thread-late").unwrap();
         assert!(
             matches!(late.recv(), Err(crossbeam_channel::RecvError)),
             "a thread registered on a dead server never waits on it"
         );
         assert!(
-            !router.deregister("thread-a"),
+            !router.deregister("thread-a", a.owner()),
             "the death already removed it"
         );
+    }
+
+    /// A live route is never replaced, and only the owner that took it can
+    /// remove it: a stale guard dropped after the thread changed hands leaves
+    /// the new owner's channel open.
+    #[test]
+    fn a_live_route_is_never_replaced_and_only_its_owner_removes_it() {
+        let (client, _) = scripted();
+        let router = ThreadRouter::new(client, passing);
+        let (_old_rx, old) = router.register("thread-a").unwrap();
+        assert_eq!(
+            router.register("thread-a").err(),
+            Some(RouteTaken {
+                thread_id: "thread-a".to_string()
+            }),
+            "a live owner keeps its route"
+        );
+        let old_owner = old.owner();
+        drop(old);
+
+        let (new_rx, new) = router.register("thread-a").unwrap();
+        assert_ne!(new.owner(), old_owner, "each route has its own generation");
+        assert!(
+            !router.deregister("thread-a", old_owner),
+            "the stale owner cannot remove its successor"
+        );
+        router.deliver(notification("thread-a", "turn/started"));
+        assert_eq!(
+            new_rx.try_recv().unwrap()["method"],
+            "turn/started",
+            "the new owner still receives the thread"
+        );
+        assert_eq!(router.owner_of("thread-a"), Some(new.owner()));
     }
 
     #[test]
     fn dropping_a_route_deregisters_its_thread() {
         let (client, _) = scripted();
         let router = ThreadRouter::new(client, passing);
-        let (rx, route) = router.register("thread-a");
+        let (rx, route) = router.register("thread-a").unwrap();
         assert!(router.is_routed("thread-a"));
         assert_eq!(route.thread_id(), "thread-a");
 
@@ -504,7 +641,7 @@ mod tests {
         let router = ThreadRouter::start(Arc::new(client), passing, move || {
             told_tx.send(()).unwrap();
         });
-        let (rx, _route) = router.register("thread-a");
+        let (rx, _route) = router.register("thread-a").unwrap();
 
         server
             .send(notification("thread-a", "turn/completed"))

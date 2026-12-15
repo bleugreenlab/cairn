@@ -1798,11 +1798,9 @@ impl CodexRuntime {
         current_turn_id: Arc<Mutex<Option<String>>>,
         backend_key: String,
         run_db: Arc<LocalDb>,
-        // Some(_) for a pooled ephemeral call (CAIRN-2549): the reader consumes a
-        // per-call channel fed by the pool dispatcher (not the shared
-        // `client.notifications()`), finalizes its one-shot turn explicitly, must
-        // never signal the shared app-server, and deregisters its routing entries
-        // on exit. None for the legacy process-per-session path.
+        // True for a one-shot pooled attachment (a call): the reader ends at its
+        // first terminal turn. False for every session, dedicated or pooled,
+        // whose reader outlives its turns and ends only when its channel closes.
         ephemeral: bool,
         registration: ProcessIdentity,
     ) {
@@ -3084,10 +3082,11 @@ impl CodexRuntime {
             );
         }
 
-        // Pooled ephemeral call: drop this call's routing entries so the pool no
-        // longer maps its threadId. Idempotent with crash teardown (which fails
-        // in-flight calls and drops the whole pool). Reached whether the reader
-        // broke on a terminal turn or the channel closed under it.
+        // No reader serves the thread any more, so a pooled attachment lets it
+        // go. Only the attachment that holds the thread can, and a lost
+        // server's attachments belong to its loss, so this does nothing after a
+        // release or a server death. Reached whether the reader broke on a
+        // terminal turn or the channel closed under it.
         host.host.reader_closed();
     }
 }

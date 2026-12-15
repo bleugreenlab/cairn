@@ -1,4 +1,4 @@
-//! Credential refresh and workflow failure policy for the session-owned pool.
+//! Credential refresh and loss policy for the session-owned pool.
 use crate::orchestrator::Orchestrator;
 use cairn_models::codex::app_server::AppServerClient;
 use cairn_models::codex::token_requests::{standing_refusal_notice, token_request_reply};
@@ -28,15 +28,6 @@ impl PoolHost for CorePoolHost {
             log::warn!("codex pool: failed to answer token refresh: {}", e);
         }
     }
-    fn disconnected(&self, runs: &[String]) {
-        for run_id in runs {
-            crate::orchestrator::lifecycle::fail_run(
-                &self.orch,
-                run_id,
-                "codex pooled app-server closed",
-            );
-        }
-    }
     fn standing_token_refusal(&self) -> Option<String> {
         standing_refusal_notice(self.oauth_state.as_ref())
     }
@@ -45,9 +36,40 @@ impl PoolHost for CorePoolHost {
             .run_bearers
             .revoke_pool(server_id, "closed (pooled Codex server exited)");
     }
+    /// A call on a lost server fails closed, as it always has, so a parked
+    /// workflow await resolves. A session is recovered on a successor, off
+    /// the dispatcher thread that reported the loss.
+    fn server_lost(&self, loss: ServerLoss) {
+        let (sessions, calls): (Vec<LostAttachment>, Vec<LostAttachment>) = loss
+            .attachments
+            .into_iter()
+            .partition(|lost| lost.identity.kind == AttachmentKind::Session);
+        for call in calls {
+            if let Some(run_id) = call.identity.run_id.as_deref() {
+                crate::orchestrator::lifecycle::fail_run(
+                    &self.orch,
+                    run_id,
+                    "codex pooled app-server closed",
+                );
+            }
+        }
+        if sessions.is_empty() {
+            return;
+        }
+        let orch = self.orch.clone();
+        let cause = loss.cause;
+        let spawned = std::thread::Builder::new()
+            .name(format!("{}-recovery", loss.server_id))
+            .spawn(move || {
+                crate::orchestrator::lifecycle::recover_pooled_sessions(&orch, cause, sessions)
+            });
+        if let Err(error) = spawned {
+            log::error!("codex pool: could not start session recovery: {error}");
+        }
+    }
 }
 
-/// A live pooled server for a test to attribute calls to.
+/// A live pooled server for a test to attribute threads to.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -55,11 +77,11 @@ pub mod testing {
     struct QuietPoolHost;
     impl PoolHost for QuietPoolHost {
         fn refresh_tokens(&self, _client: &AppServerClient, _id: &Value) {}
-        fn disconnected(&self, _runs: &[String]) {}
         fn standing_token_refusal(&self) -> Option<String> {
             None
         }
         fn server_closed(&self, _server_id: &str) {}
+        fn server_lost(&self, _loss: ServerLoss) {}
     }
 
     /// A server on `pools`. Its notification stream stays open, and the server
@@ -69,6 +91,26 @@ pub mod testing {
     ) -> (Arc<PooledAppServer>, crossbeam_channel::Sender<Value>) {
         let (server, stream, _requests) = recording_server(pools);
         (server, stream)
+    }
+
+    /// A one-shot call attached to `thread` on `server` for `run`, as the
+    /// pooled launch attaches one, tracking `turn`.
+    pub fn attach_call(
+        server: &Arc<PooledAppServer>,
+        thread: &str,
+        run: &str,
+        turn: Option<&str>,
+    ) -> (Arc<PooledAttachment>, crossbeam_channel::Receiver<Value>) {
+        let (attachment, notifications) = server
+            .attach(
+                thread,
+                AttachmentKind::OneShot,
+                Some(run),
+                None,
+                Arc::new(Mutex::new(turn.map(str::to_string))),
+            )
+            .unwrap();
+        (Arc::new(attachment), notifications)
     }
 
     /// [`live_server`], with every request sent to it recorded. It answers
@@ -88,6 +130,9 @@ pub mod testing {
                     Ok(serde_json::json!({ "result": { "status": "unsubscribed" } }))
                 }
                 Some("thread/goal/get") => Ok(serde_json::json!({ "result": { "goal": null } })),
+                Some("thread/loaded/list") => {
+                    Ok(serde_json::json!({ "result": { "data": [], "nextCursor": null } }))
+                }
                 _ => Ok(serde_json::json!({ "result": {} })),
             },
             requests.clone(),
