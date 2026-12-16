@@ -1431,7 +1431,7 @@ pub(super) async fn run_owned_write_wave(
     })
     .await;
     let completing = std::time::Instant::now();
-    complete_owned_write_wave(orch, run_context, ticket, summary.as_deref()).await;
+    off_frame(|| complete_owned_write_wave(orch, run_context, ticket, summary.as_deref())).await;
     // Published before the wave returns, so an inline wait that is served its
     // summary reads it.
     phase_marks.send_modify(|current| {
@@ -1958,12 +1958,14 @@ pub(super) async fn drive_write_wave(
                 cell,
             } = fixer_outcome(
                 index,
-                requests::file_planned_check_request(
-                    orch,
-                    &phase_key,
-                    request,
-                    requests::WriteLanePhase::Fixer,
-                )
+                off_frame(|| {
+                    requests::file_planned_check_request(
+                        orch,
+                        &phase_key,
+                        request,
+                        requests::WriteLanePhase::Fixer,
+                    )
+                })
                 .await,
             );
             ran.insert(index, result);
@@ -2230,12 +2232,14 @@ pub(super) async fn drive_write_wave(
                     index,
                     fixer_outcome(
                         index,
-                        requests::file_planned_check_request(
-                            orch,
-                            &phase_key,
-                            request,
-                            requests::WriteLanePhase::Convergence,
-                        )
+                        off_frame(|| {
+                            requests::file_planned_check_request(
+                                orch,
+                                &phase_key,
+                                request,
+                                requests::WriteLanePhase::Convergence,
+                            )
+                        })
                         .await,
                     ),
                 )
@@ -2406,12 +2410,15 @@ pub(super) async fn drive_write_wave(
                     stream_id,
                 );
                 let phase = if is_retry { "retry" } else { "verifier" };
-                requests::file_planned_check_request(
-                    &orch,
-                    &format!("{wave_id}:{index}:{phase}"),
-                    request,
-                    requests::WriteLanePhase::Verifier,
-                )
+                let phase_key = format!("{wave_id}:{index}:{phase}");
+                off_frame(|| {
+                    requests::file_planned_check_request(
+                        &orch,
+                        &phase_key,
+                        request,
+                        requests::WriteLanePhase::Verifier,
+                    )
+                })
                 .await
                 .map_err(|error| {
                     CheckExecutionFailure::substrate(SubstrateFailureShape::Dispatch, error)
@@ -2805,17 +2812,20 @@ async fn fold_fixer_delta(
             ))
         })?;
     use crate::runs::publication::CheckDeltaRefusal;
-    let published = crate::runs::publication::publish_and_seal_slot_delta_replayable(
-        orch,
-        fold.store_dir,
-        fold.request,
-        fold.delta,
-        &branch,
-        &format!("fix: apply {} write-check changes", fold.fixer),
-        Some(&author),
-        since,
-        &withheld,
-    )
+    let message = format!("fix: apply {} write-check changes", fold.fixer);
+    let published = off_frame(|| {
+        crate::runs::publication::publish_and_seal_slot_delta_replayable(
+            orch,
+            fold.store_dir,
+            fold.request,
+            fold.delta,
+            &branch,
+            &message,
+            Some(&author),
+            since,
+            &withheld,
+        )
+    })
     .await;
     let published = match published {
         Ok(Some(published)) => published,

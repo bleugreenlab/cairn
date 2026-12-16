@@ -1478,7 +1478,8 @@ pub(super) async fn submit_reserved_check_batch(
         &forecast_avoid,
     );
     let complete = batch.on_group_complete.clone();
-    let mut outcome = submit_single_planned_check_batch(orch, batch, &wait, patience).await?;
+    let mut outcome =
+        off_frame(|| submit_single_planned_check_batch(orch, batch, &wait, patience)).await?;
     attribute_capacity_wait(&mut outcome, &wait);
     if capacity_retry_decision(&outcome) == CapacityRetry::Surface {
         if let Some(complete) = complete {
@@ -2261,27 +2262,29 @@ where
     N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
 {
     // Keep the generic lane engine out of each cadence and request poll frame.
-    Box::pin(run_planned_checks_selected(
-        db,
-        project_id,
-        commit,
-        tree_hash,
-        job_id,
-        plans,
-        sealed_coordinates,
-        infra_scopes,
-        tool_use_id,
-        producer,
-        mode,
-        diagnostic_orch,
-        status_board,
-        effective_env,
-        retry,
-        None,
-        &record_fresh_check_observation,
-        execute,
-        notify,
-    ))
+    cairn_platform::stack::off_frame_typed(|| {
+        run_planned_checks_selected(
+            db,
+            project_id,
+            commit,
+            tree_hash,
+            job_id,
+            plans,
+            sealed_coordinates,
+            infra_scopes,
+            tool_use_id,
+            producer,
+            mode,
+            diagnostic_orch,
+            status_board,
+            effective_env,
+            retry,
+            None,
+            &record_fresh_check_observation,
+            execute,
+            notify,
+        )
+    })
     .await
 }
 

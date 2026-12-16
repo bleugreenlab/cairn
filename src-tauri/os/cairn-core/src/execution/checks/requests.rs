@@ -735,7 +735,10 @@ pub async fn file_check_request(
             key,
             request,
             phase,
-        } => return Box::pin(planned::file(orch, key, *request, phase)).await,
+        } => {
+            return cairn_platform::stack::off_frame(|| planned::file(orch, key, *request, phase))
+                .await;
+        }
     };
     let suite = spec.suite.trim().to_string();
     if suite.is_empty() {

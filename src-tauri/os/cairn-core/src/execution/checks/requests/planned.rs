@@ -928,7 +928,9 @@ pub(super) async fn drive(
                 .entry(id.to_string())
                 .or_default() += 1;
         }
-        match drive_inner(orch, db.clone(), id, live.clone()).await {
+        match cairn_platform::stack::off_frame(|| drive_inner(orch, db.clone(), id, live.clone()))
+            .await
+        {
             Ok(()) => return,
             Err(error) => {
                 if retained.as_deref() == Some(error.as_str()) {
@@ -1170,8 +1172,10 @@ async fn drive_inner(
                     consumer_ref: id.to_string(),
                     request_id: Some(id.to_string()),
                 };
-                submit_with_progress(orch, db.clone(), id, request.clone(), c.write_lane.phase)
-                    .await?
+                cairn_platform::stack::off_frame(|| {
+                    submit_with_progress(orch, db.clone(), id, request.clone(), c.write_lane.phase)
+                })
+                .await?
             }
         };
         if outcome
@@ -1509,7 +1513,7 @@ pub(crate) async fn finalize_planned_check_request(
     } else {
         checkpoint(&db, &id, "final_recording", &recording).await?;
     }
-    drive_inner(orch, db.clone(), &id, None).await?;
+    cairn_platform::stack::off_frame(|| drive_inner(orch, db.clone(), &id, None)).await?;
     let c = context(&db, &id).await?.ok_or("write phase disappeared")?;
     if !c.recorded {
         return Err("write phase did not finish recording".into());

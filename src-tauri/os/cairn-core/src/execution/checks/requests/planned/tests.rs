@@ -1462,3 +1462,35 @@ fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
         .collect();
     assert_eq!(payloads, vec![seal.runner_inputs.as_str()]);
 }
+
+#[tokio::test]
+async fn write_check_submission_futures_stay_small() {
+    use crate::execution::checks::write_check_stack_headroom::assert_state;
+
+    // Concrete Linux debug state: 13,952 filing, 23,200 driver, 12,856 submit.
+    const FILE_STATE: usize = 14 * 1024;
+    const DRIVE_STATE: usize = 23 * 1024;
+    const SUBMIT_STATE: usize = 13 * 1024;
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let db = orch.db.local.clone();
+    assert_state(
+        "planned::file",
+        FILE_STATE,
+        &file(
+            &orch,
+            "size-only".into(),
+            request(),
+            WriteLanePhase::Verifier,
+        ),
+    );
+    assert_state(
+        "planned::drive_inner",
+        DRIVE_STATE,
+        &drive_inner(&orch, db.clone(), "size-only", Some(Box::new(request()))),
+    );
+    assert_state(
+        "planned::submit_with_progress",
+        SUBMIT_STATE,
+        &submit_with_progress(&orch, db, "size-only", request(), WriteLanePhase::Verifier),
+    );
+}

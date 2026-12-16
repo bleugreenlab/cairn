@@ -87,7 +87,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub fn off_frame<'a, Fut: Future + Send + 'a>(
     make: impl FnOnce() -> Fut,
 ) -> Pin<Box<dyn Future<Output = Fut::Output> + Send + 'a>> {
-    Box::pin(make())
+    off_frame_typed(make)
 }
 
 /// [`off_frame`] for a future that is not `Send`, such as one a caller drives
@@ -96,6 +96,13 @@ pub fn off_frame<'a, Fut: Future + Send + 'a>(
 pub fn off_frame_local<'a, Fut: Future + 'a>(
     make: impl FnOnce() -> Fut,
 ) -> Pin<Box<dyn Future<Output = Fut::Output> + 'a>> {
+    off_frame_typed(make)
+}
+
+/// Construct off-frame when the caller needs the concrete future's auto traits.
+/// A generic async caller can then be `Send` exactly when its inputs are.
+#[inline(never)]
+pub fn off_frame_typed<Fut: Future>(make: impl FnOnce() -> Fut) -> Pin<Box<Fut>> {
     Box::pin(make())
 }
 
