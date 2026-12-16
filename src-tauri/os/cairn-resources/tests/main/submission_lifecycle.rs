@@ -597,6 +597,7 @@ async fn count(db: &LocalDb, sql: &str) -> i64 {
 /// One check request the builder's node holds.
 #[derive(Debug, Clone, PartialEq)]
 struct Lane {
+    id: String,
     suite: String,
     head: Option<String>,
     cadence: Option<String>,
@@ -607,18 +608,19 @@ struct Lane {
 async fn lanes(db: &LocalDb) -> Vec<Lane> {
     db.query_all(
         format!(
-            "SELECT suite, COALESCE(commit_sha, revision_spec), cadence, state, observation_id
+            "SELECT id, suite, COALESCE(commit_sha, revision_spec), cadence, state, observation_id
                FROM check_requests WHERE subject_job_id = '{BUILDER}'
               ORDER BY accepted_at_ms, rowid"
         ),
         (),
         |row| {
             Ok(Lane {
-                suite: row.text(0)?,
-                head: row.opt_text(1)?,
-                cadence: row.opt_text(2)?,
-                state: row.text(3)?,
-                observation: row.opt_text(4)?,
+                id: row.text(0)?,
+                suite: row.text(1)?,
+                head: row.opt_text(2)?,
+                cadence: row.opt_text(3)?,
+                state: row.text(4)?,
+                observation: row.opt_text(5)?,
             })
         },
     )
@@ -631,6 +633,22 @@ async fn lanes_at(db: &LocalDb, head: &str) -> Vec<Lane> {
         .await
         .into_iter()
         .filter(|lane| lane.head.as_deref() == Some(head))
+        .collect()
+}
+
+/// Which rows were filed, without the in-flight `state` a lane's driver keeps
+/// rewriting in the background (`running`, `queued`, ...).
+fn filed_rows(lanes: &[Lane]) -> Vec<(&str, &str, Option<&str>, Option<&str>)> {
+    lanes
+        .iter()
+        .map(|lane| {
+            (
+                lane.id.as_str(),
+                lane.suite.as_str(),
+                lane.head.as_deref(),
+                lane.cadence.as_deref(),
+            )
+        })
         .collect()
 }
 
@@ -1036,7 +1054,22 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
         "{reply}"
     );
     end_turn(&orch).await;
-    assert_eq!(lanes(&f.db).await, filed, "nothing is filed");
+    let after = lanes(&f.db).await;
+    assert_eq!(
+        filed_rows(&after),
+        filed_rows(&filed),
+        "nothing is filed or replaced: {after:?}"
+    );
+    assert_eq!(
+        lanes_at(&f.db, &h1).await,
+        h1_verdicts,
+        "H1's verdicts are kept"
+    );
+    let h2_lanes = lanes_at(&f.db, &h2).await;
+    assert!(
+        h2_lanes.iter().all(|lane| lane.state != "cancelled"),
+        "the H2 wave is not cancelled: {h2_lanes:?}"
+    );
     assert_eq!(reviews(&f.db).await, reannounced, "nothing is announced");
     assert_eq!(
         count(
