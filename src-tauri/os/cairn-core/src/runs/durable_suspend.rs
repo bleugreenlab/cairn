@@ -1467,7 +1467,11 @@ const SUSPENSION_UNAVAILABLE: &str =
 pub struct ParkHandoff(tokio::sync::oneshot::Receiver<()>);
 
 impl ParkHandoff {
-    /// Wait for the predecessor turn to be parked.
+    /// Wait for the predecessor turn to be parked and for the park's post-park
+    /// steer attempt to finish: a steered message or waking notice that reached
+    /// the turn during the handoff has had its nudge (which may still hold or
+    /// fail) before this returns, so a resolver armed on it never races that
+    /// nudge.
     ///
     /// `false` means the park failed, so the predecessor is still live: the
     /// caller must NOT resolve, and leaves its pending row for startup

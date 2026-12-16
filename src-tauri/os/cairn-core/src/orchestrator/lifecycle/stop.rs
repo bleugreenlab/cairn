@@ -721,8 +721,8 @@ fn stake_owned_goal_pause(
 /// operator Stop or newer wait may have superseded it during the grace period.
 ///
 /// `after_park` receives the park's outcome and runs once the predecessor turn
-/// has actually been interrupted. Anything that can resume the run belongs
-/// there: the park must be the last thing that happens to the predecessor, or an
+/// has actually been interrupted and the park's post-park steer attempt has
+/// finished. Anything that can resume the run belongs there: the park must be the last thing that happens to the predecessor, or an
 /// already-satisfied condition resumes a run the park then re-suspends
 /// (CAIRN-2970).
 ///
@@ -775,8 +775,11 @@ pub(crate) fn suspend_owned_run_after_handoff_then<F, Fut>(
 /// the CLI writes its own "the user doesn't want to proceed" text into the
 /// model's context in place of ours.
 ///
-/// Whichever timer does park broadcasts its outcome on the shared sender, so
-/// every sibling learns it, including those whose own timer stood down. A
+/// Whichever timer does park first finishes its attempt to steer the turn for a
+/// steered message or waking notice left waiting on the park, then broadcasts
+/// its outcome on the shared sender, so every sibling learns it, including
+/// those whose own timer stood down, and none of them starts while that
+/// attempt is still in flight. A
 /// suspension arriving after the slot is retired opens a fresh one and parks an
 /// already-parked run, which is a benign no-op.
 fn arm_coalesced_park(
@@ -822,20 +825,26 @@ fn arm_coalesced_park(
         }
         // Retire the slot BEFORE broadcasting, so a suspension arriving
         // afterwards opens its own rather than waiting on a signal already sent.
+        // The steer below reads the slot to tell a landed park from one still
+        // handing off, so it must see the slot retired.
         retire_park_slot(&orch, &run_id, generation);
-        let parked_ok = parked.is_ok();
-        let _ = done.send(parked);
         // A steered message that reached the turn while it was in the call
         // that just parked it was left for that call's return, and a park is
         // not a return. Deliver it now that the park is the last thing that
         // happened to the predecessor (tenet 1439). Every park comes through
         // here: a `waitFor`, a `run` batch, and a sub-agent task wait.
-        if parked_ok {
+        //
+        // Only then broadcast. A resolver armed on the park otherwise starts
+        // while this steer may still be queued, and meets the wait in either
+        // order: pending, or already superseded by the waiting notice.
+        if parked.is_ok() {
+            let steer = (orch.clone(), run_id.clone());
             let _ = tokio::task::spawn_blocking(move || {
-                crate::messages::delivery::steer_park_for_waiting_wake(&orch, &run_id)
+                crate::messages::delivery::steer_park_for_waiting_wake(&steer.0, &steer.1)
             })
             .await;
         }
+        let _ = done.send(parked);
     });
     parked
 }
