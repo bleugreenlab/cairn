@@ -2659,33 +2659,6 @@ mod stderr_failure_tests {
         assert_eq!(watch_over("some unrelated warning\nand another"), None);
     }
 
-    /// CAIRN-3104: the stderr drain must be settled BEFORE the EOF verdict is
-    /// classified, so every arm sees a diagnosis the process printed on its way
-    /// out. Guarded structurally because the ordering is load-bearing and
-    /// hoisting the settle below the match would silently reintroduce the race
-    /// between the drain and this thread's exit.
-    #[test]
-    fn the_stderr_drain_is_settled_before_the_eof_verdict() {
-        const READER: &str = include_str!("../../../cairn-session/src/backends/claude.rs");
-        let report = READER
-            .split("host.host.eof(ClaudeEof {")
-            .nth(1)
-            .expect("reader reports EOF")
-            .split("});")
-            .next()
-            .unwrap();
-        assert!(
-            report.contains("backend_failure: stderr_watch.and_then(StderrWatch::settle)"),
-            "stderr joins while constructing the report, before the host can classify it"
-        );
-        const HOST: &str = include_str!("claude.rs");
-        let host = HOST
-            .split("fn eof(&self, report: ClaudeEof)")
-            .nth(1)
-            .unwrap();
-        assert!(host.contains("match classify_eof("));
-    }
-
     /// The drain maps each failure the wire crate recognizes to its own
     /// backend failure; the wording itself is pinned in `claude_stream`.
     #[test]

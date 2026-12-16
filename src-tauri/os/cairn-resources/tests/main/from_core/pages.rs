@@ -1713,40 +1713,6 @@ export default function Recorder() {
     );
 }
 
-/// Only the invoke handler's path builds a page-write origin: the headless
-/// renderer, the read path, and every other module have no way to make a
-/// request that writes as the operator: the one builder is `row_writes`, which
-/// only the page and database-browser doors call.
-#[test]
-fn only_row_writes_builds_a_row_write_origin() {
-    fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                visit(&path, found);
-            } else if path.extension().is_some_and(|ext| ext == "rs")
-                && std::fs::read_to_string(&path)
-                    .unwrap()
-                    .contains("DispatchOrigin::RowWrite(")
-            {
-                found.push(path.display().to_string());
-            }
-        }
-    }
-    // The surface moved out of cairn-core, so both crates are walked: a row-write
-    // origin built anywhere but core's row-write door would pass a scan of one.
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut found = Vec::new();
-    visit(&manifest.join("src"), &mut found);
-    visit(&manifest.join("../cairn-core/src"), &mut found);
-    found.sort();
-    let expected: Vec<String> = [manifest.join("../cairn-core/src/row_writes.rs")]
-        .iter()
-        .map(|file| file.display().to_string())
-        .collect();
-    assert_eq!(found, expected);
-}
-
 async fn render_page(
     orch: &Orchestrator,
     uri: &str,

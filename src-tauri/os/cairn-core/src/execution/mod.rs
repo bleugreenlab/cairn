@@ -61,8 +61,6 @@ pub mod pacing;
 pub mod placement;
 pub mod platform_gaps;
 pub mod provider_change;
-#[cfg(test)]
-mod purity_guard;
 pub mod queries;
 pub mod queue;
 pub mod recipe;

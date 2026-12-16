@@ -1866,68 +1866,6 @@ mod tests {
         assert_eq!(RemoteWire::for_transport("sse"), RemoteWire::LegacySse);
     }
 
-    /// Supplementary textual guard only: aliases, destructuring and refactors
-    /// can bypass it. Behavioral hostile-server/full-prompt tests, not this
-    /// scan, must establish that initialize instructions never become policy.
-    #[test]
-    fn initialize_instruction_fields_have_no_direct_consumers() {
-        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("callback crate belongs to the Rust workspace");
-        let mut directories = vec![
-            workspace.join("os/cairn-core/src"),
-            workspace.join("os/cairn-mcp/src"),
-            workspace.join("os/cairn-pr/src"),
-            workspace.join("os/cairn-resources/src"),
-            workspace.join("cairn-transport/src"),
-        ];
-        let mut inspected = 0;
-        while let Some(directory) = directories.pop() {
-            for entry in std::fs::read_dir(&directory)
-                .unwrap_or_else(|error| panic!("cannot inspect {}: {error}", directory.display()))
-            {
-                let entry = entry.expect("source directory entry");
-                let path = entry.path();
-                if entry.file_type().expect("source file type").is_dir() {
-                    directories.push(path);
-                } else if path.extension().is_some_and(|extension| extension == "rs")
-                    // Whole-file test modules carry no `#[cfg(test)]` of their
-                    // own; their parent includes them under one.
-                    && !path
-                        .file_stem()
-                        .is_some_and(|stem| stem == "tests" || stem.to_string_lossy().ends_with("_tests"))
-                {
-                    let source = std::fs::read_to_string(&path).unwrap_or_else(|error| {
-                        panic!("cannot inspect {}: {error}", path.display())
-                    });
-                    // Test code, including fixtures shared with dependents'
-                    // tests, sits after production code in a file.
-                    let production = [
-                        "#[cfg(test)]",
-                        "#[cfg(any(test, feature = \"test-utils\"))]",
-                    ]
-                    .iter()
-                    .filter_map(|gate| source.find(gate))
-                    .min()
-                    .map_or(source.as_str(), |end| &source[..end]);
-                    let compact: String =
-                        production.chars().filter(|c| !c.is_whitespace()).collect();
-                    inspected += 1;
-                    assert!(
-                        !compact.contains(".instructions"),
-                        "{} directly consumes an instructions field; review the remote instruction boundary",
-                        path.display()
-                    );
-                }
-            }
-        }
-        assert!(
-            inspected > 0,
-            "instruction guard must inspect real source files"
-        );
-    }
-
     use axum::{
         extract::State,
         http::StatusCode,

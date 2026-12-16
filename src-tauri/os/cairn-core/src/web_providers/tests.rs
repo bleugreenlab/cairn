@@ -8,7 +8,7 @@ use crate::config::secrets::{self, mock_keychain};
 use crate::security::mcp_oauth::store::{self as oauth_store, StoredAuth};
 use crate::services::{RealFileSystem, RealGitClient};
 use cairn_packs::provider::http::{self, Inputs, PreparedRequest};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tempfile::TempDir;
 
 /// A resource dir holding one PDF provider pack named `id`: an MCP server of
@@ -842,62 +842,4 @@ async fn a_connected_cloudflare_login_settles_its_account_or_says_what_it_still_
     assert_eq!(gap, choices::Gap::Ready);
     let prepared = prepare(&active, Some("https://example.com/"), "cf-Qm71Tz");
     assert!(prepared.url.starts_with(account_url), "{}", prepared.url);
-}
-/// Reading a pack credential's value is a security decision: each site is a
-/// place the value leaves the keychain. Today the two slots read it to send
-/// their request, and the choice listing reads it to send its own.
-#[test]
-fn a_pack_credential_value_is_read_only_by_the_slots_and_their_choices() {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                out.push(path);
-            }
-        }
-    }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    // The search and fetch handlers that send a slot's request are callbacks.
-    let callback = src.join("../../cairn-mcp/src");
-    let mut files = Vec::new();
-    walk(&src, &mut files);
-    walk(&callback, &mut files);
-    let mut found: Vec<String> = files
-        .iter()
-        .filter(|path| {
-            !path.ends_with("web_providers/tests.rs")
-                && !path.ends_with("handlers/web/provider_tests.rs")
-        })
-        .filter(|path| {
-            std::fs::read_to_string(path).unwrap().lines().any(|line| {
-                line.contains("credential_value(") && !line.contains("fn credential_value(")
-            })
-        })
-        .map(|path| {
-            match path.strip_prefix(&callback) {
-                Ok(relative) => format!("cairn-mcp/{}", relative.to_string_lossy()),
-                Err(_) => path
-                    .strip_prefix(&src)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-            }
-            .replace('\\', "/")
-        })
-        .collect();
-    found.sort();
-    assert_eq!(
-        found,
-        [
-            "cairn-mcp/handlers/fetch_web.rs",
-            "search/web.rs",
-            "web_providers/choices.rs",
-        ],
-        "the set of places that read a pack credential's value changed. Each is a place the \
-         value leaves the keychain, so adding one is a security decision: confirm it sends the \
-         value only through `web_providers::send` and never into a response, a log line or a \
-         spawn environment, then update this list."
-    );
 }

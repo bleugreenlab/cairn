@@ -138,8 +138,6 @@ mod publications;
 mod pull_requests;
 pub mod queue;
 mod read;
-#[cfg(test)]
-mod read_contract_tests;
 mod rebase;
 mod rebuilds;
 mod recipes;

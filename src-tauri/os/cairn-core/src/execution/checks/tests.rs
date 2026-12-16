@@ -3112,6 +3112,7 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "rust-lint"
             | "rust-lint-macos"
             | "rust-tests"
+            | "source-audits"
             | "external-host"
             | "codex-pin"
             | "codex-contract"

@@ -364,55 +364,6 @@ mod tests {
         );
     }
 
-    /// Only a host binary may construct the table that signals real processes;
-    /// tests take a [`RecordingProcessTable`]. The name is assembled so this
-    /// test's own source does not contain it.
-    #[test]
-    fn os_process_table_is_constructed_only_by_host_binaries() {
-        const REAL_TABLE: &str = concat!("Os", "ProcessTable");
-        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut naming = Vec::new();
-        let mut pending = vec![workspace.clone()];
-        while let Some(dir) = pending.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                let name = path.file_name().unwrap().to_string_lossy();
-                if path.is_dir() {
-                    if !name.starts_with('.') && name != "target" && name != "node_modules" {
-                        pending.push(path);
-                    }
-                } else if name.ends_with(".rs") {
-                    let source = std::fs::read_to_string(&path).unwrap_or_default();
-                    if source.contains(REAL_TABLE) {
-                        let relative = path.strip_prefix(&workspace).unwrap();
-                        naming.push((relative.to_string_lossy().replace('\\', "/"), source));
-                    }
-                }
-            }
-        }
-        naming.sort();
-        let files: Vec<&str> = naming.iter().map(|(path, _)| path.as_str()).collect();
-        assert_eq!(
-            files,
-            [
-                "cairn-orch/src/main.rs",
-                // The preview runner's own boot, part of the same host binary.
-                "cairn-orch/src/preview.rs",
-                "cairn-server/src/main.rs",
-                "os/cairn-session/src/agent_process/orphan.rs",
-            ],
-            "{REAL_TABLE} signals real processes; take a ProcessTable parameter instead"
-        );
-        for (path, source) in &naming {
-            let production = source.split("#[cfg(test)]").next().unwrap();
-            assert_eq!(
-                production.matches(REAL_TABLE).count(),
-                source.matches(REAL_TABLE).count(),
-                "{path} names {REAL_TABLE} in test code"
-            );
-        }
-    }
-
     #[test]
     fn an_empty_session_id_matches_nothing() {
         // A NULL-ish session id is skipped before any comparison, so it can

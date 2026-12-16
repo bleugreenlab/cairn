@@ -83,7 +83,6 @@ mod runs;
 mod runtime;
 mod secret_crossings;
 mod secret_crossings_fixtures;
-mod source_structure;
 mod stale_run_reaper;
 mod synthetic_continuation_event;
 mod tenet_ruling_import;

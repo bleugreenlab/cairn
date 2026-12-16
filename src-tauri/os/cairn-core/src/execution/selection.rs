@@ -6,7 +6,7 @@
 //! the sealed tree ([`ResolvedInputs`], which carries the tree-derived workspace
 //! graph), the change set, and the toolchain identity the caller expects. It
 //! spawns no process, reads no filesystem, touches no cache, and does no
-//! streaming; `execution::purity_guard` holds that line.
+//! streaming; the `planner_purity` source audit holds that line.
 //!
 //! ## Conservatism is the load-bearing rule
 //!

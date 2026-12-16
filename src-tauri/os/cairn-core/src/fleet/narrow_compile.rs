@@ -284,7 +284,7 @@ mod tests {
     fn only_a_plain_selecting_compile_names_its_packages() {
         for (command, selected) in [
             (
-                "bun run test:rust -p cairn-config --test project_source_scan",
+                "bun run test:rust -p cairn-config --test dependencies",
                 &["cairn-config"][..],
             ),
             ("cargo test -p cairn-common", &["cairn-common"]),

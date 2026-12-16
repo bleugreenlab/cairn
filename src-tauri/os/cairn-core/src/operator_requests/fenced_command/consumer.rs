@@ -3028,43 +3028,4 @@ mod tests {
             cairn_common::executor_protocol::ProfileRefusalSignature::CannotRunWhileSandboxed
         );
     }
-
-    /// Only an accepted request reaches an unfenced spawn: no source outside
-    /// the consumer and the fleet's operator-act path names that path or the
-    /// value it accepts, so in particular the agent's `run` verb cannot.
-    #[test]
-    fn only_the_request_consumer_reaches_the_operator_act_path() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let allowed = [
-            root.join("fleet/operator_act.rs"),
-            root.join("operator_requests/fenced_command/mod.rs"),
-            root.join("operator_requests/fenced_command/consumer.rs"),
-        ];
-        // Nor does any other source name the mode that spawns with no sandbox.
-        let unsandboxed = concat!("ProcessSandboxMode::", "OperatorUnsandboxed");
-        let mut stack = vec![root.clone()];
-        let mut offenders = Vec::new();
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "rs")
-                    && !allowed.contains(&path)
-                {
-                    let source = std::fs::read_to_string(&path).unwrap();
-                    if source.contains("submit_operator_act")
-                        || source
-                            .replace("CeremonyContext::OperatorAct {", "")
-                            .replace("SignedCoverage::OperatorAct {", "")
-                            .contains("OperatorAct {")
-                        || source.contains(unsandboxed)
-                    {
-                        offenders.push(path);
-                    }
-                }
-            }
-        }
-        assert!(offenders.is_empty(), "{offenders:?}");
-    }
 }

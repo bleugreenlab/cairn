@@ -356,6 +356,7 @@ checks:
     - scripts/lib/check-base.ts
     - scripts/lib/findings.ts
     - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/source-audits.ts
     - package.json
   # Regenerates the tracked third-party notices and the docs inventory when an
   # input moves, so a dependency bump folds its regenerated notices into the
@@ -1342,7 +1343,6 @@ checks:
   #  - invoke admission: bun run test:rust -p cairn-core -p cairn-transport --lib -- routes::invoke::admission:: routes::invoke::tests::
   #  - check-input graph: bun run test:rust -p cairn-core --lib -- execution::inputs::tests::
   #  - pack skills: bun run test:rust -p cairn-core --lib -- config::skills::tests::bundled_skills_load_and_include_workflows
-  #  - TLS sole loader: bun run test:rust -p cairn-tls --test sole_loader -- --exact only_cairn_tls_loads_the_platform_root_store
   #  - plan audit: bun run test:rust -p cairn-db --lib -- storage::plan_audit::
   #
   # A branch runs the changed files' related selection and nothing else; every
@@ -1615,6 +1615,49 @@ checks:
     policy: advisory
     when: write
     timeout: 120
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  # The std-only source audits (src-tauri/source-audits, docs/checks.md
+  # "Source audits"): text scans that hold a boundary across or within crates
+  # and need nothing but std. The crate has no dependencies and its own
+  # workspace, so the whole run is about 10 s even from cold: measured 12-15
+  # on bgsrv-ub (Linux, 8 cores), the optimized build 5.1 s and the 81 audits
+  # 4.8 s, peaking at 262 MiB building and 142 MiB testing. It still runs at
+  # review, not write: a write cell holds no build of the crate, and the
+  # lane's first write rows took 14 to 20 s, half the write cadence's 30 s
+  # budget. The audits share one read of the sources.
+  # Never rerun: every audit is a whole-surface guard (tenet 1505), and the
+  # script hands off libtest's rows as a `cargo-test` result. Its first
+  # placement stands on the cold-start prior until the lane has measured its
+  # own peak. It keys on every Rust source (the corpus), the manifests and
+  # frontend files some audits read, and its script's closure.
+  source-audits:
+    command: bun run check:source-audits
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    policy: advisory
+    when: review
+    timeout: 120
+    impact:
+    - src-tauri/**/*.rs
+    - src-tauri/**/Cargo.toml
+    - src-tauri/source-audits/Cargo.lock
+    - src/lib/tauri/**
+    - rust-toolchain*
+    - scripts/check-source-audits.ts
+    - scripts/lib/source-audits.ts
+    - scripts/lib/check-base.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/structured-test-result.ts
+    - scripts/lib/vitest-failures.ts
+    - package.json
     mainCadence:
       platforms:
       - linux

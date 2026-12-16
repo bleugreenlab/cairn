@@ -614,55 +614,6 @@ mod tests {
         );
     }
 
-    /// Every write to `channel_conversation_binding` goes through the channel
-    /// ledger's functions, because they are what announce it to the routers.
-    /// A router reads its bindings once per announced change, so a write made
-    /// beside them would reach routing only at the next safety-net sweep.
-    #[test]
-    fn only_the_channel_ledger_writes_bindings() {
-        const ALLOWED: &[&str] = &["os/cairn-core/src/channels/ledger.rs"];
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let os = manifest
-            .parent()
-            .expect("cairn-core lives under src-tauri/os");
-        let src_tauri = os.parent().expect("src-tauri/os lives under src-tauri");
-        let mut files = Vec::new();
-        rust_sources(&manifest.join("src"), &mut files);
-        rust_sources(&src_tauri.join("cairn-transport/src"), &mut files);
-        assert!(
-            files.len() > 100,
-            "the scan found only {} files",
-            files.len()
-        );
-        let mut violations = Vec::new();
-        for file in &files {
-            let relative = file
-                .strip_prefix(src_tauri)
-                .unwrap_or(file)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if ALLOWED.contains(&relative.as_str()) {
-                continue;
-            }
-            let source = std::fs::read_to_string(file).expect("read source");
-            for (number, line) in production_lines(&source) {
-                if line.contains("channel_conversation_binding")
-                    && ["INSERT", "UPDATE ", "DELETE FROM"]
-                        .iter()
-                        .any(|verb| line.contains(verb))
-                {
-                    violations.push(format!("{relative}:{number}: {}", line.trim()));
-                }
-            }
-        }
-        assert!(
-            violations.is_empty(),
-            "write channel_conversation_binding through channels::ledger \
-             (bind_target, unbind_target, set_message_class), which announce it:\n{}",
-            violations.join("\n")
-        );
-    }
-
     #[test]
     fn the_source_scan_sees_every_raw_form_and_skips_test_modules() {
         let source = r##"

@@ -13,7 +13,7 @@
 //! refetches exactly when a stored answer changed. There is no cache in front
 //! of these reads and no periodic recompute behind them.
 //!
-//! Source scans in cairn-core's `source_structure` tests hold every writer of
+//! Source scans in the `source_structure` source audits hold every writer of
 //! a fact's inputs to calling its setter, and keep the setters the only
 //! writers of these columns.
 
