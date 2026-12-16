@@ -27,6 +27,28 @@
     "reason": "cpu_performance"
   },
   {
+    "why": "24/12 tiers: highest tier saturated while lower tier is idle",
+    "utilization": 0.3333333333333333,
+    "clusters": {
+      "efficiencyUtilization": 0,
+      "performanceUtilization": 1,
+      "efficiencyLogicalCpus": 24,
+      "performanceLogicalCpus": 12
+    },
+    "reason": "cpu_performance"
+  },
+  {
+    "why": "24/12 tiers: lower tier saturated while highest tier is idle",
+    "utilization": 0.6666666666666666,
+    "clusters": {
+      "efficiencyUtilization": 1,
+      "performanceUtilization": 0,
+      "efficiencyLogicalCpus": 24,
+      "performanceLogicalCpus": 12
+    },
+    "reason": "admit"
+  },
+  {
     "why": "aggregate alone",
     "utilization": 0.93,
     "clusters": {

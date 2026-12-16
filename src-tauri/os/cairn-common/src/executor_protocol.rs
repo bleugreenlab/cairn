@@ -12071,6 +12071,12 @@ pub struct LearnedResourceEstimate {
 /// Execution output disk accounting adds a defaulted diagnostic byte count.
 /// An older executor omits it and an older runner ignores it; neither uses
 /// the count to decide whether to admit or reclaim a workload.
+///
+/// cairn/8165 keeps the `CpuClusters` wire keys `efficiency` and `performance`
+/// for the lower and highest CPU tiers. The payload remains optional. A newer
+/// runner reads older executors' E/P buckets in the same tier order, and an
+/// older runner still uses the highest tier for maintenance when a newer
+/// executor reports M/P. Older executors without a map still omit the buckets.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -21842,11 +21848,10 @@ pub struct CpuPressure {
     /// than work getting done, which is why it is worth separating.
     pub system: f64,
     pub logical_cores: usize,
-    /// The same window split by core kind, on a machine whose kernel says
-    /// which logical CPU is which (macOS on Apple silicon). Context only for
-    /// executor admission and placement, which use whole-host utilization.
-    /// Database maintenance also checks performance-cluster headroom. Absent where
-    /// the map could not be read or did not agree with the kernel's own counts.
+    /// The same window split by lower and highest CPU tier on Apple silicon.
+    /// Context only for executor admission and placement. Database maintenance
+    /// also checks highest-tier headroom. Absent without a registry map that
+    /// agrees with the kernel's performance levels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clusters: Option<CpuClusters>,
 }
@@ -21951,15 +21956,19 @@ pub fn describe_cpu_attribution(
     CpuUtilizationAttribution::of(cpu, outside, now_unix_ms)?.describe(now_unix_ms)
 }
 
-/// [`CpuPressure`] by core kind.
+/// [`CpuPressure`] by validated CPU tier. Serialized keys are shared with older peers.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CpuClusters {
-    pub efficiency: CpuCluster,
-    pub performance: CpuCluster,
+    /// Lower performance tier (kernel perflevel1).
+    #[serde(rename = "efficiency")]
+    pub lower: CpuCluster,
+    /// Highest performance tier (kernel perflevel0).
+    #[serde(rename = "performance")]
+    pub highest: CpuCluster,
 }
 
-/// One core kind's share of the window.
+/// One CPU tier's share of the window.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CpuCluster {
@@ -22098,19 +22107,18 @@ impl LoweredWaitHold {
                 .map(permille),
             host_permille: cpu.map(|cpu| permille(cpu.utilization)),
             performance_idle_permille: clusters
-                .map(|clusters| permille(1.0 - clusters.performance.utilization)),
-            efficiency_permille: clusters.map(|clusters| permille(clusters.efficiency.utilization)),
-            efficiency_cpus: clusters.map(|clusters| {
-                u32::try_from(clusters.efficiency.logical_cpus).unwrap_or(u32::MAX)
-            }),
+                .map(|clusters| permille(1.0 - clusters.highest.utilization)),
+            efficiency_permille: clusters.map(|clusters| permille(clusters.lower.utilization)),
+            efficiency_cpus: clusters
+                .map(|clusters| u32::try_from(clusters.lower.logical_cpus).unwrap_or(u32::MAX)),
             entry_permille: permille(policy.entry),
             clear_permille: permille(policy.clear),
         }
     }
 
     /// `lowered work waits runnable for 86% of its demand (3.0 cores running,
-    /// 18 threads waiting; entry 50%, clear 30%); host 45%, performance cores
-    /// 73% idle, efficiency cluster 100% of 4`. Attribution of CPU used
+    /// 18 threads waiting; entry 50%, clear 30%); host 45%, highest CPU tier
+    /// 73% idle, lower CPU tier 100% of 4`. Attribution of CPU used
     /// outside Cairn (cairn/6513) appends to this line, not into it.
     pub fn describe(&self) -> String {
         let percent = |permille: u32| format!("{:.0}%", f64::from(permille) / 10.0);
@@ -22132,11 +22140,11 @@ impl LoweredWaitHold {
             self.host_permille
                 .map(|host| format!("host {}", percent(host))),
             self.performance_idle_permille
-                .map(|idle| format!("performance cores {} idle", percent(idle))),
+                .map(|idle| format!("highest CPU tier {} idle", percent(idle))),
             self.efficiency_permille
                 .map(|busy| match self.efficiency_cpus {
-                    Some(cpus) => format!("efficiency cluster {} of {cpus}", percent(busy)),
-                    None => format!("efficiency cluster {}", percent(busy)),
+                    Some(cpus) => format!("lower CPU tier {} of {cpus}", percent(busy)),
+                    None => format!("lower CPU tier {}", percent(busy)),
                 }),
         ]
         .into_iter()
@@ -39813,6 +39821,33 @@ mod tests {
     }
 
     #[test]
+    fn cpu_pressure_keeps_the_legacy_cluster_wire_shape() {
+        let mut wire = serde_json::json!({
+            "utilization": 0.5, "user": 0.375, "system": 0.125, "logicalCores": 36,
+            "clusters": {
+                "efficiency": {"logicalCpus": 24, "utilization": 0.25},
+                "performance": {"logicalCpus": 12, "utilization": 1.0}
+            }
+        });
+        let pressure: CpuPressure = serde_json::from_value(wire.clone()).unwrap();
+        let tiers = pressure.clusters.unwrap();
+        assert_eq!(
+            (tiers.lower.logical_cpus, tiers.highest.logical_cpus),
+            (24, 12)
+        );
+        assert_eq!(
+            (tiers.lower.utilization, tiers.highest.utilization),
+            (0.25, 1.0)
+        );
+        assert_eq!(serde_json::to_value(pressure).unwrap(), wire);
+
+        wire.as_object_mut().unwrap().remove("clusters");
+        let aggregate: CpuPressure = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(aggregate.clusters, None);
+        assert_eq!(serde_json::to_value(aggregate).unwrap(), wire);
+    }
+
+    #[test]
     fn the_lowered_wait_hold_says_what_waits_and_what_is_idle() {
         let lowered = LoweredCpu {
             window_ms: 5_000,
@@ -39827,11 +39862,11 @@ mod tests {
             system: 0.05,
             logical_cores: 16,
             clusters: Some(CpuClusters {
-                efficiency: CpuCluster {
+                lower: CpuCluster {
                     logical_cpus: 4,
                     utilization: 1.0,
                 },
-                performance: CpuCluster {
+                highest: CpuCluster {
                     logical_cpus: 12,
                     utilization: 0.27,
                 },

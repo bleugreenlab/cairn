@@ -58,30 +58,29 @@ fn cpu_pressure_between(
     })
 }
 
-/// Which kind of core a logical CPU is. Only Apple silicon's registry names
-/// one, so elsewhere the variants are built by tests alone.
+/// A logical CPU's relative performance tier, validated on Apple silicon.
 #[cfg_attr(
     not(all(target_os = "macos", target_arch = "aarch64")),
     allow(dead_code)
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CoreKind {
-    Efficiency,
-    Performance,
+enum CpuTier {
+    Lower,
+    Highest,
 }
 
-/// The window's utilisation of each core kind, from per-CPU readings indexed
+/// The window's utilisation of each CPU tier, from per-CPU readings indexed
 /// as `kinds` is, or `None` when the readings and the map do not line up, a
 /// kind has no CPUs, or no time elapsed on one of them.
 fn cluster_pressure_between(
     previous: &[CpuTicks],
     current: &[CpuTicks],
-    kinds: &[CoreKind],
+    kinds: &[CpuTier],
 ) -> Option<CpuClusters> {
     if previous.len() != kinds.len() || current.len() != kinds.len() {
         return None;
     }
-    let cluster = |kind: CoreKind| -> Option<CpuCluster> {
+    let cluster = |kind: CpuTier| -> Option<CpuCluster> {
         let (mut busy, mut total, mut cpus) = (0_u64, 0_u64, 0_usize);
         for ((previous, current), _) in previous
             .iter()
@@ -105,52 +104,78 @@ fn cluster_pressure_between(
         })
     };
     Some(CpuClusters {
-        efficiency: cluster(CoreKind::Efficiency)?,
-        performance: cluster(CoreKind::Performance)?,
+        lower: cluster(CpuTier::Lower)?,
+        highest: cluster(CpuTier::Highest)?,
     })
 }
 
-/// The cluster map read from the registry, held only when it agrees with the
-/// kernel: every logical CPU named once, and as many of each kind as
-/// `hw.perflevelN.logicalcpu` counts. Never assumed from enumeration order.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    allow(dead_code)
-)]
+/// Resolve registry tokens only for a known pair of kernel performance levels.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn validated_cluster_map(
-    named: &[(usize, CoreKind)],
+    named: &[(usize, Vec<u8>)],
     logical_cpus: usize,
-    performance_cpus: usize,
-    efficiency_cpus: usize,
-) -> Result<Vec<CoreKind>, String> {
-    let mut kinds: Vec<Option<CoreKind>> = vec![None; logical_cpus];
-    for (cpu, kind) in named {
-        match kinds.get_mut(*cpu) {
-            Some(slot @ None) => *slot = Some(*kind),
-            Some(Some(_)) => return Err(format!("logical CPU {cpu} is named twice")),
-            None => {
-                return Err(format!(
-                    "logical CPU {cpu} is outside the {logical_cpus} the kernel counts"
-                ))
-            }
+    levels: &[(&str, usize)],
+) -> Result<Vec<CpuTier>, String> {
+    let &[(highest_name, highest_cpus), (lower_name, lower_cpus)] = levels else {
+        return Err(format!(
+            "expected two kernel CPU levels, found {}",
+            levels.len()
+        ));
+    };
+    // perflevel0 is the highest level. Counts alone can't identify the tiers:
+    // the two groups can have the same number of CPUs.
+    let lower_token = match (highest_name, lower_name) {
+        ("Performance", "Efficiency") => b"E",
+        ("Super", "Performance") => b"M",
+        _ => {
+            return Err(format!(
+                "unsupported kernel CPU levels: {highest_name:?}, {lower_name:?}"
+            ))
         }
-    }
-    let kinds: Vec<CoreKind> = kinds
-        .into_iter()
-        .enumerate()
-        .map(|(cpu, kind)| kind.ok_or_else(|| format!("logical CPU {cpu} has no cluster")))
-        .collect::<Result<_, _>>()?;
-    let count = |wanted| kinds.iter().filter(|kind| **kind == wanted).count();
-    if count(CoreKind::Performance) != performance_cpus
-        || count(CoreKind::Efficiency) != efficiency_cpus
+    };
+    if highest_cpus == 0
+        || lower_cpus == 0
+        || highest_cpus.checked_add(lower_cpus) != Some(logical_cpus)
     {
         return Err(format!(
-            "the registry names {} performance and {} efficiency CPUs, the kernel counts {performance_cpus} and {efficiency_cpus}",
-            count(CoreKind::Performance),
-            count(CoreKind::Efficiency)
+            "invalid kernel CPU counts: highest {highest_cpus}, lower {lower_cpus}, total {logical_cpus}"
         ));
     }
-    Ok(kinds)
+
+    let mut tiers = vec![None; logical_cpus];
+    for (cpu, token) in named {
+        let slot = tiers.get_mut(*cpu).ok_or_else(|| {
+            format!("logical CPU {cpu} is outside the {logical_cpus} the kernel counts")
+        })?;
+        if slot.is_some() {
+            return Err(format!("logical CPU {cpu} is named twice"));
+        }
+        let tier = match token.strip_suffix(b"\0").unwrap_or(token) {
+            b"P" => CpuTier::Highest,
+            token if token == lower_token => CpuTier::Lower,
+            token => return Err(format!(
+                "logical CPU {cpu} has unexpected cluster-type {:?} for {highest_name}/{lower_name}",
+                String::from_utf8_lossy(token)
+            )),
+        };
+        *slot = Some(tier);
+    }
+    let tiers: Vec<CpuTier> = tiers
+        .into_iter()
+        .enumerate()
+        .map(|(cpu, tier)| tier.ok_or_else(|| format!("logical CPU {cpu} has no cluster")))
+        .collect::<Result<_, _>>()?;
+    let highest = tiers
+        .iter()
+        .filter(|&&tier| tier == CpuTier::Highest)
+        .count();
+    let lower = tiers.len() - highest;
+    if highest != highest_cpus || lower != lower_cpus {
+        return Err(format!(
+            "the registry names {highest} highest-tier and {lower} lower-tier CPUs, the kernel counts {highest_cpus} and {lower_cpus}"
+        ));
+    }
+    Ok(tiers)
 }
 
 /// Per-CPU readings and the cluster map they are grouped by: Apple silicon
@@ -159,7 +184,7 @@ fn validated_cluster_map(
 struct ClusterProbe {
     /// Read once, at the probe's first sample. The error is why there are no
     /// clusters on this machine, said once in the journal.
-    map: Option<Result<Vec<CoreKind>, String>>,
+    map: Option<Result<Vec<CpuTier>, String>>,
     previous: Option<Vec<CpuTicks>>,
 }
 
@@ -192,35 +217,68 @@ impl ClusterProbe {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn read_cluster_map() -> Result<Vec<CoreKind>, String> {
-    let sysctl = |name: &str| -> Result<usize, String> {
-        let name = std::ffi::CString::new(name).expect("static sysctl name");
-        let mut value: libc::c_int = 0;
-        let mut size = std::mem::size_of::<libc::c_int>();
-        // SAFETY: an integer sysctl read into a caller-owned integer.
+fn read_cluster_map() -> Result<Vec<CpuTier>, String> {
+    use std::ffi::CStr;
+
+    let sysctl = |name: &CStr, buffer: &mut [u8]| -> Result<usize, String> {
+        let mut size = buffer.len();
+        // SAFETY: a NUL-terminated key and a caller-owned buffer of the stated size.
         let status = unsafe {
             libc::sysctlbyname(
                 name.as_ptr(),
-                (&mut value as *mut libc::c_int).cast(),
+                buffer.as_mut_ptr().cast(),
                 &mut size,
                 std::ptr::null_mut(),
                 0,
             )
         };
-        (status == 0 && value >= 0)
-            .then_some(value as usize)
-            .ok_or_else(|| format!("sysctl {} unreadable", name.to_string_lossy()))
+        if status != 0 || size > buffer.len() {
+            return Err(format!("sysctl {} unreadable", name.to_string_lossy()));
+        }
+        Ok(size)
     };
-    let logical = sysctl("hw.logicalcpu_max")?;
-    // perflevel0 is the highest-performance level on Apple silicon.
-    let performance = sysctl("hw.perflevel0.logicalcpu")?;
-    let efficiency = sysctl("hw.perflevel1.logicalcpu")?;
-    let named = apple_clusters::named_cpus()?;
-    validated_cluster_map(&named, logical, performance, efficiency)
+    let count = |name: &CStr| -> Result<usize, String> {
+        let mut value = [0; std::mem::size_of::<libc::c_int>()];
+        let size = sysctl(name, &mut value)?;
+        let count = libc::c_int::from_ne_bytes(value);
+        if size != value.len() || count <= 0 {
+            return Err(format!(
+                "sysctl {} does not contain a positive CPU count",
+                name.to_string_lossy()
+            ));
+        }
+        Ok(count as usize)
+    };
+    let level_name = |name: &CStr| -> Result<String, String> {
+        let mut value = [0; 64];
+        let size = sysctl(name, &mut value)?;
+        CStr::from_bytes_with_nul(&value[..size])
+            .ok()
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                format!(
+                    "sysctl {} does not contain a kernel CPU level name",
+                    name.to_string_lossy()
+                )
+            })
+    };
+    let levels = count(c"hw.nperflevels")?;
+    if levels != 2 {
+        return Err(format!("expected two kernel CPU levels, found {levels}"));
+    }
+    let logical = count(c"hw.logicalcpu_max")?;
+    let highest = level_name(c"hw.perflevel0.name")?;
+    let lower = level_name(c"hw.perflevel1.name")?;
+    let levels = [
+        (highest.as_str(), count(c"hw.perflevel0.logicalcpu")?),
+        (lower.as_str(), count(c"hw.perflevel1.logicalcpu")?),
+    ];
+    validated_cluster_map(&apple_clusters::named_cpus()?, logical, &levels)
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn read_cluster_map() -> Result<Vec<CoreKind>, String> {
+fn read_cluster_map() -> Result<Vec<CpuTier>, String> {
     Err("this platform does not name each CPU's cluster".into())
 }
 
@@ -287,8 +345,6 @@ mod apple_clusters {
     use core_foundation::number::CFNumber;
     use core_foundation::string::{CFString, CFStringRef};
 
-    use super::CoreKind;
-
     type IoObject = u32;
     type KernReturn = i32;
     const KERN_SUCCESS: KernReturn = 0;
@@ -346,12 +402,13 @@ mod apple_clusters {
         if let Some(number) = value.downcast::<CFNumber>() {
             return number
                 .to_i64()
-                .map(|number| (number as u32).to_le_bytes().to_vec());
+                .and_then(|number| u32::try_from(number).ok())
+                .map(|number| number.to_le_bytes().to_vec());
         }
         Some(value.downcast::<CFData>()?.bytes().to_vec())
     }
 
-    pub(super) fn named_cpus() -> Result<Vec<(usize, CoreKind)>, String> {
+    pub(super) fn named_cpus() -> Result<Vec<(usize, Vec<u8>)>, String> {
         // SAFETY: a static NUL-terminated path.
         let cpus =
             unsafe { IORegistryEntryFromPath(MAIN_PORT_DEFAULT, c"IODeviceTree:/cpus".as_ptr()) };
@@ -381,21 +438,13 @@ mod apple_clusters {
             let Some(id) = bytes(entry.0, "logical-cpu-id") else {
                 continue;
             };
-            let id = id
-                .get(..4)
-                .map(|id| u32::from_le_bytes([id[0], id[1], id[2], id[3]]) as usize)
-                .ok_or("a CPU's logical-cpu-id is not four bytes")?;
-            let kind = match bytes(entry.0, "cluster-type").as_deref() {
-                Some([b'E', ..]) => CoreKind::Efficiency,
-                Some([b'P', ..]) => CoreKind::Performance,
-                other => {
-                    return Err(format!(
-                        "logical CPU {id} has cluster-type {:?}",
-                        other.map(String::from_utf8_lossy)
-                    ))
-                }
-            };
-            named.push((id, kind));
+            let id = u32::from_le_bytes(
+                id.try_into()
+                    .map_err(|_| "a CPU's logical-cpu-id is not four bytes")?,
+            ) as usize;
+            let token = bytes(entry.0, "cluster-type")
+                .ok_or_else(|| format!("logical CPU {id} has no readable cluster-type"))?;
+            named.push((id, token));
         }
         Ok(named)
     }
@@ -461,9 +510,9 @@ impl CpuProbe {
 
 /// Measure a fresh utilization window without using or mutating the executor's
 /// telemetry baselines. `None` means the host has no native tick reader.
-/// Apple Silicon must also supply a valid efficiency/performance breakdown.
+/// Apple Silicon must also supply a valid lower/highest tier breakdown.
 pub async fn probe_cpu_pressure() -> Result<Option<(f64, Option<CpuClusters>)>, String> {
-    let read = |kinds: Option<Vec<CoreKind>>, prime| async move {
+    let read = |kinds: Option<Vec<CpuTier>>, prime| async move {
         tokio::task::spawn_blocking(move || {
             let kinds = if prime && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                 Some(read_cluster_map()?)
@@ -519,7 +568,7 @@ fn checked_cpu_delta(previous: CpuTicks, current: CpuTicks) -> Option<(u64, u64)
 fn checked_cluster_pressure(
     previous: &[CpuTicks],
     current: &[CpuTicks],
-    kinds: &[CoreKind],
+    kinds: &[CpuTier],
 ) -> Option<CpuClusters> {
     for (&before, &after) in previous.iter().zip(current) {
         checked_cpu_delta(before, after)?;
@@ -716,65 +765,100 @@ mod tests {
         CpuTicks { user, system, idle }
     }
 
-    /// local's specimen (cairn/6980): the four efficiency CPUs full, the
-    /// twelve performance CPUs a quarter busy, while the host reads 44%.
     #[test]
-    fn per_cpu_ticks_group_into_their_clusters() {
-        use CoreKind::{Efficiency as E, Performance as P};
-        let kinds = [vec![E; 4], vec![P; 12]].concat();
-        let previous = vec![ticks(0, 0, 0); 16];
-        let mut current = vec![ticks(90, 10, 0); 4];
-        current.extend(vec![ticks(20, 5, 75); 12]);
-        let clusters = cluster_pressure_between(&previous, &current, &kinds).unwrap();
-        assert_eq!(clusters.efficiency.logical_cpus, 4);
-        assert_eq!(clusters.efficiency.utilization, 1.0);
-        assert_eq!(clusters.performance.logical_cpus, 12);
-        assert_eq!(clusters.performance.utilization, 0.25);
-        // Readings that do not line up with the map group into nothing.
-        assert_eq!(
-            cluster_pressure_between(&previous[..15], &current[..15], &kinds),
-            None
-        );
-        // Nor does a window in which one kind's CPUs counted no time.
-        assert_eq!(cluster_pressure_between(&previous, &previous, &kinds), None);
+    fn shuffled_registry_ids_map_to_kernel_tiers_and_group_ticks() {
+        use CpuTier::{Highest, Lower};
+        for (lower_token, levels, expected) in [
+            (
+                b"E",
+                [("Performance", 2), ("Efficiency", 2)],
+                vec![Lower, Highest, Lower, Highest],
+            ),
+            (
+                b"M",
+                [("Super", 12), ("Performance", 24)],
+                [
+                    vec![Lower; 12],
+                    vec![Highest; 6],
+                    vec![Lower; 12],
+                    vec![Highest; 6],
+                ]
+                .concat(),
+            ),
+        ] {
+            let named: Vec<_> = (0..expected.len())
+                .step_by(2)
+                .chain((1..expected.len()).step_by(2).rev())
+                .map(|cpu| {
+                    let token = if expected[cpu] == Highest {
+                        b'P'
+                    } else {
+                        lower_token[0]
+                    };
+                    (cpu, vec![token, 0])
+                })
+                .collect();
+            let map = validated_cluster_map(&named, expected.len(), &levels).unwrap();
+            assert_eq!(map, expected);
+            let previous = vec![ticks(0, 0, 0); expected.len()];
+            let current: Vec<_> = expected
+                .iter()
+                .map(|tier| match tier {
+                    Lower => ticks(90, 10, 0),
+                    Highest => ticks(20, 5, 75),
+                })
+                .collect();
+            let clusters = cluster_pressure_between(&previous, &current, &map).unwrap();
+            assert_eq!(clusters.lower.logical_cpus, levels[1].1);
+            assert_eq!(clusters.lower.utilization, 1.0);
+            assert_eq!(clusters.highest.logical_cpus, levels[0].1);
+            assert_eq!(clusters.highest.utilization, 0.25);
+            assert_eq!(
+                cluster_pressure_between(&previous[1..], &current, &map),
+                None
+            );
+            assert_eq!(cluster_pressure_between(&previous, &previous, &map), None);
+        }
     }
 
-    /// The map is the registry's, held only when it agrees with the kernel's
-    /// own counts; any disagreement leaves no clusters rather than a guess.
     #[test]
     fn a_cluster_map_that_disagrees_with_the_kernel_is_refused() {
-        use CoreKind::{Efficiency as E, Performance as P};
-        let named: Vec<(usize, CoreKind)> = (0..4)
-            .map(|cpu| (cpu, E))
-            .chain((4..16).map(|cpu| (cpu, P)))
-            .collect();
-        assert_eq!(
-            validated_cluster_map(&named, 16, 12, 4).unwrap(),
-            [vec![E; 4], vec![P; 12]].concat()
-        );
-        assert!(
-            validated_cluster_map(&named, 16, 8, 8).is_err(),
-            "counts differ"
-        );
-        assert!(
-            validated_cluster_map(&named[1..], 16, 12, 3).is_err(),
-            "a CPU unnamed"
-        );
-        assert!(
-            validated_cluster_map(&named, 12, 12, 4).is_err(),
-            "a CPU out of range"
-        );
-        let mut twice = named.clone();
-        twice[1].0 = 0;
-        assert!(
-            validated_cluster_map(&twice, 16, 12, 4).is_err(),
-            "a CPU named twice"
-        );
+        let named = [(0, b"M\0".to_vec()), (1, b"P".to_vec()), (2, b"M".to_vec())];
+        let levels = [("Super", 1), ("Performance", 2)];
+        let error = |named: &[(usize, Vec<u8>)], levels: &[(&str, usize)]| {
+            validated_cluster_map(named, 3, levels).unwrap_err()
+        };
+
+        assert!(error(&named, &[("Performance", 1), ("Super", 2)])
+            .contains("unsupported kernel CPU levels"));
+        assert!(error(&named, &[("Super", 2), ("Performance", 1)]).contains("the registry names"));
+        assert!(error(&named, &[("Super", 0), ("Performance", 3)])
+            .contains("invalid kernel CPU counts"));
+        assert!(error(&named, &[("Super", 1), ("Performance", 1)])
+            .contains("invalid kernel CPU counts"));
+        assert!(error(
+            &named,
+            &[("Super", 1), ("Performance", 1), ("Efficiency", 1)]
+        )
+        .contains("expected two kernel CPU levels"));
+        assert!(error(&named[1..], &levels).contains("logical CPU 0 has no cluster"));
+        let mut bad = named.clone();
+        bad[2].0 = 1;
+        assert!(error(&bad, &levels).contains("logical CPU 1 is named twice"));
+        bad[2].0 = 3;
+        assert!(error(&bad, &levels).contains("logical CPU 3 is outside"));
+        bad[2].0 = 2;
+        for token in [b"E".as_slice(), b"X", b"Medium", b"M\0extra"] {
+            bad[2].1 = token.to_vec();
+            assert!(error(&bad, &levels).contains("unexpected cluster-type"));
+        }
+        assert!(error(&named, &[("Performance", 1), ("Efficiency", 2)])
+            .contains("unexpected cluster-type"));
     }
 
     #[test]
     fn direct_cpu_probe_rejects_bad_counter_windows() {
-        use CoreKind::{Efficiency as E, Performance as P};
+        use CpuTier::{Highest, Lower};
 
         let before = ticks(10, 10, 10);
         let after = ticks(18, 11, 11);
@@ -787,10 +871,13 @@ mod tests {
         );
 
         let baseline = [before; 2];
-        assert!(checked_cluster_pressure(&baseline, &[after; 2], &[E, P]).is_some());
-        assert!(checked_cluster_pressure(&baseline, &[after], &[E, P]).is_none());
-        assert!(checked_cluster_pressure(&baseline, &[after, before], &[E, P]).is_none());
-        assert!(checked_cluster_pressure(&baseline, &[after, ticks(9, 11, 11)], &[E, P]).is_none());
+        assert!(checked_cluster_pressure(&baseline, &[after; 2], &[Lower, Highest]).is_some());
+        assert!(checked_cluster_pressure(&baseline, &[after], &[Lower, Highest]).is_none());
+        assert!(checked_cluster_pressure(&baseline, &[after, before], &[Lower, Highest]).is_none());
+        assert!(
+            checked_cluster_pressure(&baseline, &[after, ticks(9, 11, 11)], &[Lower, Highest])
+                .is_none()
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -800,7 +887,7 @@ mod tests {
         assert!((0.0..=1.0).contains(&utilization));
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             let clusters = clusters.expect("Apple Silicon must report both clusters");
-            for cluster in [clusters.efficiency, clusters.performance] {
+            for cluster in [clusters.lower, clusters.highest] {
                 assert!(cluster.logical_cpus > 0);
                 assert!((0.0..=1.0).contains(&cluster.utilization));
             }
@@ -816,16 +903,26 @@ mod tests {
     #[test]
     fn apple_silicon_reports_its_clusters() {
         let map = read_cluster_map().expect("the registry names every CPU's cluster");
-        assert!(map.contains(&CoreKind::Efficiency) && map.contains(&CoreKind::Performance));
+        assert!(map.contains(&CpuTier::Lower) && map.contains(&CpuTier::Highest));
         let mut probe = ClusterProbe::default();
         assert_eq!(probe.sample(), None, "the first sample is a baseline");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(50));
             if let Some(clusters) = probe.sample() {
-                assert_eq!(
-                    clusters.efficiency.logical_cpus + clusters.performance.logical_cpus,
-                    map.len()
+                for (tier, sample) in [
+                    (CpuTier::Lower, clusters.lower),
+                    (CpuTier::Highest, clusters.highest),
+                ] {
+                    assert_eq!(
+                        sample.logical_cpus,
+                        map.iter().filter(|&&entry| entry == tier).count()
+                    );
+                    assert!((0.0..=1.0).contains(&sample.utilization));
+                }
+                eprintln!(
+                    "validated Apple CPU tiers: {} lower / {} highest",
+                    clusters.lower.logical_cpus, clusters.highest.logical_cpus
                 );
                 break;
             }

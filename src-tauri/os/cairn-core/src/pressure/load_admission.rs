@@ -27,7 +27,7 @@ impl CpuReading {
         fraction(utilization).then(|| Self {
             utilization,
             clusters: clusters.filter(|clusters| {
-                [clusters.efficiency, clusters.performance]
+                [clusters.lower, clusters.highest]
                     .into_iter()
                     .all(|cluster| cluster.logical_cpus > 0 && fraction(cluster.utilization))
             }),
@@ -100,7 +100,7 @@ impl LoadAdmission {
                 Some(cpu)
                     if cpu
                         .clusters
-                        .is_some_and(|c| c.performance.utilization >= SATURATION) =>
+                        .is_some_and(|c| c.highest.utilization >= SATURATION) =>
                 {
                     Reason::Performance
                 }
@@ -131,11 +131,11 @@ impl fmt::Display for LoadAdmission {
             if let Some(c) = cpu.clusters {
                 write!(
                     f,
-                    ", E {:.1}% ({} logical CPUs), P {:.1}% ({} logical CPUs)",
-                    c.efficiency.utilization * 100.0,
-                    c.efficiency.logical_cpus,
-                    c.performance.utilization * 100.0,
-                    c.performance.logical_cpus,
+                    ", lower CPU tier {:.1}% ({} logical CPUs), highest CPU tier {:.1}% ({} logical CPUs)",
+                    c.lower.utilization * 100.0,
+                    c.lower.logical_cpus,
+                    c.highest.utilization * 100.0,
+                    c.highest.logical_cpus,
                 )?;
             }
         } else {
@@ -149,7 +149,7 @@ impl fmt::Display for LoadAdmission {
         match self.reason {
             Reason::Unsupported => write!(f, "; native CPU sampling unsupported"),
             Reason::Aggregate => write!(f, "; aggregate saturated"),
-            Reason::Performance => write!(f, "; performance cluster saturated"),
+            Reason::Performance => write!(f, "; highest CPU tier saturated"),
             Reason::CpuHold | Reason::MemoryHold => {
                 if let Some(brake) = self.brake {
                     write!(f, "; executor {} brake holding", brake.gauge.label())?;
@@ -177,10 +177,7 @@ fn telemetry_reading(health: &ExecutorSubstrateReport, now: u64) -> Option<CpuRe
         .value()
         .filter(|_| age <= MACHINE_READING_STALE_AFTER_MS)?;
     let clusters = measured.clusters.filter(|c| {
-        c.efficiency
-            .logical_cpus
-            .checked_add(c.performance.logical_cpus)
-            == Some(measured.logical_cores)
+        c.lower.logical_cpus.checked_add(c.highest.logical_cpus) == Some(measured.logical_cores)
     });
     let reading = CpuReading::new(measured.utilization, clusters)?;
     // An executor may publish an aggregate when its cluster map is unavailable.
@@ -294,12 +291,9 @@ mod tests {
                     logical_cpus: clusters[format!("{kind}LogicalCpus")].as_u64()? as usize,
                 })
             };
-            let clusters = cluster("efficiency").zip(cluster("performance")).map(
-                |(efficiency, performance)| CpuClusters {
-                    efficiency,
-                    performance,
-                },
-            );
+            let clusters = cluster("efficiency")
+                .zip(cluster("performance"))
+                .map(|(lower, highest)| CpuClusters { lower, highest });
             let brake = |key: &str, gauge| -> Option<Brake> {
                 Some(Brake {
                     gauge,
@@ -337,11 +331,11 @@ mod tests {
         let stale = now - MACHINE_READING_STALE_AFTER_MS - 1;
         let mut health = ExecutorSubstrateReport::default();
         let clusters = CpuClusters {
-            efficiency: CpuCluster {
+            lower: CpuCluster {
                 logical_cpus: 4,
                 utilization: 1.0,
             },
-            performance: CpuCluster {
+            highest: CpuCluster {
                 logical_cpus: 12,
                 utilization: 0.3,
             },

@@ -2342,11 +2342,11 @@ pub(crate) fn render_executor_with_kills(
             cpu.system * 100.0,
             cpu.clusters
                 .map(|clusters| format!(
-                    "; efficiency cluster {:.0}% of {}, performance cluster {:.0}% of {}",
-                    clusters.efficiency.utilization * 100.0,
-                    clusters.efficiency.logical_cpus,
-                    clusters.performance.utilization * 100.0,
-                    clusters.performance.logical_cpus
+                    "; lower CPU tier {:.0}% of {}, highest CPU tier {:.0}% of {}",
+                    clusters.lower.utilization * 100.0,
+                    clusters.lower.logical_cpus,
+                    clusters.highest.utilization * 100.0,
+                    clusters.highest.logical_cpus
                 ))
                 .unwrap_or_default()
         ))
