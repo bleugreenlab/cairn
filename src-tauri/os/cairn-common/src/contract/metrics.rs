@@ -152,7 +152,7 @@ pub(crate) const PROJECT_METRICS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectMetrics,
     uri_template: "cairn://p/{project}/metrics",
     name: "Project metrics",
-    description: "The project's metrics: named, owned numbers it reads on a schedule (SQL) or is told (push), every reading kept for 365 days of observed time. One line each: name, owner, latest successful value with its time and unit, alert state, and health (the latest failed read, owner unavailable, or late when more than two cadences behind; late is not failed and never moves the alert). Readings are rows of metric_readings joined to metrics in cairn://db, readable by pages. Limits: 100 SQL and 100 push metrics per project; reads run four at a time, two per owner, 24 starts a minute across Cairn; pushes 12 a minute per project and 2 per metric, refused with a retry time beyond that.",
+    description: "The project's metrics: named, owned numbers it reads on a schedule (SQL) or is told (push), every reading kept for 365 days of observed time. One line each: name, owner, latest successful value with its time and unit, alert state, and health (the latest failed read, owner unavailable, or late when more than two cadences behind; late is not failed and never moves the alert). Readings are rows of metric_readings joined to metrics in cairn://db, readable by pages. Limits: 300 SQL and 300 push metrics per project; reads run four at a time, two per owner, 24 starts a minute across Cairn; pushes 12 a minute per project and 2 per metric, refused with a retry time beyond that.",
     read_projections: LIST_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

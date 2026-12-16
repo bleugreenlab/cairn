@@ -15,7 +15,7 @@ use super::{DbError, DbResult, RowExt, TrackedConnection};
 use crate::turso::{params, Row, Value};
 
 /// Non-retired definitions of one source kind a project may hold.
-pub const MAX_METRICS_PER_SOURCE: i64 = 100;
+pub const MAX_METRICS_PER_SOURCE: i64 = 300;
 /// SQL evaluations running at once, across every project.
 pub const MAX_IN_FLIGHT: i64 = 4;
 /// SQL evaluations running at once for one owner thread.
