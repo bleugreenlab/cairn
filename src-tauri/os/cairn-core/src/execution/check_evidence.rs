@@ -103,6 +103,11 @@ pub(crate) struct Transfers {
     /// Rerun rows that passed only by self-skipping: dropped, so the first
     /// attempt's failure stands.
     pub(crate) rerun_declined: usize,
+    /// Skipped rows from the rerun for identities outside its targets (nextest
+    /// reports a selected binary's `#[ignore]` tests even under an exact
+    /// filter). They are not handed off, because the first attempt's skipped
+    /// row for the same identity stands.
+    pub(crate) rerun_untargeted: usize,
 }
 
 /// The pass name of the rust runner's in-place rerun of a few fast failures in
@@ -576,6 +581,10 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
                 transfers.rerun_declined,
                 "rerun rows were dropped because the test self-skipped on its rerun; its first-attempt failure stands",
             ),
+            (
+                transfers.rerun_untargeted,
+                "rerun rows were skipped tests outside its targets; attempt 1's row for each stands",
+            ),
         ] {
             if count > 0 {
                 notes.push(format!("{count} {what}"));
@@ -583,26 +592,36 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
         }
         // Runner terminals -> handed-off rows, under the named transfers.
         // A rerun enumerates its identities a second time; each keeps one row.
-        // A superseded first attempt was a failure, and a declined rerun row
-        // was a pass, so both transfers are exact by status.
+        // A superseded first attempt was a failure, a declined rerun row was a
+        // pass, and an untargeted rerun row was a skip, so all three transfers
+        // are exact by status.
         let expected_rows =
             (enumerated.total() + transfers.ledger_only_skips + collection + stderr_only)
                 .checked_sub(
-                    transfers.tier_overlap + transfers.rerun_superseded + transfers.rerun_declined,
+                    transfers.tier_overlap
+                        + transfers.rerun_superseded
+                        + transfers.rerun_declined
+                        + transfers.rerun_untargeted,
                 );
-        let expected_status = (transfers.tier_overlap == 0).then(|| StatusCounts {
-            passed: enumerated
-                .passed
-                .saturating_sub(transfers.self_skips + transfers.rerun_declined),
-            failed: (enumerated.failed + collection + stderr_only)
-                .saturating_sub(transfers.rerun_superseded),
-            skipped: enumerated.skipped + transfers.self_skips + transfers.ledger_only_skips,
-            deferred: enumerated.deferred,
+        // `None` inside: an untargeted transfer larger than the skips it
+        // names, itself a mismatch.
+        let expected_status = (transfers.tier_overlap == 0).then(|| {
+            (enumerated.skipped + transfers.self_skips + transfers.ledger_only_skips)
+                .checked_sub(transfers.rerun_untargeted)
+                .map(|skipped| StatusCounts {
+                    passed: enumerated
+                        .passed
+                        .saturating_sub(transfers.self_skips + transfers.rerun_declined),
+                    failed: (enumerated.failed + collection + stderr_only)
+                        .saturating_sub(transfers.rerun_superseded),
+                    skipped,
+                    deferred: enumerated.deferred,
+                })
         });
         if expected_rows != Some(handed.rows)
             || expected_status
                 .as_ref()
-                .is_some_and(|status| *status != handed.counts)
+                .is_some_and(|status| status.as_ref() != Some(&handed.counts))
         {
             findings.push(format!(
                 "handed-off rows ({}, {} rows) do not follow from the runner's terminal rows ({}) under the named transfers",
@@ -813,53 +832,98 @@ pub(crate) mod rerun_fixture {
 
     pub(crate) const FLAKY: &str = "cairn-models::cairn_models$tests::flaky";
     pub(crate) const FAILS: &str = "cairn-models::cairn_models$tests::fails";
-    const FIRST: &str = "Summary [   1.000s] 3 tests run: 1 passed, 2 failed, 0 skipped";
-    const RERUN: &str = "Summary [   0.100s] 2 tests run: 1 passed, 1 failed, 1 skipped";
+    pub(crate) const IGNORED: [&str; 2] = [
+        "cairn-models::cairn_models$tests::ign_one",
+        "cairn-models::cairn_models$only_ignored::ign_two",
+    ];
+
+    /// The pass's Summary over `ignored` `#[ignore]` tests beside its three.
+    pub(crate) fn first_summary(ignored: usize) -> String {
+        format!("Summary [   1.000s] 3 tests run: 1 passed, 2 failed, {ignored} skipped")
+    }
+
+    /// The rerun's Summary: its one filtered skip, and the binary's `ignored`
+    /// tests nextest reports beside the targets.
+    pub(crate) fn rerun_summary(ignored: usize) -> String {
+        format!(
+            "Summary [   0.100s] 2 tests run: 1 passed, 1 failed, {} skipped",
+            1 + ignored
+        )
+    }
 
     /// The result document, with or without the rerun's named transfer.
     pub(crate) fn artifact(rerun_superseded: usize) -> serde_json::Value {
+        artifact_beside_ignored(rerun_superseded, 0, 0)
+    }
+
+    /// The result document when the binary also holds `ignored` `#[ignore]`
+    /// tests: attempt 1 holds them as skipped rows, the rerun reports them again
+    /// as skips beside its targets, and `rerun_untargeted` names that transfer.
+    pub(crate) fn artifact_beside_ignored(
+        rerun_superseded: usize,
+        ignored: usize,
+        rerun_untargeted: usize,
+    ) -> serde_json::Value {
         let pass = |name: &str,
                     started: usize,
-                    enumerated: [usize; 2],
+                    enumerated: [usize; 3],
                     runner: [usize; 4],
                     filtered: usize| {
-            let [passed, failed] = enumerated;
+            let [passed, failed, skipped] = enumerated;
             let [total, r_passed, r_failed, r_skipped] = runner;
             json!({
                 "pass": name, "processes": 1, "started": started,
-                "enumerated": {"passed": passed, "failed": failed, "skipped": 0, "deferred": 0},
+                "enumerated": {"passed": passed, "failed": failed, "skipped": skipped, "deferred": 0},
                 "unresolved": 0, "unresolvedIds": [],
                 "runner": {"source": "nextest-summary", "total": total, "passed": r_passed,
                     "failed": r_failed, "skipped": r_skipped, "timedOut": 0},
                 "runnerReconciled": true, "filteredSkips": filtered, "skipWitnesses": 0,
-                "terminalWithoutStart": 0, "retried": 0, "collectionFailures": 0, "stderrOnlyFailures": 0,
+                "terminalWithoutStart": 0, "executedWithoutStart": 0, "retried": 0,
+                "collectionFailures": 0, "stderrOnlyFailures": 0,
             })
         };
+        let first = first_summary(ignored);
+        let rerun = rerun_summary(ignored);
+        let mut tests = vec![
+            json!({"id": "cairn-models::cairn_models$tests::passes", "status": "passed", "durationMs": 5, "attempts": 1, "retried": false, "flaky": false}),
+            json!({"id": FLAKY, "status": "passed", "durationMs": 7, "attempts": 2, "retried": true, "flaky": true}),
+            json!({"id": FAILS, "status": "failed", "durationMs": 9, "attempts": 2, "retried": true, "flaky": false,
+                "failureMessage": "thread 'tests::fails' panicked at src/lib.rs:9:5:\nboom"}),
+        ];
+        tests.extend(IGNORED[..ignored].iter().map(|id| {
+            json!({"id": id, "status": "skipped", "attempts": 1, "retried": false, "flaky": false})
+        }));
         json!({
             "schemaVersion": 1, "parser": "nextest", "complete": true, "selection": "full", "undeclaredSkips": 0,
-            "report": format!("{FIRST}\nnextest enumeration: 1 passed, 2 failed, 0 skipped, 0 deferred; 0 filtered skips\n{RERUN}\nnextest rerun (same build): 1 of 2 failing test(s) passed on attempt 2 and are recorded flaky: {FLAKY}; 1 failed again: {FAILS}"),
-            "tests": [
-                {"id": "cairn-models::cairn_models$tests::passes", "status": "passed", "durationMs": 5, "attempts": 1, "retried": false, "flaky": false},
-                {"id": FLAKY, "status": "passed", "durationMs": 7, "attempts": 2, "retried": true, "flaky": true},
-                {"id": FAILS, "status": "failed", "durationMs": 9, "attempts": 2, "retried": true, "flaky": false,
-                    "failureMessage": "thread 'tests::fails' panicked at src/lib.rs:9:5:\nboom"},
-            ],
+            "report": format!("{first}\nnextest enumeration: 1 passed, 2 failed, {ignored} skipped, 0 deferred; 0 filtered skips\n{rerun}\nnextest rerun (same build): 1 of 2 failing test(s) passed on attempt 2 and are recorded flaky: {FLAKY}; 1 failed again: {FAILS}"),
+            "tests": tests,
             "accounting": {
                 "version": 1,
                 "inventory": {"state": "unavailable", "reason": "nextest enumerates at run time"},
-                "passes": [pass("full", 3, [1, 2], [3, 1, 2, 0], 0), pass("rerun", 2, [1, 1], [3, 1, 1, 1], 1)],
+                "passes": [
+                    pass("full", 3 + ignored, [1, 2, ignored], [3 + ignored, 1, 2, ignored], 0),
+                    pass("rerun", 2 + ignored, [1, 1, ignored], [3 + ignored, 1, 1, 1 + ignored], 1),
+                ],
                 "transfers": {"selfSkips": 0, "ledgerOnlySkips": 0, "tierOverlap": 0,
-                    "rerunSuperseded": rerun_superseded, "rerunDeclined": 0},
-                "final": {"passed": 2, "failed": 1, "skipped": 0, "deferred": 0, "rows": 3, "duplicateIds": 0},
-                "rerunSummary": RERUN,
+                    "rerunSuperseded": rerun_superseded, "rerunDeclined": 0,
+                    "rerunUntargeted": rerun_untargeted},
+                "final": {"passed": 2, "failed": 1, "skipped": ignored, "deferred": 0, "rows": 3 + ignored, "duplicateIds": 0},
+                "rerunSummary": rerun,
             },
         })
     }
 
-    /// The lane's output: the pass's Summary, the rerun's after it, then the result.
+    /// The lane's output: the pass's Summary, the rerun's after it, then the
+    /// result. Each Summary is the one `artifact` reports.
     pub(crate) fn lane_output(artifact: &serde_json::Value) -> String {
+        let report = artifact["report"].as_str().unwrap_or_default();
+        let mut summaries = report.lines().filter(|line| line.starts_with("Summary ["));
+        let first = summaries.next().unwrap_or_default();
+        let rerun = artifact["accounting"]["rerunSummary"]
+            .as_str()
+            .map_or_else(|| rerun_summary(0), str::to_owned);
         format!(
-            "        FAIL [   0.020s] cairn-models tests::flaky\n     {FIRST}\nℹ️  rerunning 2 failing test(s) in the same build\n        SKIP [         ] cairn-models tests::passes\n     {RERUN}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n"
+            "        FAIL [   0.020s] cairn-models tests::flaky\n     {first}\nℹ️  rerunning 2 failing test(s) in the same build\n        SKIP [         ] cairn-models tests::passes\n     {rerun}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n"
         )
     }
 }
@@ -1343,6 +1407,37 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.contains("under the named transfers")));
+    }
+
+    /// nextest reports a selected binary's `#[ignore]` tests beside a rerun's
+    /// targets. Attempt 1's skipped rows stand, so the rerun's skips are named
+    /// as not handed off, and the rows follow only under that transfer.
+    #[test]
+    fn a_rerun_beside_ignored_tests_reconciles_only_under_its_untargeted_transfer() {
+        let lane = |untargeted: usize| {
+            let artifact = rerun_fixture::artifact_beside_ignored(2, 2, untargeted);
+            parse_check_output(COMMAND, &rerun_fixture::lane_output(&artifact)).unwrap()
+        };
+        let named = lane(2);
+        assert!(named.complete, "{:?}", named.report);
+        let evidence = reconcile(Some(&named), Some(&stored(2, 1, 2, 0)));
+        assert_eq!(evidence.class, EvidenceClass::Accounted, "{evidence:#?}");
+        assert!(evidence.findings.is_empty());
+        assert!(evidence.notes.iter().any(|note| note.contains(
+            "2 rerun rows were skipped tests outside its targets; attempt 1's row for each stands"
+        )));
+
+        let unnamed = reconcile(Some(&lane(0)), Some(&stored(2, 1, 2, 0)));
+        assert_eq!(unnamed.class, EvidenceClass::Incomplete);
+        assert!(unnamed
+            .findings
+            .iter()
+            .any(|finding| finding.contains("under the named transfers")));
+
+        // More untargeted rows than the skips they could be is a mismatch,
+        // never an underflow.
+        let overnamed = reconcile(Some(&lane(9)), Some(&stored(2, 1, 2, 0)));
+        assert_eq!(overnamed.class, EvidenceClass::Incomplete);
     }
 
     #[test]

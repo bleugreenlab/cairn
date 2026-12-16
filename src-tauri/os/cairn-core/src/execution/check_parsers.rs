@@ -3191,6 +3191,31 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
     /// only when the producer names it, and only in that order; then the
     /// pass's Summary reconciles with rows a rerun moved from failed to passed.
     #[test]
+    fn the_pass_summary_reconciles_whatever_the_rerun_skipped_beside_its_targets() {
+        use crate::execution::check_evidence::rerun_fixture;
+        let artifact = rerun_fixture::artifact_beside_ignored(2, 2, 2);
+        let parsed =
+            parse_check_output("bun run test:rust", &rerun_fixture::lane_output(&artifact))
+                .unwrap();
+        assert!(parsed.complete, "{:?}", parsed.report);
+        assert_eq!((parsed.passed, parsed.failed, parsed.skipped), (2, 1, 2));
+
+        // The rerun's own skipped tally (a whole binary's filtered and ignored
+        // tests) is never compared with the rows: only its passes promote.
+        let wide_line = "Summary [   0.100s] 2 tests run: 1 passed, 1 failed, 8479 skipped";
+        let mut wide = artifact.clone();
+        wide["report"] = artifact["report"]
+            .as_str()
+            .unwrap()
+            .replace(&rerun_fixture::rerun_summary(2), wide_line)
+            .into();
+        wide["accounting"]["rerunSummary"] = wide_line.into();
+        let parsed =
+            parse_check_output("bun run test:rust", &rerun_fixture::lane_output(&wide)).unwrap();
+        assert!(parsed.complete, "{:?}", parsed.report);
+    }
+
+    #[test]
     fn a_named_rerun_summary_is_witnessed_after_the_pass_and_its_promotions_reconcile() {
         use crate::execution::check_evidence::rerun_fixture;
         let artifact = rerun_fixture::artifact(2);
