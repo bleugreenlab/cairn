@@ -3374,12 +3374,21 @@ macro_rules! comments_select {
     };
 }
 
-/// An artifact's body is its `content`; else, for the `{title, body}` shape
-/// (PR bodies, reports, implementation and verification records), the title
-/// and body together; else its `summary`; else its title alone.
+/// An artifact's title is its own string `title` (a plan's, a PR's), falling
+/// back to its type when it has none or one of only whitespace. Its body is its
+/// `content`; else, for the `{title, body}` shape (PR bodies, reports,
+/// implementation and verification records), the title and body together;
+/// else its `summary`; else its title alone.
 macro_rules! artifacts_select {
     () => {
-        "SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id, a.artifact_type,
+        "SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id,
+                COALESCE(
+                    NULLIF(trim(CASE WHEN json_type(a.data, '$.title') = 'text'
+                                     THEN json_extract(a.data, '$.title') END,
+                                ' ' || char(9) || char(10) || char(11) || char(12)
+                                    || char(13)), ''),
+                    a.artifact_type
+                ),
                 COALESCE(
                     json_extract(a.data, '$.content'),
                     CASE WHEN json_extract(a.data, '$.body') IS NOT NULL THEN

@@ -208,7 +208,9 @@ async fn artifact_bodies_labels_verdicts_and_assistant_turns_are_indexed() {
                VALUES ('pr-1', 'job-c', 'create-pr',
                        '{\"title\":\"Widen search\",\"body\":\"the zanzibarite body\"}', 5, 5),
                       ('plan-1', 'job-c', 'plan', '{\"content\":\"marmalite and oldword\"}', 6, 6),
-                      ('plan-2', 'job-c', 'plan', '{\"content\":\"marmalite revised\"}', 7, 7);
+                      ('plan-2', 'job-c', 'plan', '{\"content\":\"marmalite revised\"}', 7, 7),
+                      ('blank-1', 'job-c', 'report', '{\"title\":\" \\n\\t \",\"body\":\"b\"}', 3, 3),
+                      ('num-1', 'job-c', 'verification', '{\"title\":5,\"body\":\"b\"}', 4, 4);
              INSERT INTO labels(id, workspace_id, name, color, created_at, updated_at)
                VALUES ('l-1', 'w', 'urgentish', '#f00', 1, 1);
              INSERT INTO issue_labels(issue_id, label_id, created_at) VALUES ('issue-c', 'l-1', 2);
@@ -244,6 +246,16 @@ async fn artifact_bodies_labels_verdicts_and_assistant_turns_are_indexed() {
         .await
         .unwrap();
     assert_eq!(newest.values().copied().collect::<Vec<_>>(), [7]);
+
+    // An artifact is titled with its own string title, else its type.
+    for (key, title) in [
+        ("artifact:pr-1", "Widen search"),
+        ("artifact:plan-1", "plan"),
+        ("artifact:blank-1", "report"),
+        ("artifact:num-1", "verification"),
+    ] {
+        assert_eq!(meta(index, key).await.title, title, "{key}");
+    }
 
     // An issue carries its labels; a label change re-queues it.
     assert_eq!(ids(index, "urgentish", kind("issue")), ["issue-c"]);
@@ -543,4 +555,53 @@ async fn a_backfill_resumes_at_its_cursor_and_queues_each_row_once() {
         .unwrap();
     index.rebuild(&db).await.unwrap();
     assert_eq!(backfill::enqueue_step(&db).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn the_artifact_title_backfill_retitles_artifacts_indexed_before_it() {
+    let fixture = fixture().await;
+    // The migration seeded the backfill under the name its source answers to.
+    let seeded = fixture
+        .db
+        .query_one(
+            "SELECT count(*) FROM search_backfills WHERE name = 'artifacts-title-v1'",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seeded, 1);
+
+    // An artifact written before this build, already past the outbox.
+    fixture
+        .db
+        .execute_script(
+            "INSERT INTO artifacts(id, job_id, artifact_type, data, created_at, updated_at)
+               VALUES ('pr-old', 'job-c', 'create-pr',
+                       '{\"title\":\"Widen search\",\"body\":\"the quandong body\"}', 5, 5);
+             UPDATE search_outbox SET status = 'applied';
+             UPDATE search_backfills SET completed_at = 1;
+             UPDATE search_backfills
+                SET completed_at = NULL, cursor_rowid = 0, enqueued = 0, started_at = NULL,
+                    upper_rowid = (SELECT max(rowid) FROM artifacts)
+              WHERE name = 'artifacts-title-v1';",
+        )
+        .await
+        .unwrap();
+    assert!(ids(&fixture.index, "quandong", kind("artifact")).is_empty());
+
+    let mut steps = Vec::new();
+    while let Some(step) = backfill::enqueue_step(&fixture.db).await.unwrap() {
+        steps.push(step.name);
+    }
+    assert_eq!(steps, ["artifacts-title-v1"]);
+    fixture.index.apply_pending(&fixture.db).await.unwrap();
+    assert_eq!(
+        ids(&fixture.index, "quandong", kind("artifact")),
+        ["pr-old"]
+    );
+    assert_eq!(
+        meta(&fixture.index, "artifact:pr-old").await.title,
+        "Widen search"
+    );
 }

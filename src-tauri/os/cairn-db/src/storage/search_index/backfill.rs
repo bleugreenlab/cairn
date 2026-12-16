@@ -71,6 +71,14 @@ fn source(name: &str) -> Option<Source> {
             "artifacts",
             "artifact",
         ),
+        // An artifact's title became its own `title` rather than its type.
+        "artifacts-title-v1" => upsert(
+            "artifacts",
+            "id",
+            Some("job_id IS NOT NULL"),
+            "artifacts",
+            "artifact",
+        ),
         // Assistant events the triggers did not queue.
         "assistant-events-v1" => upsert(
             "events",

@@ -92,7 +92,7 @@ Indexed content, by public kind:
 | Issue comments | `comment`, `cairn://p/P/N/comments/S` | The comment; title is its author class. Comments attached to a thread rather than an issue are not indexed yet. |
 | Posts and post comments | `post` and `comment`, `cairn://posts/ID` | The post or comment. |
 | Tenets | `tenet`, `cairn://p/P/tenets/N` | Statement and rationale in force, and once answered the verdict and its comment. Earlier revisions and evidence are below. |
-| Artifacts | `artifact`, the node's or task's `/artifact` | Every stored version, each its own document at the artifact's one URI. The body is `content`, else title and `body` together (PR bodies, reports), else `summary`, else the title. A ranked read shows one hit per artifact, labelled when the best match is in an earlier version. |
+| Artifacts | `artifact`, the node's or task's `/artifact` | Every stored version, each its own document at the artifact's one URI. The title is the artifact's string `title`, else its type. The body is `content`, else title and `body` together (PR bodies, reports), else `summary`, else the title. A ranked read shows one hit per artifact, labelled when the best match is in an earlier version. |
 | Chat transcripts | `chat_turn`, `.../chat/turn/T` | The `content` of `user`, `assistant`, `tool_result` and legacy `text` events, archived history included. Tool inputs, thinking, `user:seed`/`launch`/`continuation` briefings and read results are not indexed. |
 | Messages | `message`, `cairn://p/P/messages/N` | Directs, issue-channel, thread-channel and project-board messages. The title is `from SENDER to RECIPIENTS`; the role is `system` for machine notices (`system`, `main cadence`, `route:*`, camp senders), `operator` for the operator, else `agent`. A message is found from its sender's and every recipient's thread and issue. |
 | Thread database rows | `thread_row`, `cairn://p/P/THREAD/db/TABLE/PK` | Every row of a thread table with a single-column primary key, text columns as `column: value` lines. A table without such a key has no row address and is not indexed. |
@@ -298,9 +298,9 @@ the thing's name, its time, then role, turn span and match count where they
 apply; then an excerpt. The name is the indexed title for the kinds whose
 title is a name (an issue's title, a tenet's statement, a post's title, a
 message's sender and recipients, a definition's `name: description`, a help
-page's label), capped at about 130 characters, and omitted when the address
-already says it (a file's path). A comment, artifact, chat turn or thread row
-has no name: its title only labels its kind. The kind itself is printed only
+page's label, an artifact's title or else its type), capped at about 130
+characters, and omitted when the address already says it (a file's path). A
+comment, chat turn or thread row has no name: its title only labels its kind. The kind itself is printed only
 when the address does not name it, which happens where the index falls back to
 an issue's or project's address (a comment without its number, a message
 without its own). The excerpt is left out when the name already says it, and

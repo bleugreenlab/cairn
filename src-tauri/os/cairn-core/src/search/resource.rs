@@ -2077,12 +2077,13 @@ fn place_excerpt(place: &Place) -> Option<String> {
 
 /// The kinds whose indexed title is the thing's own name: an issue's title, a
 /// tenet's statement, a post's title, a message's sender and recipients, a
-/// file's path, a help page's label, a definition's `name: description`.
-/// Every other kind's title only labels the kind (`User Comment`, an
-/// artifact's type, a turn's event type).
+/// file's path, a help page's label, a definition's `name: description`, an
+/// artifact's title (its type when it has none, which its `/artifact`
+/// address does not say). Every other kind's title only labels the kind
+/// (`User Comment`, a turn's event type).
 const NAMED_KINDS: &[&str] = &[
     "issue", "tenet", "post", "message", "file", "help", "skill", "agent", "recipe", "workflow",
-    "response", "route",
+    "response", "route", "artifact",
 ];
 
 /// The longest name a row shows, in characters, so the time after it stays
@@ -2100,8 +2101,13 @@ fn hit_name(kind: &str, title: &str, uri: &str) -> Option<Excerpt> {
         return None;
     }
     let title = collapsed(title);
-    // An untitled post is indexed under the kind's own label.
-    if title.is_empty() || (kind == "post" && title == "Post") || uri.contains(&title) {
+    // An untitled post is indexed under the kind's own label. An artifact's
+    // `/artifact` address never says its title, so a title that happens to
+    // appear in it (`build` at `…/builder/artifact`) is still its name.
+    if title.is_empty()
+        || (kind == "post" && title == "Post")
+        || (kind != "artifact" && uri.contains(&title))
+    {
         return None;
     }
     let name = Excerpt::head(&title, NAME_CHARS);
@@ -2276,7 +2282,7 @@ mod local_time_tests {
 
         let first_only = versions(&[("v1", 1.0, 10)]);
         assert!(
-            first_only.starts_with("1. cairn://p/proj/7/1/builder/artifact · "),
+            first_only.starts_with("1. cairn://p/proj/7/1/builder/artifact  plan · "),
             "{first_only}"
         );
         assert!(
@@ -3021,6 +3027,26 @@ mod local_time_tests {
         );
         let run = hit("cairn://p/c/43", "issue", "Run", "Run startup failed");
         assert_eq!(place_excerpt(&run).as_deref(), Some("startup failed"));
+
+        // An artifact is named by its title, and a `{title, body}` body that
+        // opens with that title does not repeat it.
+        let pr = hit(
+            "cairn://p/c/7/1/builder/artifact",
+            "artifact",
+            "Widen search",
+            "Widen search the quill body",
+        );
+        assert_eq!(
+            place_head(&pr),
+            format!("cairn://p/c/7/1/builder/artifact  Widen search · {time}")
+        );
+        assert_eq!(place_excerpt(&pr).as_deref(), Some("the quill body"));
+        // A title the address happens to contain still names the artifact.
+        let report = hit("cairn://p/c/7/1/builder/artifact", "artifact", "build", "");
+        assert_eq!(
+            place_head(&report),
+            format!("cairn://p/c/7/1/builder/artifact  build · {time}")
+        );
 
         let (empty, _) = render_places(
             &[],
