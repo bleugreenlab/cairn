@@ -4745,6 +4745,9 @@ impl Orchestrator {
                     // only thing that can continue it is continued on that
                     // process rather than evicted out from under it.
                     crate::orchestrator::lifecycle::sweep_unowned_running(&orch);
+                    // A recipe node idle without handing off, once whatever
+                    // excused its turn end has settled (tenet 1548).
+                    crate::orchestrator::lifecycle::sweep_dead_air(&orch);
                     // A parent resume owed by a marker no live delivery holds:
                     // its process died, or its delivery failed to prepare.
                     crate::execution::delegation::runtime::resume::resume_stranded_markers(&orch);

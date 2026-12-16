@@ -138,6 +138,26 @@
 //! blanket continuation from this vantage could rerun work whose outcome is
 //! unknown. A watchdog-cut turn (`interrupted`, cairn/9108) is not a yield and
 //! never reaches it.
+//!
+//! ## Open work after the handoff
+//!
+//! A node outside the submission contract that wrote its artifact and then
+//! took on work it left open owes that work ([`Owed::OpenWork`]): its todos
+//! still open whose last update is later than its newest artifact version. A
+//! stale list left from before the handoff never counts. Writing a new version
+//! of the artifact ends the episode ([`artifact_written_conn`]), so each
+//! version is judged afresh.
+//!
+//! ## After the turn end: the dead-air clock (tenet 1548)
+//!
+//! A turn end that owed nothing yet, because something durable was going to
+//! wake the node, is settled again once that thing has settled without a
+//! turn: the dead-air sweep (`orchestrator::lifecycle::dead_air`) re-runs this
+//! same settlement ([`settle_from_sweep`]) for a node idle past
+//! `execution::dead_air::DEAD_AIR_SETTLE_SECS`. The conditional updates make
+//! the two callers safe against each other. Everything after the mark (the
+//! escalation ladder, the operator fallback, the pauses that hold it) belongs
+//! to `execution::dead_air`.
 
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
@@ -268,6 +288,9 @@ fn settle_with(
         let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
+        if run_request_open(&dbs.local, &db, &job_id).await? {
+            return Ok(MissingHandoff::NotOwed);
+        }
         let gated = cairn_db::storage::pr_submissions::job_is_gated(&db, &job_id)
             .await
             .map_err(|e| e.to_string())?;
@@ -300,15 +323,87 @@ fn settle_with(
     })
 }
 
+/// Settle node `job_id` again from the dead-air sweep, against the run its
+/// latest work turn ran on: the same settlement a turn end makes, re-run once
+/// the thing that excused that turn end has settled. `None` when the node has
+/// no work turn with a run.
+pub(crate) fn settle_from_sweep(
+    orch: &Orchestrator,
+    job_id: &str,
+) -> Result<Option<MissingHandoff>, String> {
+    let run_id = {
+        let orch = orch.clone();
+        let job_id = job_id.to_string();
+        crate::storage::run_db_blocking(move || async move {
+            let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            db.query_opt_text(
+                "SELECT run_id FROM turns WHERE job_id = ?1 AND run_id IS NOT NULL
+                  ORDER BY created_at DESC, sequence DESC LIMIT 1",
+                params![job_id],
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })?
+    };
+    match run_id {
+        Some(run_id) => settle_with(orch, job_id, &run_id, HeadSource::Branch).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Whether a run request (`cairn://requests`) filed from one of job `job_id`'s
+/// runs is still open: its settlement wakes the filer. Requests are
+/// install-local, kept in the private database `private`, while the job's
+/// runs live in its owning database `owning`, so the two are asked apart.
+pub(crate) async fn run_request_open(
+    private: &crate::storage::LocalDb,
+    owning: &crate::storage::LocalDb,
+    job_id: &str,
+) -> Result<bool, String> {
+    let runs = private
+        .query_all(
+            "SELECT DISTINCT rr.run_id FROM request_requesters rr
+               JOIN requests q ON q.id = rr.request_id
+              WHERE rr.active = 1 AND q.state IN ('open', 'accepted', 'acting')",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    for run_id in runs {
+        if owning
+            .query_opt(
+                "SELECT 1 FROM runs WHERE id = ?1 AND job_id = ?2",
+                params![run_id, job_id.to_string()],
+                |row| row.i64(0),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether job `job_id` is a node the settlement may steer and that has a
 /// branch of its own to read progress from. A branchless job resolves to the
 /// project's default branch, which moves with every merge, so it never reads
-/// as having made progress.
+/// as having made progress. An idle node may owe work it opened after its
+/// handoff, so one with open todos is read too.
 async fn may_owe_handoff(db: &crate::storage::LocalDb, job_id: &str) -> Result<bool, String> {
     db.query_opt(
-        "SELECT 1 FROM jobs
-          WHERE id = ?1 AND status = 'blocked' AND handoff_unwritten_at IS NULL
-            AND parent_job_id IS NULL AND recipe_node_id IS NOT NULL AND branch IS NOT NULL",
+        "SELECT 1 FROM jobs j
+          WHERE j.id = ?1 AND j.handoff_unwritten_at IS NULL
+            AND j.parent_job_id IS NULL AND j.recipe_node_id IS NOT NULL
+            AND j.branch IS NOT NULL
+            AND (j.status = 'blocked'
+                 OR (j.status = 'idle'
+                     AND EXISTS (SELECT 1 FROM todos t
+                                  WHERE t.job_id = j.id AND t.status <> 'completed')))",
         params![job_id.to_string()],
         |row| row.i64(0),
     )
@@ -370,9 +465,25 @@ pub(crate) enum Owed {
         head: String,
         submitted: Option<(String, i64)>,
     },
+    /// Work it took on after writing its artifact `name` (at `written_at`)
+    /// and left open: `open` todos updated since that version.
+    OpenWork {
+        name: String,
+        written_at: i64,
+        open: i64,
+    },
 }
 
 impl Owed {
+    /// What the dead-air telemetry calls this debt.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Artifact(_) => "artifact",
+            Self::Submission { .. } => "submission",
+            Self::OpenWork { .. } => "open_work",
+        }
+    }
+
     /// The gerund phrase for what the turn ended without, the past participle
     /// for what the node has not done, the verb for doing it, and the exact
     /// call that does it.
@@ -421,6 +532,21 @@ impl Owed {
                         .to_string(),
                 )
             }
+            Self::OpenWork { name, open, .. } => (
+                format!(
+                    "finishing the {} you opened after writing `{name}`",
+                    todos(*open)
+                ),
+                format!(
+                    "finished or closed the {} you opened after writing `{name}`",
+                    todos(*open)
+                ),
+                "finish",
+                format!(
+                    "complete the work and `write` to `cairn:~/{name}` with mode `patch`, or mark \
+                     the todos completed if the work is not needed"
+                ),
+            ),
         }
     }
 
@@ -435,7 +561,19 @@ impl Owed {
                 steer_idempotency_key(job_id, nudge),
                 submitted.as_ref().map_or(0, |(_, generation)| *generation)
             ),
+            // Each artifact version starts its own episode.
+            Self::OpenWork { written_at, .. } => {
+                format!("{}:w{written_at}", steer_idempotency_key(job_id, nudge))
+            }
         }
+    }
+}
+
+fn todos(n: i64) -> String {
+    if n == 1 {
+        "1 todo".to_string()
+    } else {
+        format!("{n} todos")
     }
 }
 
@@ -447,6 +585,35 @@ fn short_oid(oid: &str) -> &str {
 /// message may have claimed the opposite, then the exact call, then how to end
 /// a turn early without being reported, then what happens if it is ignored.
 pub(crate) fn reminder_text(owed: &Owed) -> String {
+    if let Owed::OpenWork {
+        name,
+        written_at,
+        open,
+    } = owed
+    {
+        let at = chrono::DateTime::from_timestamp(*written_at, 0).map_or_else(
+            || written_at.to_string(),
+            |at| at.format("%H:%M UTC").to_string(),
+        );
+        let (still, are) = if *open == 1 {
+            ("1 todo you updated", "is")
+        } else {
+            ("todos you updated", "are")
+        };
+        let count = if *open == 1 {
+            String::new()
+        } else {
+            format!("{open} ")
+        };
+        return format!(
+            "You wrote `{name}` at {at}, and since then {count}{still} {are} still open. If that \
+             work is done, finish it and patch the artifact (`write` to `cairn:~/{name}` with mode \
+             `patch`). If it is not needed, mark the todos completed. End a turn early only to ask \
+             (`cairn:~/questions`) or to wait (`waitFor`, `cairn:~/wakes`). If a later turn ends \
+             with them still open, no new commits and nothing you are waiting on, your parent is \
+             told."
+        );
+    }
     let (without, _, act, call) = owed.phrases();
     format!(
         "This turn ended without {without}, so nothing has been handed off. If the work \
@@ -548,7 +715,16 @@ pub(crate) async fn will_wake_by_itself(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
-    let cutoff = notice_cutoff(chrono::Utc::now().timestamp());
+    will_wake_by_itself_at(conn, job_id, chrono::Utc::now().timestamp()).await
+}
+
+/// [`will_wake_by_itself`] judged at `now`.
+pub(crate) async fn will_wake_by_itself_at(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    now: i64,
+) -> DbResult<bool> {
+    let cutoff = notice_cutoff(now);
     if conn
         .query_first_row(SELF_SUSPENDED_SQL.as_str(), params![job_id, cutoff])
         .await?
@@ -820,7 +996,7 @@ const ARMED_WAKES_SQL: &str = "SELECT id, job_id, source_kind, source_ref, fact_
         AND (created_by = 'agent'
              OR (created_by = ?2 AND one_shot = 1 AND source_kind = 'condition'))";
 
-fn quoted(states: &[&str]) -> String {
+pub(crate) fn quoted(states: &[&str]) -> String {
     states
         .iter()
         .map(|state| format!("'{state}'"))
@@ -831,14 +1007,15 @@ fn quoted(states: &[&str]) -> String {
 /// A node's current turn-end wave is still in flight: its lanes have not all
 /// settled, so the settled-checks edge that fires a subscription on them is
 /// still to come. The run queue's own reading of an active attempt.
-static WAVE_IN_FLIGHT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM jobs j
+pub(crate) static WAVE_IN_FLIGHT_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT 1 FROM jobs j
            JOIN turn_end_check_attempts a ON a.id = j.turn_end_check_attempt_id
           WHERE j.id = ?1 AND a.state IN ({})",
-        quoted(cairn_db::stored_status::jobs::TURN_END_ATTEMPT_ACTIVE_STATES)
-    )
-});
+            quoted(cairn_db::stored_status::jobs::TURN_END_ATTEMPT_ACTIVE_STATES)
+        )
+    });
 
 /// A check request, by its number (`?2`) or its id (`?3`), has not settled,
 /// so its settlement wake is still to come.
@@ -1053,7 +1230,7 @@ async fn queue_steer(
 
 /// Whether a publication of the job's PR is in flight: its PR step is still
 /// running, or a held publication waits for the forge.
-async fn publication_in_flight(
+pub(crate) async fn publication_in_flight(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
@@ -1099,6 +1276,9 @@ async fn owed_handoff(
             submitted: current.map(|current| (current.head.head_oid, current.head.generation)),
         }));
     }
+    if node.status == "idle" {
+        return open_work(conn, job_id).await;
+    }
     // Read the derivation's verdict rather than re-deriving the contract, so
     // this seam can never disagree with the job's status.
     if node.status != "blocked" {
@@ -1112,6 +1292,84 @@ async fn owed_handoff(
     )
     .await?
     .map(|missing| Owed::Artifact(missing.output_name)))
+}
+
+/// The work an idle node took on after its newest artifact version and left
+/// open: its open todos last updated after that version was written. A list
+/// left standing from before the handoff owes nothing.
+async fn open_work(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<Option<Owed>> {
+    let Some(row) = conn
+        .query_first_row(
+            "SELECT a.output_name, a.created_at,
+                    (SELECT count(*) FROM todos t
+                      WHERE t.job_id = ?1 AND t.status <> 'completed'
+                        AND t.updated_at > a.created_at)
+               FROM artifacts a
+              WHERE a.job_id = ?1 AND a.output_name IS NOT NULL
+              ORDER BY a.created_at DESC, a.version DESC
+              LIMIT 1",
+            params![job_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let open = row.i64(2)?;
+    if open == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Owed::OpenWork {
+        name: row.text(0)?,
+        written_at: row.i64(1)?,
+        open,
+    }))
+}
+
+/// What node `job_id` owes now, judged as a turn end would: `None` when it
+/// owes nothing or is not a recipe node on an unresolved issue. `head` and
+/// `gated` are as for [`settle_conn`].
+pub(crate) async fn owed_now(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    head: Option<&str>,
+    gated: bool,
+) -> DbResult<Option<Owed>> {
+    let Some(node) = node_row(conn, job_id).await? else {
+        return Ok(None);
+    };
+    owed_handoff(conn, job_id, &node, head, gated).await
+}
+
+/// Job `job_id` wrote a new version of an artifact of its own: for a recipe
+/// node outside the submission contract this ends its handoff episode and its
+/// dead-air silence, so the next miss is asked afresh. A gated node's episode
+/// ends at its next submission instead (`merge_requests::submission`).
+pub(crate) async fn artifact_written_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    at: i64,
+) -> DbResult<()> {
+    let reset = conn
+        .execute(
+            "UPDATE jobs SET handoff_followup_turn_id = NULL, handoff_followup_head = NULL,
+                             handoff_followup_nudges = 0, handoff_unwritten_at = NULL,
+                             handoff_unwritten_reason = NULL, dead_air_anchor_at = NULL,
+                             dead_air_escalations = 0, dead_air_operator_anchor = NULL
+              WHERE id = ?1 AND submission_gate = 0 AND parent_job_id IS NULL
+                AND recipe_node_id IS NOT NULL
+                AND (handoff_followup_turn_id IS NOT NULL OR handoff_unwritten_at IS NOT NULL
+                     OR dead_air_anchor_at IS NOT NULL)",
+            params![job_id],
+        )
+        .await?;
+    if reset > 0 {
+        let _ =
+            cairn_db::stored_status::notifications::child_dead_air_ended(conn, job_id, at).await?;
+    }
+    Ok(())
 }
 
 /// `head` is the node's head as read before the write: its branch head, or a

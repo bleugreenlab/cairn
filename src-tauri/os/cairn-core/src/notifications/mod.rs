@@ -117,6 +117,9 @@ pub enum NotificationKind {
     ReleaseFailed,
     AwaitingReview,
     Hold,
+    /// A child node idle without handoff that held its run-queue seat with no
+    /// parent action past the operator threshold (tenet 1548).
+    ChildDeadAir,
     /// A thread's message to the operator that states a default, open until
     /// he answers it.
     OperatorMessage,

@@ -243,9 +243,16 @@ pub(crate) async fn submit_published_head_conn(
         conn.execute(
             "UPDATE jobs SET handoff_followup_turn_id = NULL, handoff_followup_head = NULL,
                              handoff_followup_nudges = 0, handoff_unwritten_at = NULL,
-                             handoff_unwritten_reason = NULL
+                             handoff_unwritten_reason = NULL, dead_air_anchor_at = NULL,
+                             dead_air_escalations = 0, dead_air_operator_anchor = NULL
               WHERE id = ?1",
             (job_id,),
+        )
+        .await?;
+        let _ = cairn_db::stored_status::notifications::child_dead_air_ended(
+            conn,
+            job_id,
+            now_ms / 1000,
         )
         .await?;
     }

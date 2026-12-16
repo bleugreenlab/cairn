@@ -261,7 +261,7 @@ async fn replaying_the_steered_turn_end_sends_nothing_more() {
 }
 /// Record turn 1 as completed and recompute the job, without the turn-end
 /// hook, so a test can call the hook itself.
-async fn complete_turn_without_ending(orch: &Orchestrator) {
+pub async fn complete_turn_without_ending(orch: &Orchestrator) {
     orch.db
         .local
         .execute(
@@ -902,7 +902,7 @@ async fn settle_at(orch: &Orchestrator, head: Option<&'static str>) -> MissingHa
     .await
 }
 
-async fn recompute(orch: &Orchestrator) {
+pub async fn recompute(orch: &Orchestrator) {
     on_blocking(orch, |orch| {
         crate::execution::advancement::recompute_job(orch, BUILDER).unwrap();
     })
@@ -925,7 +925,7 @@ async fn first_turn_cut(orch: &Orchestrator) {
 
 /// Turn `turn-{n}` carries the pending steer and ends, cut by the watchdog
 /// when `cut`, without the artifact. Returns its id.
-async fn steered_turn_ends(orch: &Orchestrator, n: i64, cut: bool) -> String {
+pub async fn steered_turn_ends(orch: &Orchestrator, n: i64, cut: bool) -> String {
     let turn = format!("turn-{n}");
     let at = 10 * n;
     let (state, reason) = if cut {
@@ -1410,7 +1410,7 @@ async fn unsubmitted_steers(orch: &Orchestrator) -> Vec<String> {
 }
 
 /// Record the builder's `create-pr` written at `head` as its submission.
-async fn submit_head(orch: &Orchestrator, artifact: &str, version: i64, head: &'static str) {
+pub async fn submit_head(orch: &Orchestrator, artifact: &str, version: i64, head: &'static str) {
     orch.db
         .local
         .execute_script(format!(
@@ -1515,3 +1515,32 @@ async fn a_gated_builder_owes_its_handoff_by_head_not_by_artifact() {
     );
     assert_eq!(unsubmitted_steers(&orch).await.len(), 2);
 }
+
+/// A run request the node filed and that is still open will wake it when it
+/// settles: its turn end owes nothing yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_run_request_leaves_the_node_alone() {
+    let orch = fixture("handoff-followup-run-request.db").await;
+    orch.db
+        .local
+        .execute_script(OPEN_RUN_REQUEST)
+        .await
+        .unwrap();
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(job_status(&orch).await, "blocked");
+    assert_eq!(settle_directly(&orch).await, MissingHandoff::NotOwed);
+    assert!(steers(&orch).await.is_empty());
+}
+
+/// A run request filed from the builder's run, still open.
+pub const OPEN_RUN_REQUEST: &str =
+    "INSERT INTO request_cohorts(id, workspace_id, kind, state, created_at, updated_at)
+       VALUES ('cohort', 'w', 'rebuild', 'open', 11, 11);
+     INSERT INTO requests(id, workspace_id, kind, target_identity, cohort_id, state, created_at,
+                          updated_at)
+       VALUES ('rq', 'w', 'rebuild', 'target', 'cohort', 'open', 11, 11);
+     INSERT INTO request_requesters(id, request_id, origin_uri, run_id, principal_json,
+                                    wake_destination, rationale, requirements_json,
+                                    normalized_target_json, filing_key, active, created_at)
+       VALUES ('rr', 'rq', 'cairn://p/prj/2/1/builder', 'run-b', '{}',
+               'cairn://p/prj/2/1/builder', 'rebuild please', '{}', '{}', 'key', 1, 11);";

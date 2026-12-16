@@ -823,6 +823,26 @@ fn render(
             row.at,
             resolved_at,
         )),
+        "child_dead_air" => {
+            let idle_hours = row
+                .detail
+                .get("idle_s")
+                .and_then(serde_json::Value::as_i64)
+                .map_or(8, |secs| (secs / 3600).max(1));
+            Some(entry(
+                project,
+                format!("child_dead_air:{}", row.source_id),
+                NotificationKind::ChildDeadAir,
+                row.at,
+                format!(
+                    "{} has sat idle for {idle_hours}h without handing off",
+                    row.place.label()
+                ),
+                row.place.uri(&project.key),
+                resolved_at,
+                None,
+            ))
+        }
         "awaiting_review" => {
             let mut review = review_entry(project, &row)?;
             review.stale = row.stale_at.is_some_and(|at| at <= now);

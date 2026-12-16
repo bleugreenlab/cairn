@@ -26,6 +26,7 @@ mod child_stall;
 mod child_unhanded;
 mod child_unresumed;
 pub mod common;
+mod dead_air;
 mod finalize;
 mod pooled_loss;
 mod process_lifetime;
@@ -70,6 +71,7 @@ pub(crate) use common::interrupt_turn;
 pub(crate) use common::live_turn_id_for_run;
 pub(crate) use common::set_exit_reason;
 pub(crate) use common::FailureOwner;
+pub(crate) use dead_air::sweep_dead_air;
 pub use finalize::{fail_run, finalize_run, transition_to_warm_state, warm_provider_held_run};
 pub use finalize::{
     finalize_owned_completion, finalize_run_for_operator_compact, finalize_run_for_recovery,
@@ -171,6 +173,11 @@ mod child_stall_tests;
 /// is one wake however many ticks and boots observe it.
 #[cfg(test)]
 mod child_unresumed_tests;
+/// Tenet 1548: the dead-air clock through time: the sweep's re-settlement,
+/// the backoff ladder while seated, the operator's one notice, and every
+/// pause that holds it.
+#[cfg(test)]
+mod dead_air_tests;
 /// cairn/8038, cairn/9130: a recipe node whose turn ends without its terminal
 /// artifact is steered, steered again while it commits or is cut off up to a
 /// cap, then marked idle without handoff with its parent told; self-suspended

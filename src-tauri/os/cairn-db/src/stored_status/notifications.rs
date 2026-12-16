@@ -44,6 +44,7 @@ pub const KIND_TENET: &str = "tenet";
 pub const KIND_PR: &str = "pr_ready";
 pub const KIND_FAILURE: &str = "agent_failed";
 pub const KIND_REVIEW: &str = "awaiting_review";
+pub const KIND_DEAD_AIR: &str = "child_dead_air";
 
 /// A row's turn rule: a question waits on its job's current turn, unless it
 /// was asked non-blocking. Bound to the alias `n`; both predicates below
@@ -1001,6 +1002,68 @@ pub async fn agent_failed(
     Ok(written)
 }
 
+// ---------------------------------------------------------------------------
+// Dead air (tenet 1548)
+// ---------------------------------------------------------------------------
+
+/// A recipe node marked idle without handoff has held its run-queue seat with
+/// no parent action for the operator threshold: the operator is told, once
+/// per silence. `cause.source_id` is `{job_id}:{anchor}` and `cause.at` the
+/// anchor. Always the operator's: the parent was already told on the ladder,
+/// so this never routes to a parent wake.
+pub async fn child_dead_air(
+    conn: &TrackedConnection,
+    cause: &Cause<'_>,
+    idle_secs: i64,
+) -> DbResult<StatusWritten> {
+    let detail = serde_json::json!({ "idle_s": idle_secs }).to_string();
+    insert_row(
+        conn,
+        KIND_DEAD_AIR,
+        cause,
+        false,
+        false,
+        None,
+        &detail,
+        None,
+    )
+    .await
+}
+
+/// Job `job_id`'s silence ended at `at` (it took a turn, handed off, or a
+/// parent acted): every open dead-air entry of it closes.
+pub async fn child_dead_air_ended(
+    conn: &TrackedConnection,
+    job_id: &str,
+    at: i64,
+) -> DbResult<StatusWritten> {
+    announce_returned(
+        conn,
+        "UPDATE operator_notifications SET cause_open = 0, resolved_at = ?2
+          WHERE job_id = ?1 AND kind = 'child_dead_air' AND cause_open = 1
+         RETURNING project_id",
+        params![job_id, at],
+    )
+    .await
+}
+
+/// The one silence `source_id` (`{job_id}:{anchor}`) no longer stands: its
+/// entry closes at `at`, and no other silence of the same job does.
+pub async fn child_dead_air_lapsed(
+    conn: &TrackedConnection,
+    source_id: &str,
+    at: i64,
+) -> DbResult<StatusWritten> {
+    announce_returned(
+        conn,
+        "UPDATE operator_notifications SET cause_open = 0, resolved_at = ?2
+          WHERE kind = 'child_dead_air' AND source_id = ?1 AND cause_open = 1
+         RETURNING project_id",
+        params![source_id, at],
+    )
+    .await
+}
+
 /// The automatic recovery that owes a failed turn its successor, named on the
 /// debt's row as `owed_by`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1260,7 +1323,8 @@ pub async fn turn_created(
     at: i64,
 ) -> DbResult<StatusWritten> {
     let owed = super::parent_wakes::failures_settled(conn, job_id, at).await?;
-    Ok(owed.merge(
+    let silence = child_dead_air_ended(conn, job_id, at).await?;
+    Ok(owed.merge(silence).merge(
         announce_returned(
             conn,
             "UPDATE operator_notifications SET cause_open = 0, resolved_at = ?2, owed_until = NULL

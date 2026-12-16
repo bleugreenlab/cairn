@@ -59,9 +59,45 @@ pub(super) async fn dispatch(
                 build_failure(
                     index,
                     item,
-                    "payload.action must be a string (stop|retry|merge|close|refresh|publish)",
+                    "payload.action must be a string (stop|defer|retry|merge|close|refresh|publish)",
                 )
             })?;
+            if action == "defer" {
+                let until = payload_str(payload, "until", &[]).ok_or_else(|| {
+                    build_failure(
+                        index,
+                        item,
+                        "action:defer needs payload.until: a duration such as `4h` or an RFC 3339 time",
+                    )
+                })?;
+                let owner_id = crate::resolve_node_owner_id(
+                    &orch.db.local,
+                    project,
+                    *number,
+                    *exec_seq,
+                    node_id,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+                let writer = super::writer(orch, request)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                let writer_job = match &writer {
+                    super::Writer::Operator => None,
+                    super::Writer::Run { job_id, .. } => Some(job_id.as_str()),
+                };
+                return cairn_core::execution::dead_air::defer(
+                    orch,
+                    &owner_id,
+                    until,
+                    writer.principal(),
+                    writer_job,
+                    dry_run,
+                )
+                .await
+                .map(Some)
+                .map_err(|error| build_failure(index, item, error));
+            }
             let precondition = cairn_core::merge_requests::resolution::parse_merge_precondition(
                 payload.get("precondition"),
                 action,
@@ -233,7 +269,7 @@ pub(super) async fn dispatch(
                             index,
                             item,
                             format!(
-                                "unknown node action '{other}'; expected stop|retry|merge|close|refresh|publish"
+                                "unknown node action '{other}'; expected stop|defer|retry|merge|close|refresh|publish"
                             ),
                         ))
                     }

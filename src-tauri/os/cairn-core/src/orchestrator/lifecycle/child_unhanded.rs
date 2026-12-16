@@ -16,6 +16,14 @@
 //! turn end wakes nobody twice. It is observation, never authorization:
 //! nothing here writes to the child, and the parent decides whether to message
 //! it, replace it, or close it.
+//!
+//! While the child stays marked and holds its run-queue seat, the dead-air
+//! sweep re-raises it on a backoff ladder (tenet 1548,
+//! `execution::dead_air`): each reminder is the same key under a fingerprint
+//! naming the marked turn, the step and the silence's anchor
+//! (`{turn}#esc{k}@{anchor}`), so a new step is a new fact and a replayed one
+//! is not. The body says how long the child has been idle, when the next
+//! reminder and the operator's notice fall due, and the levers the parent has.
 
 use cairn_attention::push::CHILD_UNHANDED_PUSH_PREFIX;
 use cairn_uri::{parse_uri, CairnResource};
@@ -28,8 +36,51 @@ use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 
 /// The push key of one child node. Canonical, because the store canonicalizes
 /// the keys it writes.
-fn unhanded_push_key(node_uri: &str) -> String {
+pub(crate) fn unhanded_push_key(node_uri: &str) -> String {
     cairn_uri::canonicalize_uri_identity(&format!("{CHILD_UNHANDED_PUSH_PREFIX}:{node_uri}"))
+}
+
+/// The fingerprint of reminder `k` of the silence anchored at `anchor`, about
+/// the turn `marked_turn` the child was marked on.
+fn escalation_fingerprint(marked_turn: &str, k: i64, anchor: i64) -> String {
+    format!("{marked_turn}#esc{k}@{anchor}")
+}
+
+/// The marked turn a push's fingerprint names: the whole of a first notice's,
+/// the part before `#` of a reminder's.
+pub(crate) fn marked_turn_of(fingerprint: &str) -> &str {
+    fingerprint.split('#').next().unwrap_or(fingerprint)
+}
+
+/// The reminder step a push's fingerprint names, if it is a reminder.
+fn escalation_of(fingerprint: &str) -> Option<i64> {
+    let (_, rest) = fingerprint.split_once("#esc")?;
+    rest.split('@').next()?.parse().ok()
+}
+
+/// Re-raise a still-marked child to its watchers: reminder `k` of the silence
+/// anchored at `anchor`. Returns the watchers a wake should rouse.
+pub(crate) async fn tell_watchers_again(
+    db: &LocalDb,
+    issue_id: &str,
+    issue_uri: &str,
+    node_uri: &str,
+    marked_turn: &str,
+    k: i64,
+    anchor: i64,
+) -> Result<Vec<String>, String> {
+    tell_child_watchers(
+        db,
+        &ChildFact {
+            issue_id,
+            issue_uri,
+            node_uri,
+            key: unhanded_push_key(node_uri),
+            fingerprint: escalation_fingerprint(marked_turn, k, anchor),
+            wake: cairn_attention::push::Wake::Wake,
+        },
+    )
+    .await
 }
 
 /// Tell the child's watchers that `node` is idle without handoff, and rouse
@@ -112,6 +163,14 @@ struct UnhandedFacts {
     marked_cut: Option<cairn_db::job_head::CutTurns>,
     /// The child has ended a work turn since the one that caused the mark.
     turned_since: bool,
+    /// When its latest work turn ended.
+    idle_since: Option<i64>,
+    /// The reminder step the push being shown is, if it is a reminder.
+    escalation: Option<i64>,
+    /// The dead-air clock's anchor, once the sweep has stored one.
+    anchor: Option<i64>,
+    /// The operator was told of this silence.
+    operator_told: bool,
 }
 
 /// The facts of child `job_id`'s mark, anchored on the turn that caused it:
@@ -128,7 +187,7 @@ async fn unhanded_facts(
     use cairn_db::storage::QueryConn as _;
     use cairn_db::turso::params;
     let owned = (job_id.to_string(), recipient.to_string(), key.to_string());
-    let (reason, nudges, open_todos, marked_turn, latest_turn, cuts, marked_cut) = db
+    let (reason, nudges, open_todos, marked_turn, latest_turn, cuts, marked_cut, clock) = db
         .read(|conn| {
             let (job_id, recipient, key) = owned.clone();
             Box::pin(async move {
@@ -136,7 +195,8 @@ async fn unhanded_facts(
                     .query_first_row(
                         "SELECT handoff_unwritten_reason, handoff_followup_nudges,
                                 (SELECT count(*) FROM todos
-                                  WHERE job_id = ?1 AND status != 'completed')
+                                  WHERE job_id = ?1 AND status != 'completed'),
+                                handoff_unwritten_at, dead_air_anchor_at, dead_air_operator_anchor
                            FROM jobs WHERE id = ?1",
                         params![job_id.as_str()],
                     )
@@ -145,6 +205,11 @@ async fn unhanded_facts(
                     return Ok(None);
                 };
                 let facts = (row.opt_text(0)?, row.i64(1)?, row.i64(2)?);
+                let anchor = row.opt_i64(4)?.or(row.opt_i64(3)?);
+                let operator_told = matches!(
+                    (row.opt_i64(5)?, anchor),
+                    (Some(told), Some(anchor)) if told == anchor
+                );
                 // The pending row is the one being shown; a delivered one is
                 // the latest shown.
                 let fingerprint = conn
@@ -158,10 +223,24 @@ async fn unhanded_facts(
                     .map(|row| row.opt_text(0))
                     .transpose()?
                     .flatten();
+                let escalation = fingerprint.as_deref().and_then(escalation_of);
                 let latest = crate::execution::delegation::latest_work_turn(conn, &job_id)
                     .await?
                     .map(|turn| turn.id);
-                let marked = fingerprint.or_else(|| latest.clone());
+                let idle_since = match &latest {
+                    Some(turn_id) => conn
+                        .query_first_row(
+                            "SELECT COALESCE(ended_at, updated_at) FROM turns WHERE id = ?1",
+                            params![turn_id.as_str()],
+                        )
+                        .await?
+                        .map(|row| row.i64(0))
+                        .transpose()?,
+                    None => None,
+                };
+                let marked = fingerprint
+                    .map(|fingerprint| marked_turn_of(&fingerprint).to_string())
+                    .or_else(|| latest.clone());
                 let cuts = cairn_db::job_head::cut_turns_at_head_conn(conn, &job_id)
                     .await?
                     .filter(|cuts| Some(&cuts.head().turn_id) == marked.as_ref());
@@ -198,7 +277,14 @@ async fn unhanded_facts(
                     None => None,
                 };
                 Ok::<_, crate::storage::DbError>(Some((
-                    facts.0, facts.1, facts.2, marked, latest, cuts, marked_cut,
+                    facts.0,
+                    facts.1,
+                    facts.2,
+                    marked,
+                    latest,
+                    cuts,
+                    marked_cut,
+                    (idle_since, escalation, anchor, operator_told),
                 )))
             })
         })
@@ -216,7 +302,69 @@ async fn unhanded_facts(
         cuts,
         marked_cut,
         turned_since: marked_turn.is_some() && latest_turn != marked_turn,
+        idle_since: clock.0,
+        escalation: clock.1,
+        anchor: clock.2,
+        operator_told: clock.3,
     })
+}
+
+fn utc(at: i64) -> String {
+    chrono::DateTime::from_timestamp(at, 0).map_or_else(
+        || at.to_string(),
+        |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
+    )
+}
+
+fn duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    match (secs / 3600, (secs % 3600) / 60) {
+        (0, minutes) => format!("{minutes}m"),
+        (hours, 0) => format!("{hours}h"),
+        (hours, minutes) => format!("{hours}h {minutes}m"),
+    }
+}
+
+/// How long the child has sat idle, which reminder this is, and when the next
+/// one and the operator's notice fall due. Empty when nothing is known.
+fn clock_line(facts: &UnhandedFacts, now: i64) -> String {
+    use crate::execution::dead_air::{escalation_due, OPERATOR_AFTER_SECS};
+    let mut said = String::new();
+    if let Some(since) = facts.idle_since {
+        said.push_str(&format!(" It has been idle for {}.", duration(now - since)));
+    }
+    let Some(anchor) = facts.anchor else {
+        return said;
+    };
+    let next = match facts.escalation {
+        Some(k) => {
+            said.push_str(&format!(" This is reminder {}.", k + 1));
+            k + 1
+        }
+        None => 0,
+    };
+    said.push_str(&format!(
+        " While it holds its run-queue seat and nobody acts, the next reminder comes at {}",
+        utc(escalation_due(anchor, next))
+    ));
+    if facts.operator_told {
+        said.push_str(", and the operator has been told.");
+    } else {
+        said.push_str(&format!(
+            ", and the operator is told at {}.",
+            utc(anchor + OPERATOR_AFTER_SECS)
+        ));
+    }
+    said
+}
+
+/// What the parent can do about the child, each lever by its exact call.
+fn levers(node_uri: &str) -> String {
+    format!(
+        " Levers: message it at `{node_uri}/messages`; hold these reminders with `patch \
+         {node_uri}` `{{action:\"defer\", until:\"4h\"}}`; stop it with `patch {node_uri}` \
+         `{{action:\"stop\"}}`; mute its issue to stop hearing of it; or close the issue."
+    )
 }
 
 /// " Its last words: \"…\". 2 of its todos are open.", each part left out when
@@ -314,8 +462,20 @@ async fn unsubmitted(db: &LocalDb, job_id: &str) -> Option<Unhanded> {
     Some(Unhanded::Submission { head, submitted })
 }
 
-/// The notice for a child still marked, by why it was marked.
+/// The notice for a child still marked: why it was marked, then its clock and
+/// the parent's levers.
 fn standing_body(node_uri: &str, unhanded: &Unhanded, facts: &UnhandedFacts) -> String {
+    let now = chrono::Utc::now().timestamp();
+    format!(
+        "{}{}{}",
+        why_marked(node_uri, unhanded, facts),
+        clock_line(facts, now),
+        levers(node_uri)
+    )
+}
+
+/// Why a child still marked was marked.
+fn why_marked(node_uri: &str, unhanded: &Unhanded, facts: &UnhandedFacts) -> String {
     use crate::messages::cut_turn::{cut_by, what_happened, what_next, NOTHING_CONTINUED};
     let (without, not_done) = unhanded.phrases();
     match facts.reason {
