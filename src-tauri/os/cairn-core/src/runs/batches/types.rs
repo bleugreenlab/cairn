@@ -56,6 +56,14 @@ pub struct RunPayload {
     /// grant's machine with exactly the grant's widening of its own fence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<String>,
+    /// What the caller stated about the admission of the whole batch, beside
+    /// `commands` (cairn/9605), in the canonical shape
+    /// `cairn_common::run_admission` reads it into. Present only when the batch
+    /// has a process item, or re-runs one, and the statement says something.
+    /// The resolver carries it onto the batch's process items
+    /// (`StatedAdmission::carry_call`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<RunAdmission>,
     /// A written reason for committing files that contain literal Git conflict
     /// markers. Absent (the default) means the commit barrier refuses the seal
     /// and leaves the tree intact; see `cairn_common::conflict_scaffolding`.
@@ -132,14 +140,14 @@ pub struct RunItem {
     /// `cairn_common::run_admission` (cairn/8888). Present only on a process
     /// item that states something.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission: Option<RunItemAdmission>,
+    pub admission: Option<RunAdmission>,
 }
 
-/// A run item's `admission` in canonical form: a class by wire name, a floor
-/// in bytes, and `exclusive` only when true.
+/// A run call's or item's `admission` in canonical form: a class by wire
+/// name, a floor in bytes, and `exclusive` only when true.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct RunItemAdmission {
+pub struct RunAdmission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) class: Option<cairn_common::executor_protocol::CellCommandClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,8 +156,8 @@ pub struct RunItemAdmission {
     pub(crate) exclusive: bool,
 }
 
-impl RunItemAdmission {
-    /// The statement as it travels on its process item.
+impl RunAdmission {
+    /// The statement as it travels on a process item.
     pub fn stated(self) -> cairn_common::executor_protocol::StatedAdmission {
         cairn_common::executor_protocol::StatedAdmission {
             class: self.class,

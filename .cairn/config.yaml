@@ -1870,8 +1870,10 @@ extraInputs:
   - src/lib/pages/bridge.ts
   - src/lib/pages/protocol.ts
   ts:@cairn/sdk:
-  # client.test.ts holds RunItem to the run-admission item every SDK sends.
+  # client.test.ts holds RunItem and RunOptions to the run-admission item and
+  # call every SDK sends.
   - fixtures/run-admission/item.json
+  - fixtures/run-admission/call.json
   ts:@cairn/ui:
   - fixtures/substrate-health-snapshot.json
   # models.test.ts imports the golden file cairn-core's catalog test writes.

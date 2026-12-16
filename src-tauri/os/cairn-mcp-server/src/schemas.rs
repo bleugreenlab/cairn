@@ -318,8 +318,8 @@ pub struct RunInput {
     /// Re-run a recorded batch instead of naming `commands`: its handle, such
     /// as `cairn:~/batches/5`, another node's or task's `.../batches/<n>`. The
     /// new batch runs the recorded items (edited by `patch`) and inherits the
-    /// recorded `executor`, `branch`, `sequential`, `stop_on_error` and
-    /// `grants` unless this call names them; `commit_msg` and
+    /// recorded `executor`, `branch`, `sequential`, `stop_on_error`, `grants`
+    /// and `admission` unless this call names them; `commit_msg` and
     /// `conflict_markers_reason` apply only when this call passes them. The
     /// source batch is untouched and keeps running if it still is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +383,15 @@ pub struct RunInput {
     /// or an `executor` naming another machine is refused, naming why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<String>,
+    /// What Cairn cannot see inside inline code or a script, stated once for
+    /// the whole batch: `memory` is a floor (`"19GiB"` or bytes) over what
+    /// Cairn has learned, `class` names the hidden work and only raises what
+    /// the commands classify as, and `exclusive` holds the machine alone and
+    /// delays other agents' compile work, so never state it for work Cairn
+    /// already sees, such as a visible `cargo` command. Applies only when the
+    /// batch has a `command`, inline `code` or skill-script item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<RunAdmissionInput>,
     /// A short written reason for committing files that contain literal Git
     /// conflict markers; without it such a commit is REFUSED and the working
     /// tree left intact. Only for a deliberate literal example in documentation
@@ -519,16 +528,14 @@ pub struct RunItemInput {
     /// `outcome:"not_placed"` and the reasons, leaving the work queued.
     #[serde(default, rename = "waitFor", skip_serializing_if = "Option::is_none")]
     pub wait_for: Option<WaitForInput>,
-    /// `admission` states what Cairn cannot see inside inline code or a
-    /// script, and takes effect only on `command`, inline `code` and
-    /// skill-script items. Every key is optional and the effect covers the
-    /// whole batch: `class` declares hidden work (only ever raising what the
-    /// command classifies as), `memory` is a floor over learned evidence.
-    /// `exclusive` holds the machine alone for the batch, delaying it and
-    /// other agents' compile and unclassified work, so don't use it for work
-    /// Cairn already sees, such as a visible `cargo` command.
+    /// The call-level `admission` scoped to this item, taking effect only on
+    /// `command`, inline `code` and skill-script items. It combines with the
+    /// call's and the other items' into one statement for the batch: the
+    /// heaviest class, item floors summed in a parallel batch (the largest in
+    /// a sequential one) and raised to the call's floor, and exclusive if any
+    /// says so. Prefer the call-level key beside `commands`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission: Option<RunItemAdmissionInput>,
+    pub admission: Option<RunAdmissionInput>,
     /// Keys an item does not define, captured to be refused by name (see
     /// [`RunInput::unknown`]).
     #[serde(flatten)]
@@ -536,10 +543,10 @@ pub struct RunItemInput {
     pub(crate) unknown: serde_json::Map<String, serde_json::Value>,
 }
 
-/// What a run item's caller states about work Cairn cannot see inside it.
+/// What a run call or item states about work Cairn cannot see inside it.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RunItemAdmissionInput {
+pub struct RunAdmissionInput {
     /// The class of the hidden work: `releaseBuild`, `cargoClippy`,
     /// `cargoTest`, `cargoCheck`, `build`, `typecheck` or `vitest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -882,6 +889,32 @@ mod tests {
             !properties.contains_key("constraints"),
             "the retired placement key must not be advertised: {properties:?}"
         );
+    }
+
+    /// `admission` is published beside `commands`, with the keys a statement
+    /// takes, and a call carrying it validates over several items.
+    #[test]
+    fn the_published_run_schema_offers_a_call_level_admission() {
+        let schema = serde_json::to_value(schemars::schema_for!(RunInput)).unwrap();
+        let reference = schema
+            .pointer("/properties/admission")
+            .map(ToString::to_string)
+            .expect("admission is published beside commands");
+        assert!(reference.contains("RunAdmissionInput"), "{reference}");
+        let definition = schema
+            .pointer("/$defs/RunAdmissionInput/properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("the admission definition is published");
+        for key in ["class", "memory", "exclusive"] {
+            assert!(definition.contains_key(key), "{key}: {definition:?}");
+        }
+        let call = serde_json::json!({
+            "commands": [{"command": "true"}, {"code": "print(1)", "interpreter": "python"}],
+            "admission": {"memory": "19GiB", "exclusive": true}
+        });
+        let input = run_input(call.clone());
+        assert_eq!(serde_json::to_value(&input).unwrap(), call);
+        assert!(validate_raw_run_input(&call).is_ok());
     }
 
     /// An empty selector and a self-contradicting one are caller errors.

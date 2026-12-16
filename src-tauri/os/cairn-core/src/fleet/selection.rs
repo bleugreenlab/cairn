@@ -3784,7 +3784,7 @@ pub(crate) fn admission_feedback(
                 ""
             };
             lines.push(format!(
-                "This batch measured a {} peak but ran under a {} reservation: its command classifies as `other`, so Cairn could not see what it runs. State `{statement}` next time.{class_note}",
+                "This batch measured a {} peak but ran under a {} reservation: its command classifies as `other`, so Cairn could not see what it runs. State `{statement}` beside `commands` next time.{class_note}",
                 gib(peak),
                 gib(charged)
             ));

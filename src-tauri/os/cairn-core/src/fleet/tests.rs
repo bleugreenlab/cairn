@@ -2562,6 +2562,80 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
     assert!(batch.items.iter().all(|item| item.sandbox_mode.is_none()));
 }
 
+/// cairn/9605: a call's statement carried onto resolved items is what the
+/// process batch dispatch emits states as one, which is what both the runner's
+/// pricing and the executor read.
+#[test]
+fn a_carried_call_admission_is_the_emitted_batch_statement() {
+    use cairn_common::executor_protocol::StatedAdmission;
+    const GIB: u64 = 1 << 30;
+    let floor = |gib: u64| {
+        Some(StatedAdmission {
+            memory_bytes: Some(gib * GIB),
+            ..StatedAdmission::default()
+        })
+    };
+    let emitted =
+        |items: Vec<Option<StatedAdmission>>, call: Option<StatedAdmission>, sequential: bool| {
+            let mut admissions = items;
+            StatedAdmission::carry_call(call, admissions.iter_mut(), sequential);
+            let resolved = admissions
+                .into_iter()
+                .enumerate()
+                .map(|(index, admission)| {
+                    (
+                        format!("item {index}"),
+                        Ok(RunSpec::Shell {
+                            admission,
+                            command: "true".to_string(),
+                            timeout: None,
+                            args: Vec::new(),
+                        }),
+                    )
+                })
+                .collect();
+            serialize_process_batch(
+                ResolvedRunBatch {
+                    output_owners: Vec::new(),
+                    grant_widening: None,
+                    request: Default::default(),
+                    run_context: None,
+                    resolved,
+                    tool_use_id: "tool-use".to_string(),
+                    stop_on_error: true,
+                    originally_sequential: sequential,
+                    execution_residency: None,
+                    node_scratch: None,
+                },
+                &[],
+                "runner-context".to_string(),
+                ProcessSandboxMode::Confined,
+                None,
+                None,
+            )
+            .expect("the batch serializes")
+            .stated_admission()
+            .and_then(|stated| stated.memory_bytes)
+        };
+    assert_eq!(emitted(vec![None, None], floor(8), false), Some(8 * GIB));
+    assert_eq!(
+        emitted(vec![floor(2), floor(3)], None, false),
+        Some(5 * GIB)
+    );
+    assert_eq!(
+        emitted(vec![floor(2), floor(3)], floor(4), false),
+        Some(5 * GIB)
+    );
+    assert_eq!(
+        emitted(vec![floor(2), floor(3)], floor(8), false),
+        Some(8 * GIB)
+    );
+    assert_eq!(
+        emitted(vec![floor(2), floor(3)], floor(4), true),
+        Some(4 * GIB)
+    );
+}
+
 /// Testing's acceptance case for the per-item sandbox mode (cairn/8149): a
 /// fenced batch carrying a declared check, serialized as dispatch serializes
 /// it, must never run on an executor that would drop the item mode and run the

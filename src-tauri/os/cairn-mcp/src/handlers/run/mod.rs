@@ -1731,20 +1731,78 @@ fn background_reason(control: &BatchControl) -> &'static str {
 /// A stated `admission.class` only ever raises what an item's command
 /// classifies as (cairn/8888), so one at or below it states nothing: it is
 /// taken off the item, with the admission when nothing else is stated, and
-/// named in an `Adjusted:` line. Judged here rather than in the shared run
-/// grammar because classifying a command is the executor wire's behaviour,
-/// which that grammar does not name.
+/// named in an `Adjusted:` line. A call-level class is judged the same way
+/// against the heaviest of the batch's commands; inline code and scripts
+/// classify as their program, so a batch of them keeps its stated class.
+/// Judged here rather than in the shared run grammar because classifying a
+/// command is the executor wire's behaviour, which that grammar does not name.
 fn drop_classes_that_do_not_raise(
     payload: &mut serde_json::Value,
     adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
 ) {
-    use cairn_common::executor_protocol::CellCommandClass;
-    let Some(items) = payload
+    drop_call_class_that_does_not_raise(payload, adjustments);
+    let Some(call) = payload.as_object_mut() else {
+        return;
+    };
+    let Some(items) = call
         .get_mut("commands")
         .and_then(serde_json::Value::as_array_mut)
     else {
         return;
     };
+    drop_item_classes_that_do_not_raise(items, adjustments);
+}
+
+/// The call-level half of [`drop_classes_that_do_not_raise`], alone: a
+/// re-run judges its call's class once its items are known, and never
+/// rewrites the statements its recorded items carry.
+fn drop_call_class_that_does_not_raise(
+    payload: &mut serde_json::Value,
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
+) {
+    use cairn_common::executor_protocol::CellCommandClass;
+    let Some(call) = payload.as_object_mut() else {
+        return;
+    };
+    let classified = call
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("command").and_then(serde_json::Value::as_str))
+        .map(CellCommandClass::classify)
+        .fold(CellCommandClass::Other, CellCommandClass::heavier);
+    if let Some(admission) = call
+        .get_mut("admission")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let stated = admission
+            .get("class")
+            .and_then(serde_json::Value::as_str)
+            .and_then(CellCommandClass::from_wire_name);
+        if let Some(stated) = stated.filter(|stated| stated.rank() <= classified.rank()) {
+            admission.remove("class");
+            adjustments.push(cairn_common::adjustment::Adjustment::new(
+                "admission.class",
+                format!("`{}`", stated.as_str()),
+                format!(
+                    "no class (the batch's commands classify as {})",
+                    classified.as_str()
+                ),
+                "a stated class only raises what the commands classify as",
+            ));
+            if admission.is_empty() {
+                call.remove("admission");
+            }
+        }
+    }
+}
+
+fn drop_item_classes_that_do_not_raise(
+    items: &mut [serde_json::Value],
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
+) {
+    use cairn_common::executor_protocol::CellCommandClass;
     for (index, item) in items.iter_mut().enumerate() {
         let Some(item) = item.as_object_mut() else {
             continue;
@@ -1787,6 +1845,44 @@ fn drop_classes_that_do_not_raise(
             item.remove("admission");
         }
     }
+}
+
+/// Resolve every item of `payload`, then carry the call's own `admission`
+/// onto the resolved process items, so each reader of the batch's statement
+/// ([`batch_statement`], and the process batch dispatch sends) finds it there.
+async fn resolve_batch_items(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    run_context: Option<&cairn_core::internal::callback::run_context::RunContext>,
+    payload: &RunPayload,
+) -> Vec<(String, Result<RunSpec, String>)> {
+    let mut resolved = Vec::with_capacity(payload.commands.len());
+    for item in &payload.commands {
+        resolved.push(resolve_run_item(orch, request, run_context, item).await);
+    }
+    resolve::carry_call_admission(
+        &mut resolved,
+        payload.admission,
+        payload.sequential.unwrap_or(false),
+    );
+    resolved
+}
+
+/// The batch's statement as one, read from its resolved process items: what
+/// the request ledger records and what placement prices its home by. The
+/// executor combines the same items the same way
+/// (`ProcessBatch::stated_admission`).
+fn batch_statement(
+    resolved: &[(String, Result<RunSpec, String>)],
+    sequential: bool,
+) -> Option<cairn_common::executor_protocol::StatedAdmission> {
+    cairn_common::executor_protocol::StatedAdmission::of_batch(
+        resolved.iter().filter_map(|(_, spec)| match spec {
+            Ok(RunSpec::Shell { admission, .. } | RunSpec::Script { admission, .. }) => *admission,
+            _ => None,
+        }),
+        sequential,
+    )
 }
 
 /// Decorate only the actual reply, after every early and routed return. Notes
@@ -2335,11 +2431,7 @@ async fn prepare_and_run_batch(
     // Resolve every item before any placement or managed-workspace preparation,
     // so the dispatch seam below can serve a batch of reads without consuming a
     // build-slot admission.
-    let mut resolved: Vec<(String, Result<RunSpec, String>)> =
-        Vec::with_capacity(payload.commands.len());
-    for item in &payload.commands {
-        resolved.push(resolve_run_item(orch, request, run_context.as_ref(), item).await);
-    }
+    let mut resolved = resolve_batch_items(orch, request, run_context.as_ref(), &payload).await;
     if page_call {
         for (_, spec) in resolved.iter_mut() {
             let taken = std::mem::replace(spec, Err(String::new()));
@@ -2621,15 +2713,7 @@ async fn prepare_and_run_batch(
             .executor
             .as_ref()
             .and_then(|selector| serde_json::to_string(selector).ok()),
-        stated: cairn_common::executor_protocol::StatedAdmission::of_batch(
-            resolved.iter().filter_map(|(_, spec)| match spec {
-                Ok(RunSpec::Shell { admission, .. } | RunSpec::Script { admission, .. }) => {
-                    *admission
-                }
-                _ => None,
-            }),
-            sequential,
-        ),
+        stated: batch_statement(&resolved, sequential),
     });
 
     // The node scratch: this batch's `$TMPDIR` wherever it lands. Resolved
@@ -3036,17 +3120,7 @@ async fn prepare_and_run_batch(
                 hermetic_pin: None,
                 hosted_work: cairn_core::internal::fleet::HostedWork::of_batch(
                     template.command_class,
-                    cairn_common::executor_protocol::StatedAdmission::of_batch(
-                        resolved.iter().filter_map(|(_, spec)| match spec {
-                            Ok(
-                                RunSpec::Shell { admission, .. }
-                                | RunSpec::Script { admission, .. },
-                            ) => *admission,
-                            _ => None,
-                        }),
-                        sequential,
-                    )
-                    .as_ref(),
+                    batch_statement(&resolved, sequential).as_ref(),
                 ),
                 template,
             };
@@ -7878,6 +7952,144 @@ mod tests {
                 && lines[0].contains("the command classifies as cargoTest"),
             "{lines:?}"
         );
+
+        // A call-level class is judged against the heaviest command.
+        let call = |class: &str, items: serde_json::Value| {
+            let mut payload = serde_json::json!({"commands": items, "admission": {"class": class}});
+            let mut adjustments = Vec::new();
+            drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
+            (payload, adjustments)
+        };
+        let (payload, lines) = call(
+            "cargoCheck",
+            serde_json::json!([{"command": "true"}, {"command": "cargo test -p x"}]),
+        );
+        assert!(payload.get("admission").is_none(), "{payload}");
+        assert!(
+            lines[0].to_string().contains("`admission.class`")
+                && lines[0]
+                    .to_string()
+                    .contains("commands classify as cargoTest"),
+            "{lines:?}"
+        );
+        let (payload, lines) = call(
+            "releaseBuild",
+            serde_json::json!([{"command": "cargo test -p x"}]),
+        );
+        assert_eq!(payload["admission"]["class"], "releaseBuild");
+        assert!(lines.is_empty(), "{lines:?}");
+        let (payload, lines) = call(
+            "vitest",
+            serde_json::json!([{"code": "x", "interpreter": "python"}]),
+        );
+        assert_eq!(payload["admission"]["class"], "vitest");
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// A raw call taken as `handle_run` takes it, through the grammar, the
+    /// class check, item resolution and the carry: the batch's statement (what
+    /// the ledger records and placement prices) and each resolved item's.
+    async fn stated_through_resolution(
+        orch: &cairn_core::internal::orchestrator::Orchestrator,
+        raw: serde_json::Value,
+    ) -> (
+        Option<cairn_common::executor_protocol::StatedAdmission>,
+        Vec<Option<cairn_common::executor_protocol::StatedAdmission>>,
+    ) {
+        let (mut normalized, mut adjustments) =
+            cairn_common::run_grammar::normalize_run_input(&raw).unwrap();
+        drop_classes_that_do_not_raise(&mut normalized, &mut adjustments);
+        let payload: RunPayload = serde_json::from_value(normalized.clone()).unwrap();
+        let request = McpCallbackRequest {
+            callback_id: None,
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            run_id: None,
+            tool: "run".to_string(),
+            tool_use_id: None,
+            payload: normalized,
+            origin: None,
+        };
+        let resolved = resolve_batch_items(orch, &request, None, &payload).await;
+        let items = resolved
+            .iter()
+            .map(|(_, spec)| match spec {
+                Ok(RunSpec::Shell { admission, .. } | RunSpec::Script { admission, .. }) => {
+                    *admission
+                }
+                _ => None,
+            })
+            .collect();
+        (
+            batch_statement(&resolved, payload.sequential.unwrap_or(false)),
+            items,
+        )
+    }
+
+    /// cairn/9605: a call-level floor survives resolution as the batch's floor,
+    /// never multiplied over parallel items, and raises the items' combined
+    /// floor only when it is larger; item floors alone combine as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_level_floor_is_the_batch_floor_after_resolution() {
+        const GIB: u64 = 1 << 30;
+        let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+        let floor = |(stated, _): &(
+            Option<cairn_common::executor_protocol::StatedAdmission>,
+            Vec<Option<cairn_common::executor_protocol::StatedAdmission>>,
+        )| stated.and_then(|stated| stated.memory_bytes);
+        let items = |gib: [&str; 2]| {
+            serde_json::json!([
+                {"command": "true", "admission": {"memory": gib[0]}},
+                {"command": "echo b", "admission": {"memory": gib[1]}}
+            ])
+        };
+
+        let call_only = stated_through_resolution(
+            &orch,
+            serde_json::json!({
+                "commands": [{"command": "true"}, {"command": "echo b"}],
+                "admission": {"memory": "8GiB", "exclusive": true}
+            }),
+        )
+        .await;
+        assert_eq!(floor(&call_only), Some(8 * GIB));
+        assert!(call_only.0.unwrap().exclusive);
+        assert_eq!(
+            call_only.1[0].and_then(|item| item.memory_bytes),
+            Some(8 * GIB)
+        );
+        assert_eq!(call_only.1[1], None, "it travels on the first item alone");
+
+        let item_only = stated_through_resolution(
+            &orch,
+            serde_json::json!({"commands": items(["2GiB", "3GiB"])}),
+        )
+        .await;
+        assert_eq!(floor(&item_only), Some(5 * GIB), "parallel item floors sum");
+
+        for (call, expected) in [("4GiB", 5), ("8GiB", 8)] {
+            let mixed = stated_through_resolution(
+                &orch,
+                serde_json::json!({
+                    "commands": items(["2GiB", "3GiB"]),
+                    "admission": {"memory": call}
+                }),
+            )
+            .await;
+            assert_eq!(floor(&mixed), Some(expected * GIB), "call {call}");
+        }
+
+        let sequential = stated_through_resolution(
+            &orch,
+            serde_json::json!({
+                "commands": items(["2GiB", "3GiB"]),
+                "admission": {"memory": "4GiB"},
+                "sequential": true
+            }),
+        )
+        .await;
+        assert_eq!(floor(&sequential), Some(4 * GIB));
     }
 
     /// cairn/8888: inline code is classified by its program, never by its

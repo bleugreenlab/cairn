@@ -1,15 +1,18 @@
-//! A `run` item's `admission`: what its caller states about work Cairn cannot
-//! see inside it (cairn/8888), read into one canonical shape before anything
-//! runs.
+//! A `run` call's or item's `admission`: what its caller states about work
+//! Cairn cannot see inside it (cairn/8888), read into one canonical shape
+//! before anything runs. Beside `commands` it is one statement for the whole
+//! batch; on an item it is that item's, and the run handler combines the two
+//! (`StatedAdmission::with_call`).
 //!
 //! The grammar follows tenets 1463 and 1464: a statement is refused only when
 //! it cannot be carried out (a key with no single meaning, a class or size that
 //! names nothing, a floor of zero), and every other mismatch is carried out
 //! and named in an `Adjusted:` line: an alias, a spelling of a class or a size,
 //! a statement that states nothing, a class at or below what the command
-//! already classifies as, and an admission on an item no machine runs.
+//! already classifies as, and an admission on an item, or a batch, no machine
+//! runs.
 //!
-//! The canonical form an item leaves with is
+//! The canonical form a statement leaves with is
 //! `{class: "<wire name>", memory: <bytes>, exclusive: true}`, each key present
 //! only when it states something.
 
@@ -17,7 +20,7 @@ use serde_json::{Map, Value};
 
 use crate::adjustment::{unique_nearest, Adjustment};
 
-/// The item key a statement lives under.
+/// The key a statement lives under, beside `commands` or on an item.
 pub const ADMISSION_KEY: &str = "admission";
 
 /// The keys an `admission` takes.
@@ -79,7 +82,7 @@ pub fn gather_admission(
                     location,
                     format!("`{alias}`"),
                     format!("`{ADMISSION_KEY}`"),
-                    "a run item states its admission under `admission`",
+                    "a run states its admission under `admission`",
                 ));
             }
         }
@@ -117,6 +120,33 @@ pub fn gather_admission(
     }
 }
 
+/// Where a statement was made, which words its `Adjusted:` lines use.
+#[derive(Clone, Copy)]
+enum Scope {
+    Item,
+    Call,
+}
+
+impl Scope {
+    fn unplaced(self) -> &'static str {
+        match self {
+            Self::Item => "only command, inline code and skill-script items are placed on a machine, and this item kind is not",
+            Self::Call => "only command, inline code and skill-script items are placed on a machine, and this batch has none",
+        }
+    }
+
+    fn empty(self) -> &'static str {
+        match self {
+            Self::Item => {
+                "the admission stated nothing, so the item runs as its command classifies"
+            }
+            Self::Call => {
+                "the admission stated nothing, so the batch runs as its commands classify"
+            }
+        }
+    }
+}
+
 /// Read item `index`'s `admission` into its canonical shape, or take it away
 /// when it states nothing, naming each change.
 pub fn normalize_item_admission(
@@ -125,10 +155,54 @@ pub fn normalize_item_admission(
     adjustments: &mut Vec<Adjustment>,
     findings: &mut Vec<String>,
 ) {
-    let Some(raw) = item.remove(ADMISSION_KEY) else {
+    let placed = is_process_item(item);
+    normalize_admission(
+        item,
+        &format!("commands[{index}].{ADMISSION_KEY}"),
+        placed,
+        Scope::Item,
+        adjustments,
+        findings,
+    );
+}
+
+/// Read the call's own `admission`, the statement for its whole batch, into
+/// its canonical shape. It applies when any of `items` is placed on a machine,
+/// or when the call re-runs a recorded batch (`rerun`), whose items are judged
+/// once they are expanded.
+pub fn normalize_call_admission(
+    call: &mut Map<String, Value>,
+    items: &[Value],
+    rerun: bool,
+    adjustments: &mut Vec<Adjustment>,
+    findings: &mut Vec<String>,
+) {
+    let placed = rerun
+        || items
+            .iter()
+            .filter_map(Value::as_object)
+            .any(is_process_item);
+    normalize_admission(
+        call,
+        ADMISSION_KEY,
+        placed,
+        Scope::Call,
+        adjustments,
+        findings,
+    );
+}
+
+fn normalize_admission(
+    map: &mut Map<String, Value>,
+    location: &str,
+    placed: bool,
+    scope: Scope,
+    adjustments: &mut Vec<Adjustment>,
+    findings: &mut Vec<String>,
+) {
+    let Some(raw) = map.remove(ADMISSION_KEY) else {
         return;
     };
-    let location = format!("commands[{index}].{ADMISSION_KEY}");
     let Value::Object(mut admission) = raw.clone() else {
         findings.push(format!(
             "`{location}` must be an object with any of {}",
@@ -217,12 +291,12 @@ pub fn normalize_item_admission(
         }
     }
 
-    if !is_process_item(item) {
+    if !placed {
         adjustments.push(Adjustment::new(
             location,
             compact(&raw),
             "ignored",
-            "only command, inline code and skill-script items are placed on a machine, and this item kind is not",
+            scope.unplaced(),
         ));
         return;
     }
@@ -244,12 +318,12 @@ pub fn normalize_item_admission(
                 location,
                 compact(&raw),
                 "no statement",
-                "the admission stated nothing, so the item runs as its command classifies",
+                scope.empty(),
             ));
         }
         return;
     }
-    item.insert(ADMISSION_KEY.into(), Value::Object(canonical));
+    map.insert(ADMISSION_KEY.into(), Value::Object(canonical));
 }
 
 /// Whether an item runs as a process on a machine: a shell `command`, inline
@@ -488,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_keys_on_an_item_or_a_one_item_call_move_under_admission() {
+    fn bare_keys_move_under_the_admission_of_the_level_they_were_given_at() {
         let (value, lines) = normalized(json!({"commands": [{
             "code": "x", "interpreter": "python",
             "class": "releaseBuild", "memory": "8GiB", "exclusive": true
@@ -501,31 +575,120 @@ mod tests {
 
         let (value, lines) = normalized(json!({
             "commands": [{"code": "x", "interpreter": "python"}],
-            "admission": {"memory": "8GiB"}
-        }));
-        assert_eq!(
-            value["commands"][0]["admission"],
-            json!({"memory": 8 * GIB})
-        );
-        assert!(lines[0].contains("commands[0].admission"), "{lines:?}");
-
-        let (value, _) = normalized(json!({
-            "commands": [{"code": "x", "interpreter": "python"}],
             "exclusive": true
         }));
+        assert_eq!(value["admission"], json!({"exclusive": true}));
+        assert!(value["commands"][0].get("admission").is_none(), "{value}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("`exclusive` → `admission.exclusive`"),
+            "{lines:?}"
+        );
+    }
+
+    /// The two-item call every SDK's test sends reads into the call-level
+    /// statement the fixture names, with no line and its items untouched.
+    #[test]
+    fn a_call_level_admission_is_canonical_over_any_number_of_items() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../../fixtures/run-admission/call.json"))
+                .unwrap();
+        let (value, lines) = normalized(fixture["call"].clone());
+        assert_eq!(value["admission"], fixture["canonical"]);
+        assert_eq!(value["commands"], fixture["call"]["commands"]);
+        assert!(lines.is_empty(), "{lines:?}");
+
+        let (value, lines) = normalized(json!({
+            "commands": [{"code": "x", "interpreter": "python"}],
+            "admission": {"memory": "8GiB"}
+        }));
+        assert_eq!(value["admission"], json!({"memory": 8 * GIB}));
+        assert!(value["commands"][0].get("admission").is_none(), "{value}");
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// A call's statement and its items' own are separate statements the run
+    /// handler combines, so items that differ are never a conflict.
+    #[test]
+    fn a_call_level_and_differing_item_level_admissions_are_both_kept() {
+        let (value, lines) = normalized(json!({
+            "commands": [
+                {"command": "a", "admission": {"memory": "2GiB"}},
+                {"command": "b", "admission": {"class": "cargoTest"}}
+            ],
+            "admission": {"memory": "8GiB", "exclusive": true}
+        }));
+        assert_eq!(
+            value["admission"],
+            json!({"memory": 8 * GIB, "exclusive": true})
+        );
         assert_eq!(
             value["commands"][0]["admission"],
-            json!({"exclusive": true})
+            json!({"memory": 2 * GIB})
+        );
+        assert_eq!(
+            value["commands"][1]["admission"],
+            json!({"class": "cargoTest"})
+        );
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_call_level_admission_reads_its_spellings_and_refusals_at_its_own_location() {
+        let (value, lines) = normalized(json!({
+            "commands": [{"command": "a"}, {"command": "b"}],
+            "admission": {"mem": "16 GiB"}
+        }));
+        assert_eq!(value["admission"], json!({"memory": 16 * GIB}));
+        assert!(
+            lines[0].contains("admission.mem") && lines[0].contains("`memory`"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("`admission.memory`"), "{lines:?}");
+
+        let call = |admission: Value| json!({"commands": [{"command": "a"}, {"command": "b"}], "admission": admission});
+        for (admission, location) in [
+            (json!({"class": "other"}), "`admission.class`"),
+            (json!({"memory": 0}), "`admission.memory`"),
+            (json!({"priority": 1}), "`admission.priority`"),
+        ] {
+            let error = refused(call(admission));
+            assert!(error.contains(location), "{error}");
+        }
+
+        let (value, lines) = normalized(json!({
+            "commands": [{"command": "a"}],
+            "admission": {"exclusive": false}
+        }));
+        assert!(value.get("admission").is_none(), "{value}");
+        assert!(
+            lines[0].contains("the batch runs as its commands classify"),
+            "{lines:?}"
         );
     }
 
     #[test]
-    fn a_batch_level_admission_over_several_items_is_refused_naming_the_item_level() {
-        let error = refused(json!({
-            "commands": [{"command": "a"}, {"command": "b"}],
-            "admission": {"exclusive": true}
-        }));
-        assert!(error.contains("`admission` is an item option"), "{error}");
+    fn a_call_level_admission_over_no_placed_item_is_ignored_and_named() {
+        for item in [
+            json!({"target": "cairn://mcp/axon/click"}),
+            json!({"waitFor": {"duration": "3m"}}),
+            json!({"code": "x", "interpreter": "python", "repl": "r"}),
+        ] {
+            let (value, lines) = normalized(json!({
+                "commands": [item],
+                "admission": {"memory": "8GiB"}
+            }));
+            assert!(value.get("admission").is_none(), "{value}");
+            assert!(
+                lines[0].contains("`admission`") && lines[0].contains("this batch has none"),
+                "{lines:?}"
+            );
+        }
+        // A re-run's recorded items are judged once they are expanded.
+        let rerun = json!({"from": "cairn:~/batches/5", "admission": {"memory": "8GiB"}});
+        let (value, lines) = normalized(rerun);
+        assert_eq!(value["admission"], json!({"memory": 8 * GIB}));
+        assert!(lines.is_empty(), "{lines:?}");
     }
 
     #[test]

@@ -190,8 +190,56 @@ pub(super) fn rebuild(
             stored.grants
         },
         conflict_markers_reason: call.conflict_markers_reason.clone(),
+        admission: call.admission.or(stored.admission),
     };
+    let payload = judge_admission_over_items(payload, &mut adjustments)?;
     Ok((payload, adjustments))
+}
+
+/// A re-run's admission judged against the items it will actually run, as a
+/// fresh call's is judged against its own: the grammar defers a `from` call's
+/// call-level statement until its recorded items are known. It is ignored
+/// over a batch with no process item, and a call-level class at or below what
+/// the (possibly patched) commands classify as is taken off, each with an
+/// `Adjusted:` line. The recorded items' own statements are carried as
+/// recorded: a patch that makes one redundant now may be undone by the next.
+fn judge_admission_over_items(
+    payload: RunPayload,
+    adjustments: &mut Vec<Adjustment>,
+) -> Result<RunPayload, String> {
+    let mut value = serde_json::to_value(&payload).map_err(|error| error.to_string())?;
+    if let Some(call) = value.as_object_mut() {
+        // A serialized item names its absent keys as null; the grammar reads
+        // which keys an item has.
+        let items: Vec<serde_json::Value> = call
+            .get("commands")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|item| match item {
+                serde_json::Value::Object(item) => serde_json::Value::Object(
+                    item.iter()
+                        .filter(|(_, value)| !value.is_null())
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                ),
+                other => other.clone(),
+            })
+            .collect();
+        let mut findings = Vec::new();
+        cairn_common::run_admission::normalize_call_admission(
+            call,
+            &items,
+            false,
+            adjustments,
+            &mut findings,
+        );
+        if !findings.is_empty() {
+            return Err(findings.join("\n"));
+        }
+    }
+    super::drop_call_class_that_does_not_raise(&mut value, adjustments);
+    serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
 /// Which text of an item a patch edits: its shell `command` or inline `code`.
@@ -308,6 +356,86 @@ mod tests {
         call["from"] = json!("cairn:~/batches/5");
         let grants_given = call.get("grants").is_some();
         rebuild(stored(), &payload(call), grants_given, "cairn:~/batches/5")
+    }
+
+    /// A recorded batch's call-level admission is inherited like its machine,
+    /// and a re-run that states its own replaces it.
+    #[test]
+    fn a_rerun_inherits_the_call_admission_unless_it_states_one() {
+        let mut recorded = stored();
+        recorded.admission = Some(serde_json::from_value(json!({"memory": 8_u64 << 30})).unwrap());
+        let admission = |call: serde_json::Value| {
+            let mut call = call;
+            call["from"] = json!("cairn:~/batches/5");
+            let (run, _) =
+                rebuild(recorded.clone(), &payload(call), false, "cairn:~/batches/5").unwrap();
+            serde_json::to_value(run.admission).unwrap()
+        };
+        assert_eq!(admission(json!({})), json!({"memory": 8_u64 << 30}));
+        assert_eq!(
+            admission(json!({"admission": {"exclusive": true}})),
+            json!({"exclusive": true})
+        );
+    }
+
+    /// A re-run's admission is judged against the expanded items, as a fresh
+    /// call's is: ignored over a batch no machine runs, and a class the
+    /// commands already reach taken off, each named.
+    #[test]
+    fn a_rerun_judges_its_admission_against_the_items_it_runs() {
+        let rebuilt = |stored: serde_json::Value, admission: serde_json::Value| {
+            let call = payload(json!({"from": "cairn:~/batches/5", "admission": admission}));
+            let (run, adjustments) =
+                rebuild(payload(stored), &call, false, "cairn:~/batches/5").unwrap();
+            let lines: Vec<String> = adjustments.iter().map(ToString::to_string).collect();
+            (serde_json::to_value(run.admission).unwrap(), lines)
+        };
+
+        let (admission, lines) = rebuilt(
+            json!({"commands": [{"waitFor": {"duration": "3m"}}]}),
+            json!({"memory": 8_u64 << 30}),
+        );
+        assert_eq!(admission, serde_json::Value::Null);
+        assert!(
+            lines.len() == 1 && lines[0].contains("this batch has none"),
+            "{lines:?}"
+        );
+
+        let (admission, lines) = rebuilt(
+            json!({"commands": [{"command": "cargo test -p x"}]}),
+            json!({"class": "cargoCheck", "memory": 8_u64 << 30}),
+        );
+        assert_eq!(admission, json!({"memory": 8_u64 << 30}));
+        assert!(
+            lines.len() == 1 && lines[0].contains("`admission.class`"),
+            "{lines:?}"
+        );
+
+        // A recorded item's own class is kept even when a patch makes its
+        // command reach it, so patching the command back keeps the class.
+        let stored = json!({"commands": [
+            {"command": "./build.sh", "admission": {"class": "cargoTest"}}
+        ]});
+        let call = payload(json!({
+            "from": "cairn:~/batches/5",
+            "patch": [{"old_string": "./build.sh", "new_string": "cargo test -p x"}]
+        }));
+        let (run, adjustments) =
+            rebuild(payload(stored), &call, false, "cairn:~/batches/5").unwrap();
+        assert_eq!(run.commands[0].command.as_deref(), Some("cargo test -p x"));
+        assert_eq!(
+            serde_json::to_value(run.commands[0].admission).unwrap(),
+            json!({"class": "cargoTest"})
+        );
+        assert!(adjustments.is_empty(), "{adjustments:?}");
+
+        // A statement the items need passes through without a line.
+        let (admission, lines) = rebuilt(
+            json!({"commands": [{"code": "x", "interpreter": "python"}]}),
+            json!({"class": "releaseBuild"}),
+        );
+        assert_eq!(admission, json!({"class": "releaseBuild"}));
+        assert!(lines.is_empty(), "{lines:?}");
     }
 
     #[test]

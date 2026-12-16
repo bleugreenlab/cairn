@@ -21,7 +21,13 @@ pub const RUN_CALL_KEYS: &[&str] = &[
     "conflict_markers_reason",
     "from",
     "patch",
+    crate::run_admission::ADMISSION_KEY,
 ];
+
+/// Keys valid both beside `commands` and inside an item, each with its own
+/// meaning at each level, so neither relocation moves them: a call-level
+/// `admission` states the whole batch's and an item's states that item's.
+const BOTH_LEVEL_KEYS: &[&str] = &[crate::run_admission::ADMISSION_KEY];
 
 /// Keys one entry of a re-run's `patch` accepts.
 pub const RUN_PATCH_KEYS: &[&str] = &["old_string", "new_string", "replace_all", "item"];
@@ -96,7 +102,10 @@ pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), Stri
             Vec::new()
         }
     };
-    for key in RUN_ITEM_KEYS {
+    for key in RUN_ITEM_KEYS
+        .iter()
+        .filter(|key| !BOTH_LEVEL_KEYS.contains(key))
+    {
         // A re-run names no items of its own: its call-level `timeout` sets
         // every recorded item's, so it stays beside `from`.
         if rerun && !had_commands && *key == "timeout" {
@@ -185,7 +194,18 @@ pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), Stri
         }
     }
 
-    for key in RUN_CALL_KEYS.iter().filter(|key| **key != "commands") {
+    crate::run_admission::normalize_call_admission(
+        call,
+        &items,
+        rerun && !had_commands,
+        &mut adjustments,
+        &mut findings,
+    );
+
+    for key in RUN_CALL_KEYS
+        .iter()
+        .filter(|key| **key != "commands" && !BOTH_LEVEL_KEYS.contains(key))
+    {
         let values: Vec<(usize, Value)> = items
             .iter()
             .enumerate()

@@ -11664,6 +11664,13 @@ pub struct LearnedResourceEstimate {
 /// The combination is unchanged and nothing is serialized differently, so a
 /// runner gets nothing wrong from an older executor.
 ///
+/// cairn/9605 does not move the number. A `run` call may state `admission`
+/// beside `commands`, and the runner carries that statement onto the batch's
+/// first process item ([`StatedAdmission::carry_call`]) through the
+/// `statedAdmission` every [`ProcessBatchItem`] already has. No field or
+/// frame changes and [`ProcessBatch::stated_admission`] combines as before,
+/// so a runner gets nothing wrong from an older executor.
+///
 /// Version 198 (cairn/8888) lets a `run` item state the admission of work
 /// the executor cannot see inside it. [`ProcessBatchItem`] gains a defaulted
 /// `statedAdmission` ([`StatedAdmission`]), [`ResourceReservation`] a
@@ -14922,6 +14929,72 @@ impl StatedAdmission {
             exclusive: stated.iter().any(|stated| stated.exclusive),
             companion_group: stated.iter().find_map(|stated| stated.companion_group),
         })
+    }
+
+    /// A batch's statement once its call states one beside `commands`
+    /// (cairn/9605): the heavier class, the larger of the call's floor and
+    /// the items' combined floor ([`Self::of_batch`]), and exclusive when
+    /// either is. A call's floor is the whole batch's, so it never adds to
+    /// the items' own.
+    pub fn with_call(items: Option<Self>, call: Option<Self>) -> Option<Self> {
+        let call = call.filter(|call| !call.is_empty());
+        let items = items.filter(|items| !items.is_empty());
+        let (items, call) = match (items, call) {
+            (None, None) => return None,
+            (Some(only), None) | (None, Some(only)) => return Some(only),
+            (Some(items), Some(call)) => (items, call),
+        };
+        Some(Self {
+            class: match (items.class, call.class) {
+                (Some(a), Some(b)) => Some(a.heavier(b)),
+                (a, b) => a.or(b),
+            },
+            memory_bytes: items.memory_bytes.max(call.memory_bytes),
+            exclusive: items.exclusive || call.exclusive,
+            companion_group: items.companion_group.or(call.companion_group),
+        })
+    }
+
+    /// Carry a call's statement onto its batch's process items, so the
+    /// items' statements combine ([`Self::of_batch`]) into exactly
+    /// [`Self::with_call`] of theirs and the call's. Every reader of a
+    /// batch's statement, the runner's pricing and the executor alike, reads
+    /// the items, so the call's statement travels on them and the wire is
+    /// unchanged. It lands on the first item: its class and exclusive hold
+    /// there, and its floor raises that item's by what the items' combined
+    /// floor falls short of it. With no item, there is nothing to carry it.
+    pub fn carry_call<'a>(
+        call: Option<Self>,
+        items: impl IntoIterator<Item = &'a mut Option<Self>>,
+        sequential: bool,
+    ) {
+        let Some(call) = call.filter(|call| !call.is_empty()) else {
+            return;
+        };
+        let mut items: Vec<&mut Option<Self>> = items.into_iter().collect();
+        let combined = Self::of_batch(items.iter().filter_map(|item| **item), sequential);
+        let Some(first) = items.first_mut() else {
+            return;
+        };
+        let target = first.get_or_insert_with(Self::default);
+        if let Some(class) = call.class {
+            target.class = Some(target.class.map_or(class, |own| own.heavier(class)));
+        }
+        target.exclusive |= call.exclusive;
+        target.companion_group = target.companion_group.or(call.companion_group);
+        if let Some(floor) = call.memory_bytes {
+            let combined = combined
+                .and_then(|combined| combined.memory_bytes)
+                .unwrap_or(0);
+            if floor > combined {
+                let own = target.memory_bytes.unwrap_or(0);
+                target.memory_bytes = Some(if sequential {
+                    own.max(floor)
+                } else {
+                    own + (floor - combined)
+                });
+            }
+        }
     }
 }
 
@@ -42640,6 +42713,74 @@ mod stated_admission_tests {
             parallel.stated_admission().unwrap().memory_bytes,
             Some(36 << 30)
         );
+    }
+
+    /// cairn/9605: a call's statement combines with its items' as the
+    /// heavier class, the larger floor and either hold, and carried onto the
+    /// items it combines into exactly that.
+    #[test]
+    fn a_call_statement_combines_with_its_items_and_travels_on_them() {
+        use crate::executor_protocol::StatedAdmission;
+        const GIB: u64 = 1 << 30;
+        let stated = |class: Option<CellCommandClass>, gib: Option<u64>, exclusive: bool| {
+            Some(StatedAdmission {
+                class,
+                memory_bytes: gib.map(|gib| gib * GIB),
+                exclusive,
+                companion_group: None,
+            })
+        };
+        assert_eq!(StatedAdmission::with_call(None, None), None);
+        let call = stated(Some(CellCommandClass::CargoTest), Some(8), false);
+        assert_eq!(StatedAdmission::with_call(None, call), call);
+        assert_eq!(StatedAdmission::with_call(call, None), call);
+        assert_eq!(
+            StatedAdmission::with_call(
+                stated(Some(CellCommandClass::ReleaseBuild), Some(4), false),
+                stated(Some(CellCommandClass::CargoCheck), Some(8), true),
+            ),
+            stated(Some(CellCommandClass::ReleaseBuild), Some(8), true),
+            "the floor is the larger, never the sum"
+        );
+
+        let call_statements = [
+            None,
+            stated(None, Some(8), false),
+            stated(Some(CellCommandClass::Build), Some(3), true),
+            stated(Some(CellCommandClass::ReleaseBuild), None, false),
+        ];
+        let item_sets: [Vec<Option<StatedAdmission>>; 5] = [
+            vec![],
+            vec![None, None],
+            vec![stated(None, Some(2), false), stated(None, Some(3), false)],
+            vec![
+                None,
+                stated(Some(CellCommandClass::CargoTest), Some(12), false),
+            ],
+            vec![stated(Some(CellCommandClass::Vitest), None, true)],
+        ];
+        for call in call_statements {
+            for items in &item_sets {
+                for sequential in [false, true] {
+                    let expected = StatedAdmission::with_call(
+                        StatedAdmission::of_batch(items.iter().flatten().copied(), sequential),
+                        call,
+                    );
+                    let mut carried = items.clone();
+                    StatedAdmission::carry_call(call, carried.iter_mut(), sequential);
+                    let combined =
+                        StatedAdmission::of_batch(carried.iter().flatten().copied(), sequential);
+                    if items.is_empty() {
+                        assert_eq!(combined, None);
+                    } else {
+                        assert_eq!(
+                            combined, expected,
+                            "call {call:?} over {items:?}, sequential {sequential}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

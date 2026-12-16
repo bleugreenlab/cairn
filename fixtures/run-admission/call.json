@@ -1,0 +1,11 @@
+{
+  "description": "A two-item run call stating one admission for its whole batch beside `commands` (cairn/9605), as every SDK sends it, and the canonical statement the run grammar (cairn_common::run_admission) reads it into, with no adjustment and its items untouched. The Rust, TypeScript and Python SDK tests each read this file, so the three wire shapes cannot drift apart.",
+  "call": {
+    "commands": [
+      { "command": "true" },
+      { "code": "print(1)", "interpreter": "python" }
+    ],
+    "admission": { "class": "releaseBuild", "memory": "19GiB", "exclusive": true }
+  },
+  "canonical": { "class": "releaseBuild", "memory": 20401094656, "exclusive": true }
+}

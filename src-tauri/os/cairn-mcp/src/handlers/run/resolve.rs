@@ -22,9 +22,29 @@ pub(super) async fn resolve_run_item(
     // The grammar left an admission only on an item that runs as a process,
     // so it lands on exactly the specs a machine runs.
     if let Ok(RunSpec::Shell { admission, .. } | RunSpec::Script { admission, .. }) = &mut spec {
-        *admission = item.admission.map(super::types::RunItemAdmission::stated);
+        *admission = item.admission.map(super::types::RunAdmission::stated);
     }
     (header, spec)
+}
+
+/// Carry the call's own `admission`, the statement for its whole batch, onto
+/// the resolved process items, where every reader of a batch's statement
+/// finds it ([`cairn_common::executor_protocol::StatedAdmission::carry_call`]).
+pub(super) fn carry_call_admission(
+    resolved: &mut [(String, Result<RunSpec, String>)],
+    call: Option<super::types::RunAdmission>,
+    sequential: bool,
+) {
+    cairn_common::executor_protocol::StatedAdmission::carry_call(
+        call.map(super::types::RunAdmission::stated),
+        resolved.iter_mut().filter_map(|(_, spec)| match spec {
+            Ok(RunSpec::Shell { admission, .. } | RunSpec::Script { admission, .. }) => {
+                Some(admission)
+            }
+            _ => None,
+        }),
+        sequential,
+    );
 }
 
 async fn resolve_run_item_spec(
