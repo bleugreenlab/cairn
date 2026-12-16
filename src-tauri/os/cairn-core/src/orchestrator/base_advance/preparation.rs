@@ -1196,7 +1196,7 @@ pub async fn prepare_branch(
             }
         }
         if let (true, false, Some(owner)) = (prepared.advanced, caller_reserved, carried_owner) {
-            if let Err(error) = super::publish_carried_branch(
+            match super::publish_carried_branch(
                 orch,
                 &prepared.project_id,
                 &owner,
@@ -1206,11 +1206,31 @@ pub async fn prepare_branch(
             )
             .await
             {
-                log::warn!("the carried `{branch}` was not published: {error}");
-                prepared.warnings.push(format!(
-                    "`{branch}` was carried onto its base, but an open pull request needs it on \
-                     origin and publishing it failed: {error}"
-                ));
+                Ok(published) => {
+                    // A submitted head carried onto the new base stays
+                    // submitted, as the next generation.
+                    if let Ok(db) =
+                        crate::execution::routing::owning_db_for_job(&orch.db, &owner).await
+                    {
+                        crate::merge_requests::submission::carry(
+                            orch,
+                            &db,
+                            &owner,
+                            &prepared.head_before,
+                            &prepared.head_after,
+                            &prepared.base_commit,
+                            published,
+                        )
+                        .await;
+                    }
+                }
+                Err(error) => {
+                    log::warn!("the carried `{branch}` was not published: {error}");
+                    prepared.warnings.push(format!(
+                        "`{branch}` was carried onto its base, but an open pull request needs it \
+                         on origin and publishing it failed: {error}"
+                    ));
+                }
             }
         }
     }

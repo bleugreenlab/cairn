@@ -280,6 +280,101 @@ pub(super) fn landing_resolution(landing: &DefaultLanding) -> Landed<'_> {
     }
 }
 
+fn short_oid(oid: &str) -> &str {
+    &oid[..oid.len().min(12)]
+}
+
+/// The head a submission-gated producer's change may land at: its current
+/// submission's, while both the pull request's cached head and the job's
+/// logical head are that head and every gate lane passed there. `None` for a
+/// job outside the submission contract; `Some(Err)` names why landing is
+/// refused.
+async fn submitted_landing_head(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    producer_job_id: &str,
+    mr_id: &str,
+) -> Option<Result<String, String>> {
+    use cairn_db::storage::pr_submissions;
+    match pr_submissions::job_is_gated(db, producer_job_id).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            return Some(Err(format!(
+                "whether this change has a submitted head could not be read ({error})"
+            )))
+        }
+    }
+    let current = match pr_submissions::current_for_job(db, producer_job_id).await {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            return Some(Err(
+                "no head of this change has been submitted for review; the producer writes \
+                 create-pr to submit its committed head"
+                    .to_string(),
+            ))
+        }
+        Err(error) => {
+            return Some(Err(format!(
+                "the submitted head could not be read ({error})"
+            )))
+        }
+    };
+    let head = current.head.head_oid;
+    let cached = db
+        .query_opt_text(
+            "SELECT head_sha FROM merge_requests WHERE id = ?1",
+            (mr_id.to_string(),),
+        )
+        .await
+        .ok()
+        .flatten();
+    let unsubmitted = |what: &str, at: &str| {
+        Err(format!(
+            "{what} is `{}`, not the submitted head `{}` (generation {}); the producer writes \
+             create-pr to submit the head it means to land",
+            short_oid(at),
+            short_oid(&head),
+            current.head.generation
+        ))
+    };
+    if let Some(cached) = cached.filter(|cached| *cached != head) {
+        return Some(unsubmitted("the pull request's head", &cached));
+    }
+    // The check ledger answers for the job's logical head, so the gate lanes
+    // judge the submitted head only while the branch is at it.
+    match cairn_core::execution::cache::resolve_job_logical_head(orch, producer_job_id).await {
+        Ok(logical) if logical != head => return Some(unsubmitted("the branch's head", &logical)),
+        Ok(_) => {}
+        Err(error) => {
+            return Some(Err(format!(
+                "the branch's head could not be read to compare with the submitted head ({error})"
+            )))
+        }
+    }
+    let lanes = match cairn_core::execution::checks_status::node_check_statuses(
+        orch,
+        producer_job_id,
+    )
+    .await
+    {
+        Some(lanes) => lanes,
+        None => {
+            return Some(Err(
+                "the check ledger could not be read, so the submitted head's gate checks are \
+                 unproven"
+                    .to_string(),
+            ))
+        }
+    };
+    let refusals = super::readiness::submitted_gate_refusals(&lanes, &head);
+    Some(if refusals.is_empty() {
+        Ok(head)
+    } else {
+        Err(refusals.join("; "))
+    })
+}
+
 /// [`merge_pr_for_job`] for a person in the app: the same merge and reply,
 /// with what they must know carried as typed notices rather than left inside
 /// the agent's prose.
@@ -549,6 +644,48 @@ async fn merge_pr_for_job_past_barrier(
     let verified_head = pin_bump
         .as_ref()
         .map(|evidence| evidence.head_commit.clone());
+    // An agent lands a submission-gated change only at its current
+    // submission, the exact head its review and handoff lanes judged, once
+    // every gate lane passed there; every landing route then binds its
+    // prepared source to that head, so a head that moved fails at the
+    // landing boundary. The operator's own merge is not gated here (tenets
+    // 1359 and 1500).
+    let mut submitted_head = None;
+    if replies_with_lanes {
+        if let Some(submitted) =
+            submitted_landing_head(orch, &db, &merge_context.mr.job_id, &merge_context.mr.mr_id)
+                .await
+        {
+            let refusal = match submitted {
+                Err(refusal) => Some(refusal),
+                Ok(head) => {
+                    submitted_head = Some(head);
+                    None
+                }
+            };
+            if let Some(refusal) = refusal {
+                journal_merge_attempt_terminal(
+                    &db,
+                    MergeAttemptJournal {
+                        attempt_id: &attempt_id,
+                        project_id: &merge_context.project_id,
+                        merge_request_id: Some(&merge_context.mr.mr_id),
+                        job_id,
+                        target_ref: &merge_context.target_branch,
+                        source_ref: &merge_context.source_branch,
+                        policy_json: &stored_policy,
+                    },
+                    "violation",
+                    Some(&format!("submission: {refusal}")),
+                )
+                .await?;
+                return Err(format!(
+                    "Refusing to merge `{}`: {refusal}.",
+                    merge_context.source_branch
+                ));
+            }
+        }
+    }
     let pin_bump_detail = pin_bump.as_ref().map(ToString::to_string);
     let approval_enrollment = match gate {
         BaseMergeGate::Unavailable(refusal) => return Err(refusal),
@@ -684,8 +821,9 @@ async fn merge_pr_for_job_past_barrier(
                                 job_id,
                                 target_ref: &journal_target_ref,
                                 source_ref: &journal_source_ref,
-                                policy_json: &stored_policy,
+                                    policy_json: &stored_policy,
                             },
+                            submitted_head: submitted_head.as_deref(),
                         },
                     )
                 })
@@ -712,7 +850,10 @@ async fn merge_pr_for_job_past_barrier(
                         job_id,
                         &subject,
                         &method,
-                        verified_head.as_deref(),
+                        Some(super::default_landing::HeadPins {
+                            verified: verified_head.as_deref(),
+                            submitted: submitted_head.as_deref(),
+                        }),
                         &journal,
                     )
                 })
@@ -755,6 +896,7 @@ async fn merge_pr_for_job_past_barrier(
                 source_ref: &journal_source_ref,
                 policy_json: &stored_policy,
             },
+            submitted_head.as_deref(),
         )
         .await?;
         published = landed.published.clone();

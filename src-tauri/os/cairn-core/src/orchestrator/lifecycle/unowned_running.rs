@@ -279,7 +279,7 @@ fn unowned_push_key(node_uri: &str) -> String {
 /// Every job that reads running on an open session of a canonical execution on
 /// an unresolved issue, with no live turn and no pending wait. Workflows are
 /// excluded: a workflow run is one-shot and its caller owns its outcome.
-const CANDIDATE_SQL: &str = concat!(
+pub(crate) const CANDIDATE_SQL: &str = concat!(
     "SELECT j.id, j.current_session_id, i.id, p.key, i.number, e.seq,
             j.uri_segment, j.parent_job_id IS NULL
               AND (i.parent_issue_id IS NOT NULL OR i.parent_thread_id IS NOT NULL)

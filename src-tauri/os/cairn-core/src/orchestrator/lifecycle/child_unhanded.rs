@@ -241,19 +241,93 @@ fn closing_and_todos(facts: &UnhandedFacts) -> String {
     said
 }
 
+/// What a marked child has not handed off.
+enum Unhanded {
+    /// Its declared terminal artifact, by name.
+    Artifact(String),
+    /// A submission-gated child's committed head `head` (the one its last
+    /// steer named), with its current submission's head and generation.
+    Submission {
+        head: Option<String>,
+        submitted: Option<(String, i64)>,
+    },
+}
+
+impl Unhanded {
+    /// The gerund phrase for what the turn ended without, and the past
+    /// participle for what the child has not done.
+    fn phrases(&self) -> (String, String) {
+        match self {
+            Self::Artifact(what) => (format!("writing `{what}`"), format!("handed off `{what}`")),
+            Self::Submission { head, submitted } => {
+                let head = match head {
+                    Some(head) => format!("its committed head `{}`", short_oid(head)),
+                    None => "its committed head".to_string(),
+                };
+                let current = match submitted {
+                    Some((oid, generation)) => format!(
+                        "the submitted head is `{}` (generation {generation})",
+                        short_oid(oid)
+                    ),
+                    None => "nothing is submitted yet".to_string(),
+                };
+                (
+                    format!("submitting {head} for review ({current})"),
+                    format!("submitted {head} for review ({current})"),
+                )
+            }
+        }
+    }
+}
+
+fn short_oid(oid: &str) -> &str {
+    &oid[..oid.len().min(12)]
+}
+
+/// A submission-gated child still marked idle without handoff, as the notice
+/// names it. Its artifact exists and it rests Idle, so the missing-output
+/// reader never lists it; what it owes is a submission of its head. `None`
+/// for a child outside the submission contract, or one no longer marked.
+async fn unsubmitted(db: &LocalDb, job_id: &str) -> Option<Unhanded> {
+    use crate::storage::RowExt;
+    let head = db
+        .query_opt(
+            concat!(
+                "SELECT j.handoff_followup_head FROM jobs j
+                   JOIN issues i ON i.id = j.issue_id
+                  WHERE j.id = ?1 AND j.submission_gate = 1
+                    AND j.handoff_unwritten_at IS NOT NULL
+                    AND j.status IN ('idle', 'blocked')
+                    AND i.status NOT IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ")"
+            ),
+            (job_id.to_string(),),
+            |row| row.opt_text(0),
+        )
+        .await
+        .ok()??;
+    let submitted = cairn_db::storage::pr_submissions::current_for_job(db, job_id)
+        .await
+        .ok()?
+        .map(|current| (current.head.head_oid, current.head.generation));
+    Some(Unhanded::Submission { head, submitted })
+}
+
 /// The notice for a child still marked, by why it was marked.
-fn standing_body(node_uri: &str, what: &str, facts: &UnhandedFacts) -> String {
+fn standing_body(node_uri: &str, unhanded: &Unhanded, facts: &UnhandedFacts) -> String {
     use crate::messages::cut_turn::{cut_by, what_happened, what_next, NOTHING_CONTINUED};
+    let (without, not_done) = unhanded.phrases();
     match facts.reason {
         UnwrittenReason::Quiet => format!(
-            "Child `{node_uri}` is idle without handoff: a turn ended without writing `{what}`, \
+            "Child `{node_uri}` is idle without handoff: a turn ended without {without}, \
              Cairn reminded it, and a later turn ended without it, with no new commits and \
              nothing it is waiting on.{said} Nothing will resume it automatically. Message it to \
              continue or finish, or replace or close it.",
             said = closing_and_todos(facts)
         ),
         UnwrittenReason::ProgressCap => format!(
-            "Child `{node_uri}` has not handed off `{what}`. After its first reminder Cairn \
+            "Child `{node_uri}` has not {not_done}. After its first reminder Cairn \
              followed up {n} more times, each because a turn made commits or was cut off, and \
              with none left, the turn it was marked on made commits again without handing \
              off.{said} It \
@@ -281,7 +355,7 @@ fn standing_body(node_uri: &str, what: &str, facts: &UnhandedFacts) -> String {
                 format!("{cut}, {NOTHING_CONTINUED}")
             };
             format!(
-                "Child `{node_uri}` has not handed off `{what}`: {happened}. {}",
+                "Child `{node_uri}` has not {not_done}: {happened}. {}",
                 what_next(Some(node_uri))
             )
         }
@@ -301,19 +375,23 @@ pub async fn render_unhanded_push_body(
         .unwrap_or_else(|_| orch.db.local.clone());
     let standing = match job_for_node_uri(&db, node_uri).await {
         Some(job_id) => {
-            let missing = crate::execution::missing_output::blocked_on_output(
-                &db,
-                ApprovalScope::Jobs(vec![job_id.clone()]),
-            )
-            .await
-            .ok()
-            .and_then(|blocked| blocked.into_iter().next())
-            .filter(|missing| missing.unhanded_since.is_some());
-            match missing {
-                Some(missing) => {
+            let unhanded = match unsubmitted(&db, &job_id).await {
+                Some(unsubmitted) => Some(unsubmitted),
+                None => crate::execution::missing_output::blocked_on_output(
+                    &db,
+                    ApprovalScope::Jobs(vec![job_id.clone()]),
+                )
+                .await
+                .ok()
+                .and_then(|blocked| blocked.into_iter().next())
+                .filter(|missing| missing.unhanded_since.is_some())
+                .map(|missing| Unhanded::Artifact(missing.what().to_string())),
+            };
+            match unhanded {
+                Some(unhanded) => {
                     unhanded_facts(&db, &job_id, recipient_job_id, &unhanded_push_key(node_uri))
                         .await
-                        .map(|facts| (missing, facts))
+                        .map(|facts| (unhanded, facts))
                 }
                 None => None,
             }
@@ -321,7 +399,7 @@ pub async fn render_unhanded_push_body(
         None => None,
     };
     Some(match standing {
-        Some((missing, facts)) => standing_body(node_uri, missing.what(), &facts),
+        Some((unhanded, facts)) => standing_body(node_uri, &unhanded, &facts),
         None => format!(
             "Child `{node_uri}` was reported idle without handoff. It is no longer in that state: \
              it has written its handoff, started another turn, or its issue has resolved. Nothing \

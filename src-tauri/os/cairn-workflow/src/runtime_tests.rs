@@ -1351,6 +1351,22 @@ async fn a_publish_edge_opens_the_pr_mid_turn_and_the_builder_rests_idle() {
     assert!(!dispatched(&effects), "nothing published yet");
 
     host.owning.execute_script("INSERT INTO artifacts(id,job_id,artifact_type,schema_version,data,version,output_name,created_at,updated_at,confirmed) VALUES('pr-artifact','builder-job','create-pr',1,'{\"title\":\"T\",\"body\":\"B\"}',1,'create-pr',3,3,1);").await.unwrap();
+    // The artifact write's own recompute: the builder is mid-turn, so it
+    // announces nothing. The PR is released by the reduction alone.
+    let mid_turn = host
+        .owning
+        .write(|conn| {
+            Box::pin(async move {
+                advancement::recompute_execution_jobs_conn(conn, "exec", &HashSet::new()).await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(
+        mid_turn.changes.is_empty(),
+        "publishing moves no job status: {:?}",
+        mid_turn.changes
+    );
     let (_, effects) = effects::dag::reduce_dag(&runtime, "exec").await.unwrap();
     assert!(
         dispatched(&effects),
@@ -1372,7 +1388,8 @@ async fn a_publish_edge_opens_the_pr_mid_turn_and_the_builder_rests_idle() {
         )
         .await
         .unwrap();
-    host.owning
+    let turn_end = host
+        .owning
         .write(|conn| {
             Box::pin(async move {
                 advancement::recompute_execution_jobs_conn(conn, "exec", &HashSet::new()).await
@@ -1380,10 +1397,23 @@ async fn a_publish_edge_opens_the_pr_mid_turn_and_the_builder_rests_idle() {
         })
         .await
         .unwrap();
+    assert!(
+        turn_end
+            .changes
+            .iter()
+            .all(|change| change.to != models::JobStatus::Complete),
+        "the builder never announces Complete: {:?}",
+        turn_end.changes
+    );
     assert_eq!(
         count(&host.owning, "SELECT COUNT(*) FROM jobs WHERE id='builder-job' AND status='idle' AND completed_at IS NULL").await,
         1,
         "a published builder rests Idle between turns"
+    );
+    let (_, effects) = effects::dag::reduce_dag(&runtime, "exec").await.unwrap();
+    assert!(
+        !dispatched(&effects),
+        "the dispatched PR is not dispatched again at the turn end"
     );
 }
 

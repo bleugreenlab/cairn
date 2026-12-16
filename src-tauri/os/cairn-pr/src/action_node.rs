@@ -11,6 +11,7 @@ use cairn_core::internal::execution::actions::{extract_pr_details, find_implemen
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::services::GitClient;
 use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
+use cairn_core::merge_requests::port::PrOpened;
 use cairn_core::models::ActionRun;
 
 /// Handle a first-class PR node: open the PR with the same mechanics the legacy
@@ -22,7 +23,7 @@ pub async fn handle_pr_node(
     orch: &Orchestrator,
     action_run: &ActionRun,
     inputs: HashMap<String, serde_json::Value>,
-) -> Result<String, String> {
+) -> Result<PrOpened, String> {
     let db = cairn_core::internal::execution::routing::owning_db_for_execution(
         &orch.db,
         &action_run.execution_id,
@@ -35,7 +36,7 @@ pub async fn handle_pr_node(
         .parent_job_id
         .as_deref()
         .ok_or("PR action run has no parent_job_id for merge_request ownership")?;
-    let pr_url = orch
+    let opened = orch
         .pr()
         .open_pr_for_job(
             orch,
@@ -56,7 +57,7 @@ pub async fn handle_pr_node(
         "open",
     )
     .await?;
-    Ok(pr_url)
+    Ok(opened)
 }
 
 /// Where PR-creation `gh` commands run: the user's project checkout, with the
@@ -343,7 +344,7 @@ pub async fn open_pr_for_job(
     base_branch: Option<&str>,
     title: &str,
     body: Option<&str>,
-) -> Result<String, String> {
+) -> Result<PrOpened, String> {
     let repository = cairn_core::projects::crud::resolve_project_repository(
         &orch.db,
         project_id,
@@ -393,7 +394,7 @@ pub async fn open_pr_for_job(
         ),
     );
 
-    let mut published_head = None;
+    let published_head;
     let github = if has_remote {
         let (pr_url, pushed) = open_or_update_github_pr(
             orch,
@@ -412,6 +413,9 @@ pub async fn open_pr_for_job(
             .ok_or_else(|| format!("Could not parse PR number from URL: {pr_url}"))?;
         Some((pr_url, pr_number))
     } else {
+        // Without an origin nothing is pushed: the head the step seals is
+        // the bookmark as it reads now.
+        published_head = vcs.head_sha().await.ok();
         None
     };
 
@@ -483,9 +487,12 @@ pub async fn open_pr_for_job(
         orch.wake_for_issue(issue_id).await;
     }
 
-    Ok(github
-        .map(|(url, _)| url)
-        .unwrap_or_else(|| format!("local://{branch_name}")))
+    Ok(PrOpened {
+        url: github
+            .map(|(url, _)| url)
+            .unwrap_or_else(|| format!("local://{branch_name}")),
+        published_head,
+    })
 }
 
 /// Publish the branch, then open its pull request or update the one it has.

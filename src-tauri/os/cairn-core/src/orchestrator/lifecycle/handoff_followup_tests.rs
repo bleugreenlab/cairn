@@ -1386,3 +1386,132 @@ async fn a_settled_detached_batch_hands_the_node_back_to_the_follow_up() {
     complete_turn_without_ending(&orch).await;
     assert_eq!(settle_at(&orch, None).await, MissingHandoff::Asked);
 }
+
+/// Every gated steer addressed to the builder that names an unsubmitted head.
+async fn unsubmitted_steers(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            format!(
+                "SELECT m.content FROM messages m
+                   JOIN message_recipients rr ON rr.message_id = m.id
+                  WHERE rr.recipient_job_id = '{BUILDER}' AND m.channel_type = 'direct'
+                    AND m.sender_name = 'system'
+                    AND m.content LIKE 'This turn ended without submitting%'"
+            ),
+            (),
+            |row| {
+                use crate::storage::RowExt;
+                row.text(0)
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// Record the builder's `create-pr` written at `head` as its submission.
+async fn submit_head(orch: &Orchestrator, artifact: &str, version: i64, head: &'static str) {
+    orch.db
+        .local
+        .execute_script(format!(
+            "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name,
+                                    created_at, updated_at, written_at_commit)
+               VALUES ('{artifact}','j-builder','create-pr',1,'{{\"title\":\"T\",\"body\":\"B\"}}',
+                       {version},'create-pr',11,11,'{head}');"
+        ))
+        .await
+        .unwrap();
+    let submitted = orch
+        .db
+        .local
+        .write(move |conn| {
+            Box::pin(async move {
+                crate::merge_requests::submission::submit_published_head_conn(
+                    conn,
+                    BUILDER,
+                    head,
+                    &Default::default(),
+                    12,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(submitted.recorded().is_some(), "{submitted:?}");
+}
+
+/// A published delivery builder resting at its submitted head owes no
+/// handoff; once it commits past the submission, its clean turn end owes a
+/// steer naming the unsubmitted head, a replay of that turn end asks nothing
+/// more, and a new submission ends the episode so the next unsubmitted head is
+/// asked afresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gated_builder_owes_its_handoff_by_head_not_by_artifact() {
+    let orch = fixture("handoff-followup-gated.db").await;
+    // Gated from the start, as a delivery job is from materialization: its
+    // turn end owes nothing it cannot judge by head.
+    orch.db
+        .local
+        .execute(
+            "UPDATE jobs SET submission_gate = 1, branch = 'agent/i' WHERE id = 'j-builder'",
+            (),
+        )
+        .await
+        .unwrap();
+    end_turn(&orch).await;
+    assert_eq!(settle_at(&orch, None).await, MissingHandoff::NotOwed);
+    assert!(
+        steers(&orch).await.is_empty(),
+        "a gated job is never steered for a missing artifact"
+    );
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO merge_requests (id,job_id,project_id,issue_id,source_branch,target_branch,
+                                         title,status,github_pr_number,head_sha,opened_at,updated_at)
+               VALUES ('mr','j-builder','p','i','agent/i','main','T','open',7,'h1h1h1h1h1h1h1',11,11)",
+            (),
+        )
+        .await
+        .unwrap();
+    submit_head(&orch, "pr-1", 1, "h1h1h1h1h1h1h1").await;
+
+    assert_eq!(
+        settle_at(&orch, Some("h1h1h1h1h1h1h1")).await,
+        MissingHandoff::NotOwed,
+        "a builder resting at its submitted head is not idle without handoff"
+    );
+    assert!(unsubmitted_steers(&orch).await.is_empty());
+
+    assert_eq!(
+        settle_at(&orch, Some("h2h2h2h2h2h2h2")).await,
+        MissingHandoff::Asked
+    );
+    let asked = unsubmitted_steers(&orch).await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains("`h2h2h2h2h2h2`") && asked[0].contains("`h1h1h1h1h1h1` (generation 1)"),
+        "the steer names the unsubmitted head and the submitted one: {}",
+        asked[0]
+    );
+    assert_eq!(
+        settle_at(&orch, Some("h2h2h2h2h2h2h2")).await,
+        MissingHandoff::AwaitingReply,
+        "a replay of the same turn end asks nothing more"
+    );
+    assert_eq!(unsubmitted_steers(&orch).await.len(), 1);
+
+    orch.db
+        .local
+        .execute("DELETE FROM queued_messages WHERE job_id = 'j-builder'", ())
+        .await
+        .unwrap();
+    submit_head(&orch, "pr-2", 2, "h2h2h2h2h2h2h2").await;
+    assert_eq!(
+        settle_at(&orch, Some("h3h3h3h3h3h3h3")).await,
+        MissingHandoff::Asked,
+        "the next unsubmitted head is asked afresh"
+    );
+    assert_eq!(unsubmitted_steers(&orch).await.len(), 2);
+}

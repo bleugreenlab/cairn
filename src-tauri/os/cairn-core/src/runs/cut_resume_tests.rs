@@ -5,8 +5,8 @@
 //! terminal error that no longer leaves a process registered on its session.
 
 use super::restart_resume_tests::{
-    host, launched_turns, ledger, seed_delegated_task_cut, seed_node_job, seed_turn, settlement,
-    tick, BOOT_AT,
+    host, launched_turns, ledger, seed_delegated_task_cut, seed_delivery_node_job,
+    seed_idle_delivery_builder, seed_node_job, seed_turn, settlement, status, tick, BOOT_AT,
 };
 use cairn_db::turso::params;
 
@@ -77,6 +77,12 @@ async fn seed_unreachable_cut(db: &crate::storage::LocalDb, job: &str, number: i
 /// Job `j` resting Pending on a cut head: its run crashed, its turns seeded
 /// by the caller.
 async fn rest_pending(db: &crate::storage::LocalDb, job: &str) {
+    rest_on_cut(db, job, "pending").await;
+}
+
+/// Job `j` resting in `status` on a cut head: its run crashed, its turns
+/// seeded by the caller. A delivery builder rests Idle on a cut.
+async fn rest_on_cut(db: &crate::storage::LocalDb, job: &str, status: &str) {
     db.execute(
         "UPDATE runs SET status = 'crashed' WHERE job_id = ?1",
         params![job],
@@ -84,8 +90,8 @@ async fn rest_pending(db: &crate::storage::LocalDb, job: &str) {
     .await
     .unwrap();
     db.execute(
-        "UPDATE jobs SET status = 'pending' WHERE id = ?1",
-        params![job],
+        "UPDATE jobs SET status = ?2 WHERE id = ?1",
+        params![job, status],
     )
     .await
     .unwrap();
@@ -108,6 +114,79 @@ async fn head_cut(db: &crate::storage::LocalDb, job: &str) -> bool {
     })
     .await
     .unwrap()
+}
+
+/// The cut turns `job`'s work head rests on, as the cut notices read them.
+async fn cut_turns_at_head(
+    db: &crate::storage::LocalDb,
+    job: &str,
+) -> Option<cairn_db::job_head::CutTurns> {
+    let job = job.to_string();
+    db.read(move |conn| {
+        let job = job.clone();
+        Box::pin(async move { cairn_db::job_head::cut_turns_at_head_conn(conn, &job).await })
+    })
+    .await
+    .unwrap()
+}
+
+/// A delivery builder resting Idle on a clean `complete` head is no cut: the
+/// cut notices read none, advancement reads none, and no ledger pass attempts
+/// it, past any grace. Beside it, a watchdog cut on a delivery builder is read
+/// as one, and a crash on a delivery builder resting Idle is resumed by the
+/// ledger after its grace like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_idle_delivery_head_is_no_cut_while_a_cut_delivery_builder_is_resumed() {
+    let (orch, db, _prompts, _backend) = host("cut-resume-idle-delivery").await;
+    seed_idle_delivery_builder(&db, "j-clean", 1).await;
+    for (number, job, end_reason) in [
+        (2, "j-crash", "crash"),
+        (3, "j-watchdog", "watchdog_recovery"),
+    ] {
+        seed_delivery_node_job(&db, job, number).await;
+        seed_turn(
+            &db,
+            &format!("turn-{job}"),
+            job,
+            Some(&format!("r-{job}")),
+            1,
+            "interrupted",
+            "initial",
+            Some(end_reason),
+        )
+        .await;
+        rest_on_cut(&db, job, "idle").await;
+    }
+    db.execute(
+        "UPDATE turns SET ended_at = ?1 WHERE id = 'turn-j-crash'",
+        params![BOOT_AT],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(cut_turns_at_head(&db, "j-clean").await, None);
+    assert!(!head_cut(&db, "j-clean").await);
+    assert_eq!(
+        cut_turns_at_head(&db, "j-watchdog")
+            .await
+            .map(|cuts| cuts.head().turn_id.clone())
+            .as_deref(),
+        Some("turn-j-watchdog")
+    );
+    assert!(head_cut(&db, "j-crash").await);
+
+    let pass = tick(&orch, BOOT_AT + super::CUT_GRACE_SECS).await;
+    assert_eq!(pass.selected, 1, "only the crash is owed: {pass:?}");
+    assert_eq!(ledger(&db, "turn-j-crash").await.len(), 1);
+    for now in [
+        BOOT_AT + super::RESTART_RESUME_RETRY_SECS,
+        BOOT_AT + 10 * super::RESTART_RESUME_WINDOW_SECS,
+    ] {
+        tick(&orch, now).await;
+    }
+    assert!(ledger(&db, "turn-j-clean").await.is_empty());
+    assert!(launched_turns(&db, "j-clean").await.is_empty());
+    assert_eq!(status(&db, "j-clean").await, "idle");
 }
 
 /// A crash is attempted once its grace has passed, and advancement never

@@ -1424,6 +1424,31 @@ enum CutJob {
     /// written, the shape of a build's review node: it completes on its cut
     /// with nothing to show for it.
     OutputlessChildNode,
+    /// A delivery builder: the agent node wired to a PR node by `publish`
+    /// (`delivery_lifecycle = 1`) whose PR is open. A clean turn end rests it
+    /// Idle until its issue resolves.
+    DeliveryNode,
+}
+
+/// The recipe [`CutJob::DeliveryNode`] runs: the agent node and a PR node it
+/// publishes to.
+fn delivery_node_snapshot() -> String {
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&outputless_node_snapshot()).unwrap();
+    let mut pr = snapshot["recipe"]["nodes"][0].clone();
+    pr["id"] = "pr-node".into();
+    pr["nodeType"] = "pr".into();
+    pr["name"] = "PR".into();
+    snapshot["recipe"]["nodes"].as_array_mut().unwrap().push(pr);
+    snapshot["recipe"]["edges"] = serde_json::json!([crate::models::RecipeEdge {
+        id: "builder-pr".into(),
+        edge_type: crate::models::RecipeEdgeType::Control,
+        source_node_id: "builder-node".into(),
+        source_handle: crate::models::PUBLISH_HANDLE.into(),
+        target_node_id: "pr-node".into(),
+        target_handle: "control-in".into(),
+    }]);
+    snapshot.to_string()
 }
 
 /// The one-node recipe [`CutJob::OutputlessChildNode`] runs: the agent node
@@ -1519,7 +1544,9 @@ async fn claude_post_tool_fixture_for(
     ))
     .await
     .unwrap();
-    if let CutJob::ContractSatisfiedNode | CutJob::OutputlessChildNode = shape {
+    if let CutJob::ContractSatisfiedNode | CutJob::OutputlessChildNode | CutJob::DeliveryNode =
+        shape
+    {
         db.execute(
             "INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at)
                VALUES ('issue', 'project', 1, 'T', 'active', 'none', 1, 1)",
@@ -1529,6 +1556,7 @@ async fn claude_post_tool_fixture_for(
         .unwrap();
         let snapshot = match shape {
             CutJob::OutputlessChildNode => outputless_node_snapshot(),
+            CutJob::DeliveryNode => delivery_node_snapshot(),
             _ => contract_satisfied_node_snapshot(),
         };
         db.execute(
@@ -1545,6 +1573,15 @@ async fn claude_post_tool_fixture_for(
         )
         .await
         .unwrap();
+        if let CutJob::DeliveryNode = shape {
+            db.execute_batch(
+                "UPDATE jobs SET delivery_lifecycle = 1 WHERE id = 'job';
+                 INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+                   VALUES ('mr', 'job', 'project', 'issue', 'PR', 'cairn/job', 'main', 'open', 1, 1);",
+            )
+            .await
+            .unwrap();
+        }
         if let CutJob::ContractSatisfiedNode = shape {
             db.execute_batch(
                 "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
@@ -1738,7 +1775,9 @@ async fn assert_interrupt_continues_the_job_despite(
     // Nothing ended: the cut turn neither completed the node nor its execution.
     let expected_execution = match shape {
         CutJob::Standalone => None,
-        CutJob::ContractSatisfiedNode | CutJob::OutputlessChildNode => Some("running".to_string()),
+        CutJob::ContractSatisfiedNode | CutJob::OutputlessChildNode | CutJob::DeliveryNode => {
+            Some("running".to_string())
+        }
     };
     assert_eq!(execution, &expected_execution, "{state}");
     assert_eq!(
@@ -2901,16 +2940,18 @@ async fn refused_successor_launch_settles_the_cut_node_and_tells_its_owners() {
 /// successor is reserved.
 async fn assert_claude_lease_on_an_ended_turn_stands_down(
     name: &str,
+    shape: CutJob,
     settle: &str,
     evidence: &str,
-) {
+) -> Orchestrator {
     let stdin = ClaudeStdin::default();
     let lines = stdin.lines.clone();
-    let (orch, identity) = claude_post_tool_fixture(
+    let (orch, identity) = claude_post_tool_fixture_for(
         name,
         Box::new(cairn_models::session::claude::ClaudeControl::new(Box::new(
             stdin,
         ))),
+        shape,
     )
     .await;
     orch.db.local.execute_script(settle).await.unwrap();
@@ -2957,23 +2998,57 @@ async fn assert_claude_lease_on_an_ended_turn_stands_down(
             .any(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved),
         "{lifecycle:?}"
     );
+    orch
 }
+
+const COMPLETE_AND_IDLE: &str =
+    "UPDATE turns SET state = 'complete', ended_at = 200 WHERE id = 'turn';
+     UPDATE jobs SET status = 'idle' WHERE id = 'job';";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_lease_on_a_completed_turn_of_an_idle_job_stands_down() {
     assert_claude_lease_on_an_ended_turn_stands_down(
         "watchdog-claude-lease-turn-complete",
-        "UPDATE turns SET state = 'complete', ended_at = 200 WHERE id = 'turn';
-         UPDATE jobs SET status = 'idle' WHERE id = 'job';",
+        CutJob::Standalone,
+        COMPLETE_AND_IDLE,
         "lease_turn_settled",
     )
     .await;
+}
+
+/// The clean Idle delivery builder (its PR open, its last turn complete,
+/// nothing pending) is no watchdog candidate: a lease left on its completed
+/// turn stands down without a successor, the job stays Idle, and the stranded
+/// sweep finds nothing to continue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_lease_on_a_completed_turn_of_an_idle_delivery_builder_stands_down() {
+    let orch = assert_claude_lease_on_an_ended_turn_stands_down(
+        "watchdog-claude-lease-delivery-idle",
+        CutJob::DeliveryNode,
+        COMPLETE_AND_IDLE,
+        "lease_turn_settled",
+    )
+    .await;
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_text("SELECT status FROM jobs WHERE id = 'job'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("idle")
+    );
+    assert_eq!(
+        super::watchdog_recovery::sweep_stranded_watchdog_jobs(&orch),
+        0
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_lease_on_a_yielded_turn_stands_down() {
     assert_claude_lease_on_an_ended_turn_stands_down(
         "watchdog-claude-lease-turn-yielded",
+        CutJob::Standalone,
         "UPDATE turns SET state = 'yielded', ended_at = 200 WHERE id = 'turn';",
         "lease_turn_settled",
     )
@@ -2984,6 +3059,7 @@ async fn a_claude_lease_on_a_yielded_turn_stands_down() {
 async fn a_claude_lease_whose_turn_is_no_longer_the_head_stands_down() {
     assert_claude_lease_on_an_ended_turn_stands_down(
         "watchdog-claude-lease-turn-not-head",
+        CutJob::Standalone,
         "UPDATE turns SET state = 'complete', ended_at = 200 WHERE id = 'turn';
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
            VALUES ('next', 'job', 'session', 'run', 2, 'running', 'follow_up', 201, 201);

@@ -287,7 +287,7 @@ pub async fn publish_managed_branch(
 /// the project has no `origin`. A caller that labels what it published (a pull
 /// request's head) records this rather than resolving the bookmark again, which
 /// may have moved since the push.
-pub(crate) async fn publish_managed_branch_head(
+pub async fn publish_managed_branch_head(
     orch: &Orchestrator,
     store: &Path,
     branch: &str,

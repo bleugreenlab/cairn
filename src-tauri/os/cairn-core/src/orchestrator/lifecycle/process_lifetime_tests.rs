@@ -1,5 +1,7 @@
+use super::process_lifetime::TASK_RETURN_GRACE_SECS;
+use super::review_push_tests::{attach_build_topology, NodeRole};
 use super::warm_completion_tests::test_orchestrator;
-use super::{retire_unowned_idle, sweep_process_lifetimes, NotRetired, RetireGrounds};
+use super::{retire_unowned_idle, sweep_process_lifetimes, NotRetired, RetireCause, RetireGrounds};
 use crate::agent_process::process::RunHandle;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
@@ -676,5 +678,148 @@ async fn process_lifetime_resolution_retry_keeps_unconfirmed_child_and_typed_cau
             ("exited".into(), Some(reason.into()))
         );
         assert_ne!(orch.process_state.has_process("run"), Some(true));
+    }
+}
+
+/// A top-level delivery builder resting Idle between turns, as the `build`
+/// recipe's builder rests once its PR is open: its node wired to the PR node by
+/// `publish`, its last turn complete, its `create-pr` written and the PR open,
+/// and no wait, question or task outstanding.
+async fn idle_delivery_builder(name: &str) -> Orchestrator {
+    let orch = fixture(name, "claude", "open", "idle").await;
+    orch.db
+        .local
+        .execute_batch(
+            "INSERT INTO issues (id, project_id, number, title, status, progress, attention, created_at, updated_at)
+               VALUES ('issue', 'project', 1, 'Issue', 'active', 'active', 'none', 1, 1);
+             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES ('execution', 'build', 'issue', 'project', 'running', 1, 1);
+             INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('turn', 'job', 'session', 'run', 1, 'complete', 'initial', 1, 1);
+             UPDATE jobs SET execution_id = 'execution', issue_id = 'issue', branch = 'b',
+                             uri_segment = 'builder', node_name = 'builder',
+                             delivery_lifecycle = 1, current_turn_id = 'turn'
+              WHERE id = 'job';
+             INSERT INTO artifacts (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed, created_at, updated_at)
+               VALUES ('handoff', 'job', 'create-pr', 1, '{}', 1, 'create-pr', 1, 1, 1);
+             INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+               VALUES ('mr', 'job', 'project', 'issue', 'PR', 'b', 'main', 'open', 1, 1);",
+        )
+        .await
+        .unwrap();
+    attach_build_topology(&orch.db.local, "job", NodeRole::Builder).await;
+    orch
+}
+
+/// The job's resting coordinates: its status, its session pointer, that
+/// session's status, and its head turn.
+async fn rest(orch: &Orchestrator) -> (String, Option<String>, String, Option<String>) {
+    orch.db
+        .local
+        .query_opt(
+            "SELECT j.status, j.current_session_id, s.status, j.current_turn_id
+               FROM jobs j JOIN sessions s ON s.id = 'session'
+              WHERE j.id = 'job'",
+            (),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.opt_text(1)?,
+                    row.text(2)?,
+                    row.opt_text(3)?,
+                ))
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A top-level delivery builder is never a returned task, however long it
+/// idles: past the task-return grace its process stays, and only the prefix
+/// cache horizon or host pressure retires it. Retiring it ends the provider
+/// process and nothing else: the job still rests Idle on its open session,
+/// which its next delivery resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_delivery_builder_retires_only_past_its_horizon_or_under_pressure() {
+    let resting = (
+        "idle".to_string(),
+        Some("session".to_string()),
+        "open".to_string(),
+        Some("turn".to_string()),
+    );
+
+    // Twice the task-return grace, inside Claude's hour-long horizon.
+    let orch = idle_delivery_builder("delivery-grace").await;
+    register(&orch, 2 * TASK_RETURN_GRACE_SECS);
+    assert_eq!(
+        swept(&orch).await,
+        None,
+        "a top-level job never returns as a task"
+    );
+    assert_eq!(
+        retire_unowned_idle(&orch, "run", RetireGrounds::Lifetime { now: 0 })
+            .map(|retired| retired.cause),
+        Err(NotRetired::NoCause)
+    );
+    assert!(orch.process_state.is_warm("run"));
+    assert_eq!(rest(&orch).await, resting);
+
+    // Past the horizon, on the lifetime sweep's own grounds.
+    let orch = idle_delivery_builder("delivery-horizon").await;
+    register(&orch, 3600);
+    let retired = retire_unowned_idle(&orch, "run", RetireGrounds::Lifetime { now: 0 }).unwrap();
+    assert_eq!(retired.cause, RetireCause::IdlePastHorizon);
+    assert_eq!(
+        (retired.job_id.as_str(), retired.session_id.as_str()),
+        ("job", "session")
+    );
+    assert!(!orch.process_state.is_warm("run"));
+    assert_eq!(
+        run_state(&orch).await,
+        ("exited".into(), Some("cache_horizon_idle".into()))
+    );
+    assert_eq!(
+        rest(&orch).await,
+        resting,
+        "retiring the process leaves the job resting"
+    );
+
+    // The sweep reaches the same verdict by itself.
+    let orch = idle_delivery_builder("delivery-horizon-sweep").await;
+    register(&orch, 3600);
+    assert_eq!(swept(&orch).await, Some("cache_horizon_idle".into()));
+    assert_eq!(rest(&orch).await, resting);
+
+    // Under pressure the warm collector does not protect it.
+    for (grounds, cause, reason) in [
+        (
+            RetireGrounds::PipePressure,
+            RetireCause::PipePressure,
+            "pipe_pressure_release",
+        ),
+        (
+            RetireGrounds::PipeBudget,
+            RetireCause::PipeBudget,
+            "pipe_budget_idle",
+        ),
+        (
+            RetireGrounds::MemoryPressure,
+            RetireCause::MemoryPressure,
+            "warm_evict",
+        ),
+    ] {
+        let mut orch = idle_delivery_builder("delivery-pressure").await;
+        with_collector(&mut orch);
+        register(&orch, 0);
+        assert_eq!(
+            retire_unowned_idle(&orch, "run", grounds).map(|retired| retired.cause),
+            Ok(cause)
+        );
+        assert_eq!(
+            run_state(&orch).await,
+            ("exited".into(), Some(reason.into()))
+        );
+        assert_eq!(rest(&orch).await, resting, "{reason}");
     }
 }

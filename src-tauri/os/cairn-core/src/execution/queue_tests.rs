@@ -1482,6 +1482,79 @@ async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     );
 }
 
+/// Tenet 1521 on the shape a delivery builder rests in between turns: its PR
+/// open, its last turn complete, nothing pending, its job Idle. The queue reads
+/// it Dormant, waiting on review, and it keeps the seat it holds: work queued
+/// below it does not take it, a restart's settle reproduces it, and the
+/// review's wake is admitted on it while the queued work stays queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_idle_delivery_builder_is_a_dormant_incumbent_waiting_on_review() {
+    use crate::runs::queries::restart_resume_tests::{
+        host, reboot, reconcile, seed_idle_delivery_builder, seed_node_job, seed_turn, status,
+    };
+    let one_seat = |orch: &crate::orchestrator::Orchestrator| {
+        orch.update_settings(crate::models::UpdateSettings {
+            max_concurrent_executions: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    let (orch, db, prompts, _backend) = host("queue-idle-delivery").await;
+    seed_idle_delivery_builder(&db, "jd", 1).await;
+    seed_stored_status(&db).await;
+    assert_activity(&db, "exec-jd", "dormant", "seeding").await;
+    one_seat(&orch);
+    settle(&orch).await.unwrap();
+    assert_a_seated_review_waiter(&orch, "exec-jd", "at rest").await;
+
+    // Another issue's launch is held behind the queue, wanting a seat.
+    seed_node_job(&db, "jq", 2, "active").await;
+    seed_turn(
+        &db,
+        "turn-jq",
+        "jq",
+        Some("r-jq"),
+        1,
+        "complete",
+        "initial",
+        None,
+    )
+    .await;
+    db.execute_script(
+        "UPDATE jobs SET status = 'pending' WHERE id = 'jq';
+         UPDATE runs SET status = 'exited' WHERE job_id = 'jq';
+         INSERT INTO provider_limit_holds(id,job_id,turn_id,backend,boundary_source,kind,created_at,updated_at)
+           VALUES('h-jq','jq','turn-jq','claude','queue','launch',1,1);",
+    )
+    .await
+    .unwrap();
+    seed_stored_status(&db).await;
+    assert_activity(&db, "exec-jq", "wanting", "queueing").await;
+    let state = settle(&orch).await.unwrap();
+    assert!(!state.runs("exec-jq"), "{state:?}");
+    assert_a_seated_review_waiter(&orch, "exec-jd", "with work queued below it").await;
+
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+    one_seat(&orch);
+    reconcile(&orch).await;
+    assert_eq!(status(&db, "jd").await, "idle");
+    assert_activity(&db, "exec-jd", "dormant", "the restart").await;
+    let state = settle(&orch).await.unwrap();
+    assert!(!state.runs("exec-jq"), "{state:?}");
+    assert_a_seated_review_waiter(&orch, "exec-jd", "after the restart").await;
+
+    // The review's wake passes the launch gate every wake goes through: it is
+    // admitted on the builder's own seat, and the queued work stays queued.
+    admit(&orch, "jd").await;
+    assert_eq!(
+        crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "jq")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Queued 1")
+    );
+}
+
 /// The launch seam every wake goes through: with the one seat taken by running
 /// work, a dormant execution's launch is held as queued, unless it carries the
 /// operator's own message, which runs the addressed agent.

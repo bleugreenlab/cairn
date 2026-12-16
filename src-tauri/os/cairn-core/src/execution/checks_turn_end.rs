@@ -6484,6 +6484,62 @@ mod tests {
         );
     }
 
+    /// A delivery builder resting Idle between turns with its PR open is the
+    /// quiet node a review wave exists for: its head turn is complete and it
+    /// holds no fleet work, so its wave takes admission at once and records no
+    /// deferral. The same builder with a live head turn reads as busy, so the
+    /// quiet answer comes from the builder's state, not from a blind probe.
+    #[tokio::test]
+    async fn a_quiet_idle_delivery_builder_does_not_defer_its_wave() {
+        let orch = launchability_orchestrator("active", "idle").await;
+        let db = &orch.db.local;
+        db.execute_script(
+            "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES('s-1', 'j-1', 'claude', 'open', 1, 1, 1);
+             INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES('t-1', 's-1', 'j-1', 1, 'complete', 'initial', 1, 1);
+             UPDATE jobs SET delivery_lifecycle = 1, branch = 'b', current_session_id = 's-1',
+                             current_turn_id = 't-1' WHERE id = 'j-1';
+             INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch,
+                                        target_branch, status, opened_at, updated_at)
+               VALUES('mr-1', 'j-1', 'p', 'i', 'PR', 'b', 'main', 'open', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let attempt = request_turn_end_attempt(&orch, "j-1").unwrap();
+
+        let started = std::time::Instant::now();
+        let settle =
+            defer_until_node_settles(&orch, "j-1", &attempt, &TurnEndCancel::default()).await;
+        assert_eq!(settle, WaveSettle::Proceed);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(WAVE_SETTLE_POLL_MS),
+            "a quiet node is admitted without waiting a poll"
+        );
+        let row = current_turn_end_attempt(db, "j-1").await.unwrap().unwrap();
+        assert_eq!(row.id, attempt);
+        assert_ne!(row.state, "deferred", "{row:?}");
+        assert!(
+            !row.reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("deferring"),
+            "a wave that never waited records no deferral: {row:?}"
+        );
+        assert_eq!(orch.review_deferrals.unreviewed_for("j-1"), None);
+
+        db.execute("UPDATE turns SET state = 'running' WHERE id = 't-1'", ())
+            .await
+            .unwrap();
+        assert!(
+            crate::messages::delivery::head_turn_for_job_async(&orch, "j-1")
+                .await
+                .mid_work_reason()
+                .is_some(),
+            "a live head turn is the work a wave defers to"
+        );
+    }
+
     fn outcome(
         name: &str,
         passed: bool,

@@ -653,6 +653,99 @@ mod tests {
         );
     }
 
+    async fn jobs(db: &LocalDb) -> Vec<(String, String)> {
+        db.query_all("SELECT id, status FROM jobs ORDER BY id", (), |row| {
+            Ok((row.text(0)?, row.text(1)?))
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Round two reaches the builder resting Idle between turns as a wake
+    /// for that same job: the builder's revision starts the round, and the
+    /// reviewer's findings and verdict in it go back to the builder's own job
+    /// without stopping review or creating a job.
+    #[tokio::test]
+    async fn round_two_wakes_the_same_idle_builder() {
+        let db = execution("review-rounds-idle-builder.db").await;
+        db.execute_script(
+            "UPDATE jobs SET branch = 'work' WHERE id IN ('builder', 'review');
+             UPDATE jobs SET delivery_lifecycle = 1 WHERE id = 'builder';
+             INSERT INTO turns(id,session_id,job_id,sequence,state,created_at,updated_at)
+               VALUES('b1','sb','builder',1,'complete',1,1);",
+        )
+        .await
+        .unwrap();
+        let before = jobs(&db).await;
+
+        assert_eq!(
+            send(&db, Some("builder"), "review", Wake::Wake).await,
+            Rounds::Started { round: 2, of: 6 }
+        );
+        let findings = send(&db, Some("review"), "builder", Wake::Wake).await;
+        assert_eq!(findings, Rounds::Untouched);
+        assert_eq!(
+            findings.wake(Wake::Wake),
+            Wake::Wake,
+            "the findings wake the idle builder"
+        );
+
+        db.write(|conn| {
+            Box::pin(async move {
+                let verdict = crate::artifacts::writes::insert_next_artifact_version(
+                    conn,
+                    "review",
+                    VERDICT_TYPE,
+                    "verdict",
+                    r#"{"verdict":"changes_requested","findings":[{"summary":"Gap","detail":"Fix it"}]}"#,
+                    true,
+                    Some("1234567890abcdef"),
+                    Some("review"),
+                )
+                .await?;
+                super::super::review_verdict_delivery::record_conn(conn, &verdict.artifact_id)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        let delivered = db
+            .query_all(
+                "SELECT mr.recipient_job_id, mr.wake, m.content FROM messages m
+                   JOIN message_recipients mr ON mr.message_id = m.id
+                  WHERE m.id LIKE 'review-verdict:%'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert_eq!(
+            (delivered[0].0.as_str(), delivered[0].1.as_str()),
+            ("builder", "wake")
+        );
+        assert!(delivered[0].2.contains("round 2"), "{}", delivered[0].2);
+        let pushes = db
+            .query_all(
+                "SELECT recipient, wake FROM attention_pushes
+                  WHERE key LIKE 'direct:review-verdict:%'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pushes, vec![("builder".into(), "wake".into())]);
+
+        assert_eq!(
+            jobs(&db).await,
+            before,
+            "no job is created and the builder still rests Idle"
+        );
+        assert_eq!(state(&db).await, (Some(2), None, 0, false));
+        assert!(notices(&db).await.is_empty());
+    }
+
     #[tokio::test]
     async fn a_review_within_its_bound_behaves_as_today() {
         let db = execution("review-rounds-within.db").await;

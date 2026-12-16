@@ -667,6 +667,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // copying the execution snapshot (cairn/6257); the merge-time lane record
     // is provenance and lives as long as its merge request.
     owned("pr_resolution_attributions", "merge_requests").budget(32),
+    // One row per head submitted for review, a few per PR.
+    owned("pr_submissions", "merge_requests"),
     owned("human_base_merge_policy_events", "projects"),
     owned("doc_references", "issues"),
     owned("issue_labels", "issues"),

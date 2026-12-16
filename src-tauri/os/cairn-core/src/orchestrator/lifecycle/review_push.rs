@@ -1891,6 +1891,15 @@ async fn reviewable_ref_and_fingerprint(
     issue_id: &str,
     job_id: &str,
 ) -> Result<Option<ReviewableRef>, String> {
+    // A submission-gated job is reviewable only at a head Cairn observed
+    // published, and its fingerprint names that submission, so commits,
+    // turns and PR refreshes between submissions announce nothing.
+    if cairn_db::storage::pr_submissions::job_is_gated(db, job_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return submitted_review_ref(db, project_key, number, issue_id, job_id).await;
+    }
     // Arm 1 is scoped to this builder's own branch. Both edges pass the builder
     // job, whose `jobs.branch` is the PR's `source_branch`, so the open-PR lookup
     // is unambiguous even when an issue carries more than one branch/PR.
@@ -1908,6 +1917,77 @@ async fn reviewable_ref_and_fingerprint(
         }
     }
     review_artifact_ref(db, project_key, number, job_id).await
+}
+
+/// A submission-gated job's reviewable ref: its node's PR content under the
+/// `submission:{id}` fingerprint of its current submission, or `None` before
+/// the first one. A submission Cairn carried onto a new base announces under
+/// the submission it was carried from, so a carry is not a new review.
+async fn submitted_review_ref(
+    db: &crate::storage::LocalDb,
+    project_key: &str,
+    number: i32,
+    issue_id: &str,
+    job_id: &str,
+) -> Result<Option<ReviewableRef>, String> {
+    use cairn_db::storage::pr_submissions;
+    let Some(current) = pr_submissions::current_for_job(db, job_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let announced = announced_submission(db, current).await?;
+    let content_ref = match open_pr_review_arm(
+        db,
+        project_key,
+        number,
+        issue_id,
+        &announced.head.branch,
+        job_id,
+    )
+    .await?
+    {
+        Some((content_ref, _)) => content_ref,
+        None => return Ok(None),
+    };
+    Ok(Some(ReviewableRef {
+        content_ref,
+        fingerprint: announced.fingerprint(),
+        written_by_job_id: None,
+        output_name: None,
+        awaits_confirmation: false,
+    }))
+}
+
+/// The submission a review announces for `current`: itself, or the first
+/// submission of the chain of base carries that produced it.
+pub(crate) async fn announced_submission(
+    db: &crate::storage::LocalDb,
+    current: cairn_db::storage::pr_submissions::Submission,
+) -> Result<cairn_db::storage::pr_submissions::Submission, String> {
+    let mut announced = current;
+    // Bounded: a chain longer than this is a defect, and announcing the
+    // submission reached so far is still a stable fingerprint.
+    for _ in 0..64 {
+        let Some(from) = announced.carried_from.clone() else {
+            break;
+        };
+        let previous = db
+            .read(move |conn| {
+                let from = from.clone();
+                Box::pin(
+                    async move { cairn_db::storage::pr_submissions::get_conn(conn, &from).await },
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        match previous {
+            Some(previous) => announced = previous,
+            None => break,
+        }
+    }
+    Ok(announced)
 }
 
 /// The producing builder's branch (`jobs.branch`), or `None` when unset (a

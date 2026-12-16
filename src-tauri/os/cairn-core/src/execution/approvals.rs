@@ -830,7 +830,25 @@ pub(crate) mod tests {
              INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
                VALUES('w','j-plan','r','s','t','call','{\"output_name\":\"proposal\",\"version\":1}','pending',1,'artifact_gate');";
         const OPEN_MR: &str = "an unconfirmed plan on a job owning an open PR";
-        let cases: [(&str, String, &str); 9] = [
+        const CREATE_PR: &str = "UPDATE jobs SET status = 'idle', delivery_lifecycle = 1;
+             INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+               VALUES ('pr1', 'j-plan', 'create-pr', '{}', 1, 'create-pr', 1, 500, 500);";
+        const PUBLISHED: &str =
+            "an Idle delivery builder whose auto-confirmed create-pr opened its PR";
+        let cases: [(&str, String, &str); 11] = [
+            (
+                "an Idle delivery builder's auto-confirmed create-pr",
+                CREATE_PR.to_string(),
+                "idle",
+            ),
+            (
+                PUBLISHED,
+                format!(
+                    "{CREATE_PR} INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+                       VALUES ('mr', 'j-plan', 'p', 'i4', 'T', 'b', 'main', 'open', 1, 1);"
+                ),
+                "needs_approval",
+            ),
             (
                 "blocked on an unconfirmed plan",
                 format!("{PLAN} UPDATE jobs SET status = 'blocked';"),
@@ -902,7 +920,7 @@ pub(crate) mod tests {
                 .unwrap();
             let listed = !pending(&db).await.is_empty();
             assert_eq!(attention, expected, "{case}");
-            if case == OPEN_MR {
+            if case == OPEN_MR || case == PUBLISHED {
                 assert!(!listed, "a PR's lifecycle is its own approval: {case}");
             } else {
                 assert_eq!(listed, attention == "needs_approval", "{case}");

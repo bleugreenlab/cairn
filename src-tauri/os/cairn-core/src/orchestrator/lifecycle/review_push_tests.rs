@@ -2748,3 +2748,233 @@ async fn only_a_create_pr_artifact_hands_a_job_off() {
     insert_artifact(&db, "create-pr", 1).await;
     assert!(job_has_handed_off(&db, "j-prod").await.unwrap());
 }
+
+async fn watcher_fingerprint(orch: &Orchestrator) -> Option<String> {
+    orch.db
+        .local
+        .query_opt_text(
+            format!(
+                "SELECT fingerprint FROM attention_pushes
+                  WHERE recipient = 'j-watch' AND key = '{REVIEW_KEY}'
+                  ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ),
+            (),
+        )
+        .await
+        .unwrap()
+}
+
+async fn submit_head(
+    orch: &Orchestrator,
+    head: &str,
+    carried_from: Option<String>,
+) -> crate::merge_requests::submission::SubmitOutcome {
+    let head = head.to_string();
+    orch.db
+        .local
+        .write(move |conn| {
+            let (head, carried_from) = (head.clone(), carried_from.clone());
+            Box::pin(async move {
+                crate::merge_requests::submission::submit_published_head_conn(
+                    conn,
+                    "j-prod",
+                    &head,
+                    &crate::merge_requests::submission::Provenance {
+                        carried_from,
+                        ..Default::default()
+                    },
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap()
+}
+
+/// The submission lifecycle as the filer hears it: nothing before the first
+/// submission; one notice once the PR step publishes H1; nothing for an
+/// unsubmitted commit that moves the PR's cached head; a new notice for a
+/// submitted H2; none for a base carry of H2; nothing for a prose-only
+/// rewrite of the same head.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gated_builder_is_announced_once_per_submission() {
+    let orch = seed_pr_action_running().await;
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE jobs SET submission_gate = 1, branch = 'b' WHERE id = 'j-prod';
+             UPDATE artifacts SET written_at_commit = 'h1' WHERE id = 'a-rev';
+             UPDATE merge_requests SET github_pr_number = 7 WHERE id = 'mr-rev';",
+        )
+        .await
+        .unwrap();
+
+    run_review_push(&orch).await;
+    run_pr_open(&orch).await;
+    assert!(
+        pending(&orch, "j-watch").await.is_empty(),
+        "an open PR with no submission is not reviewable"
+    );
+
+    crate::execution::actions::complete_action_run(
+        &orch,
+        "ar-pr",
+        &pr_node(),
+        Some(
+            serde_json::json!({"pr_url": "https://github.com/o/r/pull/7", "published_head": "h1"}),
+        ),
+    )
+    .await
+    .unwrap();
+    let first = cairn_db::storage::pr_submissions::current_for_job(&orch.db.local, "j-prod")
+        .await
+        .unwrap()
+        .expect("the PR step submitted the head it published");
+    assert_eq!(first.head.head_oid, "h1");
+    assert_eq!(pending(&orch, "j-watch").await.len(), 1);
+    assert_eq!(watcher_fingerprint(&orch).await, Some(first.fingerprint()));
+
+    // An unsubmitted commit moves the PR's cached head; nothing is announced.
+    orch.db
+        .local
+        .execute(
+            "UPDATE merge_requests SET head_sha = 'h2' WHERE id = 'mr-rev'",
+            (),
+        )
+        .await
+        .unwrap();
+    run_review_push(&orch).await;
+    assert_eq!(watcher_fingerprint(&orch).await, Some(first.fingerprint()));
+
+    // A write at H2 submits it: the next notice names the new submission.
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO artifacts
+               (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed,
+                created_at, updated_at, written_at_commit)
+             VALUES('a-rev-2','j-prod','create-pr',1,'{}',2,'create-pr',1,2,2,'h2')",
+            (),
+        )
+        .await
+        .unwrap();
+    let second = submit_head(&orch, "h2", None).await;
+    let second = second.recorded().expect("H2 is submitted").clone();
+    run_review_push(&orch).await;
+    assert_eq!(watcher_fingerprint(&orch).await, Some(second.fingerprint()));
+
+    // Cairn carries H2 onto a new base: a new generation, the same notice.
+    let carried = submit_head(&orch, "h2-carried", Some(second.head.submission_id.clone())).await;
+    assert_eq!(carried.recorded().map(|s| s.head.generation), Some(3));
+    run_review_push(&orch).await;
+    assert_eq!(
+        watcher_fingerprint(&orch).await,
+        Some(second.fingerprint()),
+        "a carry announces under the submission it carried"
+    );
+
+    // A prose-only rewrite at the same head submits nothing new.
+    let again = submit_head(&orch, "h2-carried", None).await;
+    assert!(again.recorded().is_none(), "{again:?}");
+}
+
+async fn rearm_candidates(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(rearm_candidate_jobs_sql(), (), |row| row.text(0))
+        .await
+        .unwrap()
+}
+
+/// A delivery builder resting Idle with its PR open and its head submitted is
+/// a re-arm candidate on every boot. The first boot re-derives its watcher's
+/// review wake; the second, over the same state with that wake delivered,
+/// selects the builder again and pushes nothing new.
+#[tokio::test]
+async fn a_resting_delivery_builder_is_rearmed_every_boot_without_a_duplicate_review() {
+    let db = test_db().await;
+    seed(&db, "initial").await;
+    insert_open_pr(&db).await;
+    insert_artifact(&db, "create-pr", 1).await;
+    db.execute_script(
+        "UPDATE jobs SET status = 'idle', delivery_lifecycle = 1, submission_gate = 1,
+                         current_turn_id = 't-prod'
+          WHERE id = 'j-prod';
+         UPDATE artifacts SET written_at_commit = 'h1' WHERE id = 'a-rev';
+         UPDATE merge_requests SET github_pr_number = 7, head_sha = 'h1' WHERE id = 'mr-rev';",
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db);
+    let submitted = submit_head(&orch, "h1", None).await;
+    let submitted = submitted
+        .recorded()
+        .expect("the open PR's head is submitted")
+        .clone();
+    let review_rows = || async {
+        orch.db
+            .local
+            .query_one(
+                format!(
+                    "SELECT COUNT(*) FROM attention_pushes
+                      WHERE recipient = 'j-watch' AND key = '{REVIEW_KEY}'"
+                ),
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap()
+    };
+
+    // Boot one.
+    assert!(rearm_candidates(&orch)
+        .await
+        .contains(&"j-prod".to_string()));
+    super::rearm_review_checks_on_startup(&orch).await;
+    let first: Vec<Push> = pending(&orch, "j-watch")
+        .await
+        .into_iter()
+        .filter(|push| push.key == REVIEW_KEY)
+        .collect();
+    assert_eq!(first.len(), 1, "the first boot re-derives the review wake");
+    assert_eq!(first[0].wake, Wake::Wake);
+    assert_eq!(
+        watcher_fingerprint(&orch).await,
+        Some(submitted.fingerprint())
+    );
+    assert!(pending(&orch, "j-prod")
+        .await
+        .iter()
+        .all(|push| push.key != REVIEW_KEY));
+    stamp_delivered(&orch.db.local, &[first[0].id.clone()], "ev-boot-1")
+        .await
+        .unwrap();
+
+    // Boot two, over the state boot one left.
+    assert!(
+        rearm_candidates(&orch)
+            .await
+            .contains(&"j-prod".to_string()),
+        "the resting builder is a candidate on every boot"
+    );
+    super::rearm_review_checks_on_startup(&orch).await;
+    assert!(pending(&orch, "j-watch")
+        .await
+        .iter()
+        .all(|push| push.key != REVIEW_KEY));
+    assert_eq!(
+        review_rows().await,
+        1,
+        "a second boot pushes no duplicate review"
+    );
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_text("SELECT status FROM jobs WHERE id = 'j-prod'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("idle")
+    );
+}

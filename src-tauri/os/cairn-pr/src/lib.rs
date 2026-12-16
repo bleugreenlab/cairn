@@ -2,7 +2,7 @@
 
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::LocalDb;
-use cairn_core::merge_requests::port::PrPort;
+use cairn_core::merge_requests::port::{PrOpened, PrPort};
 use cairn_core::merge_requests::resolution::{MergePrecondition, PrResolutionAttribution};
 use cairn_core::models::{ActionRun, PrCache};
 use futures_util::future::BoxFuture;
@@ -46,7 +46,7 @@ impl PrPort for PrHost {
         orch: &'a Orchestrator,
         action_run: &'a ActionRun,
         inputs: HashMap<String, serde_json::Value>,
-    ) -> BoxFuture<'a, Result<String, String>> {
+    ) -> BoxFuture<'a, Result<PrOpened, String>> {
         Box::pin(async move {
             action_node::handle_pr_node(orch, action_run, inputs)
                 .await
@@ -73,7 +73,7 @@ impl PrPort for PrHost {
         base_branch: Option<&'a str>,
         title: &'a str,
         body: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<String, String>> {
+    ) -> BoxFuture<'a, Result<PrOpened, String>> {
         Box::pin(action_node::open_pr_for_job(
             orch,
             db,

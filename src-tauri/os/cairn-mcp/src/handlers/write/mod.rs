@@ -3533,7 +3533,7 @@ async fn handle_write_attempt(
                 let _phase = store_trace.as_ref().map(|trace| trace.phase("origin push"));
                 match logical_resolution.as_ref() {
                     Some(resolution) => {
-                        cairn_core::internal::orchestrator::base_advance::publish_managed_branch(
+                        cairn_core::internal::orchestrator::base_advance::publish_managed_branch_head(
                             orch,
                             &resolution.repository_path,
                             &resolution.rev,
@@ -3543,7 +3543,7 @@ async fn handle_write_attempt(
                     }
                     // Only a file change reaches a required push, and a file change
                     // cannot be prepared without a resolved logical head.
-                    None => Ok(()),
+                    None => Ok(None),
                 }
             }
             (
@@ -3555,7 +3555,7 @@ async fn handle_write_attempt(
                         trace.deferred("origin push deferred");
                     }
                 }
-                Ok(())
+                Ok(None)
             }
         };
             if let Err(error) = published {
@@ -3617,20 +3617,35 @@ async fn handle_write_attempt(
                 return settle_claim(&mut resource_progress, report).await;
             }
             // No store guard or branch reservation is held from here on.
+            let pushed_head = published.ok().flatten();
+            let pushed =
+                pushed_branch
+                    .as_deref()
+                    .map(|branch| cairn_pr::actions::PublishedBranch {
+                        branch,
+                        head: pushed_head.as_deref(),
+                    });
             for (index, target, mode, deferral) in &deferred_pr_syncs {
                 use cairn_pr::actions::DeferredPrSyncOutcome;
-                match cairn_pr::actions::complete_deferred_pr_sync(
-                    orch,
-                    deferral,
-                    pushed_branch.as_deref(),
-                )
-                .await
-                {
-                    Ok(DeferredPrSyncOutcome::Synced) => settle_deferred_pr_sync(
-                        &mut applied,
-                        *index,
-                        "pull request synced after this write released its store lock",
-                    ),
+                match cairn_pr::actions::complete_deferred_pr_sync(orch, deferral, pushed).await {
+                    Ok(DeferredPrSyncOutcome::Synced {
+                        submission,
+                        unfollowed,
+                    }) => {
+                        let line = submission.as_ref().and_then(
+                            cairn_core::merge_requests::submission::SubmitOutcome::reply_line,
+                        );
+                        let unfollowed = unfollowed.map(|why| format!("A newer create-pr {why}"));
+                        let summary = std::iter::once(
+                            "pull request synced after this write released its store lock"
+                                .to_string(),
+                        )
+                        .chain(line)
+                        .chain(unfollowed)
+                        .collect::<Vec<_>>()
+                        .join(". ");
+                        settle_deferred_pr_sync(&mut applied, *index, &summary)
+                    }
                     Ok(DeferredPrSyncOutcome::NoPullRequest) => {
                         settle_deferred_pr_sync(&mut applied, *index, "no pull request to sync yet")
                     }

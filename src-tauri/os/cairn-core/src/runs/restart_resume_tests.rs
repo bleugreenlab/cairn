@@ -197,6 +197,67 @@ pub fn install_recording_backend(
 /// execution of a builder recipe, a confirmed Claude session `s-{job}`, and a
 /// `live` run `r-{job}` that started before boot. Turns are seeded separately.
 pub async fn seed_node_job(db: &LocalDb, job: &str, number: i64, issue_status: &str) {
+    seed_node_job_with_edges(db, job, number, issue_status, serde_json::json!([])).await;
+}
+/// [`seed_node_job`] as a delivery producer: its recipe wires the builder to the
+/// PR node by `publish` (`cairn_workflow::inputs::is_delivery_node`), so the
+/// job is stamped `delivery_lifecycle = 1`, and its PR `mr-{job}` is open,
+/// owned by the builder. Turns are seeded separately.
+pub async fn seed_delivery_node_job(db: &LocalDb, job: &str, number: i64) {
+    let publish = crate::models::RecipeEdge {
+        id: "builder-pr".into(),
+        edge_type: crate::models::RecipeEdgeType::Control,
+        source_node_id: "builder".into(),
+        source_handle: crate::models::PUBLISH_HANDLE.into(),
+        target_node_id: "pr".into(),
+        target_handle: "control-in".into(),
+    };
+    seed_node_job_with_edges(db, job, number, "active", serde_json::json!([publish])).await;
+    db.execute(
+        "UPDATE jobs SET delivery_lifecycle = 1 WHERE id = ?1",
+        params![job],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,status,opened_at,updated_at)
+         VALUES('mr-' || ?1,?1,'p','i-' || ?1,'PR','cairn/' || ?1,'main','open',1,1)",
+        params![job],
+    )
+    .await
+    .unwrap();
+}
+/// The clean Idle delivery builder: [`seed_delivery_node_job`] resting between
+/// turns. Its last turn `turn-{job}` completed, it reads `idle`, and nothing is
+/// pending on it: no wait, question, permission or task. Its run `r-{job}` is
+/// still live from before boot, as a warm process leaves it.
+pub async fn seed_idle_delivery_builder(db: &LocalDb, job: &str, number: i64) {
+    seed_delivery_node_job(db, job, number).await;
+    seed_turn(
+        db,
+        &format!("turn-{job}"),
+        job,
+        Some(&format!("r-{job}")),
+        1,
+        "complete",
+        "initial",
+        None,
+    )
+    .await;
+    db.execute(
+        "UPDATE jobs SET status = 'idle' WHERE id = ?1",
+        params![job],
+    )
+    .await
+    .unwrap();
+}
+async fn seed_node_job_with_edges(
+    db: &LocalDb,
+    job: &str,
+    number: i64,
+    issue_status: &str,
+    edges: serde_json::Value,
+) {
     let snapshot = serde_json::json!({
         "recipe": {
             "id": "recipe", "name": "Recipe", "description": null,
@@ -205,7 +266,7 @@ pub async fn seed_node_job(db: &LocalDb, job: &str, number: i64, issue_status: &
                 {"id": "builder", "nodeType": "agent", "name": "Builder", "position": {"x": 0.0, "y": 0.0}},
                 {"id": "pr", "nodeType": "pr", "name": "PR", "position": {"x": 1.0, "y": 0.0}}
             ],
-            "edges": []
+            "edges": edges
         },
         "agents": {}, "skills": {},
         "triggerContext": {"issueId": format!("i-{job}"), "projectId": "p", "triggerType": "manual"},
@@ -325,7 +386,7 @@ pub async fn seed_turn(
     .unwrap();
 }
 /// Run the boot sweep the way startup recovery does, off the async runtime.
-async fn reconcile(orch: &Orchestrator) {
+pub async fn reconcile(orch: &Orchestrator) {
     let boot = orch.clone();
     tokio::task::spawn_blocking(move || {
         super::reconcile_stale_runs(
@@ -1616,22 +1677,176 @@ async fn only_restart_cut_heads_are_selected_for_a_boot_resume() {
     )
     .await;
 
+    assert_eq!(
+        owed_resumes(&orch).await,
+        [("j-handed", "t-handed"), ("j-restart", "t-restart")]
+            .map(|(job, turn)| (job.to_string(), turn.to_string())),
+        "only restart casualties are resumed at boot"
+    );
+}
+/// What the owed-resume selection finds, as `(job, cut turn)` pairs.
+async fn owed_resumes(orch: &Orchestrator) -> Vec<(String, String)> {
     let selector = orch.clone();
-    let selected = tokio::task::spawn_blocking(move || super::select_owed_resumes(&selector))
+    tokio::task::spawn_blocking(move || super::select_owed_resumes(&selector))
         .await
         .unwrap()
         .expect("the selection reads")
         .into_iter()
         .map(|owed| (owed.job_id, owed.cut.id))
-        .collect::<Vec<_>>();
+        .collect()
+}
+/// A clean `complete` head on an Idle delivery builder is never owed a resume:
+/// the owed-resume selection skips it at rest and after a restart, and neither
+/// the boot resume nor a later pass launches it. A delivery builder a restart
+/// cut, or whose watchdog cut boot handed over, rests Idle the same way and is
+/// still owed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_idle_delivery_builder_is_never_owed_a_resume() {
+    let (orch, db, prompts, _backend) = host("restart-resume-idle-delivery").await;
+    seed_idle_delivery_builder(&db, "j-clean", 1).await;
+    for (number, job, end_reason) in [
+        (2, "j-restart", "host_restart"),
+        (3, "j-watchdog", "watchdog_recovery"),
+    ] {
+        seed_delivery_node_job(&db, job, number).await;
+        seed_turn(
+            &db,
+            &format!("turn-{job}"),
+            job,
+            Some(&format!("r-{job}")),
+            1,
+            "interrupted",
+            "initial",
+            Some(end_reason),
+        )
+        .await;
+        db.execute(
+            "UPDATE runs SET status = 'exited', exit_reason = 'runner_shutdown' WHERE job_id = ?1",
+            params![job],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE jobs SET status = 'idle' WHERE id = ?1",
+            params![job],
+        )
+        .await
+        .unwrap();
+    }
+    seed_watchdog_lease(
+        &db,
+        "j-watchdog",
+        "turn-j-watchdog",
+        "terminalized",
+        Some(cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED),
+        BOOT_AT,
+    )
+    .await;
+    let owed = [
+        ("j-restart", "turn-j-restart"),
+        ("j-watchdog", "turn-j-watchdog"),
+    ]
+    .map(|(job, turn)| (job.to_string(), turn.to_string()));
+    assert_eq!(owed_resumes(&orch).await, owed, "at rest");
+
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+    assert_eq!(status(&db, "j-clean").await, "idle");
+    assert_eq!(owed_resumes(&orch).await, owed, "after the restart");
+    let summary = resume(&orch).await;
+    assert_eq!(summary.selected, 2, "{summary:?}");
+    for now in [
+        BOOT_AT + RETRY_SECS,
+        BOOT_AT + 10 * super::RESTART_RESUME_WINDOW_SECS,
+    ] {
+        tick(&orch, now).await;
+    }
+    assert!(launched_turns(&db, "j-clean").await.is_empty());
+    assert!(ledger(&db, "turn-j-clean").await.is_empty());
     assert_eq!(
-        selected,
-        vec![
-            ("j-handed".to_string(), "t-handed".to_string()),
-            ("j-restart".to_string(), "t-restart".to_string())
-        ],
-        "only restart casualties are resumed at boot"
+        text(
+            &db,
+            "SELECT current_turn_id FROM jobs WHERE id = ?1",
+            "j-clean"
+        )
+        .await
+        .as_deref(),
+        Some("turn-j-clean")
     );
+    assert_eq!(status(&db, "j-clean").await, "idle");
+}
+/// The jobs the unowned-running sweep's candidate query selects.
+async fn unowned_candidates(db: &LocalDb) -> Vec<String> {
+    use crate::storage::RowExt as _;
+    db.query_all(
+        crate::orchestrator::lifecycle::UNOWNED_CANDIDATE_SQL,
+        (),
+        |row| row.text(0),
+    )
+    .await
+    .unwrap()
+}
+/// One unowned-running sweep at `now`, off the async runtime.
+async fn sweep_unowned(
+    orch: &Orchestrator,
+    now: i64,
+) -> crate::orchestrator::lifecycle::UnownedSweep {
+    let orch = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::lifecycle::sweep_unowned_running_in(&orch, &orch.db.local, now)
+    })
+    .await
+    .unwrap()
+    .expect("the sweep runs")
+}
+/// A clean Idle delivery builder waits on review; it is not running with
+/// nothing moving it. The unowned-running candidate query, the re-derivation
+/// of running jobs with nothing behind them, and the sweep over both leave it
+/// alone, before and after a restart, while a running job whose provider
+/// failed its turn is a candidate beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_idle_delivery_builder_is_not_an_unowned_running_candidate() {
+    let (orch, db, prompts, _backend) = host("unowned-idle-delivery").await;
+    seed_idle_delivery_builder(&db, "jd", 1).await;
+    seed_node_job(&db, "jf", 2, "active").await;
+    seed_turn(
+        &db,
+        "turn-jf",
+        "jf",
+        Some("r-jf"),
+        1,
+        "interrupted",
+        "initial",
+        Some("provider_failure"),
+    )
+    .await;
+    assert_eq!(unowned_candidates(&db).await, ["jf"]);
+    let assert_left_alone = |sweep: crate::orchestrator::lifecycle::UnownedSweep, step: &str| {
+        assert!(
+            !sweep.rederived.iter().any(|job| job == "jd")
+                && !sweep.reported.iter().any(|(job, _)| job == "jd"),
+            "{step}: {sweep:?}"
+        );
+    };
+    let later = BOOT_AT + 10 * crate::orchestrator::lifecycle::UNOWNED_OWED_SECS;
+    assert!(super::jobs_running_with_nothing_behind(&db, i64::MAX)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_left_alone(sweep_unowned(&orch, later).await, "at rest");
+    assert_eq!(status(&db, "jd").await, "idle");
+
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+    assert_eq!(status(&db, "jd").await, "idle");
+    assert!(!unowned_candidates(&db).await.iter().any(|job| job == "jd"));
+    assert!(!super::jobs_running_with_nothing_behind(&db, i64::MAX)
+        .await
+        .unwrap()
+        .iter()
+        .any(|(job, _)| job == "jd"));
+    assert_left_alone(sweep_unowned(&orch, later).await, "after the restart");
+    assert_eq!(status(&db, "jd").await, "idle");
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boot_finishes_a_retry_cut_recorded_before_the_process_exited() {

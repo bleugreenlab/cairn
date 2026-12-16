@@ -564,4 +564,24 @@ mod tests {
             None
         );
     }
+
+    /// A top-level job resting Idle (a delivery builder between turns) is
+    /// never a returned task: it idles through any number of graces and
+    /// retires only once its provider's horizon has passed.
+    #[test]
+    fn an_idle_top_level_job_retires_only_past_its_horizon() {
+        let now = 1_000_000;
+        let idle = LifetimeFacts {
+            job_status: "idle".into(),
+            ..facts(false, false)
+        };
+        assert_eq!(
+            lifetime_verdict(&idle, 10 * TASK_RETURN_GRACE_SECS, now),
+            None
+        );
+        assert_eq!(
+            lifetime_verdict(&idle, 3600, now),
+            Some(RetireCause::IdlePastHorizon)
+        );
+    }
 }

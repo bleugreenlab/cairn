@@ -365,7 +365,7 @@ async fn insert_job_for_node_conn(
             status, agent_config_id, issue_id, project_id, task_description,
             created_at, updated_at, completed_at, parent_tool_use_id, task_index,
             started_at, model, node_name, base_branch, current_turn_id, uri_segment,
-            thread_id, delivery_lifecycle
+            thread_id, delivery_lifecycle, submission_gate
          )
          VALUES(
             ?1, ?2, ?3, ?4,
@@ -373,7 +373,7 @@ async fn insert_job_for_node_conn(
             'pending', ?6, ?7, ?8, ?9,
             ?10, ?10, NULL, NULL, NULL,
             NULL, ?11, ?12, ?13, NULL, ?14,
-            ?15, ?16
+            ?15, ?16, ?16
          )",
         params![
             job_id.as_str(),

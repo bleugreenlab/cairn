@@ -563,6 +563,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "pr_node_port_fires",
             "pr_publish_attempts",
             "pr_resolution_attributions",
+            "pr_submissions",
             "project_learned_requirements",
             "project_library_trust",
             "projects",

@@ -1475,7 +1475,7 @@ fn build_output_artifact_section(
     // ends the turn, and its work ends when the issue resolves.
     if delivery {
         section.push_str(
-            "\nWriting this artifact opens your pull request; it does not end your turn or your session. A later write updates the same PR in place, so write it again only when the committed head or the PR prose changes. Once the PR is open its review starts, and review findings, check results and the filer's messages wake this same session. Ending a turn to wait for that feedback is normal; your work ends when the issue resolves.",
+            "\nWriting this artifact opens your pull request; it does not end your turn or your session. Each write submits your committed head for review once Cairn has published it, and the write's reply says which head was submitted. A later write updates the same PR in place, so write it again only for a new committed head or new PR prose; commits you have not submitted start no review and no handoff checks. Once a head is submitted its review starts, and review findings, check results and the filer's messages wake this same session. Ending a turn to wait for that feedback is normal; your work ends when the issue resolves.",
         );
         return section;
     }

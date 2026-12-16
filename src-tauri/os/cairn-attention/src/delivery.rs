@@ -1503,6 +1503,38 @@ async fn review_artifact_line(runtime: &AttentionRuntime, content_ref: &str) -> 
     ))
 }
 
+/// The exact head a review push announces, when its fingerprint names a PR
+/// submission (`submission:{id}`): `Submitted <sha> (generation N).`
+async fn submitted_head_line(
+    runtime: &AttentionRuntime,
+    push: &crate::push::Push,
+) -> Option<String> {
+    let db = &runtime.private_db;
+    let fingerprint = db
+        .query_opt_text(
+            "SELECT fingerprint FROM attention_pushes WHERE id = ?1",
+            (push.id.clone(),),
+        )
+        .await
+        .ok()
+        .flatten()?;
+    let id = fingerprint.strip_prefix("submission:")?.to_string();
+    let submission = db
+        .read(move |conn| {
+            let id = id.clone();
+            Box::pin(async move { cairn_db::storage::pr_submissions::get_conn(conn, &id).await })
+        })
+        .await
+        .ok()
+        .flatten()?;
+    let head = &submission.head.head_oid;
+    Some(format!(
+        "Submitted `{}` (generation {}).",
+        &head[..head.len().min(12)],
+        submission.head.generation
+    ))
+}
+
 /// A direct message as its recipient reads it: the header, the content and the
 /// reply hint, then the references block for the URIs the content cites, so
 /// the sender never has to paste what a cited URI holds.
@@ -2127,9 +2159,15 @@ pub async fn render_push_resolved_item(
     // A `review:` push's fingerprint is a source-state marker (`artifact:`,
     // `sha:`), never a message, so it skips the direct-message lookup below.
     if push.key.starts_with("review:") {
-        return match review_artifact_line(runtime, &push.content_ref).await {
-            Some(body) => format!("{header}\n\n{body}"),
-            None => pointer_update(&header, push),
+        let submitted = submitted_head_line(runtime, push).await;
+        return match (
+            review_artifact_line(runtime, &push.content_ref).await,
+            submitted,
+        ) {
+            (Some(body), Some(line)) => format!("{header}\n\n{line}\n{body}"),
+            (Some(body), None) => format!("{header}\n\n{body}"),
+            (None, Some(line)) => format!("{}\n{line}", pointer_update(&header, push)),
+            (None, None) => pointer_update(&header, push),
         }
         .into();
     }

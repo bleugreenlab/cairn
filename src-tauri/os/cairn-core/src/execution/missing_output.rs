@@ -402,6 +402,140 @@ pub(crate) mod tests {
             assert!(listed(&db).await.is_empty(), "{case}");
         }
     }
+    /// A builder wired to its PR by `publish`, outside the submission gate
+    /// (`submission_gate = 0`), that has published: its `create-pr` is written
+    /// and its PR is open, and its last turn ended cleanly. It rests Idle, and
+    /// whatever its stored status reads, it is never blocked on its output,
+    /// never steered for it, and never marked idle without handoff, however
+    /// many turn ends replay.
+    #[tokio::test]
+    async fn a_published_idle_delivery_builder_owes_no_handoff() {
+        let db = crate::storage::migrated_test_db("missing-output-delivery.db").await;
+        let snapshot = serde_json::json!({
+            "recipe": {
+                "id": "r", "name": "R", "description": null, "trigger": "manual",
+                "nodes": [
+                    {"id": "builder", "nodeType": "agent", "name": "Builder", "position": {"x": 0.0, "y": 0.0}},
+                    {"id": "pr", "nodeType": "pr", "name": "pr", "position": {"x": 1.0, "y": 0.0},
+                     "actionConfig": {"inputSchema": {"name": "create-pr", "schema": {"type": "object"}}}}
+                ],
+                "edges": [
+                    {"id": "publish", "edgeType": "control", "sourceNodeId": "builder", "sourceHandle": "publish",
+                     "targetNodeId": "pr", "targetHandle": "control-in"},
+                    {"id": "ctx", "edgeType": "context", "sourceNodeId": "builder", "sourceHandle": "context-out",
+                     "targetNodeId": "pr", "targetHandle": "context-in"}
+                ]
+            },
+            "agents": {}, "skills": {},
+            "triggerContext": {"issueId": "i4", "projectId": "p", "triggerType": "manual"},
+            "delegatedPackets": [], "createdAt": 1
+        })
+        .to_string();
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p','default','P','prj','/tmp/p',1,1);
+             INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)
+               VALUES ('i4','p',4,'Ship it','active','none',1,1);",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
+             VALUES ('e4','r','i4','p','running',1,1,?1)",
+            cairn_db::turso::params![snapshot],
+        )
+        .await
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO jobs(id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name,
+                              delivery_lifecycle, submission_gate, created_at, updated_at)
+               VALUES ('j-build','e4','builder','i4','p','running','builder','Builder',1,0,1,1);
+             INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('s-build','j-build','claude','open',1,1,1);
+             INSERT INTO runs(id, issue_id, project_id, job_id, session_id, status, created_at, updated_at)
+               VALUES ('r-build','i4','p','j-build','s-build','live',1,1);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at)
+               VALUES ('t-build','s-build','r-build','j-build',1,'complete','initial',1,500,500);
+             INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+               VALUES ('pr1','j-build','create-pr','{}',1,'create-pr',1,400,400);
+             INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+               VALUES ('mr','j-build','p','i4','T','agent/i4','main','open',450,450);",
+        )
+        .await
+        .unwrap();
+        db.write(|conn| {
+            Box::pin(async move {
+                cairn_workflow::advancement::recompute::recompute_execution_jobs_conn(
+                    conn,
+                    "e4",
+                    &Default::default(),
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.query_opt_text("SELECT status FROM jobs WHERE id = 'j-build'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("idle"),
+            "a published delivery builder rests Idle"
+        );
+
+        // A stale `blocked` must not mark it either: the mark reads its facts.
+        for stored in ["idle", "blocked"] {
+            db.execute(
+                "UPDATE jobs SET status = ?1 WHERE id = 'j-build'",
+                cairn_db::turso::params![stored],
+            )
+            .await
+            .unwrap();
+            assert!(listed(&db).await.is_empty(), "stored {stored}");
+            for _ in 0..2 {
+                let settled = db
+                    .write(|conn| {
+                        Box::pin(async move {
+                            crate::execution::handoff_followup::settle_conn(
+                                conn, "j-build", "r-build", None, false,
+                            )
+                            .await
+                        })
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    settled,
+                    crate::execution::handoff_followup::MissingHandoff::NotOwed,
+                    "stored {stored}"
+                );
+            }
+        }
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT COALESCE(handoff_followup_turn_id, '') || '|' || COALESCE(handoff_unwritten_at, '')
+                   FROM jobs WHERE id = 'j-build'",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("|"),
+            "never steered and never marked idle without handoff"
+        );
+        assert_eq!(
+            db.query_one(
+                "SELECT COUNT(*) FROM message_recipients WHERE recipient_job_id = 'j-build'",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap(),
+            0,
+            "no steer was queued"
+        );
+    }
     #[tokio::test]
     async fn a_malformed_snapshot_skips_only_its_own_job() {
         let db = fixture("missing-output-malformed.db").await;

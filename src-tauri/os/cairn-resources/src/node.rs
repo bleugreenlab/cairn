@@ -3603,6 +3603,12 @@ pub(super) async fn read_node(
             output.push_str("\n## Pull Request\n\n");
             output.push_str(&format!("PR #{}: {}\n", pr_num, url));
             output.push_str(&format!("Status: {}\n", pr_status));
+            if let Some(line) =
+                cairn_core::merge_requests::submission::node_status_line(orch, db, &job.id).await
+            {
+                output.push_str(&line);
+                output.push('\n');
+            }
 
             // A jj-conflicted source carries garbage GitHub mergeable/diff state
             // that can read as a clean, mergeable change here even when the branch

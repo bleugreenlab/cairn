@@ -33,6 +33,9 @@ pub(super) struct ApprovalGate<'a> {
     pub enrollment_id: &'a str,
     pub description: Option<String>,
     pub attempt: MergeAttemptJournal<'a>,
+    /// The submitted head the source must be before preparation, for a
+    /// submission-gated agent merge.
+    pub submitted_head: Option<&'a str>,
 }
 
 /// Land on the default branch only on the selected phone's approval of exactly
@@ -74,7 +77,10 @@ pub(super) async fn land_on_default_with_approval(
     );
     let mut world =
         match GatedLanding::new(orch, job_id, merge_context, method, gate.attempt.attempt_id) {
-            Ok(world) => world,
+            Ok(world) => GatedLanding {
+                submitted_head: gate.submitted_head.map(str::to_string),
+                ..world
+            },
             Err(refusal) => {
                 journal
                     .append(
@@ -125,6 +131,10 @@ struct GatedLanding<'a> {
     config_notice: Option<String>,
     /// The approval attempt, which names the landing pin.
     attempt_id: &'a str,
+    /// The submitted head the source must be before preparation. Checked at
+    /// observation; execution rebuilds from the observed preparation and
+    /// requires the approved tree, so it lands the same source.
+    submitted_head: Option<String>,
 }
 
 impl<'a> GatedLanding<'a> {
@@ -162,6 +172,7 @@ impl<'a> GatedLanding<'a> {
             preview_relevant: None,
             config_notice: None,
             attempt_id,
+            submitted_head: None,
         })
     }
 
@@ -220,6 +231,11 @@ impl LandingWorld for GatedLanding<'_> {
             .await?
             {
                 Built::Ready(ready) => {
+                    submitted_head_holds(
+                        source,
+                        &ready.prepared.head_before,
+                        self.submitted_head.as_deref(),
+                    )?;
                     prospect = Some(*ready);
                     break;
                 }

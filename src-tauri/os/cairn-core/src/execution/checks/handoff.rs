@@ -203,7 +203,19 @@ pub fn arm_on_pr_artifact<'a>(
     orch: &'a Orchestrator,
     job_id: &'a str,
 ) -> SendFuture<'a, Result<Armed, String>> {
-    Box::pin(arm(orch, job_id, CheckWhen::Handoff))
+    Box::pin(arm(orch, job_id, CheckWhen::Handoff, None))
+}
+
+/// Arm the handoff wave at a submitted head. A submission-gated job files its
+/// handoff lanes here, at the exact head Cairn observed published, never at
+/// whatever its branch reads when the artifact is written. Idempotent: a
+/// suite whose newest lane is already at the head files nothing.
+pub(crate) fn arm_at_submission<'a>(
+    orch: &'a Orchestrator,
+    job_id: &'a str,
+    head: &'a str,
+) -> SendFuture<'a, Result<Armed, String>> {
+    Box::pin(arm(orch, job_id, CheckWhen::Handoff, Some(head)))
 }
 
 /// File the lanes a base-advance replay owes the head it carried the job's
@@ -212,10 +224,15 @@ pub(crate) fn file_carried_head_lanes<'a>(
     orch: &'a Orchestrator,
     job_id: &'a str,
 ) -> SendFuture<'a, Result<Armed, String>> {
-    Box::pin(arm(orch, job_id, CheckWhen::Write))
+    Box::pin(arm(orch, job_id, CheckWhen::Write, None))
 }
 
-async fn arm(orch: &Orchestrator, job_id: &str, when: CheckWhen) -> Result<Armed, String> {
+async fn arm(
+    orch: &Orchestrator,
+    job_id: &str,
+    when: CheckWhen,
+    at: Option<&str>,
+) -> Result<Armed, String> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -225,9 +242,12 @@ async fn arm(orch: &Orchestrator, job_id: &str, when: CheckWhen) -> Result<Armed
     let coords = resolve_job_coords(&db, job_id)
         .await?
         .ok_or_else(|| format!("job {job_id} has no node coordinates"))?;
-    let head = match crate::execution::cache::resolve_job_logical_head(orch, job_id).await {
-        Ok(head) => head,
-        Err(error) => return Ok(Armed::NoHead(error.to_string())),
+    let head = match at {
+        Some(head) => head.to_string(),
+        None => match crate::execution::cache::resolve_job_logical_head(orch, job_id).await {
+            Ok(head) => head,
+            Err(error) => return Ok(Armed::NoHead(error.to_string())),
+        },
     };
     let (checks, applicable) = crate::execution::checks_status::declared_and_applicable_at(
         orch, &db, job_id, &coords, &head,

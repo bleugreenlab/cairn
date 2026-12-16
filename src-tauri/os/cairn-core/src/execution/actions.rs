@@ -58,17 +58,45 @@ pub async fn complete_action_run(
     // Resolution therefore always comes from an explicit node/artifact patch by
     // the parent thread or operator.
     if node.node_type == crate::models::RecipeNodeType::Pr {
-        db.write(|conn| {
+        // The head the step published, recorded as the producer's submission
+        // in the transaction that settles the attempt (a no-op for a job
+        // launched before the submission contract).
+        let published_head = result
+            .as_ref()
+            .and_then(|r| r.get("published_head"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let submitted = db.write(|conn| {
             let id = action_run_id.to_owned();
             let output = output_json.clone();
+            let published_head = published_head.clone();
             let (outcome, detail) = pr_step_settlement(result.as_ref());
             Box::pin(async move {
                 conn.execute("UPDATE action_runs SET status='blocked',output=?2,error_message=NULL WHERE id=?1",
                     params![id.as_str(),output.as_deref()]).await?;
                 cairn_workflow::pr_publish_attempts::settle_publish_attempt_conn(conn,&id,outcome,&detail).await?;
-                Ok(())
+                let Some(head) = published_head else { return Ok(None) };
+                let mut rows = conn.query("SELECT parent_job_id FROM action_runs WHERE id = ?1", (id.as_str(),)).await?;
+                let producer = match rows.next().await? { Some(row) => row.opt_text(0)?, None => None };
+                drop(rows);
+                let Some(producer) = producer else { return Ok(None) };
+                let provenance = crate::merge_requests::submission::Provenance {
+                    publish_attempt_id: crate::merge_requests::submission::latest_publish_attempt_id_conn(conn, &id).await?,
+                    ..Default::default()
+                };
+                let outcome = crate::merge_requests::submission::submit_published_head_conn(
+                    conn, &producer, &head, &provenance, chrono::Utc::now().timestamp_millis()).await?;
+                Ok(Some(outcome))
             })
         }).await.map_err(|e|e.to_string())?;
+        if let Some(outcome) = &submitted {
+            match outcome.recorded() {
+                Some(submission) => {
+                    crate::merge_requests::submission::after_recorded(orch, submission).await
+                }
+                None => log::debug!("PR step {action_run_id} submitted nothing: {outcome:?}"),
+            }
+        }
         let change = crate::notify::action_run_db_change_for_id(&db, action_run_id, "update").await;
         let _ = orch.services.emitter.emit("db-change", change);
         if let Err(error) = cairn_workflow::pr_publish_attempts::acknowledge_settled_dispatch(
@@ -226,8 +254,11 @@ pub async fn execute_action_node(
             .await?;
             return Ok(Some(step.output()));
         }
-        let pr_url = orch.pr().handle_pr_node(orch, &action_run, inputs).await?;
-        return Ok(Some(serde_json::json!({ "pr_url": pr_url })));
+        let opened = orch.pr().handle_pr_node(orch, &action_run, inputs).await?;
+        return Ok(Some(match opened.published_head {
+            Some(head) => serde_json::json!({ "pr_url": opened.url, "published_head": head }),
+            None => serde_json::json!({ "pr_url": opened.url }),
+        }));
     }
 
     let node_config: ActionNodeConfig = node
@@ -574,7 +605,7 @@ async fn handle_create_pr(
         .parent_job_id
         .as_deref()
         .ok_or("Action run has no parent_job_id")?;
-    let pr_url = orch
+    let opened = orch
         .pr()
         .open_pr_for_job(
             orch,
@@ -588,7 +619,7 @@ async fn handle_create_pr(
             body.as_deref(),
         )
         .await?;
-    Ok(Some(serde_json::json!({ "pr_url": pr_url })))
+    Ok(Some(serde_json::json!({ "pr_url": opened.url })))
 }
 
 /// A recipe's close-issue action must not discard work it may still need to

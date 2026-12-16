@@ -264,6 +264,32 @@ fn gate_lane(lane: &NodeCheckStatus) -> GateLane {
     }
 }
 
+/// Why each gate lane does not clear a submitted head: a red verdict, a pass
+/// only at an earlier head, or no verdict yet. An agent lands a
+/// submission-gated change only once every gate lane passed at the head it
+/// submitted, so all three refuse there, where readiness only notes the last
+/// two.
+pub(super) fn submitted_gate_refusals(lanes: &[NodeCheckStatus], head: &str) -> Vec<String> {
+    let head = &head[..head.len().min(12)];
+    lanes
+        .iter()
+        .filter(|lane| lane.policy == "gate")
+        .filter_map(|lane| {
+            let name = &lane.name;
+            match gate_lane(lane) {
+                GateLane::Clear => None,
+                GateLane::Failed => Some(format!("gate check '{name}' failed at {head}")),
+                GateLane::PassedEarlier => Some(format!(
+                    "gate check '{name}' passed only at an earlier head, not at {head}"
+                )),
+                GateLane::NoVerdict(why) => Some(format!(
+                    "gate check '{name}' has no verdict at {head} ({why})"
+                )),
+            }
+        })
+        .collect()
+}
+
 /// The gate lanes' findings. A red verdict refuses: landing's combined-tree
 /// gate reuses the verdicts recorded for a tree, so when the landed tree is the
 /// head's tree the failure is the one landing would meet. A lane with no

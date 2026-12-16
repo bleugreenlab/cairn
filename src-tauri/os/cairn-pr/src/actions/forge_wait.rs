@@ -436,15 +436,23 @@ async fn attempt_claimed(
         Ok(PrGate::Writable) => {
             let chain = held_chain(db, &row.artifact_id).await;
             let published = async {
-                let (_, version, data) =
+                let (id, version, data) =
                     super::create_pr::latest_artifact_version(orch, &row.job_id, &chain).await?;
                 let title = data
                     .get("title")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| format!("create-pr artifact version {version} has no title"))?;
                 let body = data.get("body").and_then(serde_json::Value::as_str);
-                super::create_pr::sync_pr_prose(orch, &row.job_id, title, body, None, Some(&fence))
-                    .await?;
+                super::create_pr::sync_pr_prose(
+                    orch,
+                    &row.job_id,
+                    &id,
+                    title,
+                    body,
+                    None,
+                    Some(&fence),
+                )
+                .await?;
                 Ok::<_, String>(version)
             }
             .await;

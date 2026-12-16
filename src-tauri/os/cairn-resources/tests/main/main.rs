@@ -92,6 +92,7 @@ mod secret_crossings;
 #[path = "../../../cairn-core/tests/main/secret_crossings_fixtures.rs"]
 mod secret_crossings_fixtures;
 mod stack_headroom;
+mod submission_lifecycle;
 mod tenet_ruling_import;
 #[path = "../../../cairn-core/tests/main/tenet_ruling_import_fixtures.rs"]
 mod tenet_ruling_import_fixtures;

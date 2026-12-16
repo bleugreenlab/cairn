@@ -43,8 +43,14 @@ pub struct DeferredPrSync {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeferredPrSyncOutcome {
-    /// The pull request carries the artifact's latest version.
-    Synced,
+    /// This version's prose reached the pull request, and `submission` is what
+    /// its publication submitted. `unfollowed` says why a newer version written
+    /// during the sync is not on the pull request; it never changes this
+    /// version's outcome.
+    Synced {
+        submission: Option<super::submission::SubmitOutcome>,
+        unfollowed: Option<String>,
+    },
     /// The job has no pull request yet; there is nothing to sync.
     NoPullRequest,
     /// A newer version replaced this one before its sync ran; that version's

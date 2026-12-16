@@ -135,9 +135,13 @@ pub(crate) use unanswered_calls::{
     HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ENDED_REASON,
     USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
 };
-pub(crate) use unowned_running::{render_unowned_push_body, sweep_unowned_running};
 #[cfg(test)]
-pub(crate) use unowned_running::{sweep_unowned_running_in, UNOWNED_OWED_SECS};
+pub(crate) use unowned_running::UNOWNED_OWED_SECS;
+pub(crate) use unowned_running::{render_unowned_push_body, sweep_unowned_running};
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) use unowned_running::{
+    sweep_unowned_running_in, UnownedSweep, CANDIDATE_SQL as UNOWNED_CANDIDATE_SQL,
+};
 #[cfg(test)]
 pub(crate) use watchdog_notice::{deliver_owed_filer_notices, deliver_owed_filer_notices_at};
 pub(crate) use watchdog_recovery::notify_watchdog_successor_started;

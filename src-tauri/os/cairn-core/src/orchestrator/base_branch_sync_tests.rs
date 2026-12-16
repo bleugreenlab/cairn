@@ -119,7 +119,8 @@ impl crate::merge_requests::port::PrPort for OutsideResolutionReads {
         _: &'a Orchestrator,
         _: &'a crate::models::ActionRun,
         _: std::collections::HashMap<String, serde_json::Value>,
-    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::merge_requests::port::PrOpened, String>>
+    {
         crate::surface_testing::tripped("pull-request", "handle_pr_node")
     }
 
@@ -134,7 +135,8 @@ impl crate::merge_requests::port::PrPort for OutsideResolutionReads {
         _: Option<&'a str>,
         _: &'a str,
         _: Option<&'a str>,
-    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::merge_requests::port::PrOpened, String>>
+    {
         crate::surface_testing::tripped("pull-request", "open_pr_for_job")
     }
 

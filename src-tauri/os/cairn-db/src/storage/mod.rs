@@ -58,6 +58,7 @@ pub mod metrics;
 pub mod migration_files;
 pub mod pipe_floor;
 pub mod plan_audit;
+pub mod pr_submissions;
 pub mod publications;
 pub mod quarantine;
 pub mod queue_evidence;

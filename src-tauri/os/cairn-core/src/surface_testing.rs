@@ -162,7 +162,7 @@ impl PrPort for PrTripwire {
         _: &'a Orchestrator,
         _: &'a ActionRun,
         _: HashMap<String, serde_json::Value>,
-    ) -> BoxFuture<'a, Result<String, String>> {
+    ) -> BoxFuture<'a, Result<crate::merge_requests::port::PrOpened, String>> {
         tripped("pull-request", "handle_pr_node")
     }
 
@@ -177,7 +177,7 @@ impl PrPort for PrTripwire {
         _: Option<&'a str>,
         _: &'a str,
         _: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<String, String>> {
+    ) -> BoxFuture<'a, Result<crate::merge_requests::port::PrOpened, String>> {
         tripped("pull-request", "open_pr_for_job")
     }
 

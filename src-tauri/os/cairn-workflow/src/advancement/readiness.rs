@@ -1403,6 +1403,75 @@ mod tests {
         .unwrap();
     }
 
+    /// A delivery builder rests Idle between turns with its PR open, and that
+    /// rest is settled: watchers are woken at it. Its PR node is owed work only
+    /// once the builder's `create-pr` is confirmed, never on the builder's
+    /// status, which never reaches Complete while its issue is open.
+    #[tokio::test]
+    async fn an_idle_delivery_builder_is_settled_and_owes_its_pr_only_once_confirmed() {
+        let db = test_db().await;
+        db.write(|conn| Box::pin(async move {
+            seed(conn).await;
+            let pr: RecipeNode = serde_json::from_value(serde_json::json!({
+                "id": "pr", "nodeType": "pr", "name": "pr",
+                "position": {"x": 0.0, "y": 0.0},
+                "actionConfig": {"inputSchema": {"name": "create-pr"}}
+            }))
+            .unwrap();
+            let mut graph = snapshot("child");
+            graph.recipe.nodes = vec![
+                node("trigger", RecipeNodeType::Trigger),
+                node("builder", RecipeNodeType::Agent),
+                pr,
+            ];
+            graph.recipe.edges = vec![
+                required_edge("trigger", "builder"),
+                RecipeEdge {
+                    id: "builder-publish".into(),
+                    edge_type: RecipeEdgeType::Control,
+                    source_node_id: "builder".into(),
+                    source_handle: crate::models::PUBLISH_HANDLE.into(),
+                    target_node_id: "pr".into(),
+                    target_handle: "input".into(),
+                },
+            ];
+            assert!(crate::inputs::is_delivery_node(&graph, "builder"));
+            conn.execute(
+                "UPDATE executions SET snapshot=?1 WHERE id='e-1'",
+                params![graph.to_json().unwrap()],
+            ).await?;
+            dependency_job(conn, "b-job", "builder", "idle", Some("complete"), 1).await;
+            assert!(issue_settled_conn(conn, "child").await?, "an Idle delivery builder is a rest state");
+            assert!(!has_owed_action_conn(conn, "e-1").await?, "nothing is published yet");
+
+            conn.execute(
+                "INSERT INTO artifacts(id,job_id,artifact_type,data,version,output_name,confirmed,created_at,updated_at)
+                 VALUES('pr-artifact','b-job','create-pr','{}',1,'create-pr',0,2,2)",
+                (),
+            ).await?;
+            assert!(issue_settled_conn(conn, "child").await?);
+            assert!(!has_owed_action_conn(conn, "e-1").await?, "an unconfirmed create-pr publishes nothing");
+
+            conn.execute("UPDATE artifacts SET confirmed=1 WHERE id='pr-artifact'", ()).await?;
+            assert!(has_owed_action_conn(conn, "e-1").await?, "the confirmed create-pr owes the PR");
+            assert!(
+                !issue_settled_conn(conn, "child").await?,
+                "an owed PR is imminent work while the builder rests Idle"
+            );
+
+            conn.execute(
+                "INSERT INTO action_runs(id,execution_id,recipe_node_id,action_config_id,issue_id,project_id,status,created_at)
+                   VALUES('pr-action','e-1','pr','builtin:pr','child','p-1','running',3)",
+                (),
+            ).await?;
+            assert!(!issue_settled_conn(conn, "child").await?, "the PR opening is imminent work");
+            conn.execute("UPDATE action_runs SET status='blocked' WHERE id='pr-action'", ()).await?;
+            assert!(issue_settled_conn(conn, "child").await?, "the open PR and the Idle builder are at rest");
+            assert!(!has_owed_action_conn(conn, "e-1").await?);
+            Ok(())
+        })).await.unwrap();
+    }
+
     #[tokio::test]
     async fn jobs_on_a_resolved_issue_are_never_ready() {
         let db = test_db().await;

@@ -4002,6 +4002,38 @@ pub mod testing {
         );
     }
 
+    /// Assert that `execution` reads as a seated issue waiting on review, as
+    /// the queue itself reads it at this instant (`execution_facts` over the
+    /// stored rows): Dormant, its external wait `review`, and holding a seat
+    /// that the queue's own decision keeps (tenet 1521).
+    pub async fn assert_a_seated_review_waiter(
+        orch: &crate::orchestrator::Orchestrator,
+        execution: &str,
+        step: &str,
+    ) {
+        let stored = stored_rows(&orch.db.local).await.unwrap();
+        let (facts, _, _) = execution_facts(orch, &stored).await.unwrap();
+        let fact = facts
+            .get(execution)
+            .unwrap_or_else(|| panic!("{execution} is not live {step}"));
+        assert_eq!(
+            (fact.activity, fact.external_wait),
+            (Activity::Dormant, Some("review")),
+            "{execution} {step}"
+        );
+        let row = stored
+            .iter()
+            .find(|row| row.execution_id == execution)
+            .unwrap_or_else(|| panic!("{execution} is not listed {step}"));
+        assert!(row.seat_place > 0, "{execution} holds no seat {step}");
+        let state = decide(&stored, &facts, cap(orch));
+        assert!(
+            state.runs(execution),
+            "{execution} gives up its seat {step}: {:?}",
+            state.items
+        );
+    }
+
     /// Give raw-seeded rows their stored facts (fixtures only; see
     /// `cairn_db::stored_status::jobs::seed_from_sources_for_test`).
     pub async fn seed_stored_status(db: &LocalDb) {

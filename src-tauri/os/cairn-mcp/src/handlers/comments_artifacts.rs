@@ -417,8 +417,20 @@ pub async fn write_artifact_change(
 
     // A PR-artifact create or refresh is the handoff: it arms one wave of the
     // handoff-cadence suites at the job's head now. Off the write's path, so
-    // the write never waits on head resolution or filing.
-    if is_create_pr_write {
+    // the write never waits on head resolution or filing. A submission-gated
+    // job's wave is filed by its submission instead, at the exact head Cairn
+    // observed published.
+    let submission_gated = match cairn_core::internal::execution::routing::owning_db_for_job(
+        &orch.db, &job_id,
+    )
+    .await
+    {
+        Ok(db) => cairn_db::storage::pr_submissions::job_is_gated(&db, &job_id)
+            .await
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    if is_create_pr_write && !submission_gated {
         let (orch, job_id) = (orch.clone(), job_id.clone());
         cairn_common::task::spawn(async move {
             match cairn_core::internal::execution::checks::handoff::arm_on_pr_artifact(
@@ -434,6 +446,7 @@ pub async fn write_artifact_change(
 
     let mut deferred_pr_sync = None;
     let mut held_publication = None;
+    let mut submission_outcome = None;
     let synced_pr_metadata = if let Some((title, body)) = create_pr_artifact_details(
         &effective_payload,
         artifact_name,
@@ -467,13 +480,15 @@ pub async fn write_artifact_change(
             match cairn_pr::actions::sync_create_pr_artifact_for_job(
                 orch,
                 &job_id,
+                &stored.artifact_id,
                 &title,
                 body.as_deref(),
             )
             .await
             {
-                Ok(synced) => {
+                Ok(outcome) => {
                     // This version reached GitHub: an older held one is moot.
+                    let synced = outcome.is_some();
                     if synced {
                         cairn_pr::actions::forge_wait::clear_prose_hold_through(
                             orch,
@@ -482,6 +497,7 @@ pub async fn write_artifact_change(
                         )
                         .await;
                     }
+                    submission_outcome = outcome;
                     synced
                 }
                 // GitHub answered the gate but not the push or the edit: the
@@ -689,7 +705,19 @@ pub async fn write_artifact_change(
 
     let verb = if is_patch { "patched" } else { "wrote" };
     let publication = if contract.delivery && is_create_pr_write {
-        publication_suffix(orch, &job_id, &stored.artifact_id).await
+        // What this write submitted. A deferred sync reports its own outcome
+        // once it runs, and a held one says when it retries; a write before
+        // the PR opens is submitted by the PR step that opens it.
+        let submission_line = if !submission_gated {
+            None
+        } else if let Some(outcome) = &submission_outcome {
+            outcome.reply_line()
+        } else if deferred_pr_sync.is_some() || held_publication.is_some() {
+            None
+        } else {
+            cairn_core::merge_requests::submission::SubmitOutcome::NoMergeRequest.reply_line()
+        };
+        publication_suffix(orch, &job_id, &stored.artifact_id, submission_line).await
     } else {
         String::new()
     };
@@ -776,7 +804,12 @@ fn terminal_handoff_suffix(should_arm_terminal_interrupt: bool) -> &'static str 
 /// it names, and that the turn goes on. The PR opens from this version through
 /// the recipe's PR node (or the existing PR is updated in place); the review
 /// and the filer's notice follow from that, so the agent needs no second act.
-async fn publication_suffix(orch: &Orchestrator, job_id: &str, artifact_id: &str) -> String {
+async fn publication_suffix(
+    orch: &Orchestrator,
+    job_id: &str,
+    artifact_id: &str,
+    submission_line: Option<String>,
+) -> String {
     let db = cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok();
@@ -816,8 +849,11 @@ async fn publication_suffix(orch: &Orchestrator, job_id: &str, artifact_id: &str
         None => "opens your PR through this recipe's PR step; `cairn:~` shows it once it is open"
             .to_string(),
     };
+    let submitted = submission_line
+        .map(|line| format!(" {line}"))
+        .unwrap_or_default();
     format!(
-        "\nPublication requested{branch}: this {pr}. Your turn and session go on: keep working, or end the turn to wait for review and check feedback, which wakes this same session. Write `create-pr` again only when the committed head or the PR prose changes."
+        "\nPublication requested{branch}: this {pr}.{submitted} Your turn and session go on: keep working, or end the turn to wait for review and check feedback, which wakes this same session. Write `create-pr` again only when the committed head or the PR prose changes."
     )
 }
 

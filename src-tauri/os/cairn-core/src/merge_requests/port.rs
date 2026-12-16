@@ -9,13 +9,25 @@ use crate::models::{ActionRun, PrCache};
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 
+/// What opening (or updating) a pull request did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrOpened {
+    /// The pull request's URL, or `local://<branch>` for a project without an
+    /// origin.
+    pub url: String,
+    /// The head the publication carried, read back from it; for a project
+    /// without an origin, the sealed head the step read. The PR step records
+    /// it as the producer's submission (`merge_requests::submission`).
+    pub published_head: Option<String>,
+}
+
 pub trait PrPort: Send + Sync {
     fn handle_pr_node<'a>(
         &'a self,
         orch: &'a Orchestrator,
         action_run: &'a ActionRun,
         inputs: HashMap<String, serde_json::Value>,
-    ) -> BoxFuture<'a, Result<String, String>>;
+    ) -> BoxFuture<'a, Result<PrOpened, String>>;
 
     #[allow(clippy::too_many_arguments)]
     fn open_pr_for_job<'a>(
@@ -29,7 +41,7 @@ pub trait PrPort: Send + Sync {
         base_branch: Option<&'a str>,
         title: &'a str,
         body: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<String, String>>;
+    ) -> BoxFuture<'a, Result<PrOpened, String>>;
 
     fn refresh_pr_for_job<'a>(
         &'a self,

@@ -117,6 +117,7 @@ const COPY: &[&str] = &[
     "post_comments",
     "posts",
     "pr_resolution_attributions",
+    "pr_submissions",
     "projects",
     "prompts",
     "recipe_option_sets",

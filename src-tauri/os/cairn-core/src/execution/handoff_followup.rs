@@ -52,6 +52,15 @@
 //! their own `return` follow-up, calls and workflows are one-shot and reaped,
 //! and a thread has no output contract, so none of them reach this.
 //!
+//! A submission-gated node (`jobs.submission_gate`) owes its handoff by head,
+//! not by artifact: a turn end owes one exactly when its logical head is not
+//! its current submission's head and no publication of its PR is in flight,
+//! whatever its status derives. The episode is the same, with the head the
+//! node owes as its progress signal. A new submission ends the episode
+//! (`merge_requests::submission`), and each episode's steers are keyed by the
+//! submission generation it began under, so the next unsubmitted head is asked
+//! afresh.
+//!
 //! ## Self-suspended work is left alone
 //!
 //! A turn that yielded (a `waitFor`, a held batch, a provider hold), failed, or
@@ -259,11 +268,20 @@ fn settle_with(
         let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
+        let gated = cairn_db::storage::pr_submissions::job_is_gated(&db, &job_id)
+            .await
+            .map_err(|e| e.to_string())?;
         // The head is read before the write and never inside it, and only for
         // a node that may owe its handoff: every other turn end skips the
-        // version-control read.
+        // version-control read. A gated node's head is its logical head, the
+        // one its submissions are judged against.
         let head = match head {
             HeadSource::Given(head) => head,
+            HeadSource::Branch if gated => {
+                crate::execution::cache::resolve_job_logical_head(&orch, &job_id)
+                    .await
+                    .ok()
+            }
             HeadSource::Branch if may_owe_handoff(&db, &job_id).await? => {
                 branch_head(&orch, &run_id).await
             }
@@ -273,7 +291,9 @@ fn settle_with(
             let job_id = job_id.clone();
             let run_id = run_id.clone();
             let head = head.clone();
-            Box::pin(async move { settle_conn(conn, &job_id, &run_id, head.as_deref()).await })
+            Box::pin(
+                async move { settle_conn(conn, &job_id, &run_id, head.as_deref(), gated).await },
+            )
         })
         .await
         .map_err(|e| e.to_string())
@@ -340,33 +360,97 @@ fn steer_idempotency_key(job_id: &str, nudge: i64) -> String {
     }
 }
 
-/// How a steer names the missing artifact, and the call that writes it.
-fn named_and_call(artifact_name: Option<&str>) -> (String, String) {
-    match artifact_name {
-        Some(name) => (
-            format!("your node's handoff artifact `{name}`"),
-            format!(
-                "`write` to `cairn:~/{name}` with mode `create` and the fields the Output \
-                 artifact section of your instructions lists"
-            ),
-        ),
-        None => (
-            "your node's output artifact".to_string(),
-            "`write` to the artifact the Output artifact section of your instructions names, \
-             with mode `create`"
-                .to_string(),
-        ),
+/// What a node owes at a turn end.
+pub(crate) enum Owed {
+    /// Its declared terminal artifact, by output name when it has one.
+    Artifact(Option<String>),
+    /// A submission of its logical head `head`; `submitted` is the current
+    /// submission's head and generation, if any.
+    Submission {
+        head: String,
+        submitted: Option<(String, i64)>,
+    },
+}
+
+impl Owed {
+    /// The gerund phrase for what the turn ended without, the past participle
+    /// for what the node has not done, the verb for doing it, and the exact
+    /// call that does it.
+    fn phrases(&self) -> (String, String, &'static str, String) {
+        match self {
+            Self::Artifact(name) => {
+                let (named, call) = match name.as_deref() {
+                    Some(name) => (
+                        format!("your node's handoff artifact `{name}`"),
+                        format!(
+                            "`write` to `cairn:~/{name}` with mode `create` and the fields the \
+                             Output artifact section of your instructions lists"
+                        ),
+                    ),
+                    None => (
+                        "your node's output artifact".to_string(),
+                        "`write` to the artifact the Output artifact section of your \
+                         instructions names, with mode `create`"
+                            .to_string(),
+                    ),
+                };
+                (
+                    format!("writing {named}"),
+                    format!("written {named}"),
+                    "write",
+                    call,
+                )
+            }
+            Self::Submission { head, submitted } => {
+                let current = match submitted {
+                    Some((oid, generation)) => format!(
+                        "the submitted head is `{}` (generation {generation})",
+                        short_oid(oid)
+                    ),
+                    None => "nothing is submitted yet".to_string(),
+                };
+                (
+                    format!(
+                        "submitting your committed head `{}` for review ({current})",
+                        short_oid(head)
+                    ),
+                    "submitted your committed head for review".to_string(),
+                    "submit",
+                    "`write` to `cairn:~/create-pr` (mode `create` before your PR exists, \
+                     `patch` after), and Cairn submits the committed head once it is published"
+                        .to_string(),
+                )
+            }
+        }
     }
+
+    /// The key of the episode's `nudge`th steer. A gated node's episode is
+    /// scoped to the submission generation it began under, because a new
+    /// submission ends the episode and the next one starts its steers over.
+    fn key(&self, job_id: &str, nudge: i64) -> String {
+        match self {
+            Self::Artifact(_) => steer_idempotency_key(job_id, nudge),
+            Self::Submission { submitted, .. } => format!(
+                "{}:g{}",
+                steer_idempotency_key(job_id, nudge),
+                submitted.as_ref().map_or(0, |(_, generation)| *generation)
+            ),
+        }
+    }
+}
+
+fn short_oid(oid: &str) -> &str {
+    &oid[..oid.len().min(12)]
 }
 
 /// The first steer. It states the fact first, because the node's own last
 /// message may have claimed the opposite, then the exact call, then how to end
 /// a turn early without being reported, then what happens if it is ignored.
-pub(crate) fn reminder_text(artifact_name: Option<&str>) -> String {
-    let (named, call) = named_and_call(artifact_name);
+pub(crate) fn reminder_text(owed: &Owed) -> String {
+    let (without, _, act, call) = owed.phrases();
     format!(
-        "This turn ended without writing {named}, so nothing has been handed off. If the work \
-         is done, write it now: {call}. If it is not, keep going until it is, and end a turn \
+        "This turn ended without {without}, so nothing has been handed off. If the work \
+         is done, {act} it now: {call}. If it is not, keep going until it is, and end a turn \
          early only to ask for something or to wait on something. Ask through \
          `cairn:~/questions`, and wait through `waitFor` or `cairn:~/wakes`, so Cairn knows you \
          are waiting and wakes you. A turn-end check wave wakes you only if it fails. If your \
@@ -378,10 +462,10 @@ pub(crate) fn reminder_text(artifact_name: Option<&str>) -> String {
 
 /// The steer for a turn that committed since the last steer but still did not
 /// hand off: re-steer `n` of [`RESTEER_CAP`].
-pub(crate) fn continue_text(artifact_name: Option<&str>, n: i64) -> String {
-    let (named, _) = named_and_call(artifact_name);
+pub(crate) fn continue_text(owed: &Owed, n: i64) -> String {
+    let (_, not_done, _, _) = owed.phrases();
     format!(
-        "You have committed since the last reminder but have not written {named}. Keep going \
+        "You have committed since the last reminder but have not {not_done}. Keep going \
          until the handoff, and end a turn early only to ask (`cairn:~/questions`) or to wait \
          (`waitFor`, `cairn:~/wakes`). This is follow-up {n} of {RESTEER_CAP} after the first \
          reminder; a turn that commits or is cut off uses one, and once they are used up the \
@@ -391,11 +475,11 @@ pub(crate) fn continue_text(artifact_name: Option<&str>, n: i64) -> String {
 
 /// The steer for a turn cut off mid-work before the handoff: the cut is named
 /// in the words every cut surface uses.
-pub(crate) fn cut_text(artifact_name: Option<&str>, cuts: &cairn_db::job_head::CutTurns) -> String {
-    let (named, call) = named_and_call(artifact_name);
+pub(crate) fn cut_text(owed: &Owed, cuts: &cairn_db::job_head::CutTurns) -> String {
+    let (_, not_done, act, call) = owed.phrases();
     format!(
-        "{}, before you wrote {named}, so nothing has been handed off. Continue where you left \
-         off, and write it when the work is done: {call}.",
+        "{}, before you had {not_done}, so nothing has been handed off. Continue where you \
+         left off, and {act} it when the work is done: {call}.",
         crate::messages::cut_turn::your_last_turn_was_cut(cuts)
     )
 }
@@ -953,7 +1037,7 @@ async fn queue_steer(
     job_id: &str,
     run_id: &str,
     text: &str,
-    nudge: i64,
+    key: &str,
 ) -> DbResult<()> {
     crate::messages::delivery::insert_system_direct_push_once_conn(
         conn,
@@ -961,34 +1045,92 @@ async fn queue_steer(
         Some(run_id),
         text,
         DeliveryUrgency::Queue,
-        &steer_idempotency_key(job_id, nudge),
+        key,
     )
     .await?;
     Ok(())
 }
 
-async fn settle_conn(
+/// Whether a publication of the job's PR is in flight: its PR step is still
+/// running, or a held publication waits for the forge.
+async fn publication_in_flight(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
-    run_id: &str,
+) -> DbResult<bool> {
+    Ok(conn
+        .query_first_row(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM merge_requests
+                                     WHERE job_id = ?1 AND status = 'open'
+                                       AND prose_hold_state IS NOT NULL)
+                         OR EXISTS (SELECT 1 FROM action_runs
+                                     WHERE parent_job_id = ?1
+                                       AND status IN ('pending', 'running'))",
+            params![job_id],
+        )
+        .await?
+        .is_some())
+}
+
+/// What the node owes at this turn end, or `None` when it owes nothing. A
+/// gated node owes a submission of `head` (its logical head, `None` when
+/// unreadable, which owes nothing it can name); any other node owes its
+/// declared terminal artifact.
+async fn owed_handoff(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    node: &NodeRow,
     head: Option<&str>,
-) -> DbResult<MissingHandoff> {
-    let Some(node) = node_row(conn, job_id).await? else {
-        return Ok(MissingHandoff::NotOwed);
-    };
+    gated: bool,
+) -> DbResult<Option<Owed>> {
+    if gated {
+        let Some(head) = head else {
+            return Ok(None);
+        };
+        let current = cairn_db::storage::pr_submissions::current_for_job_conn(conn, job_id).await?;
+        if current
+            .as_ref()
+            .is_some_and(|current| current.head.head_oid == head)
+            || publication_in_flight(conn, job_id).await?
+        {
+            return Ok(None);
+        }
+        return Ok(Some(Owed::Submission {
+            head: head.to_string(),
+            submitted: current.map(|current| (current.head.head_oid, current.head.generation)),
+        }));
+    }
     // Read the derivation's verdict rather than re-deriving the contract, so
     // this seam can never disagree with the job's status.
-    if node.status != "blocked" || node.unwritten {
-        return Ok(MissingHandoff::NotOwed);
+    if node.status != "blocked" {
+        return Ok(None);
     }
-    let Some(missing) = cairn_workflow::advancement::recompute::missing_output_conn(
+    Ok(cairn_workflow::advancement::recompute::missing_output_conn(
         conn,
         job_id,
         &node.execution_id,
         &node.node_id,
     )
     .await?
-    else {
+    .map(|missing| Owed::Artifact(missing.output_name)))
+}
+
+/// `head` is the node's head as read before the write: its branch head, or a
+/// gated node's logical head. `gated` says the node is under the submission
+/// contract.
+pub(crate) async fn settle_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    run_id: &str,
+    head: Option<&str>,
+    gated: bool,
+) -> DbResult<MissingHandoff> {
+    let Some(node) = node_row(conn, job_id).await? else {
+        return Ok(MissingHandoff::NotOwed);
+    };
+    if node.unwritten {
+        return Ok(MissingHandoff::NotOwed);
+    }
+    let Some(owed) = owed_handoff(conn, job_id, &node, head, gated).await? else {
         return Ok(MissingHandoff::NotOwed);
     };
     let Some(latest) = crate::execution::delegation::latest_work_turn(conn, job_id).await? else {
@@ -1010,7 +1152,6 @@ async fn settle_conn(
     } else {
         None
     };
-    let output_name = missing.output_name.as_deref();
     let now = chrono::Utc::now().timestamp();
     let asked_at = match node.followup_turn_id.as_deref() {
         None => {
@@ -1026,10 +1167,10 @@ async fn settle_conn(
                 return Ok(MissingHandoff::AwaitingReply);
             }
             let text = match &cut {
-                Some(cuts) => cut_text(output_name, cuts),
-                None => reminder_text(output_name),
+                Some(cuts) => cut_text(&owed, cuts),
+                None => reminder_text(&owed),
             };
-            queue_steer(conn, job_id, run_id, &text, 1).await?;
+            queue_steer(conn, job_id, run_id, &text, &owed.key(job_id, 1)).await?;
             return Ok(MissingHandoff::Asked);
         }
         Some(asked_at) if asked_at == latest.id => return Ok(MissingHandoff::AwaitingReply),
@@ -1039,7 +1180,7 @@ async fn settle_conn(
     if !crate::execution::delegation::system_direct_seen_by(
         conn,
         job_id,
-        &steer_idempotency_key(job_id, nudges),
+        &owed.key(job_id, nudges),
         &latest,
     )
     .await?
@@ -1054,10 +1195,8 @@ async fn settle_conn(
     );
     let resteers = nudges - 1;
     let next = match (&cut, progressed) {
-        (Some(cuts), _) if resteers < RESTEER_CAP => Next::Steer(cut_text(output_name, cuts)),
-        (None, true) if resteers < RESTEER_CAP => {
-            Next::Steer(continue_text(output_name, resteers + 1))
-        }
+        (Some(cuts), _) if resteers < RESTEER_CAP => Next::Steer(cut_text(&owed, cuts)),
+        (None, true) if resteers < RESTEER_CAP => Next::Steer(continue_text(&owed, resteers + 1)),
         (Some(_), _) => Next::Mark(UnwrittenReason::Cut),
         (None, true) => Next::Mark(UnwrittenReason::ProgressCap),
         (None, false) => Next::Mark(UnwrittenReason::Quiet),
@@ -1084,7 +1223,7 @@ async fn settle_conn(
             if claimed == 0 {
                 return Ok(MissingHandoff::AwaitingReply);
             }
-            queue_steer(conn, job_id, run_id, &text, nudges + 1).await?;
+            queue_steer(conn, job_id, run_id, &text, &owed.key(job_id, nudges + 1)).await?;
             Ok(MissingHandoff::Continued)
         }
         Next::Mark(reason) => {

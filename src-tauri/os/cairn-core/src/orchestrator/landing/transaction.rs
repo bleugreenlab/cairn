@@ -1020,9 +1020,39 @@ pub fn store_of(orch: &Orchestrator, merge_context: &LandingSubject) -> Store {
     }
 }
 
+/// What a landing's source must be, checked on every attempt as soon as
+/// preparation produces it, while the branches are reserved.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadPins<'a> {
+    /// A pin bump's verified head: exactly what lands.
+    pub verified: Option<&'a str>,
+    /// A submission's head (`merge_requests::submission`): the source before
+    /// preparation must be it. A carry the preparation computes onto a newer
+    /// target is the same submitted work; a commit on top of it is not.
+    pub submitted: Option<&'a str>,
+}
+
+/// Whether a prepared source is the submitted head: the refusal when it is not.
+pub fn submitted_head_holds(
+    source: &str,
+    head_before: &str,
+    submitted: Option<&str>,
+) -> Result<(), String> {
+    match submitted {
+        Some(submitted) if submitted != head_before => Err(format!(
+            "Refusing to merge `{source}`: its head {} is not the submitted head {}. The producer \
+             writes create-pr to submit the head it means to land. Nothing changed.",
+            &head_before[..head_before.len().min(12)],
+            &submitted[..submitted.len().min(12)]
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Land `merge_context`'s branch on the default branch. `method` is the
-/// landing method as the route resolves it. `verified_head` is a pin bump's
-/// verified head, which must be exactly what lands. `journal` is the merge
+/// landing method as the route resolves it. `pins` binds what may land: a pin
+/// bump's verified head, which must be exactly what lands, and a submission's
+/// head, which must be the source before preparation. `journal` is the merge
 /// call's attempt; each publication try to origin journals under its own
 /// attempt id derived from it.
 ///
@@ -1035,9 +1065,11 @@ pub async fn land_on_default(
     owner_id: &str,
     merge_context: &LandingSubject,
     method: &str,
-    verified_head: Option<&str>,
+    pins: Option<HeadPins<'_>>,
     journal: &MergeAttemptJournal<'_>,
 ) -> Result<DefaultLanding, LandingError> {
+    let pins = pins.unwrap_or_default();
+    let verified_head = pins.verified;
     let source = merge_context.source_branch.as_str();
     let target = merge_context.target_branch.as_str();
     let store = store_of(orch, merge_context);
@@ -1088,6 +1120,8 @@ pub async fn land_on_default(
             // attempt would find the same shape. The caller seals again.
             Built::BaseMoved(why) => return Err(LandingError::BaseMoved(why)),
         };
+        submitted_head_holds(source, &prospect.prepared.head_before, pins.submitted)
+            .map_err(LandingError::Failed)?;
         if let Some(verified) = verified_head {
             // A pin bump lands exactly its verified head: one the preparation
             // carried onto a newer target is a different input, never reused.

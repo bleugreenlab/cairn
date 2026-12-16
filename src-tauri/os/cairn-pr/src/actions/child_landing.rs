@@ -71,6 +71,7 @@ pub(super) async fn land_on_integration(
     db: &Arc<LocalDb>,
     merge_context: &MergeMrContext,
     journal: &MergeAttemptJournal<'_>,
+    submitted_head: Option<&str>,
 ) -> Result<DefaultLanding, String> {
     let subject = LandingSubject::from(merge_context);
     let merge_context = &subject;
@@ -104,6 +105,11 @@ pub(super) async fn land_on_integration(
             Some(origin_integration(orch, &store, merge_context, &reservation, origin_read).await?)
         };
         let prepared = prepare_landing_source(orch, job_id, merge_context, &reservation).await?;
+        cairn_core::internal::orchestrator::landing::transaction::submitted_head_holds(
+            source,
+            &prepared.head_before,
+            submitted_head,
+        )?;
         // Maintenance reclaims nothing this attempt reads, validates or
         // publishes until it settles. It does not outlive the process: the
         // landing pin is what recovery keeps after an unknown outcome.

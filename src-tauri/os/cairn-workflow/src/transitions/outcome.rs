@@ -1110,6 +1110,43 @@ mod tests {
         );
     }
 
+    /// A delivery builder rests Idle between turns. Until its PR opens it waits
+    /// on a wake, not a human: its auto-confirmed `create-pr` is no approval.
+    /// Once its PR is open, the PR is the human decision the issue waits on.
+    #[tokio::test]
+    async fn an_idle_delivery_builder_waits_idle_until_its_open_pr_needs_approval() {
+        let db = migrated_db().await;
+        seed_issue_with_job(&db, "idle").await;
+        db.execute_script(
+            "UPDATE jobs SET delivery_lifecycle = 1, uri_segment = 'builder', node_name = 'builder'
+               WHERE id = 'j';
+             INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+               VALUES ('pr', 'j', 'create-pr', '{}', 1, 'create-pr', 1, 2, 2);",
+        )
+        .await
+        .unwrap();
+        let _ = recompute(&db).await;
+        assert_eq!(
+            issue_status_attention(&db).await,
+            ("waiting".to_string(), "idle".to_string()),
+            "an Idle delivery builder without a PR waits on a wake"
+        );
+
+        db.execute(
+            "INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+             VALUES ('mr', 'j', 'p', 'i', 'PR', 'feature', 'main', 'open', 3, 3)",
+            (),
+        )
+        .await
+        .unwrap();
+        let _ = recompute(&db).await;
+        assert_eq!(
+            issue_status_attention(&db).await,
+            ("waiting".to_string(), "needs_approval".to_string()),
+            "its open PR is the decision the issue waits on"
+        );
+    }
+
     #[tokio::test]
     async fn a_thread_needing_a_human_decision_surfaces_like_any_issue() {
         // Only the resting presentation is gated. A gated artifact awaiting its

@@ -304,6 +304,68 @@ async fn a_terminal_consumer_receives_nothing() {
     assert_eq!(held_version(&db, "job-builder").await, Some(1));
 }
 
+/// The bundled recipe's delivery builder, wired to its PR by `publish`, rests
+/// Idle after publishing rather than finishing, so it is still a consumer: a
+/// later plan revision reaches it, exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resting_delivery_builder_receives_a_plan_revision_once() {
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    seed(&db).await;
+    let orch = orchestrator(&temp, db.clone(), Duration::from_millis(100));
+
+    planner_writes_and_confirms(&orch, &plan_body("rule A")).await;
+    launch(&db, "job-builder").await;
+    // A published builder between turns: its create-pr is written, its PR is
+    // open, and its turn has ended.
+    db.execute_script(
+        "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
+           VALUES ('a-pr','job-builder','create-pr',1,'{\"title\":\"t\",\"body\":\"b\"}',1,'create-pr',2,2);
+         INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+           VALUES ('mr','job-builder','p-1','i-1','t','agent/b','main','open',2,2);
+         INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at)
+           VALUES ('t-builder','s-builder','job-builder',1,'complete','initial',2,3,3);",
+    )
+    .await
+    .unwrap();
+    cairn_core::internal::execution::advancement::recompute_job(&orch, "job-builder").unwrap();
+    assert_eq!(
+        common::scalar_text_by_id(&db, "SELECT status FROM jobs WHERE id = ?1", "job-builder")
+            .await
+            .as_deref(),
+        Some("idle"),
+        "a published delivery builder rests Idle"
+    );
+
+    write(
+        &orch,
+        json!([{"target": PLAN_URI, "mode": "patch", "payload": {"content": plan_body("rule B")}}]),
+    )
+    .await;
+    let messages = await_messages(&db, "run-builder", 1).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        messages_to(&db, "run-builder").await.len(),
+        1,
+        "{messages:#?}"
+    );
+    assert!(messages[0].contains("-rule A") && messages[0].contains("+rule B"));
+    assert_eq!(held_version(&db, "job-builder").await, Some(2));
+    assert_eq!(
+        deliver_artifact_revision(&orch, "job-planner", "plan", &[]).await,
+        Ok(0),
+        "a repeat delivery sends nothing"
+    );
+    assert_eq!(messages_to(&db, "run-builder").await.len(), 1);
+    assert_eq!(
+        common::scalar_text_by_id(&db, "SELECT status FROM jobs WHERE id = ?1", "job-builder")
+            .await
+            .as_deref(),
+        Some("idle"),
+        "the revision leaves the builder resting"
+    );
+}
+
 /// The shape threads use most: patch the plan and confirm it in one write
 /// batch, then patch again. The launch must embed the same-batch patch (the
 /// confirm resolves the gate; inputs resolve at launch, after the batch), and

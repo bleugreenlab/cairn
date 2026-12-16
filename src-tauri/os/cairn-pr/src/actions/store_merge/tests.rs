@@ -1457,8 +1457,31 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
         let mut ctx = fx.ctx.clone();
         ctx.mr.is_local = true;
         let db = fx.orch.db.local.clone();
+        let before = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int);
+        // A submission-gated agent merge pinned to a head the branch is not
+        // at is refused once preparation reads the source, landing nothing.
+        let refused = crate::actions::child_landing::land_on_integration(
+            &fx.orch,
+            "job-src",
+            &db,
+            &ctx,
+            &JOURNAL,
+            Some("0000000000000000000000000000000000000000"),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{state:?}: a head other than the submitted one landed"));
+        assert!(
+            refused.contains("is not the submitted head"),
+            "{state:?}: {refused}"
+        );
+        assert_eq!(
+            cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int),
+            before,
+            "{state:?}: the refused landing moved nothing"
+        );
         let landed = crate::actions::child_landing::land_on_integration(
-            &fx.orch, "job-src", &db, &ctx, &JOURNAL,
+            &fx.orch, "job-src", &db, &ctx, &JOURNAL, None,
         )
         .await
         .unwrap_or_else(|error| panic!("{state:?}: {error}"));

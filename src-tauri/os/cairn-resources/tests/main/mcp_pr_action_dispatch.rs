@@ -43,7 +43,9 @@ fn pr_recipe_nodes() -> Vec<RecipeNode> {
     .unwrap()
 }
 
-fn pr_snapshot(project_id: &str, issue_id: &str) -> String {
+/// `builder_port` is the builder's control wire to the PR: `control-out` opens
+/// it on the builder's completion, `publish` from its `create-pr` mid-session.
+fn pr_snapshot(project_id: &str, issue_id: &str, builder_port: &str) -> String {
     ExecutionSnapshot::new(
         RecipeSnapshot {
             id: "recipe".into(),
@@ -53,7 +55,7 @@ fn pr_snapshot(project_id: &str, issue_id: &str) -> String {
             nodes: pr_recipe_nodes(),
             edges: serde_json::from_value(json!([
                 {"id": "control", "edgeType": "control", "sourceNodeId": "builder",
-                 "sourceHandle": "control-out", "targetNodeId": "pr", "targetHandle": "control-in"},
+                 "sourceHandle": builder_port, "targetNodeId": "pr", "targetHandle": "control-in"},
                 {"id": "context", "edgeType": "context", "sourceNodeId": "builder",
                  "sourceHandle": "context-out", "targetNodeId": "pr", "targetHandle": "context-in"}
             ]))
@@ -73,10 +75,10 @@ fn pr_snapshot(project_id: &str, issue_id: &str) -> String {
     .unwrap()
 }
 
-async fn insert_node(db: &LocalDb, project_id: &str, issue_id: &str) {
+async fn insert_node(db: &LocalDb, project_id: &str, issue_id: &str, builder_port: &str) {
     let project_id = project_id.to_string();
     let issue_id = issue_id.to_string();
-    let snapshot = pr_snapshot(&project_id, &issue_id);
+    let snapshot = pr_snapshot(&project_id, &issue_id, builder_port);
     db.write(|conn| {
         let project_id = project_id.clone();
         let issue_id = issue_id.clone();
@@ -168,11 +170,17 @@ async fn insert_pr_action_run(db: &LocalDb, project_id: &str, issue_id: &str) {
 }
 
 async fn pr_action_node_fixture() -> (tempfile::TempDir, Arc<LocalDb>, String, String) {
+    pr_action_node_fixture_wired("control-out").await
+}
+
+async fn pr_action_node_fixture_wired(
+    builder_port: &str,
+) -> (tempfile::TempDir, Arc<LocalDb>, String, String) {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     let project_id = common::create_project(&db, "pra").await;
     let issue_id = uuid::Uuid::new_v4().to_string();
-    insert_node(&db, &project_id, &issue_id).await;
+    insert_node(&db, &project_id, &issue_id, builder_port).await;
     (temp, db, project_id, issue_id)
 }
 
@@ -548,36 +556,47 @@ struct RetryFixture {
     action_run_id: String,
 }
 
+/// A real repository whose `feature` branch the builder works on, and the
+/// builder's session. Returns the builder's workspace.
+async fn provision_builder_branch(
+    temp: &tempfile::TempDir,
+    db: &LocalDb,
+    project_id: &str,
+) -> std::path::PathBuf {
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "PR fixture"]);
+    git(&repo, &["config", "user.email", "fixture@example.test"]);
+    git(&repo, &["commit", "--allow-empty", "-q", "-m", "base"]);
+    let workspace = temp.path().join("builder-workspace");
+    common::provision_jj_workspace(&common::config_dir(temp), &repo, &workspace, "feature");
+    db.execute(
+        "UPDATE projects SET repo_path = ?1 WHERE id = ?2",
+        params![repo.to_string_lossy().as_ref(), project_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET branch = 'feature', base_branch = 'main' WHERE id = 'job-builder'",
+        (),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+                VALUES ('builder-session', 'job-builder', 'codex', 'open', 1, 1, 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    workspace
+}
+
 impl RetryFixture {
     async fn new() -> Self {
         let (temp, db, project_id, issue_id) = pr_action_node_fixture().await;
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        git(&repo, &["config", "user.name", "PR fixture"]);
-        git(&repo, &["config", "user.email", "fixture@example.test"]);
-        git(&repo, &["commit", "--allow-empty", "-q", "-m", "base"]);
-        let workspace = temp.path().join("builder-workspace");
-        common::provision_jj_workspace(&common::config_dir(&temp), &repo, &workspace, "feature");
-        db.execute(
-            "UPDATE projects SET repo_path = ?1 WHERE id = ?2",
-            params![repo.to_string_lossy().as_ref(), project_id.as_str()],
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "UPDATE jobs SET branch = 'feature', base_branch = 'main' WHERE id = 'job-builder'",
-            (),
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
-                    VALUES ('builder-session', 'job-builder', 'codex', 'open', 1, 1, 1)",
-            (),
-        )
-        .await
-        .unwrap();
+        let workspace = provision_builder_branch(&temp, &db, &project_id).await;
         db.execute("INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at)
                     VALUES ('builder-turn', 'builder-session', 'job-builder', 1, 'complete', 'initial', 1, 2, 2)", ()).await.unwrap();
         let mut orch = orchestrator(&temp, db.clone());
@@ -947,6 +966,55 @@ async fn terminal_artifact_write_enqueues_advance_dag_when_builder_already_compl
             "SELECT COUNT(*) FROM effect_outbox WHERE kind = 'advance_dag' AND dedupe_key = 'exec-1' AND state = 'pending'"
         ).await.unwrap(), 1, "{mode} must enqueue even without a builder status transition");
     }
+}
+
+/// A delivery builder, wired to its PR by `publish`, opens it from its
+/// `create-pr` while its turn is still running. It never announces Complete,
+/// so the write itself must enqueue the advance that dispatches the PR.
+#[tokio::test]
+async fn a_delivery_builders_create_pr_write_enqueues_its_pr_mid_turn() {
+    let (temp, db, project_id, _issue_id) =
+        pr_action_node_fixture_wired(cairn_core::models::PUBLISH_HANDLE).await;
+    provision_builder_branch(&temp, &db, &project_id).await;
+    db.execute_script(
+        "UPDATE jobs SET status = 'running', started_at = 1 WHERE id = 'job-builder';
+         INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, started_at, updated_at)
+           VALUES ('builder-turn', 'builder-session', 'job-builder', 1, 'running', 'initial', 1, 1, 1);",
+    )
+    .await
+    .unwrap();
+    let mut orch = orchestrator(&temp, db.clone());
+    Arc::make_mut(&mut orch.services).git = Arc::new(cairn_platform::services::RealGitClient);
+    db.execute(
+        "UPDATE effect_outbox SET state = 'done' WHERE kind = 'advance_dag'",
+        (),
+    )
+    .await
+    .unwrap();
+
+    write_handoff(&orch, "create", 1).await;
+    assert_eq!(
+        builder_status(&db).await,
+        "running",
+        "publishing never completes the builder"
+    );
+    assert_eq!(
+        common::query_i64(
+            &db,
+            "SELECT COUNT(*) FROM effect_outbox WHERE kind = 'advance_dag' AND dedupe_key = 'exec-1' AND state = 'pending'"
+        )
+        .await
+        .unwrap(),
+        1,
+        "the create-pr write enqueues the advance without a builder status transition"
+    );
+    assert_eq!(
+        reduce_pr(&orch).await.len(),
+        1,
+        "the advance dispatches the PR action"
+    );
+    assert_eq!(attempt_count(&db).await, 1);
+    assert_eq!(builder_status(&db).await, "running");
 }
 
 #[tokio::test]
