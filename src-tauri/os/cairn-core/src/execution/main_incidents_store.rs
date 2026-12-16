@@ -580,32 +580,139 @@ pub(super) struct FiledCompileObservation {
     pub(super) evidence: super::checks::StoredCompileEvidence,
 }
 
+/// Open incidents holding filed evidence, with the observation each names.
+/// It never touches `check_result_observations`: that table holds every
+/// check run the project has made, so joining it before knowing which
+/// observations matter scans all of them.
+fn open_filed_evidence_sql() -> String {
+    format!(
+        "SELECT DISTINCT e.issue_id,e.observation_id,lower(p.key)
+         FROM main_incident_evidence e
+         JOIN issues i ON i.id=e.issue_id AND i.project_id=e.project_id
+         JOIN projects p ON p.id=e.project_id
+         WHERE e.project_id=?1 AND e.filed_at IS NOT NULL AND e.observation_id IS NOT NULL
+           AND {OPEN_INCIDENT_ISSUE_SQL}"
+    )
+}
+
+macro_rules! failed_compile_observation_sql {
+    () => {
+        "verdict='failed' AND exit_code!=0 AND failure_kind IS NULL
+         AND verdict_platform IS NOT NULL AND compile_diagnostic_json IS NOT NULL"
+    };
+}
+
+/// One failed compile observation an evidence row names, either by raw id
+/// (`?2`) or by its address tail (`?3`), which resolves as the address does:
+/// a positive number (`?4`), else the public handle, else the id. Every
+/// branch is a point lookup on a unique index.
+const FILED_COMPILE_OBSERVATION_SQL: &str = concat!(
+    "SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json FROM check_result_observations
+     WHERE id=?2 AND project_id=?1 AND ",
+    failed_compile_observation_sql!(),
+    " UNION ALL SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json FROM check_result_observations
+     WHERE project_id=?1 AND number=?4 AND ",
+    failed_compile_observation_sql!(),
+    " UNION ALL SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json FROM check_result_observations
+     WHERE project_id=?1 AND public_handle=?3 AND (number IS NULL OR number<=0) AND ",
+    failed_compile_observation_sql!(),
+    " UNION ALL SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json FROM check_result_observations
+     WHERE id=?3 AND project_id=?1 AND (number IS NULL OR number<=0) AND public_handle IS NULL AND ",
+    failed_compile_observation_sql!(),
+);
+
+/// The binds for [`FILED_COMPILE_OBSERVATION_SQL`]: the address tail when the
+/// evidence names this project's check-observation address, and the number
+/// when that tail is one as the address would print it.
+fn filed_observation_binds(
+    project: &str,
+    project_key: &str,
+    observation_id: &str,
+) -> Vec<cairn_db::turso::Value> {
+    use cairn_db::turso::Value;
+    let tail = observation_id
+        .strip_prefix(&format!("cairn://p/{project_key}/check-observations/"))
+        .filter(|tail| !tail.is_empty());
+    let number = tail
+        .and_then(|tail| tail.parse::<i64>().ok())
+        .filter(|n| *n > 0 && tail == Some(n.to_string().as_str()));
+    vec![
+        Value::Text(project.into()),
+        Value::Text(observation_id.into()),
+        tail.map_or(Value::Null, |tail| Value::Text(tail.into())),
+        number.map_or(Value::Null, Value::Integer),
+    ]
+}
+
 /// An incident's class describes how it was filed, not what its compiler saw.
 pub(super) async fn filed_compile_observations(
     db: &LocalDb,
     project: &str,
     ancestry: &[String],
 ) -> DbResult<Vec<FiledCompileObservation>> {
-    let ancestry = serde_json::to_string(ancestry).map_err(|e| DbError::Row(e.to_string()))?;
-    let rows = db.query_all(
-        format!(
-            "SELECT DISTINCT i.id,o.id,o.commit_sha,o.verdict_platform,o.ran_at,o.compile_diagnostic_json
-             FROM main_incident_evidence e
-             JOIN issues i ON i.id=e.issue_id AND i.project_id=e.project_id
-             JOIN projects p ON p.id=e.project_id
-             JOIN check_result_observations o ON o.project_id=e.project_id AND
-               (e.observation_id=o.id OR e.observation_id=
-                'cairn://p/' || lower(p.key) || '/check-observations/' ||
-                COALESCE(CASE WHEN o.number>0 THEN CAST(o.number AS TEXT) END,o.public_handle,o.id))
-             WHERE e.project_id=?1 AND e.filed_at IS NOT NULL AND {OPEN_INCIDENT_ISSUE_SQL}
-               AND o.commit_sha IN (SELECT value FROM json_each(?2))
-               AND o.verdict='failed' AND o.exit_code!=0 AND o.failure_kind IS NULL
-               AND o.verdict_platform IS NOT NULL AND o.compile_diagnostic_json IS NOT NULL
-             ORDER BY o.ran_at DESC,o.id,i.id LIMIT 257"
-        ),
-        params![project.to_string(), ancestry],
-        |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?, row.i64(4)?, row.text(5)?)),
-    ).await?;
+    if ancestry.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project = project.to_string();
+    let ancestry: std::collections::HashSet<String> = ancestry.iter().cloned().collect();
+    let rows = db
+        .read(move |conn| {
+            Box::pin(async move {
+                let mut evidence = conn
+                    .query(open_filed_evidence_sql(), params![project.as_str()])
+                    .await?;
+                let mut issues_by_observation =
+                    std::collections::BTreeMap::<String, Vec<String>>::new();
+                let mut project_key = None;
+                while let Some(row) = evidence.next().await? {
+                    issues_by_observation
+                        .entry(row.text(1)?)
+                        .or_default()
+                        .push(row.text(0)?);
+                    project_key.get_or_insert(row.text(2)?);
+                }
+                drop(evidence);
+                let Some(project_key) = project_key else {
+                    return Ok(Vec::new());
+                };
+                // Sorted as the advisory reads them: newest first, then by
+                // observation and issue; the set also drops duplicate pairs.
+                let mut found = std::collections::BTreeSet::new();
+                for (observation_id, issues) in &issues_by_observation {
+                    let mut rows = conn
+                        .query(
+                            FILED_COMPILE_OBSERVATION_SQL,
+                            filed_observation_binds(&project, &project_key, observation_id),
+                        )
+                        .await?;
+                    while let Some(row) = rows.next().await? {
+                        let commit = row.text(1)?;
+                        if !ancestry.contains(&commit) {
+                            continue;
+                        }
+                        let (id, platform, ran_at, json) =
+                            (row.text(0)?, row.text(2)?, row.i64(3)?, row.text(4)?);
+                        for issue_id in issues {
+                            found.insert((
+                                std::cmp::Reverse(ran_at),
+                                id.clone(),
+                                issue_id.clone(),
+                                commit.clone(),
+                                platform.clone(),
+                                json.clone(),
+                            ));
+                        }
+                    }
+                }
+                Ok(found
+                    .into_iter()
+                    .map(|(ran_at, id, issue_id, commit, platform, json)| {
+                        (issue_id, id, commit, platform, ran_at.0, json)
+                    })
+                    .collect::<Vec<_>>())
+            })
+        })
+        .await?;
     if rows.len() > 256 {
         return Err(DbError::Row(
             "filed compile evidence exceeded the advisory bound".into(),
@@ -2069,5 +2176,203 @@ mod incident_health_tests {
                 .unwrap(),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod filed_compile_observation_tests {
+    use super::*;
+
+    const URI: &str = "cairn://p/proj/check-observations/";
+
+    async fn fixture() -> (tempfile::TempDir, LocalDb) {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(temp.path().join("filed.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES('p','w','Project','Proj','/tmp/repo',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+             VALUES('open-a','p',1,'A','active','active','none',1,1),
+                   ('open-b','p',2,'B','active','active','none',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at,closed_at)
+             VALUES('closed','p',3,'C','closed','active','none',1,1,2);",
+        )
+        .await
+        .unwrap();
+        (temp, db)
+    }
+
+    /// A failed compile observation; `number` must be given explicitly, since
+    /// an insert without one is numbered by trigger.
+    fn observation_sql(
+        id: &str,
+        number: i64,
+        handle: Option<&str>,
+        commit: &str,
+        verdict: &str,
+        ran_at: i64,
+    ) -> String {
+        let handle = handle.map_or("NULL".to_string(), |h| format!("'{h}'"));
+        let exit = if verdict == "failed" { 101 } else { 0 };
+        format!(
+            "INSERT INTO check_result_observations
+               (id,project_id,number,public_handle,commit_sha,tree_hash,check_name,input_hash,
+                environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,
+                result_schema_version,ran_at,duration_ms,cadence,output_tail,verdict_platform,
+                compile_diagnostic_json)
+             VALUES('{id}','p',{number},{handle},'{commit}','tree','rust-lint','{id}','env',{exit},
+                '{verdict}',1,1,1,1,{ran_at},5,'branch','','linux',
+                '{{\"kind\":\"failed\",\"command\":\"cargo check\"}}');"
+        )
+    }
+
+    fn evidence_sql(event: &str, issue: &str, observation: &str) -> String {
+        format!(
+            "INSERT INTO main_incident_evidence(project_id,fingerprint,event_key,draft_json,body,
+                observation_id,author_principal_json,appearance_snapshot_json,created_at,issue_id,
+                issue_uri,generation,comment_id,filed_at)
+             VALUES('p','compile','{event}','{{}}','','{observation}','{{}}','{{}}',1,'{issue}',
+                'cairn://p/proj/1',1,'c',1);"
+        )
+    }
+
+    async fn filed(db: &LocalDb, ancestry: &[&str]) -> DbResult<Vec<(String, String)>> {
+        let ancestry = ancestry.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        Ok(filed_compile_observations(db, "p", &ancestry)
+            .await?
+            .into_iter()
+            .map(|o| (o.issue_id, o.id))
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn evidence_resolves_every_address_form_the_join_did() {
+        let (_temp, db) = fixture().await;
+        let mut script = [
+            observation_sql("raw", 1, None, "c1", "failed", 100),
+            observation_sql("numbered", 7, None, "c1", "failed", 200),
+            observation_sql("handled", 0, Some("h-1"), "c1", "failed", 300),
+            observation_sql("bare", -1, None, "c1", "failed", 400),
+            // Addressed by its number, so its handle is not its address.
+            observation_sql("numbered-handle", 11, Some("h-2"), "c1", "failed", 500),
+            observation_sql("off-chain", 8, None, "c9", "failed", 600),
+            observation_sql("passed", 9, None, "c1", "passed", 700),
+        ]
+        .concat();
+        for (event, issue, observation) in [
+            ("e1", "open-a", "raw".to_string()),
+            ("e2", "open-a", format!("{URI}7")),
+            ("e3", "open-a", format!("{URI}h-1")),
+            ("e4", "open-a", format!("{URI}bare")),
+            ("e5", "open-a", format!("{URI}h-2")),
+            ("e6", "open-a", format!("{URI}07")),
+            ("e7", "open-a", format!("{URI}8")),
+            ("e8", "open-a", format!("{URI}9")),
+            (
+                "e9",
+                "open-a",
+                "cairn://p/other/check-observations/7".to_string(),
+            ),
+            // A second issue and a duplicate row on the first share one lookup.
+            ("e10", "open-b", format!("{URI}7")),
+            ("e11", "open-a", format!("{URI}7")),
+            ("e12", "open-b", "numbered".to_string()),
+            ("e13", "closed", format!("{URI}11")),
+        ] {
+            script.push_str(&evidence_sql(event, issue, &observation));
+        }
+        db.execute_script(&script).await.unwrap();
+
+        assert_eq!(
+            filed(&db, &["c1", "c2"]).await.unwrap(),
+            [
+                ("open-a", "bare"),
+                ("open-a", "handled"),
+                ("open-a", "numbered"),
+                ("open-b", "numbered"),
+                ("open-a", "raw"),
+            ]
+            .map(|(i, o)| (i.to_string(), o.to_string()))
+        );
+        assert!(filed(&db, &[]).await.unwrap().is_empty());
+        assert_eq!(
+            filed(&db, &["c9"]).await.unwrap(),
+            [("open-a".to_string(), "off-chain".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolved_incidents_hold_no_filed_evidence() {
+        let (_temp, db) = fixture().await;
+        db.execute_script(
+            [
+                observation_sql("raw", 1, None, "c1", "failed", 100),
+                evidence_sql("e1", "closed", "raw"),
+                evidence_sql("e2", "closed", &format!("{URI}1")),
+            ]
+            .concat(),
+        )
+        .await
+        .unwrap();
+        assert!(filed(&db, &["c1"]).await.unwrap().is_empty());
+        let open = db
+            .query_all(open_filed_evidence_sql(), params!["p"], |row| row.text(0))
+            .await
+            .unwrap();
+        assert!(open.is_empty());
+    }
+
+    #[tokio::test]
+    async fn more_than_the_advisory_bound_is_an_error() {
+        let (_temp, db) = fixture().await;
+        let mut script = String::new();
+        for n in 1..=256 {
+            script.push_str(&observation_sql(
+                &format!("o{n}"),
+                n,
+                None,
+                "c1",
+                "failed",
+                n,
+            ));
+            script.push_str(&evidence_sql(&format!("e{n}"), "open-a", &format!("o{n}")));
+        }
+        db.execute_script(&script).await.unwrap();
+        assert_eq!(filed(&db, &["c1"]).await.unwrap().len(), 256);
+        db.execute_script(evidence_sql("extra", "open-b", "o1"))
+            .await
+            .unwrap();
+        let error = filed(&db, &["c1"]).await.unwrap_err();
+        assert!(error.to_string().contains("advisory bound"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn every_observation_lookup_seeks_a_unique_index() {
+        let (_temp, db) = fixture().await;
+        let plan = db
+            .query_all(
+                format!("EXPLAIN QUERY PLAN {FILED_COMPILE_OBSERVATION_SQL}"),
+                filed_observation_binds("p", "proj", &format!("{URI}7")),
+                |row| row.text(3),
+            )
+            .await
+            .unwrap();
+        let lookups = plan
+            .iter()
+            .filter(|line| line.contains("check_result_observations"))
+            .collect::<Vec<_>>();
+        assert_eq!(lookups.len(), 4, "{plan:#?}");
+        for line in lookups {
+            assert!(
+                line.starts_with("SEARCH")
+                    && ["(id=?", "number=?", "public_handle=?"]
+                        .iter()
+                        .any(|seek| line.contains(seek)),
+                "{plan:#?}"
+            );
+        }
     }
 }
