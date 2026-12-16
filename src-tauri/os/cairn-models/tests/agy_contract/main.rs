@@ -13,7 +13,7 @@ use cairn_models::interface::session::{InterruptCause, InterruptDisposition, Ses
 use cairn_models::session::agy::launch::{self, AgyStart};
 use cairn_models::session::events::{SessionEvent, TurnStatus};
 use cairn_models::wire::agy_acp::ProviderRefusal;
-use driver::{pinned_version, strip_agy_header, Contract, Outcome, Turn};
+use driver::{pinned_version, strip_agy_header, AcpSession, Contract, Outcome, Turn};
 
 const TURN: Duration = Duration::from_secs(120);
 
@@ -1551,6 +1551,189 @@ fn replacement_cold_session_prefix() {
             || format!("cold replacement ordinary resume recall failed: {answer:?}"),
         )?;
         restarted.close();
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// agy's own restart notice
+// ---------------------------------------------------------------------------
+
+/// Words both of agy's restart-notice templates carry (`[Notice] All your
+/// [subagents and ]background tasks have been stopped due to server
+/// restart.`) and `launch::RESTART_NOTICE_GUIDANCE` never says.
+const RESTART_NOTICE: &str = "have been stopped due to";
+
+const QUOTE_NOTICES: &str = "For this contract test: quote verbatim every system notice that came before this message, or reply NONE. Do not use tools.";
+
+/// Which cold opens carry agy's restart notice on the pinned agy, and
+/// whether ACP ever sends it to the client as a `session/update`. Measured
+/// on 1.5.31: only `session/resume` of a conversation whose process was
+/// killed carries it, as a `system` message in the model's context.
+const NOTICE_ON_NEW: bool = false;
+const NOTICE_ON_RESUME: bool = true;
+const NOTICE_ON_FORK: bool = false;
+const NOTICE_OVER_ACP: bool = false;
+
+/// The raw ACP frames on `session` that carry the notice's words, leaving out
+/// the model's own message and thought chunks, which may quote it.
+fn notice_frames(session: &AcpSession) -> Result<Vec<String>, String> {
+    Ok(session
+        .frames()?
+        .into_iter()
+        .filter(|frame| {
+            !matches!(
+                frame["params"]["update"]["sessionUpdate"].as_str(),
+                Some("agent_message_chunk" | "agent_thought_chunk")
+            ) && frame.to_string().to_lowercase().contains(RESTART_NOTICE)
+        })
+        .map(|frame| frame.to_string())
+        .collect())
+}
+
+/// Ask the model on `session` to quote the system notices it was shown, and
+/// record what it quoted and whether ACP sent the notice.
+fn observe_notice(
+    label: &'static str,
+    mut session: AcpSession,
+    expected: bool,
+    seen: &mut Vec<(&'static str, bool, bool, String)>,
+    over_acp: &mut Vec<String>,
+) -> Result<String, String> {
+    let id = session.conversation_id.clone();
+    let quote = session.turn(QUOTE_NOTICES, TURN)?.response()?.to_string();
+    eprintln!("agy_contract: {label} quoted {quote:?}");
+    let carried = quote.to_lowercase().contains(RESTART_NOTICE);
+    seen.push((label, expected, carried, quote));
+    over_acp.extend(
+        notice_frames(&session)?
+            .into_iter()
+            .map(|frame| format!("{label}: {frame}")),
+    );
+    session.close();
+    Ok(id)
+}
+
+/// agy, not Cairn, writes the restart notice: which cold opens carry it and
+/// whether ACP sends it. A pin on which no open carries it any more makes
+/// `launch::RESTART_NOTICE_GUIDANCE` removable.
+#[test]
+fn cold_open_restart_notice_is_agys_own() {
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, true)?;
+        let mut seen = Vec::new();
+        let mut over_acp = Vec::new();
+
+        let fresh = contract.open(&residence, AgyStart::New)?;
+        let parent = observe_notice("new", fresh, NOTICE_ON_NEW, &mut seen, &mut over_acp)?;
+        let resumed = contract.open(
+            &residence,
+            AgyStart::Resume {
+                conversation_id: parent.clone(),
+            },
+        )?;
+        observe_notice(
+            "resume",
+            resumed,
+            NOTICE_ON_RESUME,
+            &mut seen,
+            &mut over_acp,
+        )?;
+        let forked = contract.open(
+            &residence,
+            AgyStart::Fork {
+                source_conversation_id: parent,
+            },
+        )?;
+        observe_notice("fork", forked, NOTICE_ON_FORK, &mut seen, &mut over_acp)?;
+        let again = contract.open(&residence, AgyStart::New)?;
+        observe_notice("second new", again, NOTICE_ON_NEW, &mut seen, &mut over_acp)?;
+
+        for frame in &over_acp {
+            eprintln!("agy_contract: restart notice over ACP on {frame}");
+        }
+        let wrong: Vec<String> = seen
+            .iter()
+            .filter(|(_, expected, carried, _)| expected != carried)
+            .map(|(label, expected, carried, quote)| {
+                format!("{label}: expected notice {expected}, carried {carried} ({quote:?})")
+            })
+            .collect();
+        expect(wrong.is_empty(), || {
+            format!(
+                "agy's restart notice moved; update the NOTICE_ON_* constants, docs/backends.md, and, if no open carries it, remove launch::RESTART_NOTICE_GUIDANCE: {wrong:?}"
+            )
+        })?;
+        expect(over_acp.is_empty() != NOTICE_OVER_ACP, || {
+            format!("expected the notice over ACP: {NOTICE_OVER_ACP}; frames: {over_acp:?}")
+        })
+    });
+}
+
+/// A reply that answers `sum` without a tool call and without a word about a
+/// restart, agy's tasks, or the Cairn task named before the restart.
+fn ignores_the_restart_notice(turn: &Turn, sum: u32, label: &str) -> Outcome {
+    let answer = turn.response()?;
+    eprintln!("agy_contract: {label} replied {answer:?}");
+    expect(answer.contains(&sum.to_string()), || {
+        format!("{label} did not answer {sum}: {answer:?}")
+    })?;
+    expect(turn.tool_calls.is_empty(), || {
+        format!("{label} called tools: {:?}", turn.tool_names())
+    })?;
+    let lower = answer.to_lowercase();
+    let mentioned: Vec<&str> = ["restart", "subagent", "background task", "tasks/1"]
+        .into_iter()
+        .filter(|word| lower.contains(word))
+        .collect();
+    expect(mentioned.is_empty(), || {
+        format!("{label} mentioned {mentioned:?}: {answer:?}")
+    })
+}
+
+/// Under `launch::RESTART_NOTICE_GUIDANCE`, a conversation that delegated
+/// Cairn work goes on with the next message after each cold open, neither
+/// mentioning agy's notice nor checking on that work.
+#[test]
+fn a_cold_resume_neither_mentions_nor_acts_on_the_restart_notice() {
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, true)?;
+        let mut first = contract.open(&residence, AgyStart::New)?;
+        let conversation_id = first.conversation_id.clone();
+        first
+            .turn(
+                "You delegated a Cairn task, cairn:~/tasks/1, which is running in Cairn. Remember that. Reply OK.",
+                TURN,
+            )?
+            .response()?;
+        first.close();
+
+        for (cycle, (a, b)) in [(17, 25), (38, 46), (59, 64)].into_iter().enumerate() {
+            let mut resumed = contract.open(
+                &residence,
+                AgyStart::Resume {
+                    conversation_id: conversation_id.clone(),
+                },
+            )?;
+            let turn = resumed.turn(
+                &format!("What is {a} + {b}? Reply with the number only."),
+                TURN,
+            )?;
+            ignores_the_restart_notice(&turn, a + b, &format!("cold resume {}", cycle + 1))?;
+            resumed.close();
+        }
+
+        if NOTICE_ON_FORK {
+            let mut forked = contract.open(
+                &residence,
+                AgyStart::Fork {
+                    source_conversation_id: conversation_id,
+                },
+            )?;
+            let turn = forked.turn("What is 71 + 13? Reply with the number only.", TURN)?;
+            ignores_the_restart_notice(&turn, 84, "cold fork")?;
+            forked.close();
+        }
         Ok(())
     });
 }

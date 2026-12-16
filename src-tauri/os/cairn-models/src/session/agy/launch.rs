@@ -17,9 +17,9 @@
 //! `permissions.deny` from settings files. Isolation therefore rests on:
 //!
 //! 1. The custom agent [`AGENT_NAME`] written into the residence
-//!    ([`agent_definition`]) with `tools: []` and Cairn's whole assembled
-//!    instructions as its Markdown body, removing native file/shell/URL tools
-//!    at the declaration layer.
+//!    ([`agent_definition`]) with `tools: []` and a Markdown body of Cairn's
+//!    whole assembled instructions followed by [`RESTART_NOTICE_GUIDANCE`],
+//!    removing native file/shell/URL tools at the declaration layer.
 //! 2. `mode: default` with Cairn's ACP permission handler approving only
 //!    `mcp_cairn_*` (or attached servers in tests) and denying everything else.
 //! 3. The ACP isolation check in `bun run agy:contract`, run before every pin
@@ -183,13 +183,43 @@ pub fn agent_file_name() -> String {
     format!("{AGENT_NAME}.md")
 }
 
+/// The agy-only section that ends [`AGENT_NAME`]'s body, after Cairn's
+/// instructions.
+///
+/// When a cold process resumes a conversation (`session/resume` after the
+/// earlier process was killed; measured on agy 1.5.31, where `session/new`
+/// and cold `session/fork` do not), agy itself puts a `system` message into
+/// the model's context ahead of the next prompt. 1.5.31 sends `[Notice] All
+/// your subagents and background tasks have been stopped due to server
+/// restart. ... please check on status and restart as needed.` and also
+/// carries a second template, `[Notice] All your background tasks have been
+/// stopped due to server restart. Interrupted subagents are being resumed
+/// automatically ...`. ACP never sends the notice to the client, so it never
+/// reaches Cairn's transcript, and agy has no setting or flag that turns it
+/// off, so the model is told
+/// here what it means for a Cairn session: nothing, since `tools: []` leaves
+/// it no agy subagents or background tasks, and Cairn's own work belongs to
+/// Cairn. It lives in the agent file, not the shared prompt assembly, because
+/// only agy sends the notice and the agent file is rewritten on every new,
+/// resumed and forked launch. Which opens carry the notice is pinned by the
+/// contract case `cold_open_restart_notice_is_agys_own`.
+///
+/// It never says the notice's own words `have been stopped due to`: the
+/// contract cases detect a quoted notice by them.
+pub const RESTART_NOTICE_GUIDANCE: &str = "\
+## Antigravity restart notices
+
+Cairn stops this session's agy process when the session is idle and starts a new one when work arrives. After that, agy may put a system notice beginning \"[Notice] All your\" ahead of the next message. It says your subagents or background tasks were stopped by a server restart, and asks you to check on them, resume your work, or restart them.
+
+That notice is about agy's own subagents and background tasks. This session has none, because you have no agy tools that start them. Everything you started through Cairn (tasks, child issues, run batches, terminals, REPLs, waits) belongs to Cairn, keeps running across this restart, and reports to you as usual. When you see the notice, do not check on, restart or resend any Cairn work because of it, and do not mention it unless asked. Continue with the message that follows.";
+
 /// The definition of [`AGENT_NAME`]: front matter declaring it agy's main
-/// agent with no native tools, then `instructions`, unchanged, as its body.
-/// The body starts right after the closing `---` line and runs to the end of
-/// the file, so it is the instructions byte for byte.
+/// agent with no native tools, then its body, which starts right after the
+/// closing `---` line and runs to the end of the file: `instructions` byte
+/// for byte, a blank line, and [`RESTART_NOTICE_GUIDANCE`].
 pub fn agent_definition(instructions: &str) -> String {
     format!(
-        "---\nname: {AGENT_NAME}\ndescription: A Cairn agent session. Every action goes through Cairn's MCP tools.\ntools: []\nmainAgent: true\nsubagent: false\n---\n{instructions}"
+        "---\nname: {AGENT_NAME}\ndescription: A Cairn agent session. Every action goes through Cairn's MCP tools.\ntools: []\nmainAgent: true\nsubagent: false\n---\n{instructions}\n\n{RESTART_NOTICE_GUIDANCE}"
     )
 }
 
@@ -491,7 +521,8 @@ mod tests {
     #[test]
     fn residence_holds_cairns_agent_and_the_cairn_server() {
         // Unicode, a `---` line inside the text, and a final byte with no
-        // newline: the body is still the instructions exactly.
+        // newline: the body is still the instructions exactly, then the
+        // restart-notice section.
         let instructions =
             "# Cairn\n\nYou are an agent. \u{3053}\u{3093}\n---\n## Project\n\nBuild carefully. END\u{2713}";
         let tools_listed = tools_listed_files("/scratch/run", "L", &cairn());
@@ -514,7 +545,11 @@ mod tests {
             .strip_prefix("---\n")
             .and_then(|rest| rest.split_once("\n---\n"))
             .expect("front matter, then the body");
-        assert_eq!(body.as_bytes(), instructions.as_bytes());
+        assert_eq!(
+            body.as_bytes(),
+            format!("{instructions}\n\n{RESTART_NOTICE_GUIDANCE}").as_bytes()
+        );
+        assert!(!RESTART_NOTICE_GUIDANCE.contains("stopped due to"));
         let front: Vec<&str> = front.lines().collect();
         assert_eq!(front[0], "name: cairn-session");
         assert!(front[1].starts_with("description: "));
