@@ -742,7 +742,13 @@ mod tests {
         save_agent(&roots, &agent, None, AgentFenceGate::Unverified).unwrap();
 
         let text = std::fs::read_to_string(config_dir.join("agents/mine.md")).unwrap();
-        assert!(text.contains("models: [lg]"), "{text}");
+        assert_eq!(
+            crate::agent_markdown::parse_agent_markdown(&text)
+                .unwrap()
+                .models,
+            vec![AllotmentEntry::Pool("lg".into())],
+            "{text}"
+        );
         assert!(agent_pins::load_pins(config_dir).get("mine").is_none());
         let reloaded = get_agent(&roots, "mine").unwrap().unwrap();
         assert_eq!(reloaded.icon, None);

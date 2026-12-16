@@ -226,6 +226,52 @@ async fn agent_workspace_create_read_patch_delete_roundtrip() {
     assert!(!file.exists(), "agent file should be gone");
 }
 
+const COLON_DESCRIPTION: &str = "Owns one issue from plan to merge: plans, reviews";
+
+/// A patch re-renders the whole file from the parsed agent, so a description
+/// that needs YAML quoting must be quoted again on the way out even when the
+/// patch touches another field.
+#[tokio::test]
+async fn agent_patch_preserves_a_description_with_colon_space() {
+    use cairn_config::agent_markdown::parse_agent_markdown;
+    use cairn_config::models::Fence;
+
+    let (temp, db) = common::migrated_db().await;
+    let orch = orchestrator(&temp, Arc::new(db));
+    let agents = config_dir(&temp).join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let file = agents.join("owner.md");
+    std::fs::write(
+        &file,
+        format!("---\nname: Owner\ndescription: '{COLON_DESCRIPTION}'\n---\n\nOwn it."),
+    )
+    .unwrap();
+
+    let patched = change(
+        &orch,
+        json!([{ "target": "cairn://agents/owner", "mode": "patch", "payload": { "fence": "deny" } }]),
+    )
+    .await;
+    assert!(patched.contains("\"applied\""), "patch: {patched}");
+    let reloaded = parse_agent_markdown(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(reloaded.description, COLON_DESCRIPTION);
+    assert_eq!(reloaded.fence, Some(Fence::Deny));
+
+    let created = change(
+        &orch,
+        json!([{
+            "target": "cairn://agents",
+            "mode": "create",
+            "payload": { "name": "Co Owner", "description": COLON_DESCRIPTION, "prompt": "Share it." }
+        }]),
+    )
+    .await;
+    assert!(created.contains("\"applied\""), "create: {created}");
+    let created_file = std::fs::read_to_string(agents.join("co-owner.md")).unwrap();
+    let reloaded = parse_agent_markdown(&created_file).unwrap();
+    assert_eq!(reloaded.description, COLON_DESCRIPTION, "{created_file}");
+}
+
 #[tokio::test]
 async fn agent_project_scope_does_not_bleed_into_workspace() {
     let (temp, _db, orch, _repo) = project_resource_fixture("proj").await;

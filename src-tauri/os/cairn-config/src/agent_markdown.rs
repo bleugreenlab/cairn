@@ -20,39 +20,11 @@ pub struct AgentFrontmatter {
     id: Option<String>,
     name: String,
     description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bundles: Vec<String>,
     /// The pools and `provider/model` pairs this agent selects within.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     models: Option<Vec<String>>,
-    /// Retired model keys, read only so a file still naming one is refused
-    /// with the instruction rather than run on the workspace default.
-    #[serde(default, skip_serializing)]
-    tier: Option<serde_yaml::Value>,
-    #[serde(default, skip_serializing)]
-    model: Option<serde_yaml::Value>,
-    #[serde(default, skip_serializing, alias = "backendPreference")]
-    backend: Option<serde_yaml::Value>,
-    /// Worktree fence behavior for sandbox escapes.
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fence: Option<Fence>,
-    /// Legacy permission fields accepted on read and collapsed into `fence`.
-    #[serde(default)]
-    #[serde(skip_serializing)]
-    sandbox: Option<LegacySandbox>,
-    #[serde(default)]
-    #[serde(skip_serializing)]
-    on_escape: Option<LegacyOnEscape>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hooks: Option<serde_json::Value>,
-    /// Skills to inject into the prompt
-    #[serde(skip_serializing_if = "Option::is_none")]
-    skills: Option<Vec<String>>,
-    /// Optional lucide icon name (kebab-case, e.g. `hammer`) giving the agent a
-    /// compact visual identity. Absent means no icon (a `Bot` fallback renders).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    bundles: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seed_budget_tokens: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,6 +33,34 @@ pub struct AgentFrontmatter {
     /// project checks. Its assembled prompt leaves out the authoring sections.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     read_only: bool,
+    /// Optional lucide icon name (kebab-case, e.g. `hammer`) giving the agent a
+    /// compact visual identity. Absent means no icon (a `Bot` fallback renders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    /// Worktree fence behavior for sandbox escapes.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fence: Option<Fence>,
+    /// Skills to inject into the prompt
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hooks: Option<serde_json::Value>,
+    /// Retired model keys, read only so a file still naming one is refused
+    /// with the instruction rather than run on the workspace default.
+    #[serde(default, skip_serializing)]
+    tier: Option<serde_yaml::Value>,
+    #[serde(default, skip_serializing)]
+    model: Option<serde_yaml::Value>,
+    #[serde(default, skip_serializing, alias = "backendPreference")]
+    backend: Option<serde_yaml::Value>,
+    /// Legacy permission fields accepted on read and collapsed into `fence`.
+    #[serde(default)]
+    #[serde(skip_serializing)]
+    sandbox: Option<LegacySandbox>,
+    #[serde(default)]
+    #[serde(skip_serializing)]
+    on_escape: Option<LegacyOnEscape>,
 }
 
 /// Parsed agent with inference metadata
@@ -191,7 +191,12 @@ pub struct AgentExportData<'a> {
     pub read_only: bool,
 }
 
-/// Convert agent to Claude Code-compatible markdown format for export
+/// Convert agent to Claude Code-compatible markdown format for export.
+///
+/// The frontmatter is the [`AgentFrontmatter`] the loader deserializes,
+/// serialized by `serde_yaml`, so every value the loader accepts is quoted
+/// as YAML needs and the written file reloads to the same agent. Defaults
+/// are omitted: no `id`, no `fence` when it is `ask`, no empty lists.
 pub fn agent_to_markdown(data: AgentExportData) -> String {
     let AgentExportData {
         id: _,
@@ -209,73 +214,33 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         read_only,
     } = data;
 
-    let mut frontmatter = format!("---\nname: {}\ndescription: {}\n", name, description);
+    let frontmatter = AgentFrontmatter {
+        id: None,
+        name: name.to_string(),
+        description: description.to_string(),
+        bundles: bundles.to_vec(),
+        models: (!models.is_empty()).then(|| models.iter().map(ToString::to_string).collect()),
+        seed_budget_tokens,
+        seed_eras,
+        read_only,
+        icon: icon.map(str::to_string),
+        fence: fence.filter(|f| *f != Fence::Ask),
+        skills: skills
+            .filter(|list| !list.is_empty())
+            .map(<[String]>::to_vec),
+        hooks: hooks.cloned(),
+        tier: None,
+        model: None,
+        backend: None,
+        sandbox: None,
+        on_escape: None,
+    };
+    // Strings, integers, booleans, unit enums and a JSON value always have a
+    // YAML form, so serialization cannot fail.
+    let yaml = serde_yaml::to_string(&frontmatter).expect("agent frontmatter serializes");
+    let yaml = yaml.strip_prefix("---\n").unwrap_or(&yaml);
 
-    if !bundles.is_empty() {
-        frontmatter.push_str(&format!("bundles: [{}]\n", bundles.join(", ")));
-    }
-
-    if !models.is_empty() {
-        let entries: Vec<String> = models.iter().map(ToString::to_string).collect();
-        frontmatter.push_str(&format!("models: [{}]\n", entries.join(", ")));
-    }
-    if let Some(value) = seed_budget_tokens {
-        frontmatter.push_str(&format!("seedBudgetTokens: {value}\n"));
-    }
-    if let Some(value) = seed_eras {
-        frontmatter.push_str(&format!("seedEras: {value}\n"));
-    }
-    if read_only {
-        frontmatter.push_str("readOnly: true\n");
-    }
-
-    // Only emit an `icon:` line when set, so agents without an icon round-trip
-    // through the optional, defaulted `icon` frontmatter field unchanged.
-    if let Some(icon) = icon {
-        frontmatter.push_str(&format!("icon: {}\n", icon));
-    }
-
-    // Write fence only when non-default (default is Ask)
-    if let Some(f) = fence {
-        if f != Fence::Ask {
-            let val = serde_json::to_string(&f).unwrap_or_default();
-            frontmatter.push_str(&format!("fence: {}\n", val.trim_matches('"')));
-        }
-    }
-
-    // Export skills if present
-    if let Some(skill_list) = skills {
-        if !skill_list.is_empty() {
-            frontmatter.push_str("skills:\n");
-            for skill in skill_list {
-                frontmatter.push_str(&format!("  - {}\n", skill));
-            }
-        }
-    }
-
-    // Export hooks if present (preserve original YAML structure)
-    if let Some(hooks_val) = hooks {
-        if let Ok(hooks_yaml) = serde_yaml::to_string(hooks_val) {
-            // serde_yaml adds "---\n" header, skip it
-            let hooks_content = hooks_yaml
-                .trim_start_matches("---\n")
-                .trim_start_matches("---");
-            if !hooks_content.trim().is_empty() {
-                frontmatter.push_str("hooks:\n");
-                // Indent each line by 2 spaces
-                for line in hooks_content.lines() {
-                    if !line.is_empty() {
-                        frontmatter.push_str(&format!("  {}\n", line));
-                    }
-                }
-            }
-        }
-    }
-
-    frontmatter.push_str("---\n\n");
-    frontmatter.push_str(prompt);
-
-    frontmatter
+    format!("---\n{yaml}---\n\n{prompt}")
 }
 
 #[cfg(test)]
@@ -455,7 +420,10 @@ This is the agent's system prompt.
 
         assert!(!markdown.contains("ools"), "{markdown}");
         assert!(markdown.contains("skills:"));
-        assert!(markdown.contains("  - api-conventions"));
+        assert!(
+            markdown.contains("skills:\n- api-conventions\n- error-handling\n"),
+            "{markdown}"
+        );
         assert!(markdown.contains("fence: allow"));
     }
 
@@ -555,6 +523,87 @@ Build stuff.
 
         let reparsed = parse_agent_markdown(&markdown).unwrap();
         assert_eq!(reparsed.icon.as_deref(), Some("hammer"));
+    }
+
+    /// Every value the loader accepts must survive the writer: values that
+    /// YAML would read as structure, a comment, another type or a block are
+    /// quoted, and the reparsed agent carries them byte for byte.
+    #[test]
+    fn frontmatter_scalars_roundtrip() {
+        let awkward = [
+            "Owns one issue from plan to merge: plans, reviews",
+            "# not a comment",
+            "- leading dash",
+            "'single'",
+            "\"double\"",
+            "line one\nline two",
+            "trailing newline\n",
+            "two trailing newlines\n\n",
+            "ends with colon:",
+            "yes",
+            "null",
+            "123",
+            "[bracket",
+            "{brace",
+            "*star",
+            "&anchor",
+            "!tag",
+            "|pipe",
+            ">fold",
+            "%percent",
+            "a, b",
+            " leading space",
+            "---",
+        ];
+        let bundles = vec!["rust".to_string()];
+        let hooks = serde_json::json!({
+            "PreToolUse": [{ "matcher": "Bash: run", "hooks": [{ "type": "command", "command": "echo 'a: b' # c" }] }]
+        });
+        for value in awkward {
+            let skills = vec![value.to_string(), "plain-skill".to_string()];
+            let markdown = agent_to_markdown(AgentExportData {
+                description: value,
+                skills: Some(&skills),
+                icon: Some(value),
+                bundles: &bundles,
+                hooks: Some(&hooks),
+                ..export(value, "Prompt body.")
+            });
+            let parsed = parse_agent_markdown(&markdown)
+                .unwrap_or_else(|error| panic!("{value:?} must reload: {error}\n{markdown}"));
+            assert_eq!(parsed.name, value, "{markdown}");
+            assert_eq!(parsed.description, value, "{markdown}");
+            assert_eq!(parsed.icon.as_deref(), Some(value), "{markdown}");
+            assert_eq!(parsed.skills.as_deref(), Some(&skills[..]), "{markdown}");
+            assert_eq!(parsed.bundles, bundles, "{markdown}");
+            assert_eq!(parsed.hooks.as_ref(), Some(&hooks), "{markdown}");
+            assert_eq!(parsed.prompt, "Prompt body.", "{markdown}");
+
+            // With every optional field unset the description is the last
+            // field, so a block scalar ends right at the closing fence.
+            let bare = agent_to_markdown(AgentExportData {
+                description: value,
+                ..export("Bare", "p")
+            });
+            let parsed = parse_agent_markdown(&bare)
+                .unwrap_or_else(|error| panic!("{value:?} must reload: {error}\n{bare}"));
+            assert_eq!(parsed.description, value, "{bare}");
+        }
+    }
+
+    #[test]
+    fn plain_values_stay_plain() {
+        let markdown = agent_to_markdown(AgentExportData {
+            description: "Creates plans",
+            icon: Some("hammer"),
+            ..export("Planner", "p")
+        });
+        assert!(
+            markdown.starts_with("---\nname: Planner\ndescription: Creates plans\n"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("\nicon: hammer\n"), "{markdown}");
+        assert!(markdown.ends_with("---\n\np"), "{markdown}");
     }
 
     #[test]
