@@ -45,6 +45,7 @@ use cairn_models::interface::decide::DecisionRoute;
 use cairn_models::interface::embed::{EmbedRoute, EMBED_TIMEOUT};
 use cairn_models::interface::{SelectedOffer, Unable};
 use cairn_models::types::catalog::{DiscoveredModel, ServedVerb, Verb, VerbKind, Wire};
+use cairn_models::types::decision::DecideCapabilities;
 use cairn_models::types::embedding::EmbeddingCapabilities;
 use cairn_models::types::tokenizers::tokenizer_for;
 
@@ -67,9 +68,9 @@ fn provider_serves() -> Vec<ServedVerb> {
     let wire = Wire::OpenAiChatCompletions;
     let mut serves = ServedVerb::conversation(wire);
     serves.push(ServedVerb {
-        verb: Verb::Decide {
-            measured_by: crate::models::decision::MeasuredBy::Logprobs,
-        },
+        verb: Verb::Decide(DecideCapabilities::measured(
+            crate::models::decision::MeasuredBy::Logprobs,
+        )),
         wire,
     });
     serves
@@ -131,13 +132,24 @@ fn embedding_offer(served: &ServedModel) -> Option<Result<EmbeddingCapabilities,
 }
 
 /// The decision wire shared by every deployment that decides, or why no
-/// single offer can describe them; `None` when none decides.
+/// single offer can describe them; `None` when none decides. An optional
+/// System One input is offered only when every such deployment declares it,
+/// since placement may send the call to any of them.
 fn decision_offer(served: &ServedModel) -> Option<Result<ServedVerb, String>> {
     use cairn_inference::profile::DecideWire;
 
     let mut deployments = served.serving(VerbKind::Decide);
     let first = deployments.next()?;
+    let mut capabilities = DecideCapabilities {
+        measured_by: first.decide_measured_by,
+        supports_segments: first.decide_supports_segments,
+        supports_images: first.decide_supports_images,
+        supports_post_context_adapters: first.decide_supports_post_context_adapters,
+    };
     for other in deployments {
+        capabilities.supports_segments &= other.decide_supports_segments;
+        capabilities.supports_images &= other.decide_supports_images;
+        capabilities.supports_post_context_adapters &= other.decide_supports_post_context_adapters;
         if (first.decide_wire, first.decide_measured_by)
             != (other.decide_wire, other.decide_measured_by)
         {
@@ -150,9 +162,7 @@ fn decision_offer(served: &ServedModel) -> Option<Result<ServedVerb, String>> {
         }
     }
     Some(Ok(ServedVerb {
-        verb: Verb::Decide {
-            measured_by: first.decide_measured_by,
-        },
+        verb: Verb::Decide(capabilities),
         wire: match first.decide_wire {
             DecideWire::OpenAiChat => Wire::OpenAiChatCompletions,
             DecideWire::SystemOne => Wire::SystemOne,
@@ -488,7 +498,10 @@ impl AgentBackend for InferenceBackend {
             || false,
             |_| {},
         )?;
-        Ok((adapter::decision_route(&route), route.served_name))
+        Ok((
+            adapter::decision_route(&route, offer.served.verb.decide()),
+            route.served_name,
+        ))
     }
 
     fn response_completion_availability(

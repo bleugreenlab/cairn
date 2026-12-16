@@ -302,6 +302,22 @@ pub enum CompletionError {
     /// model is served next, so it is transient.
     #[error("{0}")]
     Withdrawn(String),
+    /// A System One server no longer holds segments the request named
+    /// (HTTP 409): they were evicted from its segment cache. Only a client
+    /// that holds their content can build them again and resend. Empty when
+    /// the server named none, which means every segment in the request.
+    /// `usage` is what the requests of this call reported before it ended
+    /// (a refused question's reply, the 409 body), so a caller that resends
+    /// still meters them; `None` when none reported any.
+    #[error("the server no longer holds segments {}", if missing.is_empty() { "(unnamed)".to_string() } else { missing.join(", ") })]
+    SegmentsMissing {
+        missing: Vec<String>,
+        usage: Option<systemone::wire::SystemOneUsage>,
+    },
+    /// The server does not serve this route at all (it answered 404 or
+    /// 405), as a sentence saying so and what follows from it.
+    #[error("{0}")]
+    NotServed(String),
 }
 
 impl CompletionError {

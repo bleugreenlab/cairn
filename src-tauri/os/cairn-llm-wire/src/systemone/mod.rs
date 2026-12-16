@@ -34,8 +34,35 @@
 //! the gateway's sentence under its name, up to a bound per call.
 //!
 //! Either way a refusal is never a pick and never a probability of 0.
+//!
+//! # What only some servers take
+//!
+//! oMLX's System One takes more than the reference pages show, each sent
+//! only when an offer declares the capability, so the reference request is
+//! unchanged for every other server:
+//!
+//! - **Segments.** A long, reused context is built once with `POST
+//!   /v1/segments` ([`segments::post_segment`]), which answers an id, and a
+//!   request's state names the ids before its own text
+//!   ([`http::segment_state`]). The server may evict a segment at any time;
+//!   a request naming one it no longer holds is answered HTTP 409, either as
+//!   a top-level `{"missing": [ids]}` or, when the segment goes while the
+//!   call runs, inside its OpenAI error envelope. Both read as
+//!   [`crate::CompletionError::SegmentsMissing`]; rebuilding and resending
+//!   is the caller's, since only it holds the content.
+//! - **Images.** A top-level `images` list of `data:image/...;base64,` URIs
+//!   that every question sees, in order.
+//! - **Post-context adapters.** A top-level `adapter`, and a per-question
+//!   `adapter` that overrides it, naming an adapter the server discovered;
+//!   [`adapters`] lists and reloads them.
+//!
+//! Each is reached at a sibling of the decision URL
+//! ([`crate::decisions::http::DecisionsEndpoint::sibling`]) with the same
+//! bearer key.
 
+pub mod adapters;
 pub mod http;
+pub mod segments;
 pub mod wire;
 
 #[cfg(test)]

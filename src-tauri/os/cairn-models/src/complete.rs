@@ -76,8 +76,14 @@ fn send(call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
                 systemone::http::post_systemone(endpoint, body, timeout)
                     .map(CompletionReply::SystemOne)
             }
+            (CompletionWire::Segments(endpoint), Delivery::Whole { timeout }) => {
+                systemone::segments::post_segment(endpoint, &body, timeout)
+                    .map(CompletionReply::Segment)
+            }
             (
-                CompletionWire::Decisions(endpoint) | CompletionWire::SystemOne(endpoint),
+                CompletionWire::Decisions(endpoint)
+                | CompletionWire::SystemOne(endpoint)
+                | CompletionWire::Segments(endpoint),
                 Delivery::Stream { .. },
             ) => Err(CompletionError::InvalidRequest(format!(
                 "{} answers a decision as one whole reply; a decision is never streamed",

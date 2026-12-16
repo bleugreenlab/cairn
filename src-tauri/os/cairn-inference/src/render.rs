@@ -1709,6 +1709,9 @@ mod tests {
         InferenceProfile {
             decide_wire: None,
             decide_measured_by: None,
+            decide_supports_segments: None,
+            decide_supports_images: None,
+            decide_supports_post_context_adapters: None,
             id: "deepseek-v4-flash-vision-exp-dspark-x2".into(),
             source: RecordSource::Cairn,
             model: ModelRef {

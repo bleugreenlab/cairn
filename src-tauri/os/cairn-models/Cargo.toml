@@ -46,6 +46,8 @@ cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
 cairn-procmem = { path = "../cairn-procmem" }
 # The claude-contract suite reads a live process's launch environment.
 libc = "0.2"
+# The agy-contract suite draws the PNGs its image probes paste.
+png = "0.18"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 

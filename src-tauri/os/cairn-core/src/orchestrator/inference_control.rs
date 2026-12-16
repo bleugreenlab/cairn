@@ -1991,6 +1991,9 @@ pub mod testing {
         InferenceProfile {
             decide_wire: None,
             decide_measured_by: None,
+            decide_supports_segments: None,
+            decide_supports_images: None,
+            decide_supports_post_context_adapters: None,
             id: id.into(),
             source: RecordSource::Cairn,
             model: ModelRef {
@@ -2117,6 +2120,9 @@ pub mod testing {
         InferenceProfile {
             decide_wire: None,
             decide_measured_by: None,
+            decide_supports_segments: None,
+            decide_supports_images: None,
+            decide_supports_post_context_adapters: None,
             requirements: Requirements {
                 machines: 1,
                 accelerator: Some(cairn_inference::Accelerator {

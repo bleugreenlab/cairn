@@ -22,12 +22,18 @@ use cairn_models_types::catalog::Wire;
 /// A `Complete` that answers from a script and records every request.
 #[derive(Default)]
 struct Scripted {
-    replies: Mutex<VecDeque<CompletionReply>>,
+    replies: Mutex<VecDeque<Result<CompletionReply, CompletionError>>>,
     requests: Mutex<Vec<(&'static str, Value)>>,
+    /// How long each request takes before it answers.
+    delay: Option<Duration>,
 }
 
 impl Scripted {
     fn answering(replies: Vec<CompletionReply>) -> Self {
+        Self::replying(replies.into_iter().map(Ok).collect())
+    }
+
+    fn replying(replies: Vec<Result<CompletionReply, CompletionError>>) -> Self {
         Self {
             replies: Mutex::new(replies.into()),
             ..Self::default()
@@ -49,12 +55,14 @@ impl Complete for Scripted {
             .lock()
             .unwrap()
             .push((call.wire.family(), call.body));
-        Ok(self
-            .replies
+        if let Some(delay) = self.delay {
+            std::thread::sleep(delay);
+        }
+        self.replies
             .lock()
             .unwrap()
             .pop_front()
-            .expect("an unscripted request"))
+            .expect("an unscripted request")
     }
 }
 
@@ -85,7 +93,7 @@ fn systemone_route_measured(measured_by: MeasuredBy) -> DecisionRoute {
             extras: Default::default(),
             withdrawal: None,
         },
-        measured_by,
+        capabilities: cairn_models_types::decision::DecideCapabilities::measured(measured_by),
     }
 }
 
@@ -116,6 +124,7 @@ fn choice(name: &str, values: &[&str]) -> DecisionQuestion {
 
 fn predicate(name: &str) -> DecisionQuestion {
     DecisionQuestion {
+        adapter: None,
         name: name.into(),
         instructions: format!("{name}?"),
         kind: QuestionKind::Predicate,
@@ -124,6 +133,7 @@ fn predicate(name: &str) -> DecisionQuestion {
 
 fn score(name: &str, labels: &[&str]) -> DecisionQuestion {
     DecisionQuestion {
+        adapter: None,
         name: name.into(),
         instructions: format!("{name}?"),
         kind: QuestionKind::Score {
@@ -139,13 +149,13 @@ fn score(name: &str, labels: &[&str]) -> DecisionQuestion {
 }
 
 fn call<'a>(route: &'a DecisionRoute, questions: &'a [DecisionQuestion]) -> DecisionCall<'a> {
-    DecisionCall {
+    DecisionCall::new(
         route,
-        model: "m",
-        input: "The package arrived broken.",
+        "m",
+        "The package arrived broken.",
         questions,
-        timeout: Duration::from_secs(5),
-    }
+        Duration::from_secs(5),
+    )
 }
 
 fn decisions_reply(value: Value) -> CompletionReply {
@@ -1040,4 +1050,306 @@ fn the_routes_name_their_method_and_family() {
         logprobs_route().completion_wire().wire(),
         Wire::OpenAiChatCompletions
     );
+}
+
+/// A local System One server (oMLX) that declares every optional input.
+fn omlx_route() -> DecisionRoute {
+    DecisionRoute::SystemOne {
+        endpoint: DecisionsEndpoint {
+            provider_name: "Cairn inference".into(),
+            backend_key: "inference".into(),
+            url: "http://10.20.20.42:8000/v1/systemone".into(),
+            headers: vec![],
+            context_limits: None,
+            extras: Default::default(),
+            withdrawal: None,
+        },
+        capabilities: cairn_models_types::decision::DecideCapabilities {
+            supports_segments: true,
+            supports_images: true,
+            supports_post_context_adapters: true,
+            ..cairn_models_types::decision::DecideCapabilities::measured(MeasuredBy::Logprobs)
+        },
+    }
+}
+
+fn built(id: &str) -> Result<CompletionReply, CompletionError> {
+    Ok(CompletionReply::Segment(
+        serde_json::from_value(json!({"segment": id, "tokens": 10, "bytes": 40, "built": true}))
+            .unwrap(),
+    ))
+}
+
+fn answered(input_tokens: i64, cached: i64) -> Result<CompletionReply, CompletionError> {
+    Ok(systemone_reply(json!({
+        "answers": {"damaged": {"type": "noul", "noul": 0.9}},
+        "usage": {"input_tokens": input_tokens, "cached_tokens": cached}
+    })))
+}
+
+fn evicted(ids: &[&str]) -> Result<CompletionReply, CompletionError> {
+    Err(CompletionError::SegmentsMissing {
+        missing: ids.iter().map(|id| id.to_string()).collect(),
+        usage: None,
+    })
+}
+
+fn sources() -> Vec<cairn_domain::decision::SegmentSource> {
+    [("src/a.rs", "fn a() {}"), ("src/b.rs", "fn b() {}")]
+        .into_iter()
+        .map(|(path, content)| cairn_domain::decision::SegmentSource {
+            content: content.into(),
+            path: path.into(),
+        })
+        .collect()
+}
+
+fn families(complete: &Scripted) -> Vec<&'static str> {
+    complete
+        .requests()
+        .into_iter()
+        .map(|(family, _)| family)
+        .collect()
+}
+
+/// Segments are built once and named by id; a second call with the same
+/// content reuses the ids without building anything. Images and adapters
+/// ride in the decision body.
+#[test]
+fn segments_are_built_once_and_reused_by_id() {
+    let route = omlx_route();
+    let mut questions = [predicate("damaged")];
+    questions[0].adapter = Some("severity-v1".into());
+    let segments = sources();
+    let images = vec!["data:image/png;base64,QQ==".to_string()];
+    let ids = super::segments::SegmentIds::default();
+    let complete = Scripted::replying(vec![
+        built("seg-a"),
+        built("seg-b"),
+        answered(500, 0),
+        answered(500, 480),
+    ]);
+    for _ in 0..2 {
+        decide(
+            &complete,
+            DecisionCall {
+                segments: &segments,
+                images: &images,
+                adapter: Some("triage-v2"),
+                segment_ids: Some(&ids),
+                ..call(&route, &questions)
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        families(&complete),
+        [
+            "systemone-segments",
+            "systemone-segments",
+            "systemone",
+            "systemone"
+        ]
+    );
+    let requests = complete.requests();
+    assert_eq!(
+        requests[0].1,
+        json!({"model": "m", "content": "fn a() {}", "path": "src/a.rs"})
+    );
+    for (_, body) in &requests[2..] {
+        assert_eq!(
+            body["state"],
+            json!({"segments": ["seg-a", "seg-b"], "text": "The package arrived broken."})
+        );
+        assert_eq!(body["images"], json!(["data:image/png;base64,QQ=="]));
+        assert_eq!(body["adapter"], "triage-v2");
+        assert_eq!(body["questions"]["damaged"]["adapter"], "severity-v1");
+    }
+    assert_eq!(ids.len(), 2);
+}
+
+/// An eviction rebuilds only the segment the server named, and the resent
+/// decision answers with its own usage.
+#[test]
+fn an_evicted_segment_is_rebuilt_alone_and_the_decision_resent() {
+    let route = omlx_route();
+    let questions = [predicate("damaged")];
+    let segments = sources();
+    let complete = Scripted::replying(vec![
+        built("seg-a"),
+        built("seg-b"),
+        evicted(&["seg-b"]),
+        built("seg-b2"),
+        answered(500, 120),
+    ]);
+    let decision = decide(
+        &complete,
+        DecisionCall {
+            segments: &segments,
+            ..call(&route, &questions)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        families(&complete),
+        [
+            "systemone-segments",
+            "systemone-segments",
+            "systemone",
+            "systemone-segments",
+            "systemone"
+        ]
+    );
+    let requests = complete.requests();
+    assert_eq!(requests[3].1["path"], "src/b.rs");
+    assert_eq!(
+        requests[4].1["state"]["segments"],
+        json!(["seg-a", "seg-b2"])
+    );
+    assert_eq!(decision.input_tokens(), Some(500));
+    assert_eq!(decision.answers[0].pick(), Some("yes"));
+}
+
+/// A server that keeps evicting fails the call after two rebuilds; one that
+/// names no ids has every segment rebuilt.
+#[test]
+fn repeated_evictions_fail_after_two_rebuilds() {
+    let route = omlx_route();
+    let questions = [predicate("damaged")];
+    let segments = sources();
+    let complete = Scripted::replying(vec![
+        built("seg-a"),
+        built("seg-b"),
+        evicted(&[]),
+        built("seg-a"),
+        built("seg-b"),
+        evicted(&["seg-a"]),
+        built("seg-a"),
+        evicted(&["seg-a"]),
+    ]);
+    let error = decide(
+        &complete,
+        DecisionCall {
+            segments: &segments,
+            ..call(&route, &questions)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(complete.requests().len(), 8);
+    assert_eq!(
+        error.to_string(),
+        "completion provider failed: Cairn inference evicted segments seg-a again after 2 rebuilds"
+    );
+}
+
+/// An input the route does not declare is refused by name before anything
+/// is sent, and a route other than System One takes none.
+#[test]
+fn inputs_a_route_does_not_declare_are_refused_before_sending() {
+    let questions = [predicate("damaged")];
+    let segments = sources();
+    let images = vec!["data:image/png;base64,QQ==".to_string()];
+    let mut adapted = questions.clone();
+    adapted[0].adapter = Some("severity-v1".into());
+    let systemone = systemone_route();
+    let native = native_route();
+    let logprobs = logprobs_route();
+    let cases: Vec<(DecisionCall<'_>, &str)> = vec![
+        (
+            DecisionCall {
+                segments: &segments,
+                ..call(&systemone, &questions)
+            },
+            "supportsSegments",
+        ),
+        (
+            DecisionCall {
+                images: &images,
+                ..call(&systemone, &questions)
+            },
+            "supportsImages",
+        ),
+        (call(&systemone, &adapted), "supportsPostContextAdapters"),
+        (
+            DecisionCall {
+                segments: &segments,
+                ..call(&native, &questions)
+            },
+            "supportsSegments",
+        ),
+        (
+            DecisionCall {
+                adapter: Some("triage-v2"),
+                ..call(&logprobs, &questions)
+            },
+            "supportsPostContextAdapters",
+        ),
+    ];
+    for (call, flag) in cases {
+        let complete = Scripted::default();
+        let error = decide(&complete, call).unwrap_err();
+        assert!(matches!(error, DecideError::Unsupported(_)), "{error:?}");
+        assert!(error.to_string().contains(flag), "{error}");
+        assert!(error.refuses_the_request());
+        assert!(complete.requests().is_empty(), "nothing was sent");
+    }
+    assert!(matches!(
+        super::list_adapters(&systemone, Duration::from_secs(1)),
+        Err(DecideError::Unsupported(_))
+    ));
+}
+
+/// What the requests before an eviction reported is metered with the
+/// answer's, so a refusal followed by an eviction is not lost.
+#[test]
+fn usage_reported_before_an_eviction_is_metered_with_the_answer() {
+    let route = omlx_route();
+    let questions = [predicate("damaged")];
+    let segments = sources();
+    let complete = Scripted::replying(vec![
+        built("seg-a"),
+        built("seg-b"),
+        Err(CompletionError::SegmentsMissing {
+            missing: vec!["seg-b".into()],
+            usage: Some(
+                serde_json::from_value(json!({"input_tokens": 300, "cached_tokens": 200})).unwrap(),
+            ),
+        }),
+        built("seg-b2"),
+        answered(500, 120),
+    ]);
+    let decision = decide(
+        &complete,
+        DecisionCall {
+            segments: &segments,
+            ..call(&route, &questions)
+        },
+    )
+    .unwrap();
+    assert_eq!(decision.input_tokens(), Some(800));
+    assert_eq!(decision.cached_input_tokens(), Some(320));
+}
+
+/// A caller's deadline that passes during an upload stops the uploads still
+/// to come and the decision itself.
+#[test]
+fn a_deadline_passing_mid_upload_sends_nothing_more() {
+    let route = omlx_route();
+    let questions = [predicate("damaged")];
+    let segments = sources();
+    let complete = Scripted {
+        delay: Some(Duration::from_millis(80)),
+        ..Scripted::replying(vec![built("seg-a"), built("seg-b"), answered(1, 0)])
+    };
+    let error = decide(
+        &complete,
+        DecisionCall {
+            segments: &segments,
+            deadline: Some(std::time::Instant::now() + Duration::from_millis(40)),
+            ..call(&route, &questions)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, DecideError::Completion(CompletionError::Timeout));
+    assert_eq!(families(&complete), ["systemone-segments"]);
 }

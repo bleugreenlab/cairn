@@ -137,6 +137,26 @@ pub struct DecisionQuestion {
     pub instructions: String,
     #[serde(flatten)]
     pub kind: QuestionKind,
+    /// The post-context adapter this question is answered under, overriding
+    /// the call's. Only an offer declaring `supportsPostContextAdapters`
+    /// takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+}
+
+/// One cached segment of a decision's state, by its content: the server
+/// builds it once and the call names it by id, so a long context reused
+/// across calls is read once. Callers pass the content, never an id, since
+/// only a holder of the content can build a segment again after the server
+/// evicts it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SegmentSource {
+    pub content: String,
+    /// What the content is called to the model (a file's path); empty names
+    /// nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
 }
 
 impl DecisionQuestion {
@@ -167,6 +187,7 @@ impl DecisionQuestion {
                 source: None,
                 top_k: None,
             },
+            adapter: None,
         }
     }
 
@@ -822,6 +843,15 @@ fn questions_problems(questions: &[DecisionQuestion], form: Form) -> Vec<String>
             if question.instructions.trim().is_empty() {
                 problems.push(format!("question '{name}' has no instructions"));
             }
+            if question
+                .adapter
+                .as_deref()
+                .is_some_and(|adapter| adapter.trim().is_empty())
+            {
+                problems.push(format!(
+                    "question '{name}' names an empty adapter; name one the server lists, or leave it out"
+                ));
+            }
             match &question.kind {
                 QuestionKind::Choice {
                     options,
@@ -1056,6 +1086,7 @@ mod tests {
             questions: vec![
                 DecisionQuestion::port_choice("Where?", &ports(&["a", "b"])),
                 DecisionQuestion {
+                    adapter: None,
                     name: "urgent".into(),
                     instructions: "Urgent?".into(),
                     kind: QuestionKind::Predicate,
@@ -1071,6 +1102,7 @@ mod tests {
 
     fn sourced(top_k: Option<u8>) -> DecisionQuestion {
         DecisionQuestion {
+            adapter: None,
             name: "thread".into(),
             instructions: "Which thread owns this?".into(),
             kind: QuestionKind::Choice {

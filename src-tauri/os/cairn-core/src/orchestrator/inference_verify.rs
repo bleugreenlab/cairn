@@ -2246,7 +2246,12 @@ impl Act for Live {
         Box::pin(async move {
             use cairn_models::wire::systemone::http;
             let questions = decide_questions();
-            let body = http::build_body(&model, verify::decide_state().into(), &questions);
+            let body = http::build_body(
+                &model,
+                verify::decide_state().into(),
+                &questions,
+                &http::SystemOneOptions::default(),
+            );
             let started = std::time::Instant::now();
             let text = self
                 .client
@@ -2854,6 +2859,9 @@ machines:
             InferenceProfile {
             decide_wire: None,
             decide_measured_by: None,
+            decide_supports_segments: None,
+            decide_supports_images: None,
+            decide_supports_post_context_adapters: None,
             engine: cairn_inference::Engine::Native(cairn_inference::Native {
                 server: Server::Omlx,
                 artifact: cairn_inference::Artifact {
@@ -3351,7 +3359,12 @@ machines:
     fn the_decision_benchmark_counts_only_recognised_answers() {
         use cairn_models::wire::systemone::http;
         let questions = decide_questions();
-        let body = http::build_body("m", verify::decide_state().into(), &questions);
+        let body = http::build_body(
+            "m",
+            verify::decide_state().into(),
+            &questions,
+            &http::SystemOneOptions::default(),
+        );
         let asked: Vec<&String> = body["questions"].as_object().unwrap().keys().collect();
         assert_eq!(asked, ["marks_a_path", "material"]);
         let reply = http::read(

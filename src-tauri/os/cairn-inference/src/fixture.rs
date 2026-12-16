@@ -14,6 +14,9 @@ pub(crate) fn command_profile(id: &str, machines: u32) -> InferenceProfile {
     InferenceProfile {
         decide_wire: None,
         decide_measured_by: None,
+        decide_supports_segments: None,
+        decide_supports_images: None,
+        decide_supports_post_context_adapters: None,
         id: id.into(),
         source: RecordSource::Cairn,
         model: ModelRef {

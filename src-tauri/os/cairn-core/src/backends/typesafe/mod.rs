@@ -130,9 +130,9 @@ pub(crate) fn typesafe_api_key(orch: &Orchestrator) -> Option<String> {
 /// natively (Jev is a decision model).
 fn decide() -> Vec<ServedVerb> {
     vec![ServedVerb {
-        verb: Verb::Decide {
-            measured_by: MeasuredBy::Native,
-        },
+        verb: Verb::Decide(cairn_models::types::decision::DecideCapabilities::measured(
+            MeasuredBy::Native,
+        )),
         wire: Wire::SystemOne,
     }]
 }
@@ -327,7 +327,9 @@ impl AgentBackend for TypeSafeBackend {
                 Ok((
                     DecisionRoute::SystemOne {
                         endpoint: decision_endpoint(&api_key),
-                        measured_by: MeasuredBy::Native,
+                        capabilities: cairn_models::types::decision::DecideCapabilities::measured(
+                            MeasuredBy::Native,
+                        ),
                     },
                     offer.model.clone(),
                 ))

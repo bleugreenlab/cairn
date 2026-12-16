@@ -433,7 +433,7 @@ impl SelectedOffer {
     /// How this offer measures a decision, when what it serves is `decide`.
     pub fn measured_by(&self) -> Option<MeasuredBy> {
         match self.served.verb {
-            Verb::Decide { measured_by } => Some(measured_by),
+            Verb::Decide(capabilities) => Some(capabilities.measured_by),
             Verb::Complete | Verb::Session | Verb::Image(_) | Verb::Speak(_) | Verb::Embed(_) => {
                 None
             }
@@ -523,12 +523,10 @@ pub fn fixes(verb: VerbKind) -> &'static str {
 /// flat, which leaves the workspace's provider order to decide.
 fn preference(served: &ServedVerb) -> u8 {
     match &served.verb {
-        Verb::Decide {
-            measured_by: MeasuredBy::Native,
-        } => 0,
-        Verb::Decide {
-            measured_by: MeasuredBy::Logprobs,
-        } => 1,
+        Verb::Decide(capabilities) => match capabilities.measured_by {
+            MeasuredBy::Native => 0,
+            MeasuredBy::Logprobs => 1,
+        },
         Verb::Speak(capabilities) => match capabilities.input {
             speak::InputStreaming::Native => 0,
             speak::InputStreaming::Segmented => 1,
@@ -1548,9 +1546,9 @@ mod tests {
 
     fn deciding(mut provider: CatalogProvider, method: MeasuredBy) -> CatalogProvider {
         provider.serves = vec![ServedVerb {
-            verb: Verb::Decide {
-                measured_by: method,
-            },
+            verb: Verb::Decide(cairn_models_types::decision::DecideCapabilities::measured(
+                method,
+            )),
             wire: decision_wire(method),
         }];
         provider
@@ -1558,9 +1556,9 @@ mod tests {
 
     fn over_systemone(mut provider: CatalogProvider, method: MeasuredBy) -> CatalogProvider {
         provider.serves = vec![ServedVerb {
-            verb: Verb::Decide {
-                measured_by: method,
-            },
+            verb: Verb::Decide(cairn_models_types::decision::DecideCapabilities::measured(
+                method,
+            )),
             wire: Wire::SystemOne,
         }];
         provider
@@ -1583,9 +1581,9 @@ mod tests {
             provider: provider.into(),
             model: model.into(),
             served: ServedVerb {
-                verb: Verb::Decide {
-                    measured_by: method,
-                },
+                verb: Verb::Decide(cairn_models_types::decision::DecideCapabilities::measured(
+                    method,
+                )),
                 wire: decision_wire(method),
             },
         }
@@ -1745,9 +1743,9 @@ mod tests {
     fn a_provider_qualified_native_id_selects_that_providers_offer() {
         let mut jev = model("typesafe/jev-1.14", Some("typesafe/jev-1.14-20261014"));
         jev.serves = Some(vec![ServedVerb {
-            verb: Verb::Decide {
-                measured_by: MeasuredBy::Native,
-            },
+            verb: Verb::Decide(cairn_models_types::decision::DecideCapabilities::measured(
+                MeasuredBy::Native,
+            )),
             wire: Wire::SystemOne,
         }]);
         let catalog = Catalog {
@@ -1766,9 +1764,9 @@ mod tests {
                 provider: "openrouter".into(),
                 model: "typesafe/jev-1.14".into(),
                 served: ServedVerb {
-                    verb: Verb::Decide {
-                        measured_by: MeasuredBy::Native,
-                    },
+                    verb: Verb::Decide(cairn_models_types::decision::DecideCapabilities::measured(
+                        MeasuredBy::Native
+                    )),
                     wire: Wire::SystemOne,
                 },
             }

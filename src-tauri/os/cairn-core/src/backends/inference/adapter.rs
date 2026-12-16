@@ -47,10 +47,16 @@ pub(super) fn endpoint(route: &Route) -> Endpoint {
     }
 }
 
-/// The decision endpoint of the deployment placement selected.
-pub(super) fn decision_route(route: &Route) -> cairn_models::interface::decide::DecisionRoute {
+/// The decision endpoint of the deployment placement selected. `offered` is
+/// what the model's decide offer declares, whose optional inputs every
+/// deciding deployment takes; the measurement is this deployment's own.
+pub(super) fn decision_route(
+    route: &Route,
+    offered: Option<&cairn_models::types::decision::DecideCapabilities>,
+) -> cairn_models::interface::decide::DecisionRoute {
     use cairn_inference::profile::DecideWire;
     use cairn_models::interface::decide::DecisionRoute;
+    use cairn_models::types::decision::DecideCapabilities;
     use cairn_models::wire::decisions::http::DecisionsEndpoint;
 
     match route.decide_wire {
@@ -59,7 +65,12 @@ pub(super) fn decision_route(route: &Route) -> cairn_models::interface::decide::
             let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
             headers.extend(authorization(route));
             DecisionRoute::SystemOne {
-                measured_by: route.decide_measured_by,
+                capabilities: DecideCapabilities {
+                    measured_by: route.decide_measured_by,
+                    ..offered
+                        .copied()
+                        .unwrap_or(DecideCapabilities::measured(route.decide_measured_by))
+                },
                 endpoint: DecisionsEndpoint {
                     provider_name: INFERENCE_BACKEND_NAME.to_string(),
                     backend_key: INFERENCE_BACKEND_KEY.to_string(),

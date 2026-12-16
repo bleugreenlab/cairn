@@ -6,7 +6,10 @@
 //! string (`"1"`) or numeric JSON-RPC `id`, so `id` is preserved as
 //! [`serde_json::Value`] and echoed verbatim in every reply.
 
+use base64::Engine;
 use serde_json::{json, Value};
+
+use crate::replay::MessageImage;
 
 use super::refusal::{classify_refusal, ProviderRefusal};
 use super::usage::AcpTurnUsage;
@@ -84,16 +87,39 @@ pub fn set_config_option_params(session_id: &str, config_id: &str, value: &str) 
     })
 }
 
-pub fn session_prompt_params(session_id: &str, text: &str) -> Value {
+/// A `session/prompt` carrying `text` first, then one ACP `ImageContent`
+/// block per image in order, each naming its stored address as `uri` when it
+/// has one.
+pub fn session_prompt_params(session_id: &str, text: &str, images: &[MessageImage]) -> Value {
+    let mut prompt = vec![json!({
+        "type": "text",
+        "text": text,
+    })];
+    for image in images {
+        let mut block = json!({
+            "type": "image",
+            "mimeType": image.mime_type,
+            "data": base64::engine::general_purpose::STANDARD.encode(&image.bytes),
+        });
+        if let Some(uri) = image.stored_uri.as_deref() {
+            block["uri"] = json!(uri);
+        }
+        prompt.push(block);
+    }
     json!({
         "sessionId": session_id,
-        "prompt": [
-            {
-                "type": "text",
-                "text": text,
-            }
-        ],
+        "prompt": prompt,
     })
+}
+
+/// Whether an `initialize` result advertises image blocks in prompts
+/// (`agentCapabilities.promptCapabilities.image`). Absent or not a boolean is
+/// false.
+pub fn prompt_accepts_images(initialize_result: &Value) -> bool {
+    initialize_result
+        .pointer("/agentCapabilities/promptCapabilities/image")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 pub fn session_cancel_notification(session_id: &str) -> Value {

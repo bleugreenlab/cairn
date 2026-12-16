@@ -29,7 +29,7 @@ fn outgoing_builders_match_measured_acp_shapes() {
         json!({"sessionId": "sess-1", "configId": "thought_level", "value": "high"})
     );
     assert_eq!(
-        session_prompt_params("sess-1", "."),
+        session_prompt_params("sess-1", ".", &[]),
         json!({"sessionId": "sess-1", "prompt": [{"type": "text", "text": "."}]})
     );
     assert_eq!(
@@ -415,4 +415,45 @@ fn session_open_reads_only_the_runtime_subscription_tier() {
             .tier,
         None
     );
+}
+
+#[test]
+fn prompt_images_follow_the_text_as_acp_image_blocks() {
+    let images = [
+        crate::MessageImage {
+            mime_type: "image/png".to_string(),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            stored_uri: Some("cairn://p/x/1/images/2".to_string()),
+        },
+        crate::MessageImage {
+            mime_type: "image/jpeg".to_string(),
+            bytes: b"jpg".to_vec(),
+            stored_uri: None,
+        },
+    ];
+    assert_eq!(
+        session_prompt_params("sess-1", "look", &images),
+        json!({"sessionId": "sess-1", "prompt": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "mimeType": "image/png", "data": "iVBORw==", "uri": "cairn://p/x/1/images/2"},
+            {"type": "image", "mimeType": "image/jpeg", "data": "anBn"},
+        ]})
+    );
+}
+
+#[test]
+fn only_a_true_image_prompt_capability_accepts_images() {
+    assert!(prompt_accepts_images(&json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {"promptCapabilities": {"image": true, "audio": false}}
+    })));
+    for result in [
+        json!({"agentCapabilities": {"promptCapabilities": {"image": false}}}),
+        json!({"agentCapabilities": {"promptCapabilities": {"image": "true"}}}),
+        json!({"agentCapabilities": {}}),
+        json!({}),
+        serde_json::Value::Null,
+    ] {
+        assert!(!prompt_accepts_images(&result), "{result}");
+    }
 }

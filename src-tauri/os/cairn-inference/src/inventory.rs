@@ -52,6 +52,16 @@ pub enum ValidationError {
     NativeDecisionOverChat {
         profile: InferenceProfileId,
     },
+    /// An optional System One input (`feature`, its key) claimed by a
+    /// profile that does not decide over System One.
+    DecideFeatureWithoutSystemOne {
+        profile: InferenceProfileId,
+        feature: &'static str,
+    },
+    /// Decide images claimed by a profile whose declared input excludes them.
+    DecideImagesWithoutImageInput {
+        profile: InferenceProfileId,
+    },
     ProfileZeroMachines {
         profile: InferenceProfileId,
     },
@@ -197,6 +207,14 @@ impl fmt::Display for ValidationError {
                 write!(f, "profile {profile} declares a decision wire or measurement but does not serve decide")
             }
             Self::NativeDecisionOverChat { profile } => write!(f, "profile {profile} declares native decisions over openai-chat, which measures only logprobs"),
+            Self::DecideFeatureWithoutSystemOne { profile, feature } => write!(
+                f,
+                "profile {profile} declares {feature}, which only a systemone decide wire serves"
+            ),
+            Self::DecideImagesWithoutImageInput { profile } => write!(
+                f,
+                "profile {profile} declares decideSupportsImages, but its modalities.input does not include image"
+            ),
             Self::ProfileZeroMachines { profile } => {
                 write!(f, "profile {profile} requires zero machines")
             }

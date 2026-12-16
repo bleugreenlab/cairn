@@ -757,21 +757,186 @@ fn prompt_formats_missing_complete_image_addresses_in_attachment_order() {
             stored_image(third),
         ],
     };
-    assert_eq!(
-        AgyControl::format_prompt_text(&content, InputAuthor::Operator).unwrap(),
-        format!("{text}\n\n{COLD_IMAGE}\n\n{third}")
-    );
+    for prompt_images in [false, true] {
+        let prompt =
+            AgyControl::format_prompt(&content, InputAuthor::Operator, prompt_images).unwrap();
+        assert_eq!(prompt.text, format!("{text}\n\n{COLD_IMAGE}\n\n{third}"));
+        // A repeated address is named once; each attachment keeps its block.
+        assert_eq!(prompt.images.len(), if prompt_images { 4 } else { 0 });
+    }
     for invalid in [None, Some("cairn://p/contract/1".to_string())] {
         content.images[0].stored_uri = invalid;
+        for prompt_images in [false, true] {
+            assert_eq!(
+                AgyControl::format_prompt(&content, InputAuthor::Operator, prompt_images)
+                    .err()
+                    .unwrap(),
+                "Antigravity ACP attachment has no readable Cairn image address"
+            );
+        }
+    }
+    for prompt_images in [false, true] {
         assert_eq!(
-            AgyControl::format_prompt_text(&content, InputAuthor::Operator).unwrap_err(),
-            "Antigravity ACP attachment has no readable Cairn image address"
+            AgyControl::format_prompt(
+                &MessageContent::text(" "),
+                InputAuthor::Cairn,
+                prompt_images
+            )
+            .err()
+            .unwrap(),
+            "Antigravity ACP sessions cannot send an empty message"
         );
     }
-    assert_eq!(
-        AgyControl::format_prompt_text(&MessageContent::text(" "), InputAuthor::Cairn).unwrap_err(),
-        "Antigravity ACP sessions cannot send an empty message"
-    );
+}
+
+/// An agy peer whose `initialize` result is `initialize`, recording the
+/// `prompt` of every real (non-warm-up) `session/prompt` it completes.
+fn prompt_recording_peer(
+    initialize: Value,
+    prompts: Arc<Mutex<Vec<Value>>>,
+) -> impl Fn(BufReader<ChannelReader>, ChannelWriter, ChannelWriter) + Send + Sync + 'static {
+    move |mut r, mut w, _err| {
+        let mut warmup = None;
+        while let Some(msg) = read_json(&mut r) {
+            let id = msg["id"].clone();
+            match msg["method"].as_str().unwrap_or("") {
+                "initialize" => send_json(
+                    &mut w,
+                    &json!({"jsonrpc":"2.0","id":id,"result":initialize.clone()}),
+                ),
+                "session/set_config_option" => {
+                    send_json(&mut w, &json!({"jsonrpc":"2.0","id":id,"result":{}}))
+                }
+                "session/new" => send_json(
+                    &mut w,
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"img"}}),
+                ),
+                "session/prompt" if msg["params"]["prompt"][0]["text"] == "." => {
+                    assert_eq!(
+                        msg["params"]["prompt"].as_array().map(Vec::len),
+                        Some(1),
+                        "the warm-up carries no image"
+                    );
+                    warmup = Some(id);
+                }
+                "session/prompt" => {
+                    prompts
+                        .lock()
+                        .unwrap()
+                        .push(msg["params"]["prompt"].clone());
+                    send_json(
+                        &mut w,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                    );
+                }
+                "session/cancel" => {
+                    if let Some(id) = warmup.take() {
+                        send_json(
+                            &mut w,
+                            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"cancelled"}}),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn image_bytes(uri: &str, bytes: &[u8]) -> crate::wire::MessageImage {
+    crate::wire::MessageImage {
+        mime_type: "image/png".to_string(),
+        bytes: bytes.to_vec(),
+        stored_uri: Some(uri.to_string()),
+    }
+}
+
+/// Cold and warm prompts carry the text (addresses kept) and then one image
+/// block per attachment exactly when `initialize` advertised images; without
+/// the capability they are the text block alone.
+#[test]
+fn image_blocks_follow_the_text_only_when_initialize_advertises_them() {
+    use base64::Engine;
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let cold = MessageContent {
+        text: "cold".to_string(),
+        images: vec![
+            image_bytes(COLD_IMAGE, b"one"),
+            image_bytes(WARM_IMAGE, b"two"),
+        ],
+    };
+    let warm = MessageContent {
+        text: String::new(),
+        images: vec![
+            image_bytes(WARM_IMAGE, b"three"),
+            image_bytes(WARM_IMAGE, b"four"),
+        ],
+    };
+    let cold_text = format!("cold\n\n{COLD_IMAGE}\n\n{WARM_IMAGE}");
+    let warm_text = format!("{RELAYED_LABEL}\n\n{WARM_IMAGE}");
+    let block = |uri: &str, bytes: &[u8]| json!({"type": "image", "mimeType": "image/png", "data": b64(bytes), "uri": uri});
+
+    for (initialize, advertised) in [
+        (
+            json!({"agentCapabilities": {"promptCapabilities": {"image": true}}}),
+            true,
+        ),
+        (
+            json!({"agentCapabilities": {"promptCapabilities": {"image": false}}}),
+            false,
+        ),
+        (json!({"protocolVersion": 1}), false),
+    ] {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let host = MockAcpHost::new(prompt_recording_peer(initialize, Arc::clone(&prompts)));
+        let mut launched = open_warming(&host, &fresh_residence(), Duration::from_secs(2));
+        assert_eq!(
+            launched
+                .control
+                .as_any_mut()
+                .downcast_mut::<AgyControl>()
+                .unwrap()
+                .prompt_images(),
+            advertised
+        );
+        let mut reader = EventReader::new(launched.events).unwrap();
+        launched
+            .control
+            .open_turn(&cold, InputAuthor::Operator)
+            .unwrap();
+        collect_until_turn_complete(&mut reader);
+        launched
+            .control
+            .send(&SessionInput {
+                content: &warm,
+                session_id: "s",
+                author: InputAuthor::Cairn,
+                parent_tool_use_id: None,
+            })
+            .unwrap();
+        collect_until_turn_complete(&mut reader);
+
+        let expected = if advertised {
+            vec![
+                json!([
+                    {"type": "text", "text": cold_text},
+                    block(COLD_IMAGE, b"one"),
+                    block(WARM_IMAGE, b"two"),
+                ]),
+                json!([
+                    {"type": "text", "text": warm_text},
+                    block(WARM_IMAGE, b"three"),
+                    block(WARM_IMAGE, b"four"),
+                ]),
+            ]
+        } else {
+            vec![
+                json!([{"type": "text", "text": cold_text}]),
+                json!([{"type": "text", "text": warm_text}]),
+            ]
+        };
+        assert_eq!(*prompts.lock().unwrap(), expected);
+    }
 }
 
 #[test]

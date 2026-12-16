@@ -574,7 +574,9 @@ mod tests {
     fn deciding(id: &str, wire: Wire, measured_by: MeasuredBy) -> DiscoveredModel {
         let mut model = discovered(id, None, false);
         model.serves = Some(vec![ServedVerb {
-            verb: Verb::Decide { measured_by },
+            verb: Verb::Decide(cairn_models::types::decision::DecideCapabilities::measured(
+                measured_by,
+            )),
             wire,
         }]);
         model

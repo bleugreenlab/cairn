@@ -33,6 +33,10 @@ pub struct SystemOneUsage {
     pub cost: Option<f64>,
 }
 
+/// Every reported figure comes from JSON, which has no NaN, so equality is
+/// total; this lets the usage ride inside the `Eq` error type.
+impl Eq for SystemOneUsage {}
+
 #[derive(Deserialize)]
 struct SystemOneUsageWire {
     #[serde(default)]

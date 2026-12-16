@@ -356,6 +356,9 @@ mod tests {
         InferenceProfile {
             decide_wire: None,
             decide_measured_by: None,
+            decide_supports_segments: None,
+            decide_supports_images: None,
+            decide_supports_post_context_adapters: None,
             id: "r".into(),
             source: Default::default(),
             model: ModelRef {

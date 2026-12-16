@@ -10,7 +10,7 @@
 //! ([`super::Catalog::offer_for`] asked for [`VerbKind::Decide`]).
 //!
 //! An offer declares that it serves `decide` over a wire, and how its answers
-//! are measured beside it (`Verb::Decide { measured_by }`). The two are
+//! are measured beside it (`Verb::Decide(DecideCapabilities)`). The two are
 //! separate facts: System One carries a decision model's own probabilities
 //! from TypeSafe or OpenRouter, and a chat model's logprobs from a server
 //! that reads one out over it (oMLX). What the wire alone decides is
@@ -32,8 +32,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use cairn_domain::decision::{DecisionQuestion, MeasuredBy};
+use cairn_domain::decision::{DecisionQuestion, MeasuredBy, SegmentSource};
 use cairn_models_types::catalog::Wire;
+use cairn_models_types::decision::{DecideCapabilities, DecideNeeds};
 
 use super::complete::{CompletionError, CompletionWire};
 use super::NoOffer;
@@ -47,10 +48,12 @@ pub enum DecisionRoute {
     Native(DecisionsEndpoint),
     /// A deployment answering over System One, measured as it declares: a
     /// decision model natively (TypeSafe, OpenRouter), or a chat model whose
-    /// logprobs the server reads out on its own side (oMLX).
+    /// logprobs the server reads out on its own side (oMLX). Its
+    /// capabilities also say which optional inputs (segments, images,
+    /// post-context adapters) its server takes.
     SystemOne {
         endpoint: DecisionsEndpoint,
-        measured_by: MeasuredBy,
+        capabilities: DecideCapabilities,
     },
     /// A chat-completions endpoint that serves next-token logprobs.
     Logprobs(Endpoint),
@@ -70,7 +73,7 @@ impl DecisionRoute {
     pub fn measured_by(&self) -> MeasuredBy {
         match self {
             Self::Native(_) => MeasuredBy::Native,
-            Self::SystemOne { measured_by, .. } => *measured_by,
+            Self::SystemOne { capabilities, .. } => capabilities.measured_by,
             Self::Logprobs(_) => MeasuredBy::Logprobs,
         }
     }
@@ -111,6 +114,84 @@ pub struct DecisionCall<'a> {
     pub questions: &'a [DecisionQuestion],
     /// Bounds each provider request.
     pub timeout: Duration,
+    /// Context read before `input`, built once on the server and cached, in
+    /// order. Only a System One route that declares `supportsSegments` takes
+    /// them.
+    pub segments: &'a [SegmentSource],
+    /// `data:image/...;base64,` URIs every question sees, in order. Only a
+    /// System One route that declares `supportsImages` takes them.
+    pub images: &'a [String],
+    /// The post-context adapter every question is answered under, unless a
+    /// question names its own. Only a System One route that declares
+    /// `supportsPostContextAdapters` takes it.
+    pub adapter: Option<&'a str>,
+    /// Where the ids of segments already built are kept across calls. `None`
+    /// keeps them for this call only, so every segment is built.
+    pub segment_ids: Option<&'a crate::decide::segments::SegmentIds>,
+    /// When the caller stops waiting. No request starts after it, and each
+    /// request's `timeout` is cut to what is left, so a caller that gave up
+    /// is not followed by more uploads or a decision it will never read.
+    pub deadline: Option<std::time::Instant>,
+}
+
+impl<'a> DecisionCall<'a> {
+    /// A call with none of the optional inputs.
+    pub fn new(
+        route: &'a DecisionRoute,
+        model: &'a str,
+        input: &'a str,
+        questions: &'a [DecisionQuestion],
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            route,
+            model,
+            input,
+            questions,
+            timeout,
+            segments: &[],
+            images: &[],
+            adapter: None,
+            segment_ids: None,
+            deadline: None,
+        }
+    }
+
+    /// How long the next request may take: `timeout`, cut to what is left
+    /// before `deadline`, or a timeout when nothing is.
+    pub fn request_timeout(&self) -> Result<Duration, CompletionError> {
+        match self.deadline {
+            None => Ok(self.timeout),
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    Err(CompletionError::Timeout)
+                } else {
+                    Ok(self.timeout.min(left))
+                }
+            }
+        }
+    }
+
+    /// Which optional inputs this call carries, a question's own adapter
+    /// included.
+    pub fn needs(&self) -> DecideNeeds {
+        decide_needs(self.segments, self.images, self.adapter, self.questions)
+    }
+}
+
+/// Which optional inputs a decision with these carries.
+pub fn decide_needs(
+    segments: &[SegmentSource],
+    images: &[String],
+    adapter: Option<&str>,
+    questions: &[DecisionQuestion],
+) -> DecideNeeds {
+    DecideNeeds {
+        segments: !segments.is_empty(),
+        images: !images.is_empty(),
+        adapters: adapter.is_some() || questions.iter().any(|question| question.adapter.is_some()),
+    }
 }
 
 /// The fixes every no-offer refusal of a decision names.
@@ -147,6 +228,10 @@ pub enum DecideError {
     },
     /// A question this route cannot measure.
     Unmeasurable(String),
+    /// The call carries an input (segments, images, an adapter) its route
+    /// does not take, as a sentence naming the catalog flag it lacks.
+    /// Nothing was sent.
+    Unsupported(String),
     Completion(CompletionError),
 }
 
@@ -169,7 +254,7 @@ impl fmt::Display for DecideError {
                 f,
                 "{model} on {provider} began '{began}' instead of an answer label, so its logprobs do not measure an answer. A logprobs decision needs a model that answers at once: switch its reasoning off on the server (Cairn asks with reasoning_effort none, which Ollama and vLLM 0.21 or later honour), choose a model without a reasoning channel, or use a Decisions provider. {DECISION_FIXES}"
             ),
-            Self::Unmeasurable(text) => f.write_str(text),
+            Self::Unmeasurable(text) | Self::Unsupported(text) => f.write_str(text),
             Self::Completion(error) => error.fmt(f),
         }
     }
@@ -196,7 +281,10 @@ impl DecideError {
     /// asking it again, or asking it later, cannot succeed. It says nothing
     /// about the model, which still answers shorter requests.
     pub fn refuses_the_request(&self) -> bool {
-        matches!(self, Self::Completion(CompletionError::ContextExceeded(_)))
+        matches!(
+            self,
+            Self::Completion(CompletionError::ContextExceeded(_)) | Self::Unsupported(_)
+        )
     }
 }
 

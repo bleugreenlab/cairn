@@ -33,6 +33,9 @@ pub(crate) fn fast_zdr_request(
         input,
         questions,
         requirements: Requirements::zero_data_retention(),
+        segments: Vec::new(),
+        images: Vec::new(),
+        adapter: None,
     }
 }
 pub struct DecideAnswerer {

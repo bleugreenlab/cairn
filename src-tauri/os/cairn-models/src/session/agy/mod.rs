@@ -25,6 +25,11 @@
 //! - **Live streaming & exact context**: `agent_thought_chunk`,
 //!   `agent_message_chunk`, `tool_call`/`tool_call_update`, and `usage_update`
 //!   stream live; `session/prompt` `result.usage` is per-turn.
+//! - **Image prompt blocks** (1.5.30 onward): `initialize` advertises
+//!   `agentCapabilities.promptCapabilities.image`. Each process records it,
+//!   and while it is true a stored image travels as an ACP `image` block
+//!   after the text, its address still in the text; otherwise the address
+//!   alone, for the agent to read through Cairn's MCP.
 
 pub mod client;
 pub mod events;
@@ -52,10 +57,11 @@ use crate::interface::session::{
 };
 use crate::session::events::SessionEvent;
 use crate::wire::agy_acp::{
-    classify_refusal, initialize_params, parse_session_open_result, session_fork_params,
-    session_new_params, session_prompt_params, session_resume_params, set_config_option_params,
+    classify_refusal, initialize_params, parse_session_open_result, prompt_accepts_images,
+    session_fork_params, session_new_params, session_prompt_params, session_resume_params,
+    set_config_option_params,
 };
-use crate::wire::MessageContent;
+use crate::wire::{MessageContent, MessageImage};
 
 /// The provider key an Antigravity session's facts carry.
 pub const AGY_PROVIDER: &str = crate::types::catalog::AGY_BACKEND_KEY;
@@ -304,23 +310,27 @@ impl SessionProvider for AgyCli {
             Arc::clone(&turn_settle_cv),
         );
 
-        // 1. initialize
-        if let Err(err) = client.request(
+        // 1. initialize, read afresh on every process: a pin bump can change
+        // what agy advertises.
+        let prompt_images = match client.request(
             "initialize",
             initialize_params(env!("CARGO_PKG_VERSION")),
             HANDSHAKE_TIMEOUT,
         ) {
-            let stderr_tail = client.stderr_text();
-            client.close_stdin();
-            let reaped = kill_child(&process);
-            return Err(classify_open_error(
-                "initialize",
-                &launch.start,
-                err,
-                &stderr_tail,
-                reaped,
-            ));
-        }
+            Ok(result) => prompt_accepts_images(&result),
+            Err(err) => {
+                let stderr_tail = client.stderr_text();
+                client.close_stdin();
+                let reaped = kill_child(&process);
+                return Err(classify_open_error(
+                    "initialize",
+                    &launch.start,
+                    err,
+                    &stderr_tail,
+                    reaped,
+                ));
+            }
+        };
 
         // 2. session/new, session/resume, or session/fork
         let (open_method, open_params) = match &launch.start {
@@ -417,6 +427,7 @@ impl SessionProvider for AgyCli {
                 client,
                 session_id.clone(),
                 launch.tools_listed,
+                prompt_images,
                 turn_state,
                 turn_settle_cv,
             )),
@@ -461,6 +472,8 @@ pub struct AgyControl {
     /// the operator's own machine (`SessionHost::resolve_agy`), so they are
     /// local paths.
     tools_listed: Vec<PathBuf>,
+    /// Whether this process's `initialize` advertised image prompt blocks.
+    prompt_images: bool,
     warmed_up: bool,
     warmup_settle_delay: Duration,
     warmup_ceiling: Duration,
@@ -468,11 +481,18 @@ pub struct AgyControl {
     turn_settle_cv: Arc<Condvar>,
 }
 
+/// One prompt as agy receives it: the text, then the images sent as blocks.
+struct AgyPrompt<'a> {
+    text: String,
+    images: &'a [MessageImage],
+}
+
 impl AgyControl {
     pub(crate) fn new(
         client: Arc<AcpClient>,
         session_id: String,
         tools_listed: Vec<PathBuf>,
+        prompt_images: bool,
         turn_state: Arc<Mutex<TurnState>>,
         turn_settle_cv: Arc<Condvar>,
     ) -> Self {
@@ -480,6 +500,7 @@ impl AgyControl {
             client,
             session_id,
             tools_listed,
+            prompt_images,
             warmed_up: false,
             warmup_settle_delay: WARMUP_SETTLE_DELAY,
             warmup_ceiling: WARMUP_CEILING,
@@ -500,7 +521,19 @@ impl AgyControl {
         self.warmup_ceiling = ceiling;
     }
 
-    fn format_prompt_text(content: &MessageContent, author: InputAuthor) -> Result<String, String> {
+    /// Whether this process's `initialize` advertised image prompt blocks.
+    pub fn prompt_images(&self) -> bool {
+        self.prompt_images
+    }
+
+    /// The prompt for `content`. Every stored image's address is in the text
+    /// whether or not its bytes also travel as a block, so the transcript and
+    /// the agent can still name it.
+    fn format_prompt(
+        content: &MessageContent,
+        author: InputAuthor,
+        prompt_images: bool,
+    ) -> Result<AgyPrompt<'_>, String> {
         let mut text = content.text.clone();
         if !content.images.is_empty() {
             let mut linked: std::collections::HashSet<_> = cairn_uri::scan_stored_images(&text)
@@ -529,9 +562,17 @@ impl AgyControl {
         if text.trim().is_empty() {
             return Err("Antigravity ACP sessions cannot send an empty message".to_string());
         }
-        Ok(match author {
+        let text = match author {
             InputAuthor::Operator => text,
             InputAuthor::Cairn => format!("{RELAYED_LABEL}\n\n{text}"),
+        };
+        Ok(AgyPrompt {
+            text,
+            images: if prompt_images {
+                &content.images[..]
+            } else {
+                &[]
+            },
         })
     }
 
@@ -541,7 +582,7 @@ impl AgyControl {
     /// still before the input reached agy; the caller marks that boundary
     /// between the two calls.
     pub fn warm_up(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
-        let _ = Self::format_prompt_text(content, author)?;
+        Self::format_prompt(content, author, self.prompt_images)?;
         self.run_warmup()
     }
 
@@ -569,7 +610,7 @@ impl AgyControl {
     fn run_warmup_inner(&self) -> Result<(), String> {
         let (warmup_id, warmup_resp_rx) = self.client.start_request(
             "session/prompt",
-            session_prompt_params(&self.session_id, "."),
+            session_prompt_params(&self.session_id, ".", &[]),
         )?;
         let deadline = Instant::now() + self.warmup_ceiling;
 
@@ -698,10 +739,12 @@ impl AgyControl {
     }
 
     fn dispatch_prompt(&self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
-        let text = Self::format_prompt_text(content, author)?;
-        let _id = self
-            .client
-            .start_prompt(session_prompt_params(&self.session_id, &text))?;
+        let prompt = Self::format_prompt(content, author, self.prompt_images)?;
+        let _id = self.client.start_prompt(session_prompt_params(
+            &self.session_id,
+            &prompt.text,
+            prompt.images,
+        ))?;
         Ok(())
     }
 }
@@ -724,7 +767,7 @@ fn check_warmup_response(
 impl SessionControl for AgyControl {
     fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
         // Validate input before spending a warm-up cycle.
-        let _ = Self::format_prompt_text(content, author)?;
+        Self::format_prompt(content, author, self.prompt_images)?;
         self.run_warmup()?;
         self.dispatch_prompt(content, author)
     }

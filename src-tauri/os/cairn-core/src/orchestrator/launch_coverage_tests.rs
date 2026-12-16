@@ -829,6 +829,12 @@ async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
 /// is refreshed, which installs it, so a decision can be offered on it without
 /// the workspace enabling anything.
 async fn seed_inference(orch: &Orchestrator) {
+    seed_inference_declaring(orch, "").await;
+}
+
+/// [`seed_inference`] with `profile` (indented profile keys, each line
+/// beginning with a newline) added to the coverage profile.
+async fn seed_inference_declaring(orch: &Orchestrator, profile: &str) {
     use cairn_common::executor_protocol::{GpuDevice, GpuMemory, GpuVendor, HostHealth};
     use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
     use cairn_db::turso::params;
@@ -858,7 +864,7 @@ async fn seed_inference(orch: &Orchestrator) {
     );
 
     let inventory = cairn_inference::Inventory::from_yaml(
-        r#"
+        &r#"
 models:
   - {name: coverage/Coverage-Chat}
 profiles:
@@ -872,7 +878,11 @@ deployments:
   - {id: coverage-deployment, source: cairn, profile: coverage-profile, machines: [coverage-box], head: coverage-box, apiPort: 9, apiPath: /v1, healthPath: /v1/models}
 machines:
   - {name: coverage-box, source: cairn, address: 127.0.0.1}
-"#,
+"#
+        .replace(
+            "    requirements: {machines: 1}\n",
+            &format!("    requirements: {{machines: 1}}{profile}\n"),
+        ),
     )
     .unwrap();
     let mut rows: Vec<(&str, String, String)> = Vec::new();
@@ -3111,4 +3121,133 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
 
     host.outputs.lock().unwrap().clear();
     recorder.release();
+}
+
+/// A System One deployment that builds segments: each segment is answered
+/// with the next id, each decision with a reply whose prompt was mostly read
+/// from the cache.
+#[derive(Default)]
+struct SystemOneServer {
+    sent: Mutex<Vec<(&'static str, String, Value)>>,
+}
+
+impl Complete for SystemOneServer {
+    fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
+        let (family, url) = match call.wire {
+            CompletionWire::SystemOne(endpoint) | CompletionWire::Segments(endpoint) => {
+                (call.wire.family(), endpoint.url.clone())
+            }
+            other => panic!("expected System One, got {}", other.family()),
+        };
+        let mut sent = self.sent.lock().unwrap();
+        sent.push((family, url, call.body));
+        let built = sent
+            .iter()
+            .filter(|(family, ..)| *family == "systemone-segments")
+            .count();
+        Ok(match call.wire {
+            CompletionWire::Segments(_) => CompletionReply::Segment(
+                serde_json::from_value(
+                    json!({"segment": format!("seg-{built}"), "tokens": 40, "bytes": 18, "built": true}),
+                )
+                .unwrap(),
+            ),
+            _ => CompletionReply::SystemOne(
+                serde_json::from_value(json!({
+                    "model": INFERENCE_SERVED_NAME,
+                    "answers": {"broken": {"type": "noul", "noul": 0.8}},
+                    "usage": {"input_tokens": 1000, "cached_tokens": 900}
+                }))
+                .unwrap(),
+            ),
+        })
+    }
+}
+
+/// The named decision door, through placement, a System One deployment whose
+/// profile declares every optional input, and zero-data-retention admission:
+/// the segment is built once and named by id on both calls, the images and
+/// both adapters reach the decision body, and the reply reports the cached
+/// share of its prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
+    let mut orch = seeded_orchestrator().await;
+    let server = Arc::new(SystemOneServer::default());
+    orch.models_runtime = ModelRuntime {
+        complete: server.clone(),
+        ..orch.models_runtime.clone()
+    };
+    seed_inference_declaring(
+        &orch,
+        "\n    decideWire: systemone\n    decideSupportsSegments: true\n    decideSupportsImages: true\n    decideSupportsPostContextAdapters: true\n    verbs: [complete, session, decide]\n    modalities: {input: [text, image], output: [text, decisions]}",
+    )
+    .await;
+    // Placement holds the deployment resident once it is asked for, which
+    // is what lists the model's decide offer.
+    let warm = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        super::inference_route::ready_blocking(
+            &warm,
+            INFERENCE_MODEL,
+            VerbKind::Decide,
+            "a decision",
+            Some(Duration::from_secs(10)),
+            || false,
+            |_| {},
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let request = || {
+        serde_json::from_value::<super::decide::DecideRequest>(json!({
+            "model": INFERENCE_MODEL,
+            "provider": crate::backends::inference::INFERENCE_BACKEND_KEY,
+            "input": "Did the layout break?",
+            "questions": [{"name": "broken", "type": "predicate",
+                           "instructions": "Is the layout broken?", "adapter": "layout-v1"}],
+            "requirements": {"zeroDataRetention": true},
+            "segments": [{"content": "<main>hello</main>", "path": "index.html"}],
+            "images": ["data:image/png;base64,QkVGT1JF", "data:image/png;base64,QUZURVI="],
+            "adapter": "triage-v2"
+        }))
+        .unwrap()
+    };
+    let first = orch.decide_named(None, request()).await.unwrap();
+    let second = orch.decide_named(None, request()).await.unwrap();
+
+    let sent = server.sent.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter().map(|(family, ..)| *family).collect::<Vec<_>>(),
+        ["systemone-segments", "systemone", "systemone"],
+        "the segment is built once"
+    );
+    assert!(sent
+        .iter()
+        .all(|(_, url, _)| url.ends_with("/v1/systemone")));
+    assert_eq!(
+        sent[0].2,
+        json!({"model": INFERENCE_SERVED_NAME, "content": "<main>hello</main>", "path": "index.html"})
+    );
+    for (_, _, body) in &sent[1..] {
+        assert_eq!(body["model"], INFERENCE_SERVED_NAME);
+        assert_eq!(
+            body["state"],
+            json!({"segments": ["seg-1"], "text": "Did the layout break?"})
+        );
+        assert_eq!(
+            body["images"],
+            json!([
+                "data:image/png;base64,QkVGT1JF",
+                "data:image/png;base64,QUZURVI="
+            ])
+        );
+        assert_eq!(body["adapter"], "triage-v2");
+        assert_eq!(body["questions"]["broken"]["adapter"], "layout-v1");
+    }
+    assert!(first.zero_data_retention.is_some(), "{first:?}");
+    let reply = serde_json::to_value(&second).unwrap();
+    assert_eq!(reply["cachedInputTokens"], 900);
+    assert_eq!(reply["inputTokens"], 1000);
+    assert_eq!(reply["offer"]["wire"], "systemone");
 }

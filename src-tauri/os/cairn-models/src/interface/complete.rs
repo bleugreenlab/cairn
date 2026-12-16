@@ -27,6 +27,7 @@ use crate::wire::openai_compat::wire::ChatResponse;
 use crate::wire::openai_responses::http::ResponsesEndpoint;
 use crate::wire::openai_responses::wire::ResponsesResponse;
 use crate::wire::stream::StreamSink;
+use crate::wire::systemone::segments::SegmentReply;
 use crate::wire::systemone::wire::SystemOneResponse;
 pub use crate::wire::CompletionError;
 
@@ -42,6 +43,9 @@ pub enum CompletionWire<'a> {
     /// Named questions answered with probabilities over System One; never
     /// streamed.
     SystemOne(&'a DecisionsEndpoint),
+    /// One System One state segment built and cached at the `segments`
+    /// sibling of this decision endpoint; never streamed.
+    Segments(&'a DecisionsEndpoint),
     /// Texts in, vectors out, over OpenAI's `embeddings`; never streamed.
     Embeddings(&'a EmbeddingsEndpoint),
     /// Texts in, vectors out, over Cairn's gateway `/embed`; never streamed.
@@ -55,7 +59,9 @@ impl CompletionWire<'_> {
             Self::Chat(endpoint) => &endpoint.backend_key,
             Self::Messages(endpoint) => &endpoint.backend_key,
             Self::Responses(endpoint) => &endpoint.backend_key,
-            Self::Decisions(endpoint) | Self::SystemOne(endpoint) => &endpoint.backend_key,
+            Self::Decisions(endpoint) | Self::SystemOne(endpoint) | Self::Segments(endpoint) => {
+                &endpoint.backend_key
+            }
             Self::Embeddings(endpoint) => &endpoint.backend_key,
             Self::GatewayEmbed(endpoint) => &endpoint.backend_key,
         }
@@ -68,6 +74,7 @@ impl CompletionWire<'_> {
             Self::Responses(_) => "responses",
             Self::Decisions(_) => "decisions",
             Self::SystemOne(_) => "systemone",
+            Self::Segments(_) => "systemone-segments",
             Self::Embeddings(_) => "embeddings",
             Self::GatewayEmbed(_) => "gateway-embed",
         }
@@ -85,10 +92,12 @@ impl CompletionWire<'_> {
                 .withdrawal
                 .as_ref()
                 .map(|withdrawal| (withdrawal, endpoint.provider_name.as_str())),
-            Self::Decisions(endpoint) | Self::SystemOne(endpoint) => endpoint
-                .withdrawal
-                .as_ref()
-                .map(|withdrawal| (withdrawal, endpoint.provider_name.as_str())),
+            Self::Decisions(endpoint) | Self::SystemOne(endpoint) | Self::Segments(endpoint) => {
+                endpoint
+                    .withdrawal
+                    .as_ref()
+                    .map(|withdrawal| (withdrawal, endpoint.provider_name.as_str()))
+            }
             _ => None,
         }
     }
@@ -102,7 +111,7 @@ impl CompletionWire<'_> {
             Self::Messages(_) => Wire::AnthropicMessages,
             Self::Responses(_) => Wire::OpenAiResponses,
             Self::Decisions(_) => Wire::OpenAiDecisions,
-            Self::SystemOne(_) => Wire::SystemOne,
+            Self::SystemOne(_) | Self::Segments(_) => Wire::SystemOne,
             Self::Embeddings(_) => Wire::OpenAiEmbeddings,
             Self::GatewayEmbed(_) => Wire::CairnEmbed,
         }
@@ -158,6 +167,8 @@ pub enum CompletionReply {
     Responses(ResponsesResponse),
     Decisions(DecisionsResponse),
     SystemOne(SystemOneResponse),
+    /// A built System One segment.
+    Segment(SegmentReply),
     Embeddings(EmbeddingsResponse),
     GatewayEmbed(GatewayEmbedResponse),
 }
@@ -169,6 +180,7 @@ fn mismatched(expected: &str, reply: &CompletionReply) -> CompletionError {
         CompletionReply::Responses(_) => "responses",
         CompletionReply::Decisions(_) => "decisions",
         CompletionReply::SystemOne(_) => "systemone",
+        CompletionReply::Segment(_) => "systemone-segment",
         CompletionReply::Embeddings(_) => "embeddings",
         CompletionReply::GatewayEmbed(_) => "gateway-embed",
     };
@@ -208,6 +220,13 @@ impl CompletionReply {
         match self {
             Self::SystemOne(response) => Ok(response),
             other => Err(mismatched("systemone", &other)),
+        }
+    }
+
+    pub fn into_segment(self) -> Result<SegmentReply, CompletionError> {
+        match self {
+            Self::Segment(reply) => Ok(reply),
+            other => Err(mismatched("systemone-segment", &other)),
         }
     }
 

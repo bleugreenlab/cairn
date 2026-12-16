@@ -236,6 +236,11 @@ pub struct ServedDeployment {
     /// The wire this deployment answers decisions over.
     pub decide_wire: DecideWire,
     pub decide_measured_by: cairn_models_types::decision::MeasuredBy,
+    /// The optional System One inputs its profile declares
+    /// (`decideSupports*`).
+    pub decide_supports_segments: bool,
+    pub decide_supports_images: bool,
+    pub decide_supports_post_context_adapters: bool,
     pub modalities: Modalities,
     /// The context the engine can hold, when it has been measured.
     pub context_length: Option<u64>,
@@ -360,6 +365,11 @@ pub fn served_models(
             verbs: capabilities.verbs,
             decide_wire: profile.decide_wire.unwrap_or_default(),
             decide_measured_by: profile.decision_measurement(),
+            decide_supports_segments: profile.decide_supports_segments.unwrap_or(false),
+            decide_supports_images: profile.decide_supports_images.unwrap_or(false),
+            decide_supports_post_context_adapters: profile
+                .decide_supports_post_context_adapters
+                .unwrap_or(false),
             modalities: capabilities.modalities,
             context_length: measures
                 .get(&deployment.id)

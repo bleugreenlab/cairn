@@ -120,7 +120,8 @@ fn send(
             question,
             options,
         } => {
-            let DecisionRoute::SystemOne { endpoint, .. } = adapter::decision_route(route) else {
+            let DecisionRoute::SystemOne { endpoint, .. } = adapter::decision_route(route, None)
+            else {
                 return Err(
                     "this profile decides over chat logprobs, so it is tried as a chat".into(),
                 );
@@ -129,6 +130,7 @@ fn send(
                 &route.served_name,
                 Value::String(text.clone()),
                 &[asked(question, options)],
+                &systemone::http::SystemOneOptions::default(),
             );
             let reply = llm
                 .complete(CompletionCall::whole(
@@ -448,7 +450,8 @@ mod tests {
             systemone::http::build_body(
                 "served-model",
                 json!("it crashes on start"),
-                &[asked("is this a bug?", &[])]
+                &[asked("is this a bug?", &[])],
+                &systemone::http::SystemOneOptions::default()
             )
         );
         let decision = reply.decision.unwrap();

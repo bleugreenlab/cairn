@@ -4,6 +4,7 @@
 
 mod logprobs;
 mod native;
+pub mod segments;
 mod systemone;
 #[cfg(test)]
 mod tests;
@@ -16,11 +17,18 @@ use cairn_domain::decision::{
 use cairn_models_types::catalog::Wire;
 use cairn_models_types::usage::{BillingUnit, Charge, MeteredUsage};
 
-use crate::interface::complete::{Complete, CompletionCall, CompletionReply};
+use crate::interface::complete::{Complete, CompletionCall, CompletionError, CompletionReply};
 use crate::interface::decide::{read_from_chat, DecideError, DecisionCall, DecisionRoute};
-use crate::wire::decisions::http::build_body;
+use crate::wire::decisions::http::{build_body, DecisionsEndpoint};
 use crate::wire::merge_extras;
-use crate::wire::systemone::http::build_body as systemone_body;
+use crate::wire::systemone::adapters::{self, AdapterListing, AdapterReload};
+use crate::wire::systemone::http::{build_body as systemone_body, segment_state, SystemOneOptions};
+use crate::wire::systemone::wire::SystemOneUsage;
+use segments::{ensure_segments, SegmentIds};
+
+/// How many times one decision builds evicted segments again before it
+/// fails: a server evicting what it was just given is not settling.
+const MAX_SEGMENT_REBUILDS: usize = 2;
 
 /// Every question a decision over `wire` cannot ask, as a sentence naming
 /// it. Empty means it can ask them all. The limit is the chat wire's, where
@@ -99,7 +107,7 @@ pub fn reply_usage(reply: &CompletionReply) -> ReplyUsage {
         CompletionReply::SystemOne(reply) => reply
             .usage
             .as_ref()
-            .map(|usage| ReplyUsage::reported(usage.input_tokens, usage.cached_tokens, usage.cost))
+            .map(systemone_usage)
             .unwrap_or_default(),
         CompletionReply::Decisions(reply) => reply
             .usage
@@ -108,6 +116,12 @@ pub fn reply_usage(reply: &CompletionReply) -> ReplyUsage {
             .unwrap_or_default(),
         _ => ReplyUsage::default(),
     }
+}
+
+/// What a System One request reported, wherever it rode: a reply, or an
+/// eviction that carried the usage of the requests before it.
+pub fn systemone_usage(usage: &SystemOneUsage) -> ReplyUsage {
+    ReplyUsage::reported(usage.input_tokens, usage.cached_tokens, usage.cost)
 }
 
 /// Ask `model` one fixed yes-or-no question to learn whether it can answer
@@ -124,21 +138,58 @@ pub fn probe(
         return Ok(());
     }
     let question = DecisionQuestion {
+        adapter: None,
         name: "probe".to_string(),
         instructions: "Is this text a greeting?".to_string(),
         kind: QuestionKind::Predicate,
     };
     decide(
         complete,
-        DecisionCall {
+        DecisionCall::new(
             route,
             model,
-            input: "Hello there!",
-            questions: std::slice::from_ref(&question),
+            "Hello there!",
+            std::slice::from_ref(&question),
             timeout,
-        },
+        ),
     )
     .map(|_| ())
+}
+
+/// The adapters the deployment behind `route` holds. Only a System One
+/// route that declares `supportsPostContextAdapters` has any.
+pub fn list_adapters(
+    route: &DecisionRoute,
+    timeout: Duration,
+) -> Result<AdapterListing, DecideError> {
+    Ok(adapters::list_adapters(adapter_endpoint(route)?, timeout)?)
+}
+
+/// Discover the adapters of the deployment behind `route` again, every one
+/// or only `name`.
+pub fn reload_adapters(
+    route: &DecisionRoute,
+    name: Option<&str>,
+    timeout: Duration,
+) -> Result<AdapterReload, DecideError> {
+    Ok(adapters::reload_adapters(
+        adapter_endpoint(route)?,
+        name,
+        timeout,
+    )?)
+}
+
+fn adapter_endpoint(route: &DecisionRoute) -> Result<&DecisionsEndpoint, DecideError> {
+    match route {
+        DecisionRoute::SystemOne {
+            endpoint,
+            capabilities,
+        } if capabilities.supports_post_context_adapters => Ok(endpoint),
+        _ => Err(DecideError::Unsupported(format!(
+            "{} declares no post-context adapters (supportsPostContextAdapters) for this model; read cairn://models/catalog for the decide offers that do",
+            route.provider_name()
+        ))),
+    }
 }
 
 /// Answer `call.questions` about `call.input`, one answer per question in
@@ -147,6 +198,9 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
     let problems = question_problems(call.questions);
     if !problems.is_empty() {
         return Err(DecideError::InvalidQuestions(problems));
+    }
+    if let Some(refusal) = unsupported_inputs(&call) {
+        return Err(refusal);
     }
     match call.route {
         DecisionRoute::Native(endpoint) => {
@@ -159,7 +213,7 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
             let reply = complete.complete(CompletionCall::whole(
                 call.route.completion_wire(),
                 body,
-                call.timeout,
+                call.request_timeout()?,
             ))?;
             let usage = reply_usage(&reply);
             let reply = reply.into_decisions()?;
@@ -178,21 +232,79 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
         }
         DecisionRoute::SystemOne {
             endpoint,
-            measured_by,
+            capabilities,
         } => {
-            let mut body = systemone_body(
-                call.model,
-                call.input.into(),
-                &native::wire_questions(call.questions),
-            );
-            merge_extras(&mut body, &endpoint.extras);
-            let reply = complete.complete(CompletionCall::whole(
-                call.route.completion_wire(),
-                body,
-                call.timeout,
-            ))?;
-            let usage = reply_usage(&reply);
+            let options = SystemOneOptions {
+                images: call.images.to_vec(),
+                adapter: call.adapter.map(str::to_string),
+                question_adapters: call
+                    .questions
+                    .iter()
+                    .filter_map(|question| Some((question.name.clone(), question.adapter.clone()?)))
+                    .collect(),
+            };
+            let questions = native::wire_questions(call.questions);
+            let this_call = SegmentIds::default();
+            let ids = call.segment_ids.unwrap_or(&this_call);
+            let mut rebuilds = 0;
+            // What evicted requests reported, metered with the answer's.
+            let mut carried: Option<ReplyUsage> = None;
+            let timeout = || call.request_timeout();
+            let reply = loop {
+                let state = if call.segments.is_empty() {
+                    call.input.into()
+                } else {
+                    let built = ensure_segments(
+                        complete,
+                        endpoint,
+                        call.model,
+                        call.segments,
+                        ids,
+                        &timeout,
+                    )?;
+                    segment_state(&built, call.input)
+                };
+                let mut body = systemone_body(call.model, state, &questions, &options);
+                merge_extras(&mut body, &endpoint.extras);
+                match complete.complete(CompletionCall::whole(
+                    call.route.completion_wire(),
+                    body,
+                    timeout()?,
+                )) {
+                    Err(CompletionError::SegmentsMissing { missing, usage })
+                        if !call.segments.is_empty() =>
+                    {
+                        if let Some(usage) = usage.as_ref().map(systemone_usage) {
+                            carried = Some(match carried {
+                                Some(before) => before.combine(usage),
+                                None => usage,
+                            });
+                        }
+                        if rebuilds == MAX_SEGMENT_REBUILDS {
+                            let named = if missing.is_empty() {
+                                "every segment".to_string()
+                            } else {
+                                format!("segments {}", missing.join(", "))
+                            };
+                            return Err(DecideError::Completion(CompletionError::Upstream(
+                                format!(
+                                    "{} evicted {named} again after {MAX_SEGMENT_REBUILDS} rebuilds",
+                                    endpoint.provider_name
+                                ),
+                            )));
+                        }
+                        rebuilds += 1;
+                        ids.invalidate(endpoint, call.model, call.segments, &missing);
+                    }
+                    result => break result?,
+                }
+            };
+            let usage = match carried {
+                Some(before) => before.combine(reply_usage(&reply)),
+                None => reply_usage(&reply),
+            };
             let reply = reply.into_systemone()?;
+            let measured_by = &capabilities.measured_by;
             let model = reply
                 .model
                 .clone()
@@ -217,7 +329,7 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 let reply = complete.complete(CompletionCall::whole(
                     call.route.completion_wire(),
                     ask.body(),
-                    call.timeout,
+                    call.request_timeout()?,
                 ))?;
                 usage = usage.combine(reply_usage(&reply));
                 let reply = reply.into_chat()?;
@@ -249,4 +361,28 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
             })
         }
     }
+}
+
+/// The refusal of a call carrying inputs its route does not take, before
+/// anything is sent: a route other than System One takes none, and a System
+/// One route only those its offer declares.
+fn unsupported_inputs(call: &DecisionCall<'_>) -> Option<DecideError> {
+    let needs = call.needs();
+    if !needs.any() {
+        return None;
+    }
+    let unmet: Vec<&str> = match call.route {
+        DecisionRoute::SystemOne { capabilities, .. } => capabilities.needs_unmet(&needs),
+        _ => cairn_models_types::decision::DecideCapabilities::measured(call.route.measured_by())
+            .needs_unmet(&needs),
+    };
+    (!unmet.is_empty()).then(|| {
+        DecideError::Unsupported(format!(
+            "{} answers {} over {}, whose offer does not declare {}, so this decision's segments, images or adapter cannot be sent there; read cairn://models/catalog for the decide offers that declare them",
+            call.route.provider_name(),
+            call.model,
+            call.route.completion_wire().wire(),
+            unmet.join(", ")
+        ))
+    })
 }

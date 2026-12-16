@@ -179,7 +179,9 @@ impl CustomProviderConfig {
     pub(crate) fn serves(&self) -> Vec<ServedVerb> {
         let wire = self.wire();
         let decide = |measured_by| ServedVerb {
-            verb: Verb::Decide { measured_by },
+            verb: Verb::Decide(cairn_models::types::decision::DecideCapabilities::measured(
+                measured_by,
+            )),
             wire,
         };
         match self.protocol {

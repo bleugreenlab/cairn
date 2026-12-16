@@ -40,6 +40,18 @@ pub struct InferenceProfile {
     /// logprobs for OpenAI chat. Never inferred from the model's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide_measured_by: Option<cairn_models_types::decision::MeasuredBy>,
+    /// Its System One server builds and caches state segments
+    /// (`POST /v1/segments`). Only a System One decide wire can say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide_supports_segments: Option<bool>,
+    /// Its System One server takes a top-level `images` list. Only a System
+    /// One decide wire on a model whose declared input includes images can
+    /// say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide_supports_images: Option<bool>,
+    /// Its System One server answers under named post-context adapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide_supports_post_context_adapters: Option<bool>,
     /// What the model takes in and gives out. `None` is unknown, for the same
     /// reason as `verbs`; what is served for an unknown profile is
     /// decided by [`crate::served::resolve_capabilities`], never guessed from its name.
@@ -1163,10 +1175,49 @@ impl InferenceProfile {
             })
     }
 
+    /// What this profile's decide offer declares: its measurement, and the
+    /// optional System One inputs its server takes.
+    pub fn decide_capabilities(&self) -> cairn_models_types::decision::DecideCapabilities {
+        cairn_models_types::decision::DecideCapabilities {
+            measured_by: self.decision_measurement(),
+            supports_segments: self.decide_supports_segments.unwrap_or(false),
+            supports_images: self.decide_supports_images.unwrap_or(false),
+            supports_post_context_adapters: self
+                .decide_supports_post_context_adapters
+                .unwrap_or(false),
+        }
+    }
+
     /// This profile's own problems, independent of the rest of the inventory.
     pub fn problems(&self) -> Vec<ValidationError> {
         let mut problems = Vec::new();
         let profile = || self.id.clone();
+        for (claimed, feature) in [
+            (self.decide_supports_segments, "decideSupportsSegments"),
+            (self.decide_supports_images, "decideSupportsImages"),
+            (
+                self.decide_supports_post_context_adapters,
+                "decideSupportsPostContextAdapters",
+            ),
+        ] {
+            if claimed == Some(true)
+                && self.decide_wire.unwrap_or_default() != DecideWire::SystemOne
+            {
+                problems.push(ValidationError::DecideFeatureWithoutSystemOne {
+                    profile: profile(),
+                    feature,
+                });
+            }
+        }
+        if self.decide_supports_images == Some(true)
+            && self.modalities.as_ref().is_some_and(|modalities| {
+                !modalities
+                    .input
+                    .contains(&cairn_models_types::catalog::Modality::Image)
+            })
+        {
+            problems.push(ValidationError::DecideImagesWithoutImageInput { profile: profile() });
+        }
         if (self.decide_wire.is_some() || self.decide_measured_by.is_some())
             && !crate::served::resolve_capabilities(self, None)
                 .verbs
@@ -1343,6 +1394,9 @@ mod tests {
         InferenceProfile {
             decide_wire: None,
             decide_measured_by: None,
+            decide_supports_segments: None,
+            decide_supports_images: None,
+            decide_supports_post_context_adapters: None,
             id: "r".into(),
             source: RecordSource::Cairn,
             model: ModelRef {
@@ -1457,6 +1511,96 @@ mod tests {
         let mut json = serde_json::to_value(&profile).unwrap();
         json["decideWire"] = serde_json::json!("unknown");
         assert!(serde_json::from_value::<InferenceProfile>(json).is_err());
+    }
+
+    /// The optional System One inputs are keys only a profile that declares
+    /// them carries, claimable only over System One, and images only on a
+    /// model whose declared input includes them.
+    #[test]
+    fn decide_inputs_roundtrip_and_need_system_one() {
+        use cairn_models_types::catalog::Modality;
+        let mut profile = profile(
+            Engine::Command {
+                start: "./serve".into(),
+                stop: None,
+                description: None,
+            },
+            vec![],
+        );
+        let yaml = serde_yaml::to_string(&profile).unwrap();
+        assert!(!yaml.contains("decideSupports"), "{yaml}");
+        assert_eq!(
+            profile.decide_capabilities(),
+            cairn_models_types::decision::DecideCapabilities::measured(
+                cairn_models_types::decision::MeasuredBy::Logprobs
+            )
+        );
+
+        profile.decide_supports_segments = Some(true);
+        profile.decide_supports_images = Some(true);
+        profile.decide_supports_post_context_adapters = Some(true);
+        let features = |problems: Vec<ValidationError>| -> Vec<&'static str> {
+            problems
+                .into_iter()
+                .filter_map(|problem| match problem {
+                    ValidationError::DecideFeatureWithoutSystemOne { feature, .. } => Some(feature),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            features(profile.problems()),
+            [
+                "decideSupportsSegments",
+                "decideSupportsImages",
+                "decideSupportsPostContextAdapters"
+            ]
+        );
+        assert_eq!(
+            ValidationError::DecideFeatureWithoutSystemOne {
+                profile: "r".into(),
+                feature: "decideSupportsSegments"
+            }
+            .to_string(),
+            "profile r declares decideSupportsSegments, which only a systemone decide wire serves"
+        );
+
+        profile.decide_wire = Some(DecideWire::SystemOne);
+        assert!(profile.problems().is_empty());
+        let yaml = serde_yaml::to_string(&profile).unwrap();
+        for key in [
+            "decideSupportsSegments: true",
+            "decideSupportsImages: true",
+            "decideSupportsPostContextAdapters: true",
+        ] {
+            assert!(yaml.contains(key), "{yaml}");
+        }
+        assert_eq!(
+            serde_yaml::from_str::<InferenceProfile>(&yaml).unwrap(),
+            profile
+        );
+        let capabilities = profile.decide_capabilities();
+        assert!(
+            capabilities.supports_segments
+                && capabilities.supports_images
+                && capabilities.supports_post_context_adapters
+        );
+
+        profile.modalities = Some(Modalities {
+            input: vec![Modality::Text],
+            output: vec![Modality::Text],
+        });
+        assert_eq!(
+            profile.problems(),
+            [ValidationError::DecideImagesWithoutImageInput {
+                profile: "r".into()
+            }]
+        );
+        profile.modalities = Some(Modalities {
+            input: vec![Modality::Text, Modality::Image],
+            output: vec![Modality::Text],
+        });
+        assert!(profile.problems().is_empty());
     }
 
     fn weight(sha256: &str) -> WeightFile {

@@ -300,8 +300,11 @@ impl AgentBackend for OpenRouterBackend {
                         withdrawal: None,
                     },
                     // Only decision models are listed for it (`decisions`
-                    // output modality), each with its own head.
-                    measured_by: MeasuredBy::Native,
+                    // output modality), each with its own head; it takes
+                    // none of the optional System One inputs.
+                    capabilities: cairn_models::types::decision::DecideCapabilities::measured(
+                        MeasuredBy::Native,
+                    ),
                 };
                 Ok((route, offer.model.clone()))
             }

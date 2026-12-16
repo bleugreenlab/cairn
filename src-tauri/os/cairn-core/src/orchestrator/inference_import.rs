@@ -369,6 +369,9 @@ pub async fn resolve(
     let profile = InferenceProfile {
         decide_wire: None,
         decide_measured_by: None,
+        decide_supports_segments: None,
+        decide_supports_images: None,
+        decide_supports_post_context_adapters: None,
         id: id.as_str().into(),
         source: RecordSource::Cairn,
         model: ModelRef {

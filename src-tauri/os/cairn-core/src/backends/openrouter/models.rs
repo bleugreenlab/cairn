@@ -211,9 +211,9 @@ pub fn decode_decision_models(body: &str) -> Result<Vec<DiscoveredModel>, String
         })
         .map(|mut model| {
             model.serves = Some(vec![ServedVerb {
-                verb: Verb::Decide {
-                    measured_by: cairn_models::types::decision::MeasuredBy::Native,
-                },
+                verb: Verb::Decide(cairn_models::types::decision::DecideCapabilities::measured(
+                    cairn_models::types::decision::MeasuredBy::Native,
+                )),
                 wire: Wire::SystemOne,
             }]);
             model

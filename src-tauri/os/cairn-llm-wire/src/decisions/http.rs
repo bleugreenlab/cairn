@@ -58,6 +58,23 @@ impl std::fmt::Debug for DecisionsEndpoint {
 }
 
 impl DecisionsEndpoint {
+    /// The same deployment at a sibling route of its decision URL: the last
+    /// path segment of `url` replaced by `path`, so `.../v1/systemone` gives
+    /// `.../v1/segments` for `"segments"`. Bodies sent there are not
+    /// decisions, so the decision `extras` are not carried.
+    pub fn sibling(&self, path: &str) -> DecisionsEndpoint {
+        let base = self
+            .url
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .map_or(self.url.as_str(), |(base, _)| base);
+        DecisionsEndpoint {
+            url: format!("{base}/{}", path.trim_start_matches('/')),
+            extras: serde_json::Map::new(),
+            ..self.clone()
+        }
+    }
+
     fn header_map(&self) -> Result<HeaderMap, String> {
         let mut map = HeaderMap::new();
         for (name, value) in &self.headers {
@@ -100,11 +117,21 @@ impl WholeReply {
     /// The reply body on success; otherwise the provider's own sentence, as
     /// an upstream error.
     pub(crate) fn into_body(self, endpoint: &DecisionsEndpoint) -> Result<String, CompletionError> {
+        self.into_body_for(endpoint, "decision")
+    }
+
+    /// [`Self::into_body`] for a request that is not a decision, `what`
+    /// naming it in the error (`segment build`, `adapter listing`).
+    pub(crate) fn into_body_for(
+        self,
+        endpoint: &DecisionsEndpoint,
+        what: &str,
+    ) -> Result<String, CompletionError> {
         if self.status.is_success() {
             return Ok(self.text);
         }
         Err(CompletionError::Upstream(format!(
-            "{} decision returned HTTP {}: {}",
+            "{} {what} returned HTTP {}: {}",
             endpoint.provider_name,
             self.status.as_u16(),
             upstream_error_detail(&self.text)
@@ -121,18 +148,34 @@ pub(crate) fn post_whole(
     body: &Value,
     timeout: Duration,
 ) -> Result<WholeReply, CompletionError> {
+    send_whole(endpoint, timeout, |client| {
+        client.post(&endpoint.url).json(body)
+    })
+}
+
+/// One GET to `endpoint.url`, with the same headers and withdrawal as
+/// [`post_whole`]: a management read beside the decision route.
+pub(crate) fn get_whole(
+    endpoint: &DecisionsEndpoint,
+    timeout: Duration,
+) -> Result<WholeReply, CompletionError> {
+    send_whole(endpoint, timeout, |client| client.get(&endpoint.url))
+}
+
+fn send_whole(
+    endpoint: &DecisionsEndpoint,
+    timeout: Duration,
+    request: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
+) -> Result<WholeReply, CompletionError> {
     let client = cairn_tls::client_builder()
         .timeout(timeout)
         .build()
         .map_err(|error| CompletionError::Upstream(error.to_string()))?;
-    let request = client
-        .post(&endpoint.url)
-        .headers(
-            endpoint
-                .header_map()
-                .map_err(CompletionError::InvalidRequest)?,
-        )
-        .json(body);
+    let request = request(&client).headers(
+        endpoint
+            .header_map()
+            .map_err(CompletionError::InvalidRequest)?,
+    );
     let withdrawal = endpoint.withdrawal.as_ref();
     let response = withdrawal::send(request, withdrawal).map_err(|error| match error {
         SendError::Withdrawn => CompletionError::withdrawn(&endpoint.provider_name),

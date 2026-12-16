@@ -203,7 +203,9 @@ fn modalities(modalities: &Modalities) -> Option<String> {
 /// says them inside its own group: `speak (openai-speech: segmented ·
 /// pcm_24000|mp3|opus · speed 25–400%)`, `image (openrouter-images: ≤4 ·
 /// refs ≤16 · no mask)`, or `embed (openai-embeddings: 2560 · native width
-/// only · query prefix · ≤32 texts)`.
+/// only · query prefix · ≤32 texts)`. A decide offer that takes optional
+/// System One inputs names them: `decide (systemone: segments, images,
+/// adapters)`.
 fn served(serves: &[ServedVerb]) -> Option<String> {
     enum Group<'a> {
         /// Capability-free verbs sharing a wire.
@@ -213,10 +215,12 @@ fn served(serves: &[ServedVerb]) -> Option<String> {
     }
     let mut groups: Vec<Group> = Vec::new();
     for served in serves {
-        if matches!(
-            served.verb,
-            Verb::Speak(_) | Verb::Image(_) | Verb::Embed(_)
-        ) {
+        let capable = match &served.verb {
+            Verb::Speak(_) | Verb::Image(_) | Verb::Embed(_) => true,
+            Verb::Decide(capabilities) => !capabilities.supported_inputs().is_empty(),
+            Verb::Complete | Verb::Session => false,
+        };
+        if capable {
             groups.push(Group::Capable(served));
             continue;
         }
@@ -245,6 +249,11 @@ fn served(serves: &[ServedVerb]) -> Option<String> {
                     Verb::Embed(capabilities) => {
                         format!("embed ({}: {})", served.wire, capabilities.summary())
                     }
+                    Verb::Decide(capabilities) => format!(
+                        "decide ({}: {})",
+                        served.wire,
+                        capabilities.supported_inputs().join(", ")
+                    ),
                     other => format!("{} ({})", other.kind(), served.wire),
                 },
             })
@@ -710,7 +719,7 @@ pub(crate) fn render_decide(
     workspace_default: &cairn_core::internal::orchestrator::model_defaults::SettingStanding,
 ) -> Result<String, String> {
     let mut out = String::from(
-        "# Decide\n\nInvoke with `run`, not `write`: `run({commands:[{target:\"cairn://models/decide\", payload:{args_json:{model, input, questions, provider?, requirements?}}}]})`. Each question is answered in order with the model's probability over every answer and how it was measured; a declined question comes back as a refusal. The model is never chosen for you.\n\nThe reply carries `inputTokens` (the whole prompt) and `cachedInputTokens` (the part of it read from the provider's prompt cache): each is null when unreported, preserves an explicit zero, and otherwise carries the provider-reported count. A provider reports a cached count on whichever wire it answers over (OpenRouter and oMLX do); one that reports none leaves it null. The reply carries the call's `cost` and `costSource`: `provider` when the provider reported what it charged, `catalog` when it did not and the cost is the catalog's list price for the tokens it reported, cached tokens at the cache-read rate (no cost when the offer lists no cache-read price). `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the input (an OpenRouter model with a zero-retention endpoint, the operator's own hardware, a private custom endpoint, or a provider declared in `zeroDataRetentionProviders`) and refuses anything else before it is sent; the workspace's OpenRouter zero-retention setting requires it of every OpenRouter call. The reply's `zeroDataRetention` says what required it and how it was kept.\n\n",
+        "# Decide\n\nInvoke with `run`, not `write`: `run({commands:[{target:\"cairn://models/decide\", payload:{args_json:{model, input, questions, provider?, requirements?, segments?, images?, adapter?}}}]})`. Each question is answered in order with the model's probability over every answer and how it was measured; a declined question comes back as a refusal. The model is never chosen for you.\n\nThree inputs go only to an offer whose catalog line declares them (`decide (systemone: segments, images, adapters)`), and any other offer is refused before anything is sent: `segments: [{content, path?}]` is context read before `input`, built once on the server and reused by content on later calls (rebuilt if the server evicted it), `images` are `data:image/...;base64,` URIs every question sees in order, and `adapter` (or a question's own `adapter`) names a post-context adapter the server lists.\n\nThe reply carries `inputTokens` (the whole prompt) and `cachedInputTokens` (the part of it read from the provider's prompt cache): each is null when unreported, preserves an explicit zero, and otherwise carries the provider-reported count. A provider reports a cached count on whichever wire it answers over (OpenRouter and oMLX do); one that reports none leaves it null. The reply carries the call's `cost` and `costSource`: `provider` when the provider reported what it charged, `catalog` when it did not and the cost is the catalog's list price for the tokens it reported, cached tokens at the cache-read rate (no cost when the offer lists no cache-read price). `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the input (an OpenRouter model with a zero-retention endpoint, the operator's own hardware, a private custom endpoint, or a provider declared in `zeroDataRetentionProviders`) and refuses anything else before it is sent; the workspace's OpenRouter zero-retention setting requires it of every OpenRouter call. The reply's `zeroDataRetention` says what required it and how it was kept.\n\n",
     );
     match (&workspace_default.value, &workspace_default.refusal) {
         (Some(model), None) => {
@@ -2508,7 +2517,9 @@ mod tests {
             provider: "custom:acc_omlx".into(),
             model: model.into(),
             served: ServedVerb {
-                verb: Verb::Decide { measured_by },
+                verb: Verb::Decide(cairn_models::types::decision::DecideCapabilities::measured(
+                    measured_by,
+                )),
                 wire: Wire::SystemOne,
             },
         };

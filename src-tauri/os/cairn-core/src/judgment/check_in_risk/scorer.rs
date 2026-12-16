@@ -144,6 +144,7 @@ pub fn rep_s_decision_questions() -> Vec<DecisionQuestion> {
     QUESTION_SPECS
         .iter()
         .map(|(name, desc)| DecisionQuestion {
+            adapter: None,
             name: (*name).to_string(),
             instructions: format!("{POLICY} Does this file {desc}?"),
             kind: QuestionKind::Choice {
@@ -173,6 +174,9 @@ pub fn build_rep_s_decide_request(unit: &RepSUnit, answerer_model: &str) -> Deci
         input: format!("{}\n\n{}", unit.prefix, unit.suffix),
         questions: rep_s_decision_questions(),
         requirements: Requirements::zero_data_retention(),
+        segments: Vec::new(),
+        images: Vec::new(),
+        adapter: None,
     }
 }
 

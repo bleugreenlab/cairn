@@ -87,6 +87,7 @@ pub fn decision_questions() -> Vec<DecisionQuestion> {
                  levels,
                  ..
              }| DecisionQuestion {
+                adapter: None,
                 name: name.clone(),
                 instructions: instructions.clone(),
                 kind: QuestionKind::Score {

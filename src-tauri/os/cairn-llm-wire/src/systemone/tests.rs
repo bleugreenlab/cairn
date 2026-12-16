@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::http::{build_body, post_systemone, read};
+use super::adapters::{list_adapters, reload_adapters};
+use super::http::{build_body, post_systemone, read, segment_state, SystemOneOptions};
+use super::segments::{post_segment, SegmentRequest};
 use super::wire::*;
 use crate::decisions::http::DecisionsEndpoint;
 use crate::decisions::wire::{WireChoice, WireLevel, WireQuestion};
@@ -69,6 +71,7 @@ fn the_request_body_is_openrouters_documented_request() {
                 .collect(),
             },
         ],
+        &SystemOneOptions::default(),
     );
     assert_eq!(
         body,
@@ -140,6 +143,7 @@ fn undescribed_options_are_null_and_described_levels_keep_their_label() {
                 ],
             },
         ],
+        &SystemOneOptions::default(),
     );
     assert_eq!(
         body["questions"]["tone"]["criteria"],
@@ -381,6 +385,14 @@ fn serve_once(
 /// request past its end. Each request's JSON body is sent before its reply,
 /// so every body is on the receiver by the time the call returns.
 fn serve_script(script: Vec<(&'static str, String)>) -> (String, std::sync::mpsc::Receiver<Value>) {
+    serve_script_after(script, Duration::ZERO)
+}
+
+/// [`serve_script`], each reply sent `delay` after its request arrives.
+fn serve_script_after(
+    script: Vec<(&'static str, String)>,
+    delay: Duration,
+) -> (String, std::sync::mpsc::Receiver<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (sender, received) = std::sync::mpsc::channel();
@@ -399,6 +411,7 @@ fn serve_script(script: Vec<(&'static str, String)>) -> (String, std::sync::mpsc
                 "500 Internal Server Error",
                 r#"{"error":{"message":"an unscripted request"}}"#.into(),
             ));
+            std::thread::sleep(delay);
             respond(&mut stream, status, &reply);
         }
     });
@@ -463,6 +476,7 @@ fn the_post_goes_to_the_endpoint_with_the_bearer_key_and_reads_the_reply() {
             name: "is_bug".into(),
             instructions: "?".into(),
         }],
+        &SystemOneOptions::default(),
     );
     let reply = post_systemone(&endpoint(url), body, Duration::from_secs(5)).unwrap();
     assert_eq!(
@@ -534,6 +548,7 @@ fn predicates(names: &[&str]) -> Value {
                 instructions: format!("{name}?"),
             })
             .collect::<Vec<_>>(),
+        &SystemOneOptions::default(),
     )
 }
 
@@ -778,4 +793,305 @@ fn refusing_the_last_question_posts_nothing_more() {
             usage: None,
         }
     );
+}
+
+fn predicate(name: &str) -> WireQuestion {
+    WireQuestion::Predicate {
+        name: name.into(),
+        instructions: format!("{name}?"),
+    }
+}
+
+/// Images go at the top level in the order given, whatever the state is,
+/// and adapters land where they apply: the call's at the top, a question's
+/// override inside that question only.
+#[test]
+fn images_and_adapters_are_sent_only_where_set() {
+    let options = SystemOneOptions {
+        images: vec![
+            "data:image/png;base64,QkVGT1JF".into(),
+            "data:image/png;base64,QUZURVI=".into(),
+        ],
+        adapter: Some("triage-v2".into()),
+        question_adapters: [("b".to_string(), "severity-v1".to_string())].into(),
+    };
+    for state in [
+        json!("what changed?"),
+        segment_state(&["seg-1".into()], "what changed?"),
+    ] {
+        let body = build_body(
+            "m",
+            state.clone(),
+            &[predicate("a"), predicate("b")],
+            &options,
+        );
+        assert_eq!(body["state"], state);
+        assert_eq!(
+            body["images"],
+            json!([
+                "data:image/png;base64,QkVGT1JF",
+                "data:image/png;base64,QUZURVI="
+            ])
+        );
+        assert_eq!(body["adapter"], "triage-v2");
+        assert!(body["questions"]["a"].get("adapter").is_none());
+        assert_eq!(body["questions"]["b"]["adapter"], "severity-v1");
+    }
+    let plain = build_body(
+        "m",
+        json!("s"),
+        &[predicate("a")],
+        &SystemOneOptions::default(),
+    );
+    assert_eq!(
+        plain.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["model", "questions", "state"]
+    );
+    assert_eq!(
+        segment_state(&["x".into(), "y".into()], "t"),
+        json!({"segments": ["x", "y"], "text": "t"})
+    );
+}
+
+fn segmented(names: &[&str]) -> Value {
+    build_body(
+        "m",
+        segment_state(&["seg-a".into(), "seg-b".into()], "text"),
+        &names.iter().map(|name| predicate(name)).collect::<Vec<_>>(),
+        &SystemOneOptions::default(),
+    )
+}
+
+/// oMLX's two 409 bodies, the pre-check's top-level `missing` and its error
+/// envelope when a segment goes mid-call, both name the evicted ids; a body
+/// naming none means every segment.
+#[test]
+fn a_409_on_segment_state_names_the_evicted_segments() {
+    for (reply, expected) in [
+        (r#"{"missing":["seg-b"]}"#, vec!["seg-b"]),
+        (r#"{"detail":{"missing":["seg-a"]}}"#, vec!["seg-a"]),
+        (
+            r#"{"error":{"message":{"missing":["seg-a","seg-b"]},"type":"invalid_request_error"}}"#,
+            vec!["seg-a", "seg-b"],
+        ),
+        (
+            r#"{"error":{"message":"{'missing': ['seg-b']}","type":"invalid_request_error"}}"#,
+            vec!["seg-b"],
+        ),
+        (r#"{"error":{"message":"segments evicted"}}"#, vec![]),
+    ] {
+        let (url, _) = serve_once("409 Conflict", reply);
+        let error =
+            post_systemone(&endpoint(url), segmented(&["a"]), Duration::from_secs(5)).unwrap_err();
+        assert_eq!(
+            error,
+            CompletionError::SegmentsMissing {
+                missing: expected.into_iter().map(str::to_string).collect(),
+                usage: None,
+            },
+            "{reply}"
+        );
+    }
+}
+
+#[test]
+fn a_409_without_segment_state_is_the_providers_own_error() {
+    let (url, _) = serve_once("409 Conflict", r#"{"missing":["seg-b"]}"#);
+    let error =
+        post_systemone(&endpoint(url), predicates(&["a"]), Duration::from_secs(5)).unwrap_err();
+    assert!(
+        matches!(&error, CompletionError::Upstream(text) if text.contains("HTTP 409")),
+        "{error:?}"
+    );
+}
+
+fn omlx(url: String) -> DecisionsEndpoint {
+    DecisionsEndpoint {
+        provider_name: "Cairn inference".into(),
+        ..endpoint(url.replace("/api/alpha/decisions", "/v1/systemone"))
+    }
+}
+
+#[test]
+fn a_sibling_route_replaces_the_last_path_segment_and_drops_decision_extras() {
+    let mut decide = endpoint("http://10.20.20.42:8000/v1/systemone".into());
+    decide
+        .extras
+        .insert("provider".into(), json!({"zdr": true}));
+    let segments = decide.sibling("segments");
+    assert_eq!(segments.url, "http://10.20.20.42:8000/v1/segments");
+    assert!(segments.extras.is_empty());
+    assert_eq!(segments.headers, decide.headers);
+    assert_eq!(
+        decide.sibling("adapters/reload").url,
+        "http://10.20.20.42:8000/v1/adapters/reload"
+    );
+}
+
+#[test]
+fn a_segment_is_built_at_the_segments_sibling_with_the_bearer_key() {
+    let (url, request) = serve_once(
+        "200 OK",
+        r#"{"segment":"seg-9","tokens":1200,"bytes":4810,"built":true}"#,
+    );
+    let reply = post_segment(
+        &omlx(url),
+        &SegmentRequest {
+            model: "inkling".into(),
+            content: "fn main() {}".into(),
+            path: "src/main.rs".into(),
+        }
+        .body(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        (reply.segment.as_str(), reply.tokens, reply.built),
+        ("seg-9", Some(1200), true)
+    );
+    let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(request.starts_with("POST /v1/segments "), "{request}");
+    assert!(
+        request
+            .to_lowercase()
+            .contains("authorization: bearer sk-or-test"),
+        "{request}"
+    );
+    let sent: Value =
+        serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(
+        sent,
+        json!({"model": "inkling", "content": "fn main() {}", "path": "src/main.rs"})
+    );
+    // An empty path is not sent.
+    let unnamed = SegmentRequest {
+        model: "m".into(),
+        content: "c".into(),
+        path: String::new(),
+    };
+    assert_eq!(unnamed.body(), json!({"model": "m", "content": "c"}));
+}
+
+#[test]
+fn adapters_are_listed_and_reloaded_at_their_siblings() {
+    let (url, request) = serve_once(
+        "200 OK",
+        r#"{"discovered":[{"name":"triage-v2","path":"/a/triage-v2"}],
+            "resident":[{"model":"inkling","name":"triage-v2","path":"/a/triage-v2",
+              "fingerprint":"ab12","ranks":8,"layers":[0,1],"nbytes":4096,"new_field":1}]}"#,
+    );
+    let listing = list_adapters(&omlx(url), Duration::from_secs(5)).unwrap();
+    assert_eq!(listing.discovered[0].name, "triage-v2");
+    assert_eq!(listing.resident[0].nbytes, Some(4096));
+    assert_eq!(listing.resident[0].ranks, json!(8));
+    let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(request.starts_with("GET /v1/adapters "), "{request}");
+    assert!(request
+        .to_lowercase()
+        .contains("authorization: bearer sk-or-test"));
+
+    for (name, body) in [
+        (None, json!({})),
+        (Some("triage-v2"), json!({"name": "triage-v2"})),
+    ] {
+        let (url, request) = serve_once(
+            "200 OK",
+            r#"{"evicted":["triage-v2"],"discovered":[{"name":"triage-v2","path":"/a"}],"resident":[]}"#,
+        );
+        let reload = reload_adapters(&omlx(url), name, Duration::from_secs(5)).unwrap();
+        assert_eq!(reload.evicted, json!(["triage-v2"]));
+        assert_eq!(reload.discovered.len(), 1);
+        let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            request.starts_with("POST /v1/adapters/reload "),
+            "{request}"
+        );
+        let sent: Value =
+            serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(sent, body);
+    }
+}
+
+/// An older server without the route says so as a sentence, not a bare 404.
+#[test]
+fn a_server_without_adapter_reload_is_not_served() {
+    for status in ["404 Not Found", "405 Method Not Allowed"] {
+        let (url, _) = serve_once(status, r#"{"detail":"Not Found"}"#);
+        let error = reload_adapters(&omlx(url), None, Duration::from_secs(5)).unwrap_err();
+        let CompletionError::NotServed(sentence) = &error else {
+            panic!("expected NotServed: {error:?}");
+        };
+        assert!(
+            sentence.starts_with("Cairn inference does not serve POST "),
+            "{sentence}"
+        );
+        assert!(sentence.ends_with("its adapters reload only when the server restarts"));
+    }
+}
+
+/// A refused question's reported usage, and any the 409 body reports, ride
+/// out on the eviction so the caller that resends still meters them; a bare
+/// 409 after nothing reported carries none.
+#[test]
+fn an_eviction_carries_the_usage_reported_before_it() {
+    let (status, refusal) = refusing("b");
+    let mut refusal: Value = serde_json::from_str(&refusal).unwrap();
+    refusal["usage"] = json!({"input_tokens": 100, "cost": 0.25});
+    // The script serves only while its receiver lives.
+    let (url, _requests) = serve_script(vec![
+        (status, refusal.to_string()),
+        (
+            "409 Conflict",
+            json!({"missing": ["seg-b"], "usage": {"input_tokens": 7, "cached_tokens": 5}})
+                .to_string(),
+        ),
+    ]);
+    let error = post_systemone(
+        &endpoint(url),
+        segmented(&["a", "b"]),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        CompletionError::SegmentsMissing {
+            missing: vec!["seg-b".into()],
+            usage: Some(SystemOneUsage {
+                input_tokens: Some(107),
+                cached_tokens: Some(5),
+                output_tokens: None,
+                cost: Some(0.25),
+            }),
+        }
+    );
+}
+
+/// The timeout bounds the whole call, refusal retries included: a refusal
+/// that arrives late leaves its retry only what is left, so the call ends
+/// when its caller stops waiting rather than a fresh timeout later.
+#[test]
+fn refusal_retries_share_the_calls_timeout() {
+    let (url, requests) = serve_script_after(
+        vec![
+            refusing("a"),
+            refusing("b"),
+            refusing("c"),
+            answering(&["d"], 1, 0.0),
+        ],
+        Duration::from_millis(200),
+    );
+    let started = std::time::Instant::now();
+    let error = post_systemone(
+        &endpoint(url),
+        predicates(&["a", "b", "c", "d"]),
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert_eq!(error, CompletionError::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_millis(450),
+        "the retry ran past the call's timeout: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(requests.try_iter().count(), 2, "no third request starts");
 }

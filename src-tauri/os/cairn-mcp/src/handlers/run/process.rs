@@ -202,14 +202,21 @@ async fn run_decide(
             return ItemOutcome::failed(
                 header,
                 format!(
-                    "cairn://models/decide takes {{model, input, questions, provider?, requirements?}} in payload.args_json: {error}. Read cairn://models/decide for the shape."
+                    "cairn://models/decide takes {{model, input, questions, provider?, requirements?, segments?, images?, adapter?}} in payload.args_json: {error}. Read cairn://models/decide for the shape."
                 ),
             )
         }
     };
     let bound = super::host_item_bound(timeout);
     let project_id = run_context.map(|context| context.project_id.as_str());
-    match tokio::time::timeout(bound.limit, orch.decide_named(project_id, request)).await {
+    // The same bound ends the worker's requests, not only this wait.
+    let deadline = std::time::Instant::now() + bound.limit;
+    match tokio::time::timeout(
+        bound.limit,
+        orch.decide_named_until(project_id, request, deadline),
+    )
+    .await
+    {
         Err(_) => ItemOutcome::failed(
             header,
             format!(

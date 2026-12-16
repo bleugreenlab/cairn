@@ -106,7 +106,25 @@ const MODELS_DECIDE_INPUT: KeySpec =
 const MODELS_DECIDE_QUESTIONS: KeySpec = KeySpec::new(
     "questions",
     KeyType::Array(&KeyType::Object),
-    "[{name, instructions, type}] — type choice (with options:[{value, description?}], 1-255) | predicate (yes or no) | score (with levels:[{label, description?}], 2-10, lowest first); names unique, letters, digits, _ and -",
+    "[{name, instructions, type, adapter?}] — type choice (with options:[{value, description?}], 1-255) | predicate (yes or no) | score (with levels:[{label, description?}], 2-10, lowest first); names unique, letters, digits, _ and -; adapter names a post-context adapter for that question alone, overriding the call's (needs an offer declaring supportsPostContextAdapters)",
+);
+
+const MODELS_DECIDE_SEGMENTS: KeySpec = KeySpec::new(
+    "segments",
+    KeyType::Array(&KeyType::Object),
+    "[{content, path?}] — context read before input, in order; the server builds each once and later calls reuse it by content, rebuilt automatically if evicted. Needs an offer declaring supportsSegments",
+);
+
+const MODELS_DECIDE_IMAGES: KeySpec = KeySpec::new(
+    "images",
+    KeyType::Array(&KeyType::Str),
+    "[data:image/...;base64,...] — images every question sees, in order (for example [before, after]). Needs an offer declaring supportsImages",
+);
+
+const MODELS_DECIDE_ADAPTER: KeySpec = KeySpec::new(
+    "adapter",
+    KeyType::Str,
+    "NAME — the post-context adapter every question is answered under unless it names its own; one the server lists. Needs an offer declaring supportsPostContextAdapters",
 );
 
 const MODELS_DECIDE_PROVIDER: KeySpec = KeySpec::new(
@@ -123,7 +141,13 @@ pub(crate) const MODELS_DECIDE_RUN_TARGET: RunTargetSpec = RunTargetSpec {
         MODELS_DECIDE_INPUT,
         MODELS_DECIDE_QUESTIONS,
     ],
-    optional: &[MODELS_DECIDE_PROVIDER, MODELS_REQUIREMENTS],
+    optional: &[
+        MODELS_DECIDE_PROVIDER,
+        MODELS_REQUIREMENTS,
+        MODELS_DECIDE_SEGMENTS,
+        MODELS_DECIDE_IMAGES,
+        MODELS_DECIDE_ADAPTER,
+    ],
     example: r#"run({commands:[{target:"cairn://models/decide",payload:{args_json:{model:"MODEL",input:"...",questions:[{name:"q",type:"predicate",instructions:"..."}]}}}]})"#,
 };
 

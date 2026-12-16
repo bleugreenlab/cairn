@@ -858,6 +858,7 @@ impl OrchestratorBuilder {
             subscriptions: self.subscriptions,
             models_runtime,
             decision_observations: Arc::default(),
+            decision_segment_ids: Arc::default(),
             recipe_chooser: Arc::default(),
             token_forecaster: Arc::default(),
             mcp_binary_path: self.mcp_binary_path,
@@ -1707,6 +1708,9 @@ pub struct Orchestrator {
     /// Which logprobs offers were seen to answer decisions, and which could
     /// not. See [`decide::DecisionObservations`].
     decision_observations: Arc<decide::DecisionObservations>,
+    /// The System One segments decisions have built, by content, so a
+    /// context reused across decisions is sent once.
+    decision_segment_ids: Arc<cairn_models::decide::segments::SegmentIds>,
     /// The recipe chooser an unnamed execution create asks. Empty: none is
     /// installed until judgment has measured one on the resolution records
     /// (tenets 1222, 1243), so `defaultRecipe` answers.

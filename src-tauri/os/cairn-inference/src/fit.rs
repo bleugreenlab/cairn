@@ -633,6 +633,9 @@ pub fn starting_profile(
     Ok(InferenceProfile {
         decide_wire: None,
         decide_measured_by: None,
+        decide_supports_segments: None,
+        decide_supports_images: None,
+        decide_supports_post_context_adapters: None,
         id: profile_id(
             &model.name,
             Some(&source.quantization),

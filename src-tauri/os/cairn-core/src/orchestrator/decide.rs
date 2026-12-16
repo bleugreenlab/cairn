@@ -29,15 +29,16 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::models::decision::{
-    question_problems, Decision, DecisionNode, DecisionQuestion, MeasuredBy,
+    question_problems, Decision, DecisionNode, DecisionQuestion, MeasuredBy, SegmentSource,
 };
 use crate::models::RecipeNode;
-use cairn_models::interface::decide::{read_from_chat, DecisionCall, DecisionRoute};
+use cairn_models::interface::decide::{decide_needs, read_from_chat, DecisionCall, DecisionRoute};
 use cairn_models::interface::retention::{CostSource, Requirements, ZeroDataRetention};
 use cairn_models::interface::{
     Catalog, ModelScope, Models, NoOffer, OfferQuery, SelectedOffer, Unable,
 };
 use cairn_models::types::catalog::{VerbKind, Wire};
+use cairn_models::types::decision::DecideNeeds;
 use cairn_models::types::usage::{BillingUnit, Charge};
 
 use crate::backends::launch::{admit_probe, admit_route};
@@ -202,15 +203,33 @@ fn unmeasurable_by(offer: &SelectedOffer, questions: &[DecisionQuestion]) -> Opt
     })
 }
 
+/// Why `offer` cannot take a call that `needs` these optional inputs, when
+/// it cannot: the catalog flags its offer does not declare.
+fn unsupported_by(offer: &SelectedOffer, needs: &DecideNeeds) -> Option<String> {
+    let unmet = offer.served.verb.decide()?.needs_unmet(needs);
+    (!unmet.is_empty()).then(|| {
+        format!(
+            "{} on {} answers decisions over {}, but its offer does not declare {}, so this decision's segments, images or adapter cannot be sent there (read cairn://models/catalog for the flags each offer declares)",
+            offer.model,
+            offer.provider,
+            offer.served.wire,
+            unmet.join(", ")
+        )
+    })
+}
+
 /// The offers that could answer `questions` instead, named `provider/model`:
 /// at most [`ALTERNATIVES_NAMED`], then how many more. Every offer serving
 /// `decide` in scope, whatever provider the request narrowed to, less any
-/// that cannot measure these questions. Empty when there are none.
-fn alternatives(catalog: &Catalog, questions: &[DecisionQuestion]) -> String {
+/// that cannot measure these questions or take the inputs `needs` names.
+/// Empty when there are none.
+fn alternatives(catalog: &Catalog, questions: &[DecisionQuestion], needs: &DecideNeeds) -> String {
     let able: Vec<String> = catalog
         .offers_serving(VerbKind::Decide)
         .into_iter()
-        .filter(|offer| unmeasurable_by(offer, questions).is_none())
+        .filter(|offer| {
+            unmeasurable_by(offer, questions).is_none() && unsupported_by(offer, needs).is_none()
+        })
         .map(|offer| format!("{}/{}", offer.provider, offer.model))
         .collect();
     let mut named = able
@@ -225,22 +244,77 @@ fn alternatives(catalog: &Catalog, questions: &[DecisionQuestion]) -> String {
     named
 }
 
+/// The one offer of the ambiguous name `query` asks for that can take the
+/// inputs `needs` names, each provider's offer of it resolved as that
+/// provider alone would: `Some` when exactly one can, `None` when several
+/// can (the name stays ambiguous), and the refusal naming each offer and the
+/// flags it lacks when none can.
+fn by_inputs(
+    catalog: &Catalog,
+    query: OfferQuery<'_>,
+    needs: &DecideNeeds,
+) -> Result<Option<SelectedOffer>, String> {
+    let mut providers: Vec<String> = catalog
+        .offers_serving(VerbKind::Decide)
+        .into_iter()
+        .map(|offer| offer.provider)
+        .collect();
+    providers.sort_unstable();
+    providers.dedup();
+    let reached: Vec<SelectedOffer> = providers
+        .iter()
+        .filter_map(|provider| {
+            catalog
+                .offer_for(OfferQuery {
+                    provider: Some(provider.as_str()),
+                    ..query
+                })
+                .ok()
+        })
+        .collect();
+    let (mut able, unable): (Vec<SelectedOffer>, Vec<SelectedOffer>) = reached
+        .into_iter()
+        .partition(|offer| unsupported_by(offer, needs).is_none());
+    match able.len() {
+        1 => Ok(able.pop()),
+        0 if !unable.is_empty() => Err(unable
+            .iter()
+            .filter_map(|offer| unsupported_by(offer, needs))
+            .collect::<Vec<_>>()
+            .join("; ")),
+        _ => Ok(None),
+    }
+}
+
 /// The offer `query` selects for `questions` from `catalog`, or the refusal.
 ///
 /// The one gate every decision passes, before anything is probed: the
-/// catalog's selector, then whether the offer can measure these questions.
-/// When a model was named and refused, the refusal ends by naming the offers
-/// that do serve `decide`, so the fix is in the text.
+/// catalog's selector, then whether the offer can measure these questions
+/// and take the optional inputs `needs` names. When a model was named and
+/// refused, the refusal ends by naming the offers that do serve `decide`,
+/// so the fix is in the text.
 fn select(
     catalog: &Catalog,
     query: OfferQuery<'_>,
     questions: &[DecisionQuestion],
+    needs: &DecideNeeds,
 ) -> Result<SelectedOffer, String> {
     let named = query
         .requested
         .is_some_and(|requested| !requested.trim().is_empty());
-    let offer = catalog.offer_for(query).map_err(|mut refusal| {
-        let alternatives = alternatives(catalog, questions);
+    let offer = match catalog.offer_for(query) {
+        // A name several providers offer is not ambiguous for a call only
+        // one of them can take.
+        Err(refusal) if refusal.ambiguous && needs.any() && query.provider.is_none() => {
+            match by_inputs(catalog, query, needs)? {
+                Some(offer) => Ok(offer),
+                None => Err(refusal),
+            }
+        }
+        other => other,
+    };
+    let offer = offer.map_err(|mut refusal| {
+        let alternatives = alternatives(catalog, questions, needs);
         if named && !alternatives.is_empty() && !refusal.ambiguous {
             let suffix = format!("offers that serve decide: {alternatives}");
             refusal.detail = Some(match refusal.detail.take() {
@@ -250,10 +324,10 @@ fn select(
         }
         refusal.to_string()
     })?;
-    match unmeasurable_by(&offer, questions) {
+    match unmeasurable_by(&offer, questions).or_else(|| unsupported_by(&offer, needs)) {
         None => Ok(offer),
         Some(refusal) => {
-            let alternatives = alternatives(catalog, questions);
+            let alternatives = alternatives(catalog, questions, needs);
             Err(if named && !alternatives.is_empty() {
                 format!("{refusal} Offers that serve decide: {alternatives}.")
             } else {
@@ -281,6 +355,69 @@ pub struct DecideRequest {
     /// What the deployment that answers must keep to (zero data retention).
     #[serde(default)]
     pub requirements: Requirements,
+    /// Context read before `input`, cached on the server by content. Only an
+    /// offer declaring `supportsSegments` takes it.
+    #[serde(default)]
+    pub segments: Vec<SegmentSource>,
+    /// `data:image/...;base64,` URIs every question sees, in order. Only an
+    /// offer declaring `supportsImages` takes them.
+    #[serde(default)]
+    pub images: Vec<String>,
+    /// The post-context adapter every question is answered under unless it
+    /// names its own. Only an offer declaring `supportsPostContextAdapters`
+    /// takes it.
+    #[serde(default)]
+    pub adapter: Option<String>,
+}
+
+/// What one decision asks: its questions about its input, the optional
+/// System One inputs beside them, and when its caller stops waiting.
+#[derive(Debug, Clone, Copy, Default)]
+struct DecideAsk<'a> {
+    questions: &'a [DecisionQuestion],
+    input: &'a str,
+    segments: &'a [SegmentSource],
+    images: &'a [String],
+    adapter: Option<&'a str>,
+    deadline: Option<Instant>,
+}
+
+impl DecideAsk<'_> {
+    fn needs(&self) -> DecideNeeds {
+        decide_needs(self.segments, self.images, self.adapter, self.questions)
+    }
+}
+
+/// What questions alone need of an offer: only their own adapters.
+fn question_needs(questions: &[DecisionQuestion]) -> DecideNeeds {
+    decide_needs(&[], &[], None, questions)
+}
+
+/// What is wrong with a named decision's segments, images and adapter as
+/// written, each as a clause.
+fn input_problems(request: &DecideRequest) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (index, segment) in request.segments.iter().enumerate() {
+        if segment.content.is_empty() {
+            problems.push(format!("segment {index} has no content"));
+        }
+    }
+    for (index, image) in request.images.iter().enumerate() {
+        if !(image.starts_with("data:image/") && image.contains(";base64,")) {
+            problems.push(format!(
+                "image {index} is not a data:image/...;base64, URI (begins '{}')",
+                image.chars().take(24).collect::<String>()
+            ));
+        }
+    }
+    if request
+        .adapter
+        .as_deref()
+        .is_some_and(|adapter| adapter.trim().is_empty())
+    {
+        problems.push("adapter is empty; name one the server lists, or leave it out".to_string());
+    }
+    problems
 }
 
 /// The offer that answered a named decision.
@@ -332,13 +469,21 @@ impl Orchestrator {
         questions: &[DecisionQuestion],
         requirements: &Requirements,
     ) -> Result<(SelectedOffer, Admitted), DecisionFailure> {
-        self.decision_offer_bounded(project_id, query, questions, requirements, None)
+        self.decision_offer_bounded(
+            project_id,
+            query,
+            questions,
+            &question_needs(questions),
+            requirements,
+            None,
+        )
     }
     fn decision_offer_bounded(
         &self,
         project_id: Option<&str>,
         query: OfferQuery<'_>,
         questions: &[DecisionQuestion],
+        needs: &DecideNeeds,
         requirements: &Requirements,
         budget: Option<&DecisionBudget>,
     ) -> Result<(SelectedOffer, Admitted), DecisionFailure> {
@@ -351,7 +496,7 @@ impl Orchestrator {
         for _ in 0..32 {
             let catalog = self.catalog(&scope).map_err(DecisionFailure::Failed)?;
             let offer =
-                select(&catalog, query, questions).map_err(DecisionFailure::Unanswerable)?;
+                select(&catalog, query, questions, needs).map_err(DecisionFailure::Unanswerable)?;
             let admitted = admit_route(self, &offer, requirements, project_id, VerbKind::Decide)
                 .map_err(DecisionFailure::Unanswerable)?;
             if self
@@ -552,7 +697,8 @@ impl Orchestrator {
                     Ok(target) => target,
                     Err(refusal) => return Some(report(true, format!("can't be answered: {refusal}"))),
                 };
-                let offer = match select(catalog, decision_query(target.as_deref()), &decision.questions)
+                let needs = question_needs(&decision.questions);
+                let offer = match select(catalog, decision_query(target.as_deref()), &decision.questions, &needs)
                 {
                     Ok(offer) => offer,
                     Err(refusal) => return Some(report(true, format!("can't be answered: {refusal}"))),
@@ -636,8 +782,11 @@ impl Orchestrator {
             orch.decide_blocking(
                 project_id.as_deref(),
                 decision_query(target.as_deref()),
-                &decision.questions,
-                &input,
+                DecideAsk {
+                    questions: &decision.questions,
+                    input: &input,
+                    ..DecideAsk::default()
+                },
                 &Requirements::default(),
                 None,
             )
@@ -661,7 +810,20 @@ impl Orchestrator {
         project_id: Option<&str>,
         request: DecideRequest,
     ) -> Result<DecideOutcome, DecisionFailure> {
-        self.decide_named_with_budget(project_id, request, None)
+        self.decide_named_with_budget(project_id, request, None, None)
+            .await
+    }
+
+    /// [`Self::decide_named`] for a caller that stops waiting at `deadline`:
+    /// the blocking worker it leaves starts no request after it, so an
+    /// abandoned call uploads no further segments and sends no decision.
+    pub async fn decide_named_until(
+        &self,
+        project_id: Option<&str>,
+        request: DecideRequest,
+        deadline: Instant,
+    ) -> Result<DecideOutcome, DecisionFailure> {
+        self.decide_named_with_budget(project_id, request, None, Some(deadline))
             .await
     }
     pub(crate) async fn decide_named_bounded(
@@ -672,7 +834,7 @@ impl Orchestrator {
     ) -> Result<DecideOutcome, DecisionFailure> {
         let deadline = budget.deadline.clone();
         deadline
-            .timeout(self.decide_named_with_budget(project_id, request, Some(budget)))
+            .timeout(self.decide_named_with_budget(project_id, request, Some(budget), None))
             .await
             .map_err(|_| {
                 DecisionFailure::Failed(
@@ -685,6 +847,7 @@ impl Orchestrator {
         project_id: Option<&str>,
         request: DecideRequest,
         budget: Option<DecisionBudget>,
+        deadline: Option<Instant>,
     ) -> Result<DecideOutcome, DecisionFailure> {
         let started = Instant::now();
         let orch = self.clone();
@@ -696,7 +859,7 @@ impl Orchestrator {
         let worker = budget.as_ref().map(|b| b.accounting.worker());
         let (mut decision, offer, admitted) = tokio::task::spawn_blocking(move || {
             let _worker = worker;
-            orch.decide_named_blocking(scope.as_deref(), &request, budget.as_ref())
+            orch.decide_named_blocking(scope.as_deref(), &request, budget.as_ref(), deadline)
         })
         .await
         .map_err(|error| DecisionFailure::Failed(format!("the decision task failed: {error}")))??;
@@ -731,6 +894,7 @@ impl Orchestrator {
         project_id: Option<&str>,
         request: &DecideRequest,
         budget: Option<&DecisionBudget>,
+        deadline: Option<Instant>,
     ) -> Result<(Decision, SelectedOffer, Admitted), DecisionFailure> {
         let named = |value: &Option<String>| {
             value
@@ -751,6 +915,13 @@ impl Orchestrator {
                 problems.join("; ")
             )));
         }
+        let problems = input_problems(request);
+        if !problems.is_empty() {
+            return Err(DecisionFailure::Unanswerable(format!(
+                "This decision can't be sent: {}.",
+                problems.join("; ")
+            )));
+        }
         let provider = named(&request.provider);
         self.decide_blocking(
             project_id,
@@ -759,8 +930,14 @@ impl Orchestrator {
                 provider: provider.as_deref(),
                 ..OfferQuery::new(VerbKind::Decide)
             },
-            &request.questions,
-            &request.input,
+            DecideAsk {
+                questions: &request.questions,
+                input: &request.input,
+                segments: &request.segments,
+                images: &request.images,
+                adapter: request.adapter.as_deref(),
+                deadline,
+            },
             &request.requirements,
             budget,
         )
@@ -779,7 +956,7 @@ impl Orchestrator {
             })
             .map_err(DecisionFailure::Failed)?;
         let lead = "Name the model to decide with (a catalog id, or `model` with `provider`): this door never chooses one";
-        let alternatives = alternatives(&catalog, questions);
+        let alternatives = alternatives(&catalog, questions, &question_needs(questions));
         Ok(if alternatives.is_empty() {
             let nothing = NoOffer {
                 verb: VerbKind::Decide,
@@ -799,8 +976,7 @@ impl Orchestrator {
         &self,
         project_id: Option<&str>,
         query: OfferQuery<'_>,
-        questions: &[DecisionQuestion],
-        input: &str,
+        ask: DecideAsk<'_>,
         requirements: &Requirements,
         budget: Option<&DecisionBudget>,
     ) -> Result<(Decision, SelectedOffer, Admitted), DecisionFailure> {
@@ -809,8 +985,14 @@ impl Orchestrator {
                 .remaining()
                 .map_err(|e| DecisionFailure::Failed(e.to_string()))?;
         }
-        let (offer, admitted) =
-            self.decision_offer_bounded(project_id, query, questions, requirements, budget)?;
+        let (offer, admitted) = self.decision_offer_bounded(
+            project_id,
+            query,
+            ask.questions,
+            &ask.needs(),
+            requirements,
+            budget,
+        )?;
         let (route, sent) = self
             .decision_route(project_id, &offer, &admitted)
             .map_err(DecisionFailure::Failed)?;
@@ -831,11 +1013,12 @@ impl Orchestrator {
         let result = cairn_models::decide::decide(
             transport,
             DecisionCall {
-                route: &route,
-                model: &sent,
-                input,
-                questions,
-                timeout: DECISION_TIMEOUT,
+                segments: ask.segments,
+                images: ask.images,
+                adapter: ask.adapter,
+                segment_ids: Some(self.decision_segment_ids.as_ref()),
+                deadline: ask.deadline,
+                ..DecisionCall::new(&route, &sent, ask.input, ask.questions, DECISION_TIMEOUT)
             },
         );
         // What a real decision reveals about the model is kept, so the next
@@ -1295,6 +1478,153 @@ pub(crate) mod tests {
         assert!(detail.contains("google-vertex/global"), "{detail}");
         assert_eq!(body["cost"], json!(0.000019992));
         assert_eq!(body["costSource"], "provider");
+    }
+
+    fn deciding_provider(
+        key: &str,
+        capabilities: cairn_models::types::decision::DecideCapabilities,
+    ) -> cairn_models::interface::CatalogProvider {
+        use cairn_models::types::catalog::{
+            claude_models, descriptor, ProviderModelCatalog, ServedVerb, Verb,
+        };
+        let mut model = claude_models().remove(0);
+        model.id = "shared/decider".into();
+        model.model = "shared/decider".into();
+        model.display_name = "shared/decider".into();
+        model.canonical_slug = None;
+        model.serves = Some(vec![ServedVerb {
+            verb: Verb::Decide(capabilities),
+            wire: Wire::SystemOne,
+        }]);
+        cairn_models::interface::CatalogProvider {
+            descriptor: descriptor(key).expect("shipped").clone(),
+            installed: true,
+            models: Some(ProviderModelCatalog {
+                backend: key.into(),
+                models: vec![model],
+                options: Vec::new(),
+                refreshed_at: Some(1),
+                error: None,
+            }),
+            serves: Vec::new(),
+            unable: Vec::new(),
+            alias_resolutions: Vec::new(),
+        }
+    }
+
+    /// A name two providers offer stays ambiguous for a plain decision, but
+    /// a call carrying an optional input takes the one offer that declares
+    /// it, and is refused naming each offer's missing flag when none does.
+    #[test]
+    fn optional_inputs_choose_among_an_ambiguous_names_offers() {
+        use cairn_models::interface::{Catalog, OfferQuery};
+        use cairn_models::types::decision::{DecideCapabilities, DecideNeeds};
+        let plain = DecideCapabilities::measured(MeasuredBy::Native);
+        let catalog = Catalog {
+            providers: vec![
+                deciding_provider("openrouter", plain),
+                deciding_provider(
+                    "typesafe",
+                    DecideCapabilities {
+                        supports_segments: true,
+                        ..plain
+                    },
+                ),
+            ],
+        };
+        let query = OfferQuery {
+            requested: Some("shared/decider"),
+            ..OfferQuery::new(VerbKind::Decide)
+        };
+        let questions: Vec<crate::models::decision::DecisionQuestion> = serde_json::from_value(
+            json!([{"name": "q", "type": "predicate", "instructions": "?"}]),
+        )
+        .unwrap();
+        let refused =
+            super::select(&catalog, query, &questions, &DecideNeeds::default()).unwrap_err();
+        assert!(refused.contains("name one"), "{refused}");
+
+        let segments = DecideNeeds {
+            segments: true,
+            ..DecideNeeds::default()
+        };
+        let chosen = super::select(&catalog, query, &questions, &segments).unwrap();
+        assert_eq!(chosen.provider, "typesafe");
+
+        let images = DecideNeeds {
+            images: true,
+            ..DecideNeeds::default()
+        };
+        let refused = super::select(&catalog, query, &questions, &images).unwrap_err();
+        assert!(refused.contains("supportsImages"), "{refused}");
+        assert!(
+            refused.contains("on openrouter") && refused.contains("on typesafe"),
+            "{refused}"
+        );
+    }
+
+    /// An offer that does not declare an optional System One input is
+    /// refused at selection, naming the flag it lacks, before anything is
+    /// sent; so is an image that is not a data URI.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inputs_an_offer_does_not_declare_are_refused_before_any_request() {
+        let (orch, recorder) = openrouter_decisions().await;
+        for (request, flag) in [
+            (
+                DecideRequest {
+                    segments: vec![crate::models::decision::SegmentSource {
+                        content: "fn main() {}".into(),
+                        path: "src/main.rs".into(),
+                    }],
+                    ..jev(Requirements::default())
+                },
+                "supportsSegments",
+            ),
+            (
+                DecideRequest {
+                    images: vec!["data:image/png;base64,QQ==".into()],
+                    ..jev(Requirements::default())
+                },
+                "supportsImages",
+            ),
+            (
+                DecideRequest {
+                    adapter: Some("triage-v2".into()),
+                    ..jev(Requirements::default())
+                },
+                "supportsPostContextAdapters",
+            ),
+        ] {
+            let refused = unanswerable(orch.decide_named(None, request).await.unwrap_err());
+            assert!(
+                refused.contains("typesafe/jev-1.14 on openrouter"),
+                "{refused}"
+            );
+            assert!(refused.contains(flag), "{refused}");
+            assert!(refused.contains("cairn://models/catalog"), "{refused}");
+        }
+        let malformed = DecideRequest {
+            images: vec!["https://example.com/a.png".into()],
+            ..jev(Requirements::default())
+        };
+        let refused = unanswerable(orch.decide_named(None, malformed).await.unwrap_err());
+        assert!(
+            refused.contains("image 0 is not a data:image/"),
+            "{refused}"
+        );
+        assert!(recorder.sent.lock().unwrap().is_empty(), "nothing was sent");
+        // The keys are camelCase and still deny anything unknown.
+        let parsed: DecideRequest = serde_json::from_value(json!({
+            "model": "m", "input": "i", "questions": [],
+            "segments": [{"content": "c", "path": "p"}],
+            "images": ["data:image/png;base64,QQ=="], "adapter": "a"
+        }))
+        .unwrap();
+        assert_eq!(parsed.segments[0].path, "p");
+        assert!(serde_json::from_value::<DecideRequest>(json!({
+            "model": "m", "input": "i", "questions": [], "frame": "x"
+        }))
+        .is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2109,10 +2439,14 @@ impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
         // Price the request even when answer parsing later refuses it or the
         // async caller has already returned, reading its usage the one way
         // the facet does and pricing it with the door's function.
-        let usage = result
-            .as_ref()
-            .map(cairn_models::decide::reply_usage)
-            .unwrap_or_default();
+        // An eviction carries what its call's earlier requests reported.
+        let usage = match &result {
+            Ok(reply) => cairn_models::decide::reply_usage(reply),
+            Err(CompletionError::SegmentsMissing {
+                usage: Some(usage), ..
+            }) => cairn_models::decide::systemone_usage(usage),
+            Err(_) => Default::default(),
+        };
         let input_tokens = usage.prompt_tokens;
         let cached_input_tokens = usage
             .metered

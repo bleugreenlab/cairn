@@ -742,16 +742,16 @@ fn profile_decision_wire_drives_offer_and_authenticated_target() {
         };
         assert_eq!(selected.measured_by(), Some(measurement));
         assert!(serves_for(model).contains(&ServedVerb {
-            verb: Verb::Decide {
-                measured_by: measurement
-            },
+            verb: Verb::Decide(cairn_models::types::decision::DecideCapabilities::measured(
+                measurement
+            )),
             wire: expected
         }));
         let mut ready = embedder_ready();
         ready.decide_wire = model.deployments[0].decide_wire;
         ready.decide_measured_by = model.deployments[0].decide_measured_by;
         ready.api_key = Some(DeploymentApiKey::new("deployment-secret".into()));
-        let target = adapter::decision_route(&ready);
+        let target = adapter::decision_route(&ready, selected.served.verb.decide());
         assert_eq!(target.measured_by(), measurement);
         if matches!(target, DecisionRoute::SystemOne { .. }) {
             // The same Complete boundary as the TypeSafe orchestrator tests:
@@ -791,13 +791,13 @@ fn profile_decision_wire_drives_offer_and_authenticated_target() {
             ).unwrap();
             let decision = cairn_models::decide::decide(
                 &LocalDecider,
-                cairn_models::interface::decide::DecisionCall {
-                    route: &target,
-                    model: &ready.served_name,
-                    input: "A local decision.",
-                    questions: &questions,
-                    timeout: Duration::from_secs(1),
-                },
+                cairn_models::interface::decide::DecisionCall::new(
+                    &target,
+                    &ready.served_name,
+                    "A local decision.",
+                    &questions,
+                    Duration::from_secs(1),
+                ),
             )
             .unwrap();
             assert_eq!(decision.answers[0].measured_by(), measurement);
@@ -818,7 +818,7 @@ fn profile_decision_wire_drives_offer_and_authenticated_target() {
         assert!(url.starts_with(&ready.api_base));
         assert!(headers.contains(&("authorization".into(), "Bearer deployment-secret".into())));
         ready.api_key = None;
-        let headers = match adapter::decision_route(&ready) {
+        let headers = match adapter::decision_route(&ready, None) {
             DecisionRoute::SystemOne { endpoint, .. } => endpoint.headers,
             DecisionRoute::Logprobs(endpoint) => endpoint.headers,
             _ => unreachable!(),
@@ -852,4 +852,47 @@ fn disagreeing_decision_deployments_are_unable_without_hiding_conversation() {
     );
     model.deployments[1].verbs.remove(&VerbKind::Decide);
     assert!(decision_offer(&model).unwrap().is_ok());
+}
+
+/// A model's decide offer takes an optional System One input only when every
+/// deployment that may answer it does, and its route carries what the offer
+/// declares.
+#[test]
+fn decide_inputs_are_offered_only_when_every_deciding_deployment_takes_them() {
+    use cairn_inference::profile::DecideWire;
+    let mut model = served().into_iter().find(|model| model.id == DSV4).unwrap();
+    model.deployments[0].decide_wire = DecideWire::SystemOne;
+    model.deployments[0].decide_supports_segments = true;
+    model.deployments[0].decide_supports_images = true;
+    model.deployments[0].decide_supports_post_context_adapters = true;
+    let offered = |model: &cairn_inference::ServedModel| {
+        *decision_offer(model)
+            .unwrap()
+            .unwrap()
+            .verb
+            .decide()
+            .unwrap()
+    };
+    let alone = offered(&model);
+    assert!(
+        alone.supports_segments && alone.supports_images && alone.supports_post_context_adapters
+    );
+
+    let mut other = model.deployments[0].clone();
+    other.deployment = "second".into();
+    other.decide_supports_images = false;
+    model.deployments.push(other);
+    let both = offered(&model);
+    assert!(both.supports_segments && both.supports_post_context_adapters);
+    assert!(!both.supports_images, "one deployment takes no images");
+
+    let mut ready = embedder_ready();
+    ready.decide_wire = DecideWire::SystemOne;
+    ready.decide_measured_by = model.deployments[0].decide_measured_by;
+    let DecisionRoute::SystemOne { capabilities, .. } =
+        adapter::decision_route(&ready, Some(&both))
+    else {
+        panic!("expected System One");
+    };
+    assert_eq!(capabilities, both);
 }

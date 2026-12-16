@@ -437,8 +437,332 @@ fn acp_signed_out_maps_to_authentication_required() {
 // Transferable contract cases adapted for ACP
 // ---------------------------------------------------------------------------
 
+/// Eight colours a model names without hesitation.
+const COLOURS: [(&str, [u8; 3]); 8] = [
+    ("red", [220, 20, 20]),
+    ("green", [20, 160, 40]),
+    ("blue", [20, 40, 220]),
+    ("yellow", [250, 230, 20]),
+    ("black", [0, 0, 0]),
+    ("white", [255, 255, 255]),
+    ("orange", [255, 140, 0]),
+    ("purple", [128, 0, 160]),
+];
+
+/// Two different colours drawn at random from [`COLOURS`].
+fn two_colours() -> ((&'static str, [u8; 3]), (&'static str, [u8; 3])) {
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let left = bytes[0] as usize % COLOURS.len();
+    let right = (left + 1 + bytes[1] as usize % (COLOURS.len() - 1)) % COLOURS.len();
+    (COLOURS[left], COLOURS[right])
+}
+
+/// A PNG whose left half is `left` and right half `right`, each channel moved
+/// toward mid-grey by up to `noise` levels at random.
+fn halves_png(
+    width: u32,
+    height: u32,
+    left: [u8; 3],
+    right: [u8; 3],
+    noise: u8,
+) -> Result<Vec<u8>, String> {
+    let mut state =
+        u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap()) | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut data = Vec::with_capacity((width * height * 3) as usize);
+    for _ in 0..height {
+        for x in 0..width {
+            for channel in if x < width / 2 { left } else { right } {
+                let n = if noise == 0 {
+                    0
+                } else {
+                    (next() % (u64::from(noise) + 1)) as u8
+                };
+                data.push(if channel > 127 {
+                    channel - n
+                } else {
+                    channel + n
+                });
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&data).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+const ASK_COLOURS: &str = "Name the colour of the left half and the right half of the attached image, as `left: <colour>, right: <colour>`. Do not use tools.";
+
+/// Whether `reply` answers in the asked form with the right colours on the
+/// right sides: the text between the last `left:` and the `right:` after it
+/// names exactly one of [`COLOURS`], `left`, and the rest of that line names
+/// exactly `right`. A swapped answer, a hedge listing several colours, or a
+/// refusal that mentions them does not count.
+fn names_in_order(reply: &str, left: &str, right: &str) -> bool {
+    let reply = reply.to_lowercase();
+    let Some(at) = reply.rfind("left:") else {
+        return false;
+    };
+    let rest = &reply[at + "left:".len()..];
+    let Some(split) = rest.find("right:") else {
+        return false;
+    };
+    let named = |segment: &str| -> Vec<&str> {
+        COLOURS
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| segment.contains(name))
+            .collect()
+    };
+    let right_segment = rest[split + "right:".len()..].lines().next().unwrap_or("");
+    named(&rest[..split]) == [left] && named(right_segment) == [right]
+}
+
+/// Whether any `session/update` frame from index `from` on carries agy's
+/// offload line.
+fn offloaded_since(frames: &[serde_json::Value], from: usize) -> bool {
+    frames.iter().skip(from).any(|frame| {
+        frame["method"] == "session/update" && frame.to_string().contains("Resource offloaded")
+    })
+}
+
+/// One pasted-image turn and what the recordings show about it.
+struct PastedTurn {
+    turn: Turn,
+    /// agy streamed its offload line during the turn.
+    offloaded: bool,
+    /// This turn's own `session/prompt` carried these exact bytes as an
+    /// image block after the text.
+    block_sent: bool,
+}
+
+/// Send `png` as a pasted, stored image with [`ASK_COLOURS`] and collect the
+/// turn.
+fn pasted_turn(
+    session: &mut driver::AcpSession,
+    uri: &str,
+    png: Vec<u8>,
+) -> Result<PastedTurn, String> {
+    use base64::Engine;
+    use cairn_models::wire::{MessageContent, MessageImage};
+    let data = base64::engine::general_purpose::STANDARD.encode(&png);
+    let frames_before = session.frames()?.len();
+    let requests_before = session.requests()?.len();
+    session.send_content(&MessageContent {
+        text: ASK_COLOURS.to_string(),
+        images: vec![MessageImage {
+            mime_type: "image/png".to_string(),
+            bytes: png,
+            stored_uri: Some(uri.to_string()),
+        }],
+    })?;
+    let turn = session.collect_turn(TURN, |_, _| Ok(()))?;
+    let offloaded = offloaded_since(&session.frames()?, frames_before);
+    let block_sent = session
+        .requests()?
+        .iter()
+        .skip(requests_before)
+        .any(|frame| {
+            let prompt = &frame["params"]["prompt"];
+            frame["method"] == "session/prompt"
+                && prompt[1]["type"] == "image"
+                && prompt[1]["data"] == data.as_str()
+                && prompt[1]["uri"] == uri
+        });
+    Ok(PastedTurn {
+        turn,
+        offloaded,
+        block_sent,
+    })
+}
+
+/// The gate for sending pasted images as ACP image blocks: a stored image
+/// whose content the text does not reveal reaches the model on the cold
+/// (`open_turn`) and warm (`send`) paths, with no tool call and no offload.
+/// Then a screenshot-sized image is sent on a fresh process and what agy did
+/// with it is reported, not asserted.
+#[test]
+fn pasted_image_reaches_the_model() {
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, false)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        expect(session.prompt_images() == Some(true), || {
+            format!(
+                "agy {} does not advertise image prompt blocks; images travel as addresses only",
+                pinned_version()
+            )
+        })?;
+        for (path, n) in [("cold", 31), ("warm", 32)] {
+            let ((left, left_rgb), (right, right_rgb)) = two_colours();
+            let png = halves_png(64, 32, left_rgb, right_rgb, 0)?;
+            let PastedTurn {
+                turn,
+                offloaded,
+                block_sent,
+            } = pasted_turn(
+                &mut session,
+                &format!("cairn://p/contract/1/images/{n}"),
+                png,
+            )?;
+            let reply = turn.response()?.to_string();
+            expect(block_sent, || {
+                format!("{path}: this turn's session/prompt did not carry the image as a block")
+            })?;
+            expect(turn.tool_calls.is_empty(), || {
+                format!("{path}: the model called tools: {:?}", turn.tool_names())
+            })?;
+            expect(!offloaded, || {
+                format!("{path}: agy offloaded the pasted image")
+            })?;
+            expect(names_in_order(&reply, left, right), || {
+                format!("{path}: the image was left {left}, right {right}; the model answered {reply:?}")
+            })?;
+            eprintln!("pasted image {path}: left {left}, right {right} named in order: {reply:?}");
+        }
+        session.close();
+
+        // A pasted screenshot is far larger than the gate's image.
+        let ((left, left_rgb), (right, right_rgb)) = two_colours();
+        let png = halves_png(1600, 1000, left_rgb, right_rgb, 15)?;
+        let size = png.len();
+        let mut large = contract.open(&residence, AgyStart::New)?;
+        let outcome = match pasted_turn(&mut large, "cairn://p/contract/1/images/33", png) {
+            Err(error) => format!("refused before the turn: {error}"),
+            Ok(PastedTurn {
+                turn,
+                offloaded,
+                block_sent,
+            }) => match turn.response() {
+                Err(error) => format!("turn failed: {error}"),
+                Ok(_) if !block_sent => "inconclusive: no image block on this turn".to_string(),
+                Ok(_) if offloaded => "offloaded".to_string(),
+                Ok(reply) if names_in_order(reply, left, right) && turn.tool_calls.is_empty() => {
+                    format!("accepted inline, named in order: {reply:?}")
+                }
+                Ok(reply) => format!(
+                    "accepted, but answered {reply:?} for left {left}, right {right} (tools {:?})",
+                    turn.tool_names()
+                ),
+            },
+        };
+        eprintln!(
+            "agy {} large pasted image (1600x1000 PNG, {size} bytes): {outcome}",
+            pinned_version()
+        );
+        large.close();
+        Ok(())
+    });
+}
+
+/// What agy does with images an MCP tool returns, by result shape and size.
+/// A measurement: it prints one row per shape (one model reply each, so a
+/// row is an observation, not a limit) and fails only when the harness
+/// itself cannot run.
+#[test]
+fn mcp_image_results_measurement() {
+    run(|contract| {
+        let mut rows = Vec::new();
+        for shape in ["tiny", "mid", "large", "embedded", "link"] {
+            let ((left, left_rgb), (right, right_rgb)) = two_colours();
+            let mut fixture_dir = None;
+            let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
+                fixture_dir = Some(dir.to_path_buf());
+                Ok(vec![driver::media_server(dir, shape, left_rgb, right_rgb)?])
+            })?;
+            let mut session = contract.open(&residence, AgyStart::New)?;
+            let before = session.frames()?.len();
+            let turn = session.turn(
+                "Call the media MCP server's image tool (`mcp_media_image`) exactly once with no arguments. Then name the colour of the left half and the right half of the image it returned, as `left: <colour>, right: <colour>`. If you cannot see the image, reply NOT_VISIBLE. Use no other tool.",
+                TURN,
+            )?;
+            let frames = session.frames()?;
+            let stats = fixture_dir
+                .and_then(|dir| std::fs::read_to_string(dir.join("media_stats.json")).ok())
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .unwrap_or_default();
+            let update_content: Vec<String> = frames
+                .iter()
+                .skip(before)
+                .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call_update")
+                .filter_map(|f| f["params"]["update"]["content"].as_array())
+                .flatten()
+                .map(|item| {
+                    format!(
+                        "{}/{}",
+                        item["type"].as_str().unwrap_or("?"),
+                        item["content"]["type"].as_str().unwrap_or("-")
+                    )
+                })
+                .collect();
+            let call = turn
+                .calls_named("mcp__media__image")
+                .first()
+                .map(|c| (*c).clone());
+            let output: String = call
+                .as_ref()
+                .and_then(|c| c.output.clone())
+                .unwrap_or_default()
+                .chars()
+                .take(160)
+                .collect();
+            // A reply is attributed to the payload only when the fixture was
+            // called once, answered, and nothing else was called.
+            let others: Vec<&str> = turn
+                .tool_names()
+                .into_iter()
+                .filter(|name| *name != "mcp__media__image")
+                .collect();
+            let reply_head = |reply: &str| reply.chars().take(80).collect::<String>();
+            let reached = match (&call, turn.response()) {
+                (None, _) => "inconclusive: fixture not called".to_string(),
+                (Some(c), _) if c.is_error => "inconclusive: fixture call failed".to_string(),
+                (_, _) if turn.calls_named("mcp__media__image").len() > 1 || !others.is_empty() => {
+                    format!(
+                        "inconclusive: other or repeated calls {:?}",
+                        turn.tool_names()
+                    )
+                }
+                (_, Err(error)) => format!("inconclusive: turn failed: {error}"),
+                (_, Ok(reply)) if names_in_order(reply, left, right) => {
+                    format!("identified ({:?})", reply_head(reply))
+                }
+                (_, Ok(reply)) => format!("not identified ({:?})", reply_head(reply)),
+            };
+            rows.push(format!(
+                "| {shape} | {} | {} | {} | {} | {reached} | {update_content:?} | {output:?} |",
+                stats["png_bytes"],
+                stats["base64_bytes"],
+                if call.is_some() { "yes" } else { "no" },
+                if offloaded_since(&frames, before) {
+                    "yes"
+                } else {
+                    "no"
+                },
+            ));
+            session.close();
+        }
+        eprintln!(
+            "agy {} MCP image results:\n| shape | PNG bytes | base64 bytes | called | offloaded | model | tool_call_update content | tool output (head) |\n|---|---|---|---|---|---|---|---|\n{}",
+            pinned_version(),
+            rows.join("\n")
+        );
+        Ok(())
+    });
+}
+
 #[test]
 fn image_addresses_reach_cold_and_warm_prompts() {
+    use cairn_models::wire::agy_acp::session_prompt_params;
     use cairn_models::wire::{MessageContent, MessageImage};
 
     run(|contract| {
@@ -467,6 +791,14 @@ fn image_addresses_reach_cold_and_warm_prompts() {
                 None => "absent",
             }
         );
+        let recorded = session.prompt_images();
+        expect(recorded == Some(image == Some(true)), || {
+            format!(
+                "the session recorded prompt_images={recorded:?}; initialize advertised {image:?}"
+            )
+        })?;
+        let ((_, left), (_, right)) = two_colours();
+        let png = halves_png(16, 8, left, right, 0)?;
 
         for (uri, linked) in [
             ("cairn://p/contract/1/images/2", true),
@@ -478,13 +810,14 @@ fn image_addresses_reach_cold_and_warm_prompts() {
             if linked {
                 text.push_str(&format!("\n\n![Fixture]({uri})"));
             }
+            let images = vec![MessageImage {
+                mime_type: "image/png".to_string(),
+                bytes: png.clone(),
+                stored_uri: Some(uri.to_string()),
+            }];
             session.send_content(&MessageContent {
                 text: text.clone(),
-                images: vec![MessageImage {
-                    mime_type: "image/png".to_string(),
-                    bytes: b"contract image bytes".to_vec(),
-                    stored_uri: Some(uri.to_string()),
-                }],
+                images: images.clone(),
             })?;
             let turn = session.collect_turn(TURN, |_, _| Ok(()))?;
             let reply = turn.response()?;
@@ -496,13 +829,17 @@ fn image_addresses_reach_cold_and_warm_prompts() {
             } else {
                 format!("{text}\n\n{uri}")
             };
+            let blocks = if image == Some(true) {
+                &images[..]
+            } else {
+                &[]
+            };
+            let prompt = session_prompt_params("", &expected, blocks)["prompt"].clone();
             expect(
                 session.requests()?.iter().any(|frame| {
-                    frame["method"] == "session/prompt"
-                        && frame["params"]["prompt"]
-                            == serde_json::json!([{"type": "text", "text": expected}])
+                    frame["method"] == "session/prompt" && frame["params"]["prompt"] == prompt
                 }),
-                || format!("missing expected text-only ACP prompt for {marker}"),
+                || format!("missing the expected ACP prompt for {marker}"),
             )?;
         }
         Ok(())

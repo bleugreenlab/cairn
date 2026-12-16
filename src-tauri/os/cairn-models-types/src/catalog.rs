@@ -32,7 +32,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::decision::MeasuredBy;
+pub use crate::decision::DecideCapabilities;
 use crate::embedding::{EmbeddingCapabilities, CAIRN_GATEWAY_KEY};
 use crate::image::ImageCapabilities;
 use crate::provider_id::ApiProvider;
@@ -922,7 +922,8 @@ impl fmt::Display for Wire {
 /// A facet verb an offer serves. Each variant carries that verb's capability
 /// type, which is where a verb with real capability differences (image sizes,
 /// speech formats, embedding widths) says what it can do. The conversational
-/// verbs carry none; `decide` carries how its answers are measured, and
+/// verbs carry none; `decide` carries how its answers are measured and which
+/// optional inputs it takes, and
 /// `image`, `speak` and `embed` what the offer can do, flattened beside the tag
 /// (`{"verb": "image", "maxCount": 4, ...}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -934,10 +935,7 @@ pub enum Verb {
     /// The declaration is the deployment's, never derived from the wire: one
     /// wire (System One) carries a decision model's own probabilities from
     /// one server and a chat model's logprobs read out by another.
-    Decide {
-        #[serde(rename = "measuredBy")]
-        measured_by: MeasuredBy,
-    },
+    Decide(DecideCapabilities),
     /// Texts in, one vector per text out.
     Embed(EmbeddingCapabilities),
     Image(ImageCapabilities),
@@ -950,10 +948,18 @@ impl Verb {
         match self {
             Self::Complete => VerbKind::Complete,
             Self::Session => VerbKind::Session,
-            Self::Decide { .. } => VerbKind::Decide,
+            Self::Decide(_) => VerbKind::Decide,
             Self::Embed(_) => VerbKind::Embed,
             Self::Image(_) => VerbKind::Image,
             Self::Speak(_) => VerbKind::Speak,
+        }
+    }
+
+    /// What this verb decides with, when it is `decide`.
+    pub fn decide(&self) -> Option<&DecideCapabilities> {
+        match self {
+            Self::Decide(capabilities) => Some(capabilities),
+            _ => None,
         }
     }
 
@@ -1427,6 +1433,7 @@ pub fn context_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decision::MeasuredBy;
 
     #[test]
     fn a_modality_is_its_plain_string_and_an_unknown_one_is_kept_verbatim() {
@@ -1467,9 +1474,7 @@ mod tests {
         // A decide offer states its measurement beside the wire, and one wire
         // carries either.
         let decide = ServedVerb {
-            verb: Verb::Decide {
-                measured_by: MeasuredBy::Logprobs,
-            },
+            verb: Verb::Decide(DecideCapabilities::measured(MeasuredBy::Logprobs)),
             wire: Wire::SystemOne,
         };
         let json = serde_json::to_value(&decide).unwrap();
@@ -1478,6 +1483,32 @@ mod tests {
             serde_json::json!({"verb": "decide", "measuredBy": "logprobs", "wire": "systemone"})
         );
         assert_eq!(serde_json::from_value::<ServedVerb>(json).unwrap(), decide);
+        // The optional inputs it takes ride beside the measurement, each only
+        // when declared.
+        let capable = ServedVerb {
+            verb: Verb::Decide(DecideCapabilities {
+                supports_segments: true,
+                supports_post_context_adapters: true,
+                ..DecideCapabilities::measured(MeasuredBy::Logprobs)
+            }),
+            wire: Wire::SystemOne,
+        };
+        let json = serde_json::to_value(&capable).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"verb": "decide", "measuredBy": "logprobs",
+                "supportsSegments": true, "supportsPostContextAdapters": true, "wire": "systemone"})
+        );
+        assert_eq!(serde_json::from_value::<ServedVerb>(json).unwrap(), capable);
+        let needs = crate::decision::DecideNeeds {
+            segments: true,
+            images: true,
+            adapters: true,
+        };
+        assert_eq!(
+            capable.verb.decide().unwrap().needs_unmet(&needs),
+            ["supportsImages"]
+        );
         for wire in [
             Wire::OpenAiChatCompletions,
             Wire::AnthropicMessages,
