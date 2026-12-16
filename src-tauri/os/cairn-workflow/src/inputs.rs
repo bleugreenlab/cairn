@@ -296,12 +296,17 @@ async fn resolve_job_inputs_conn(
     Ok(inputs)
 }
 
-/// Resolve a consumer's input from an ArtifactNode on its `context-in` edge.
+/// Resolve a consumer's input from an ArtifactNode on its `context-in` or
+/// `context-ref` edge.
 ///
-/// The producer is whoever's `context-out` edge targets this ArtifactNode; load
-/// that producer's artifact keyed by the ArtifactNode's `name` (its stored
-/// `output_name`). When the ArtifactNode has no producer but carries inline
-/// literal `content`, it is a static input document (the collapsed Context node).
+/// The producer is whoever's `context-out` or `context-self` edge targets this
+/// ArtifactNode; load that producer's artifact keyed by the ArtifactNode's
+/// `name` (its stored `output_name`). A `context-self` living doc (a Lead's
+/// plan) is loaded by that exact name only: the producer's other artifacts are
+/// never a stand-in for it, so a plan not yet written resolves to nothing
+/// rather than to the producer's `create-pr`. When the ArtifactNode has no
+/// producer but carries inline literal `content`, it is a static input document
+/// (the collapsed Context node).
 async fn load_artifact_node_input_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -319,17 +324,23 @@ async fn load_artifact_node_input_conn(
         .filter(|n| !n.is_empty())
         .unwrap_or_default();
 
-    // Producer = the node whose context-out edge targets this ArtifactNode.
-    let producer_id = all_edges
-        .iter()
-        .find(|edge| {
+    // Producer = the node whose context-out (terminal) or context-self (living
+    // doc) edge targets this ArtifactNode.
+    let producer_edge = |handle: &str| {
+        all_edges.iter().find(|edge| {
             edge.edge_type == "context"
-                && edge.source_handle == crate::models::CONTEXT_OUT_HANDLE
+                && edge.source_handle == handle
                 && edge.target_node_id == artifact_node_id
         })
-        .map(|edge| edge.source_node_id.clone());
+    };
+    let producer = producer_edge(crate::models::CONTEXT_OUT_HANDLE)
+        .map(|edge| (edge.source_node_id.clone(), false))
+        .or_else(|| {
+            producer_edge(crate::models::CONTEXT_SELF_HANDLE)
+                .map(|edge| (edge.source_node_id.clone(), true))
+        });
 
-    if let Some(producer_id) = producer_id {
+    if let Some((producer_id, living_doc)) = producer {
         if let Some(producer_job) = crate::db_records::load_live_job_by_execution_node_conn(
             conn,
             execution_id,
@@ -337,10 +348,17 @@ async fn load_artifact_node_input_conn(
         )
         .await?
         {
-            let ctx_self_names = ctx_self_names_from_edges(rnode_map, all_edges, &producer_id);
-            if let Some(stored) =
+            let stored = if living_doc {
+                // A resume gate's pending version is not the plan of record
+                // until its gate owner confirms it.
+                let confirmed_only =
+                    cfg.is_some_and(|c| c.confirm_policy == crate::models::ConfirmPolicy::User);
+                load_artifact_by_name_conn(conn, &producer_job.id, &name, confirmed_only).await?
+            } else {
+                let ctx_self_names = ctx_self_names_from_edges(rnode_map, all_edges, &producer_id);
                 load_artifact_for_edge_conn(conn, &producer_job.id, &name, &ctx_self_names).await?
-            {
+            };
+            if let Some(stored) = stored {
                 return artifact_input_conn(conn, &producer_job.id, stored, delivery).await;
             }
         }
@@ -560,24 +578,8 @@ async fn load_artifact_for_edge_conn(
     output_name: &str,
     exclude_from_fallback: &[String],
 ) -> DbResult<Option<StoredArtifact>> {
-    let stored = |row: &cairn_db::turso::Row| -> DbResult<StoredArtifact> {
-        Ok(StoredArtifact {
-            artifact_type: row.text(0)?,
-            data: row.text(1)?,
-            version: row.i64(2)?,
-            output_name: row.opt_text(3)?,
-        })
-    };
-    let mut exact = conn
-        .query(
-            "SELECT artifact_type, data, version, output_name FROM artifacts
-             WHERE job_id = ?1 AND output_name = ?2
-             ORDER BY version DESC LIMIT 1",
-            params![job_id, output_name],
-        )
-        .await?;
-    if let Some(row) = exact.next().await? {
-        return Ok(Some(stored(&row)?));
+    if let Some(exact) = load_artifact_by_name_conn(conn, job_id, output_name, false).await? {
+        return Ok(Some(exact));
     }
 
     let mut fallback = conn
@@ -596,10 +598,42 @@ async fn load_artifact_for_edge_conn(
                 continue;
             }
         }
-        return Ok(Some(stored(&row)?));
+        return Ok(Some(stored_artifact(&row)?));
     }
 
     Ok(None)
+}
+
+/// The latest stored version of a producer's artifact named exactly
+/// `output_name`, with no fallback to any other name; only a confirmed version
+/// when `confirmed_only`.
+async fn load_artifact_by_name_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    output_name: &str,
+    confirmed_only: bool,
+) -> DbResult<Option<StoredArtifact>> {
+    let mut exact = conn
+        .query(
+            "SELECT artifact_type, data, version, output_name FROM artifacts
+             WHERE job_id = ?1 AND output_name = ?2 AND (?3 = 0 OR confirmed != 0)
+             ORDER BY version DESC LIMIT 1",
+            params![job_id, output_name, i64::from(confirmed_only)],
+        )
+        .await?;
+    match exact.next().await? {
+        Some(row) => Ok(Some(stored_artifact(&row)?)),
+        None => Ok(None),
+    }
+}
+
+fn stored_artifact(row: &cairn_db::turso::Row) -> DbResult<StoredArtifact> {
+    Ok(StoredArtifact {
+        artifact_type: row.text(0)?,
+        data: row.text(1)?,
+        version: row.i64(2)?,
+        output_name: row.opt_text(3)?,
+    })
 }
 
 async fn load_last_assistant_message_conn(
@@ -1643,6 +1677,172 @@ mod port_model_tests {
             !rendered.contains("LATEST PLAN BODY"),
             "no plan text: {rendered}"
         );
+    }
+
+    /// Seed project, issue and an execution of `snap` with a complete
+    /// `producer` job and a running `consumer` job, then insert `artifacts`
+    /// rows `(id, output_name, version)` on the producer.
+    async fn seed_producer_consumer(
+        snap: &ExecutionSnapshot,
+        producer: &'static str,
+        consumer: &'static str,
+        artifacts: &'static [(&'static str, &'static str, i64)],
+    ) -> LocalDb {
+        let db = test_db().await;
+        let snapshot_json = snap.to_json().unwrap();
+        db.write(move |conn| {
+            let snapshot_json = snapshot_json.clone();
+            Box::pin(async move {
+                conn.execute("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-1','W',1,1)", ()).await?;
+                conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-1','w-1','P','p','/tmp/p',1,1)", ()).await?;
+                conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-1','p-1',1,'T','active','none',1,1)", ()).await?;
+                conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-1','recipe-1','i-1','p-1','running',1,1,?1)", (snapshot_json.as_str(),)).await?;
+                for (node, status) in [(producer, "complete"), (consumer, "running")] {
+                    conn.execute(
+                        "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES (?1,'e-1',?2,'i-1','p-1',?3,?2,?2,1,1)",
+                        params![format!("j-{node}"), node, status],
+                    )
+                    .await?;
+                }
+                for (id, name, version) in artifacts {
+                    conn.execute(
+                        "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at) VALUES (?1,?2,?3,1,?4,?5,?3,?5,?5)",
+                        params![*id, format!("j-{producer}"), *name, format!("{{\"title\":\"{id}\"}}"), *version],
+                    )
+                    .await?;
+                }
+                Ok::<_, DbError>(())
+            })
+        })
+        .await
+        .unwrap();
+        db
+    }
+
+    async fn consumer_inputs(db: &LocalDb, consumer: &'static str) -> Vec<ResolvedInput> {
+        db.read(move |conn| {
+            Box::pin(async move {
+                let job =
+                    crate::db_records::load_live_job_by_execution_node_conn(conn, "e-1", consumer)
+                        .await?
+                        .expect("consumer job");
+                resolve_job_inputs_conn(conn, &job).await
+            })
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A Lead owns its plan as a `context-self` living doc and ships the PR
+    /// itself: `lead@context-self -> plan-node -> reviewer@context-ref`,
+    /// `lead@context-out -> pr`.
+    fn lead_snapshot() -> ExecutionSnapshot {
+        snapshot(
+            vec![
+                agent("lead"),
+                artifact_node("plan-node", "plan", ConfirmPolicy::User),
+                pr_node("pr", "create-pr"),
+                agent("reviewer"),
+            ],
+            vec![
+                ctx_edge("e1", "lead", "context-self", "plan-node", "context-in"),
+                ctx_edge("e2", "lead", "context-out", "pr", "context-in"),
+                ctx_edge(
+                    "e3",
+                    "plan-node",
+                    "context-out",
+                    "reviewer",
+                    crate::models::CONTEXT_REF_HANDLE,
+                ),
+            ],
+        )
+    }
+
+    /// The reviewer of a Lead reads the Lead's `context-self` plan by
+    /// reference at its latest version, not the PR the Lead also wrote.
+    #[tokio::test]
+    async fn a_context_self_plan_resolves_to_its_context_ref_reviewer() {
+        let db = seed_producer_consumer(
+            &lead_snapshot(),
+            "lead",
+            "reviewer",
+            &[
+                ("a-plan-1", "plan", 1),
+                ("a-pr", "create-pr", 1),
+                ("a-plan-2", "plan", 2),
+            ],
+        )
+        .await;
+        let inputs = consumer_inputs(&db, "reviewer").await;
+        assert_eq!(inputs.len(), 1, "{inputs:?}");
+        assert_eq!(
+            inputs[0].source,
+            Some(ArtifactInputSource {
+                producer_job_id: "j-lead".to_string(),
+                output_name: "plan".to_string(),
+                version: 2,
+                uri: "cairn://p/p/1/1/lead/plan".to_string(),
+                delivery: InputDelivery::Reference,
+            })
+        );
+    }
+
+    /// A pending (unconfirmed) plan revision is never the reviewer's plan: it
+    /// keeps resolving the confirmed version until the gate owner confirms.
+    #[tokio::test]
+    async fn a_pending_context_self_revision_resolves_to_the_confirmed_version() {
+        let db = seed_producer_consumer(
+            &lead_snapshot(),
+            "lead",
+            "reviewer",
+            &[("a-plan-1", "plan", 1), ("a-plan-2", "plan", 2)],
+        )
+        .await;
+        db.execute(
+            "UPDATE artifacts SET confirmed = 0 WHERE id = 'a-plan-2'",
+            (),
+        )
+        .await
+        .unwrap();
+        let held = |inputs: Vec<ResolvedInput>| inputs[0].source.as_ref().unwrap().version;
+        assert_eq!(held(consumer_inputs(&db, "reviewer").await), 1);
+        db.execute(
+            "UPDATE artifacts SET confirmed = 1 WHERE id = 'a-plan-2'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(held(consumer_inputs(&db, "reviewer").await), 2);
+    }
+
+    /// A plan the Lead has not written resolves to nothing: the reviewer is
+    /// never handed the Lead's `create-pr` in its place.
+    #[tokio::test]
+    async fn a_missing_context_self_plan_never_falls_back_to_another_artifact() {
+        let db = seed_producer_consumer(
+            &lead_snapshot(),
+            "lead",
+            "reviewer",
+            &[("a-pr", "create-pr", 3)],
+        )
+        .await;
+        let inputs = consumer_inputs(&db, "reviewer").await;
+        assert!(inputs.is_empty(), "{inputs:?}");
+    }
+
+    /// A `context-out` ArtifactNode keeps its latest-artifact fallback, and that
+    /// fallback still skips the producer's `context-self` docs (CAIRN-1953).
+    #[tokio::test]
+    async fn a_context_out_artifact_node_still_excludes_context_self_docs() {
+        let db = seed_producer_consumer(
+            &planned_snapshot(true),
+            "planner",
+            "builder",
+            &[("a-notes", "notes", 4)],
+        )
+        .await;
+        let inputs = consumer_inputs(&db, "builder").await;
+        assert!(inputs.is_empty(), "{inputs:?}");
     }
 
     /// The latest-across-job fallback must skip a higher-versioned context-self

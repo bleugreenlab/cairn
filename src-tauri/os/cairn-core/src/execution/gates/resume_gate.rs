@@ -1085,6 +1085,136 @@ mod tests {
             (orch, record)
         }
 
+        /// A Lead whose `context-self` `proposal` is a resume gate, read by a
+        /// reviewer through its `context-ref` port.
+        fn lead_snapshot() -> String {
+            let nodes = serde_json::json!([
+                {"id": "lead-node", "nodeType": "agent", "name": "Lead",
+                 "position": {"x": 0, "y": 0}, "agentConfig": {"agentConfigId": "lead"}},
+                {"id": "proposal-node", "nodeType": "artifact", "name": "Proposal",
+                 "position": {"x": 0, "y": 100},
+                 "artifactConfig": {"name": "proposal", "confirmPolicy": "user",
+                                    "schema": {"type": "object"}}},
+                {"id": "review-node", "nodeType": "agent", "name": "Review",
+                 "position": {"x": 0, "y": 200}, "agentConfig": {"agentConfigId": "pr-review"}}
+            ]);
+            let edges = serde_json::json!([
+                {"id": "self", "edgeType": "context", "sourceNodeId": "lead-node",
+                 "sourceHandle": "context-self", "targetNodeId": "proposal-node",
+                 "targetHandle": "context-in"},
+                {"id": "ref", "edgeType": "context", "sourceNodeId": "proposal-node",
+                 "sourceHandle": "context-out", "targetNodeId": "review-node",
+                 "targetHandle": "context-ref"}
+            ]);
+            crate::models::ExecutionSnapshot::new(
+                crate::models::RecipeSnapshot {
+                    id: "lead".into(),
+                    name: "Lead".into(),
+                    description: None,
+                    trigger: crate::models::RecipeTrigger::Manual,
+                    nodes: serde_json::from_value(nodes).unwrap(),
+                    edges: serde_json::from_value(edges).unwrap(),
+                },
+                Default::default(),
+                Default::default(),
+                crate::models::TriggerContext {
+                    issue_id: Some("i".into()),
+                    project_id: "p".into(),
+                    trigger_type: crate::models::TriggerType::Manual,
+                    event_payload: None,
+                    initiated_via: None,
+                },
+            )
+            .to_json()
+            .unwrap()
+        }
+
+        /// A resume gate's consumer holds confirmed versions only: while v2 is
+        /// parked on its gate owner nothing reaches the reviewer holding v1, and
+        /// confirming v2 delivers it at once.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn confirming_a_resume_gate_delivers_it_to_its_consumers() {
+            let (orch, mut record, _) = durable_env().await;
+            record.condition = Condition::ArtifactGate {
+                artifact_job_id: "job-1".into(),
+                output_name: "proposal".into(),
+                version: 2,
+                artifact_uri: "cairn://p/prj/1/1/builder/proposal".into(),
+            };
+            record.deadline = None;
+            durable_suspend::insert(&orch.db.local, &record)
+                .await
+                .unwrap();
+            let db = orch.db.local.clone();
+            db.execute(
+                "UPDATE executions SET snapshot = ?1 WHERE id = 'e'",
+                params![lead_snapshot()],
+            )
+            .await
+            .unwrap();
+            db.execute_script(
+                "UPDATE jobs SET recipe_node_id = 'lead-node' WHERE id = 'job-1';
+                 INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, resumes_producer, created_at, updated_at)
+                   VALUES ('g1','job-1','proposal','{\"content\":\"rule A\"}',1,'proposal',1,1,5,5),
+                          ('g2','job-1','proposal','{\"content\":\"rule B\"}',2,'proposal',0,1,6,6);
+                 INSERT INTO jobs (id,execution_id,recipe_node_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment)
+                   VALUES ('job-2','e','review-node','i','p','Review','running',1,1,'review');
+                 INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at)
+                   VALUES ('session-2','job-2','open','handle-2',1,1);
+                 INSERT INTO runs (id,issue_id,project_id,job_id,status,session_id,created_at,updated_at)
+                   VALUES ('run-2','i','p','job-2','live','session-2',1,1);
+                 INSERT INTO job_artifact_inputs (job_id, producer_job_id, output_name, version, updated_at)
+                   VALUES ('job-2','job-1','proposal',1,1);",
+            )
+            .await
+            .unwrap();
+            register_warm(&orch);
+            let held = || {
+                db.query_one(
+                    "SELECT version FROM job_artifact_inputs WHERE job_id = 'job-2'",
+                    (),
+                    |row| row.i64(0),
+                )
+            };
+            let delivered = || {
+                db.query_all(
+                    "SELECT m.content FROM messages m
+                       JOIN message_recipients mr ON mr.message_id = m.id
+                      WHERE mr.recipient_run_id = 'run-2'",
+                    (),
+                    |row| row.text(0),
+                )
+            };
+
+            assert_eq!(
+                crate::execution::artifact_revisions::deliver_artifact_revision(
+                    &orch,
+                    "job-1",
+                    "proposal",
+                    &[]
+                )
+                .await,
+                Ok(0),
+                "a pending version is delivered to nobody"
+            );
+            assert_eq!(held().await.unwrap(), 1);
+            assert!(delivered().await.unwrap().is_empty());
+
+            let confirmed =
+                crate::execution::checkpoints::confirm_artifact(&orch, &db, "job-1", None).await;
+            assert!(confirmed.is_ok(), "the parked version confirms");
+            assert_eq!(held().await.unwrap(), 2);
+            let messages = delivered().await.unwrap();
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert!(
+                messages[0].contains("is now version 2")
+                    && messages[0].contains("rule B")
+                    && !messages[0].contains("awaiting confirmation"),
+                "{}",
+                messages[0]
+            );
+        }
+
         /// The confirmation's own write, as `confirm_artifact` makes it.
         async fn confirm(orch: &Orchestrator) -> Result<Option<(Record, String)>, String> {
             orch.db

@@ -472,3 +472,111 @@ async fn the_review_node_launches_with_the_plan_by_reference() {
     assert!(!prompt.contains("BODY RULE"), "no plan text: {prompt}");
     assert_eq!(held_version(&db, "job-review").await, Some(2));
 }
+
+/// The Lead recipe (`fixtures/lead-recipe.yaml`) seeded through
+/// [`seed_with_snapshot`]: `job-planner` runs the Lead, whose `context-self`
+/// plan is a resume gate, and `job-review` reads it through `context-ref`.
+/// `job-builder` stands on the PR node and plays no part.
+fn lead_snapshot() -> (ExecutionSnapshot, HashMap<String, String>) {
+    let file = RecipeFile::from_yaml(include_str!("../fixtures/lead-recipe.yaml"))
+        .expect("lead recipe parses");
+    let validation = file.validate();
+    assert!(validation.valid, "lead: {:?}", validation.errors);
+    let recipe = file.into_recipe(None, Some("p-1".to_string()));
+    let id = |name: &str| {
+        recipe
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let agents = HashMap::from([
+        ("planner".to_string(), id("Lead")),
+        ("build".to_string(), id("PR")),
+        ("pr-review".to_string(), id("Review")),
+    ]);
+    let snapshot = ExecutionSnapshot::new(
+        RecipeSnapshot {
+            id: recipe.id.clone(),
+            name: recipe.name.clone(),
+            description: recipe.description.clone(),
+            trigger: recipe.trigger.clone(),
+            nodes: recipe.nodes.clone(),
+            edges: recipe.edges.clone(),
+        },
+        HashMap::new(),
+        HashMap::new(),
+        TriggerContext {
+            issue_id: Some("i-1".to_string()),
+            project_id: "p-1".to_string(),
+            trigger_type: TriggerType::Manual,
+            event_payload: None,
+            initiated_via: None,
+        },
+    );
+    (snapshot, agents)
+}
+
+/// A Lead's reviewer holds only confirmed plan versions. It launches on the
+/// confirmed v1; while v2 waits on its gate owner a relaunch still resolves v1
+/// and no revision is delivered; once v2 is confirmed it is delivered and the
+/// reviewer's record advances.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leads_reviewer_holds_only_confirmed_plan_versions() {
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    seed_with_snapshot(&db, lead_snapshot()).await;
+    let orch = orchestrator(&temp, db.clone(), Duration::from_millis(100));
+    let insert_plan = |version: i64, confirmed: i64, rule: &str| {
+        let data = serde_json::to_string(&plan(&plan_body(rule))).unwrap();
+        let db = db.clone();
+        async move {
+            db.execute(
+                "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, resumes_producer, data, version, output_name, created_at, updated_at)
+                 VALUES (?1, 'job-planner', 'plan', ?2, 1, ?3, ?4, 'plan', ?4, ?4)",
+                params![format!("a-plan-v{version}"), confirmed, data.as_str(), version],
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    insert_plan(1, 1, "rule A").await;
+    let prompt = launch(&db, "job-review").await;
+    assert!(
+        prompt.contains(&format!("`{PLAN_URI}` (version 1 when you launched)")),
+        "{prompt}"
+    );
+    assert_eq!(held_version(&db, "job-review").await, Some(1));
+
+    insert_plan(2, 0, "rule B").await;
+    let prompt = launch(&db, "job-review").await;
+    assert!(
+        prompt.contains(&format!("`{PLAN_URI}` (version 1 when you launched)")),
+        "a pending version is not the plan of record: {prompt}"
+    );
+    assert_eq!(
+        deliver_artifact_revision(&orch, "job-planner", "plan", &[]).await,
+        Ok(0)
+    );
+    assert_eq!(held_version(&db, "job-review").await, Some(1));
+    assert!(messages_to(&db, "run-review").await.is_empty());
+
+    db.execute(
+        "UPDATE artifacts SET confirmed = 1 WHERE id = 'a-plan-v2'",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        deliver_artifact_revision(&orch, "job-planner", "plan", &[]).await,
+        Ok(1)
+    );
+    assert_eq!(held_version(&db, "job-review").await, Some(2));
+    let messages = messages_to(&db, "run-review").await;
+    assert_eq!(messages.len(), 1, "{messages:#?}");
+    assert!(messages[0].contains("-rule A") && messages[0].contains("+rule B"));
+    assert!(!messages[0].contains("awaiting confirmation"));
+}

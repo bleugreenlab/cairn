@@ -218,6 +218,12 @@ struct Fixture {
 /// issue, and the gated builder mid-way through its first turn. `None` when jj
 /// is not resolvable.
 async fn fixture() -> Option<Fixture> {
+    fixture_with(|project| (snapshot(project), "builder".to_string())).await
+}
+
+/// [`fixture`] running `recipe`, which answers the execution snapshot JSON
+/// for a project id and the recipe node the gated builder job runs.
+async fn fixture_with(recipe: impl FnOnce(&str) -> (String, String)) -> Option<Fixture> {
     common::jj_bin()?;
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");
@@ -246,7 +252,8 @@ async fn fixture() -> Option<Fixture> {
     let project_id = create_project(&db, KEY, repo.to_str().unwrap()).await;
     insert_github_app(&db).await;
     cairn_core::projects::library_trust::trust_for_test(&db, &project_id).await;
-    seed(&db, &project_id, &base).await;
+    let (snapshot, builder_node) = recipe(&project_id);
+    seed(&db, &project_id, &base, &snapshot, &builder_node).await;
     Some(Fixture {
         root,
         _db_dir: db_dir,
@@ -260,7 +267,7 @@ async fn fixture() -> Option<Fixture> {
     })
 }
 
-async fn seed(db: &LocalDb, project: &str, base: &str) {
+async fn seed(db: &LocalDb, project: &str, base: &str, snapshot: &str, builder_node: &str) {
     // The filer: the coordinator driving the parent issue, mid-turn, so what
     // it is told queues rather than resuming it.
     db.execute_script(format!(
@@ -287,7 +294,7 @@ async fn seed(db: &LocalDb, project: &str, base: &str) {
     db.execute(
         "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
          VALUES (?1, 'build', ?2, ?3, 'running', 2, 1, ?4)",
-        params![EXECUTION, ISSUE, project, snapshot(project).as_str()],
+        params![EXECUTION, ISSUE, project, snapshot],
     )
     .await
     .unwrap();
@@ -295,7 +302,7 @@ async fn seed(db: &LocalDb, project: &str, base: &str) {
         "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, node_name, uri_segment,
                            agent_config_id, model, status, branch, base_branch, base_commit,
                            delivery_lifecycle, submission_gate, created_at, updated_at, started_at)
-           VALUES ('{BUILDER}', '{EXECUTION}', 'builder', '{ISSUE}', '{project}', 'builder', 'builder',
+           VALUES ('{BUILDER}', '{EXECUTION}', '{builder_node}', '{ISSUE}', '{project}', 'builder', 'builder',
                    'builder', 'opus', 'running', '{BRANCH}', 'main', '{base}', 1, 1, 3, 3, 3);
          INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
            VALUES ('{SESSION}', '{BUILDER}', 'claude', 'backend-builder', 'open', 1, 3, 3);
@@ -1482,5 +1489,231 @@ async fn a_held_publication_submits_only_when_its_retry_publishes() {
     assert_eq!(
         handoff_suites(&lanes_at(&f.db, &h2).await),
         vec!["review-pass"]
+    );
+}
+
+const REVIEWER: &str = "job-review";
+
+const LEAD_RECIPE: &str = include_str!("../fixtures/lead-recipe.yaml");
+
+fn node_id(nodes: &[RecipeNode], name: &str) -> String {
+    nodes
+        .iter()
+        .find(|node| node.name == name)
+        .unwrap_or_else(|| panic!("no {name} node"))
+        .id
+        .clone()
+}
+
+/// The validated Lead recipe as an execution snapshot, and the Lead's node.
+fn lead_snapshot(project_id: &str) -> (String, String) {
+    let file = cairn_core::models::RecipeFile::from_yaml(LEAD_RECIPE).expect("lead recipe parses");
+    let validation = file.validate();
+    assert!(validation.valid, "{:?}", validation.errors);
+    let recipe = file.into_recipe(None, Some(project_id.to_string()));
+    let lead = node_id(&recipe.nodes, "Lead");
+    let snapshot = ExecutionSnapshot::new(
+        RecipeSnapshot {
+            id: "lead".into(),
+            name: recipe.name.clone(),
+            description: None,
+            trigger: recipe.trigger.clone(),
+            nodes: recipe.nodes.clone(),
+            edges: recipe.edges.clone(),
+        },
+        HashMap::from([("builder".to_string(), builder_agent())]),
+        HashMap::new(),
+        TriggerContext {
+            issue_id: Some(ISSUE.into()),
+            project_id: project_id.into(),
+            trigger_type: TriggerType::Manual,
+            event_payload: None,
+            initiated_via: None,
+        },
+    );
+    (snapshot.to_json().unwrap(), lead)
+}
+
+/// A Lead's round, end to end on one branch:
+///
+/// 1. A delegated task commits H1 in the Lead's workspace; the Lead writes
+///    `create-pr` and the PR opens with exactly H1 submitted.
+/// 2. The reviewer, launched on the Lead's branch, is handed the Lead's
+///    `context-self` plan by reference at its latest version.
+/// 3. Its `changes_requested` verdict steers the Lead's own job.
+/// 4. A task commits the fix as H2 and the Lead resubmits exactly H2, which
+///    the reviewer approves.
+/// 5. A later task commit, H3, does not inherit that approval.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_head() {
+    let Some(f) = fixture_with(lead_snapshot).await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+    let snapshot =
+        f.db.read(|conn| {
+            Box::pin(async move {
+                cairn_workflow::inputs::load_execution_snapshot_conn(conn, EXECUTION).await
+            })
+        })
+        .await
+        .unwrap()
+        .expect("the execution's snapshot");
+    let review_node = node_id(&snapshot.recipe.nodes, "Review");
+
+    // The Lead's confirmed plan, revised once.
+    f.db.execute_script(format!(
+        "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
+           VALUES ('plan-v1', '{BUILDER}', 'plan', 1, '{{\"title\":\"Plan\",\"content\":\"first\"}}', 1, 'plan', 4, 4),
+                  ('plan-v2', '{BUILDER}', 'plan', 1, '{{\"title\":\"Plan\",\"content\":\"revised\"}}', 2, 'plan', 5, 5);"
+    ))
+    .await
+    .unwrap();
+
+    // 1. The PR opens at the task's commit.
+    let h1 = opened_at_h1(&f, &orch).await;
+
+    // 2. The reviewer follows the Lead on its branch, in round 1 at H1.
+    f.db.execute_script(format!(
+        "INSERT INTO jobs (id, execution_id, recipe_node_id, parent_job_id, issue_id, project_id,
+                           node_name, uri_segment, status, branch, rounds_run,
+                           review_anchor_round, review_anchor_head, created_at, updated_at)
+           VALUES ('{REVIEWER}', '{EXECUTION}', '{review_node}', '{BUILDER}', '{ISSUE}', '{project}',
+                   'Review', 'review', 'running', '{BRANCH}', 1, 1, '{h1}', 20, 20);",
+        project = f.project_id,
+    ))
+    .await
+    .unwrap();
+    let review_job =
+        f.db.read(|conn| {
+            let review_node = review_node.clone();
+            Box::pin(async move {
+                cairn_db::db_records::load_live_job_by_execution_node_conn(
+                    conn,
+                    EXECUTION,
+                    &review_node,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap()
+        .expect("the review job");
+    let (inputs, contract) =
+        cairn_workflow::inputs::resolve_inputs_and_schema(f.db.clone(), review_job)
+            .await
+            .unwrap();
+    let sources: Vec<_> = inputs
+        .iter()
+        .filter_map(|input| input.source.as_ref())
+        .collect();
+    assert_eq!(
+        sources.len(),
+        1,
+        "only the plan reaches the reviewer: {inputs:?}"
+    );
+    assert_eq!(
+        (
+            sources[0].producer_job_id.as_str(),
+            sources[0].output_name.as_str(),
+            sources[0].version,
+            sources[0].delivery,
+        ),
+        (
+            BUILDER,
+            "plan",
+            2,
+            cairn_workflow::advancement::InputDelivery::Reference
+        )
+    );
+    assert_eq!(
+        contract
+            .and_then(|contract| contract.artifact_name)
+            .as_deref(),
+        Some("verdict")
+    );
+
+    // 3. Findings go back to the Lead.
+    let verdict = |payload: serde_json::Value| {
+        cairn_core::artifacts::writes::store_artifact(
+            &orch,
+            REVIEWER,
+            "review-verdict",
+            "verdict",
+            payload.to_string(),
+            true,
+            false,
+            Some(REVIEWER),
+        )
+    };
+    verdict(json!({
+        "verdict": "changes_requested",
+        "findings": [{"summary": "Gap", "detail": "Cover the empty case"}]
+    }))
+    .await
+    .unwrap();
+    let routed =
+        f.db.query_all(
+            "SELECT mr.recipient_job_id, m.urgency FROM messages m
+               JOIN message_recipients mr ON mr.message_id = m.id
+              WHERE m.id LIKE 'review-verdict:%'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed, vec![(BUILDER.to_string(), "steer".to_string())]);
+
+    // 4. The fix is resubmitted at exactly its head, and approved there.
+    let h2 = f.commit(&orch, "feature.txt", "h2\n").await;
+    let reply = write_create_pr(&orch, "patch", json!({"title": "Feature", "body": "Fixed"})).await;
+    assert!(
+        reply.contains(&format!("Submitted `{}` (generation 2)", short(&h2))),
+        "{reply}"
+    );
+    assert_eq!(current(&f.db).await.unwrap().head.head_oid, h2);
+    f.db.execute_script(format!(
+        "UPDATE jobs SET rounds_run = 2, review_anchor_round = 2, review_anchor_head = '{h2}'
+          WHERE id = '{REVIEWER}';"
+    ))
+    .await
+    .unwrap();
+    verdict(json!({"verdict": "approved"})).await.unwrap();
+
+    // 5. The approval gate resolves its review as a stewarding round shapes
+    // the graph: the PR step pruned and the reviewer following the Lead.
+    let mut stewarding = snapshot.clone();
+    cairn_workflow::branch_target::prune_for_contribution(&mut stewarding).unwrap();
+    f.db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+        params![stewarding.to_json().unwrap(), EXECUTION],
+    )
+    .await
+    .unwrap();
+    let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, &f.repo);
+    let require_approval = |head: String| {
+        let (db, store, project) = (f.db.clone(), store.clone(), f.project_id.clone());
+        async move {
+            cairn_core::execution::review_verdicts::require_approval(
+                &db, &store, EXECUTION, &project, BRANCH, &head,
+            )
+            .await
+        }
+    };
+    let approved = require_approval(h2.clone())
+        .await
+        .expect("the approval binds the head it reviewed");
+    assert_eq!(approved.commit, h2);
+    let h3 = f.commit(&orch, "feature.txt", "h3\n").await;
+    let stale = require_approval(h3.clone())
+        .await
+        .expect_err("a later task commit is not approved");
+    assert!(
+        stale.contains(&format!("approved `{h2}`, not head `{h3}`")),
+        "{stale}"
     );
 }

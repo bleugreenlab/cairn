@@ -18,6 +18,11 @@
 //!   the version it holds to the latest, then advances its record. A consumer
 //!   whose held content already equals the latest receives nothing.
 //!
+//! A `context-self` living doc gated `confirmPolicy: user` (a resume gate, such
+//! as a Lead's plan) is the exception: its consumers hold confirmed versions
+//! only. A pending version delivers nothing, and confirming it delivers at once
+//! (`checkpoints::confirm_artifact`), with no quiet period to wait out.
+//!
 //! Delivery rides the ordinary system-direct queue at `Steer` urgency, so a busy
 //! consumer takes it at its next tool boundary, an idle one is woken, and a
 //! self-suspended one receives it when its own wait resolves.
@@ -375,7 +380,15 @@ pub async fn deliver_artifact_revision(
     let db = crate::execution::routing::owning_db_for_job(&orch.db, producer_job_id)
         .await
         .map_err(|e| e.to_string())?;
-    let Some(latest) = load_version(&db, producer_job_id, output_name, None).await? else {
+    // A resume gate's pending version waits on its gate owner; consumers move
+    // only when it is confirmed (`checkpoints::confirm_artifact` delivers then).
+    let confirmed_only = is_resume_gate(&db, producer_job_id, output_name).await?;
+    let latest = if confirmed_only {
+        load_confirmed_latest(&db, producer_job_id, output_name).await?
+    } else {
+        load_version(&db, producer_job_id, output_name, None).await?
+    };
+    let Some(latest) = latest else {
         return Ok(0);
     };
     let consumers = load_live_consumers(&db, producer_job_id, output_name).await?;
@@ -532,6 +545,85 @@ async fn load_version(
                 version: row.i64(0)?,
                 data: serde_json::from_str(&row.text(1)?).unwrap_or_default(),
                 confirmed: row.i64(2)? != 0,
+            }))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Whether `output_name` is one of the producer node's `context-self` living
+/// docs gated `confirmPolicy: user` in its execution snapshot: a resume gate.
+async fn is_resume_gate(
+    db: &LocalDb,
+    producer_job_id: &str,
+    output_name: &str,
+) -> Result<bool, String> {
+    let producer_job_id = producer_job_id.to_string();
+    let output_name = output_name.to_string();
+    db.read(move |conn| {
+        let producer_job_id = producer_job_id.clone();
+        let output_name = output_name.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT execution_id, recipe_node_id FROM jobs WHERE id = ?1",
+                    params![producer_job_id.as_str()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(false);
+            };
+            let (Some(execution_id), Some(node_id)) = (row.opt_text(0)?, row.opt_text(1)?) else {
+                return Ok(false);
+            };
+            drop(rows);
+            let Some(snapshot) =
+                cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?
+            else {
+                return Ok(false);
+            };
+            Ok(
+                cairn_workflow::inputs::resolve_ctx_self_schemas_with_snapshot(&snapshot, &node_id)
+                    .into_iter()
+                    .any(|info| {
+                        info.artifact_name.as_deref() == Some(output_name.as_str())
+                            && info.confirm_policy == crate::models::ConfirmPolicy::User
+                    }),
+            )
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The latest confirmed stored version of the artifact.
+async fn load_confirmed_latest(
+    db: &LocalDb,
+    producer_job_id: &str,
+    output_name: &str,
+) -> Result<Option<StoredVersion>, String> {
+    let producer_job_id = producer_job_id.to_string();
+    let output_name = output_name.to_string();
+    db.read(move |conn| {
+        let producer_job_id = producer_job_id.clone();
+        let output_name = output_name.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT version, data, confirmed FROM artifacts
+                     WHERE job_id = ?1 AND output_name = ?2 AND confirmed != 0
+                     ORDER BY version DESC LIMIT 1",
+                    params![producer_job_id.as_str(), output_name.as_str()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            Ok(Some(StoredVersion {
+                version: row.i64(0)?,
+                data: serde_json::from_str(&row.text(1)?).unwrap_or_default(),
+                confirmed: true,
             }))
         })
     })

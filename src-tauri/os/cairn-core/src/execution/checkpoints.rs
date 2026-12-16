@@ -428,6 +428,22 @@ pub(crate) async fn confirm_artifact(
         .map_err(|error| ConfirmError::Failed(error.to_string()))?;
     if let Some((record, result)) = resumed {
         crate::execution::gates::resume_gate::resume_confirmed(orch, record, result);
+        // Consumers of a resume gate hold only confirmed versions, so this
+        // confirmation is the revision they are owed.
+        if let Some(name) = artifact.output_name.as_deref() {
+            if let Err(error) = crate::execution::artifact_revisions::deliver_artifact_revision(
+                orch,
+                job_id,
+                name,
+                &[],
+            )
+            .await
+            {
+                log::warn!(
+                    "artifact revision: delivery on confirming {job_id}/{name} failed: {error}"
+                );
+            }
+        }
     }
     if let Some(saved) = &saved {
         profile::after_confirm(orch, saved).await;

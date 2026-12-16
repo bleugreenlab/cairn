@@ -1,0 +1,78 @@
+# A Lead recipe: the Lead owns its plan as a resume-gated `context-self` doc,
+# has delegated tasks commit on its branch, and publishes `create-pr` itself.
+# Its reviewer follows it on that branch, reads the plan by reference, and is
+# held to the Lead's band and to a different maker. The Lead runs the test
+# fixtures' `builder` agent.
+cairnVersion: 1
+name: Lead
+trigger: manual
+nodes:
+- id: trigger-1
+  type: trigger
+  name: Trigger
+  position: 60@50
+  config:
+    triggerType: manual
+    scope: issue
+- id: lead-1
+  type: agent
+  name: Lead
+  position: 60@220
+  config:
+    agent: builder
+- id: plan-1
+  type: artifact
+  name: Plan
+  position: 60@390
+  config:
+    artifactType: plan
+    schema:
+      type: object
+      required: [title, content]
+      properties:
+        title: {type: string}
+        summary: {type: string}
+        content: {type: string}
+    confirmPolicy: user
+- id: pr-1
+  type: pr
+  name: PR
+  position: 60@560
+  config:
+    actionParams: {}
+    inputSchema:
+      name: create-pr
+      schema:
+        type: object
+        required: [title, body]
+        properties:
+          title: {type: string}
+          body: {type: string}
+      confirmPolicy: auto
+- id: review-1
+  type: agent
+  name: Review
+  position: 60@730
+  config:
+    agent: pr-review
+    branchMode: inherit
+    constraints:
+      sameBandAs: lead-1
+      differentMakerFrom: lead-1
+- id: verdict-1
+  type: artifact
+  name: Verdict
+  position: 60@900
+  config:
+    artifactType: verdict
+    schema: review-verdict
+    confirmPolicy: auto
+edges:
+- {from: trigger-1@control-out, to: lead-1@control-in, type: control}
+- {from: trigger-1@context-out, to: lead-1@context-in, type: context}
+- {from: lead-1@context-self, to: plan-1@context-in, type: context}
+- {from: lead-1@publish, to: pr-1@control-in, type: control}
+- {from: lead-1@context-out, to: pr-1@context-in, type: context}
+- {from: pr-1@open, to: review-1@control-in, type: control}
+- {from: plan-1@context-out, to: review-1@context-ref, type: context}
+- {from: review-1@context-out, to: verdict-1@context-in, type: context}
