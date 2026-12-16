@@ -27,6 +27,9 @@ fn main() {
     // of new modules and their removal without watching generated-only trees
     // such as gen/ or runtime/. A new top-level crate or source tree is wired
     // in through Cargo.toml, build.rs, or an existing module, all watched inputs.
+    // Because a tree's directories count too, a test that creates anything
+    // beneath one rebuilds this crate; the Rust test runner names such writes
+    // (scripts/lib/source-tree-writes.ts mirrors this tree selection).
     let source_trees: std::collections::BTreeSet<_> = inputs
         .iter()
         .filter_map(|path| {

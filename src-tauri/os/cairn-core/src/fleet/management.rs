@@ -3265,6 +3265,19 @@ fn agent_writable_place(
     {
         roots.push((config.cairn_home.clone(), String::new()));
     }
+    place_holding(&spellings, roots, local, windows)
+}
+
+/// The place, among `roots` (each a root path and the place it names, empty
+/// for a Cairn home), that holds any of `spellings`, or a Cairn home by shape.
+/// The deepest match wins. With `local` each root is also matched as it
+/// resolves on this machine.
+fn place_holding(
+    spellings: &[String],
+    mut roots: Vec<(String, String)>,
+    local: bool,
+    windows: bool,
+) -> Option<String> {
     // The deepest root that holds the path names it, so a Cairn home that
     // sits inside a temp directory is still named for what it is.
     let mut found: Option<(usize, String)> = None;
@@ -3287,7 +3300,7 @@ fn agent_writable_place(
             .collect();
         roots.extend(resolved);
     }
-    for spelling in &spellings {
+    for spelling in spellings {
         let path = components(spelling, windows);
         let mut candidates: Vec<(usize, String)> = roots
             .iter()
@@ -4829,43 +4842,38 @@ mod tests {
             .is_empty());
     }
 
-    /// A writable root registered through a symlink is still refused when the
-    /// override names the root's real target.
+    /// A writable root registered through a symlink still holds a path that
+    /// names the root's real target. Only the symlinked root is offered, so
+    /// the place can come from nowhere else, wherever the temp directory lies.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn an_override_through_a_symlinked_roots_real_target_is_refused() {
+    #[test]
+    fn a_symlinked_roots_real_target_is_held_by_that_root() {
         let temp = tempfile::tempdir().unwrap();
-        let orch = test_orchestrator(temp.path()).await;
-        let (sender, _executor) = tokio::sync::mpsc::unbounded_channel();
-        orch.fleet.attach_executor(sender);
-        let _resources = install_fleet_pack(&orch.config_dir);
-        // The real checkout lives outside every other forbidden root (not
-        // under a temp directory or a Cairn home), and is registered through
-        // a symlink that lives elsewhere.
-        let base_dir = tempfile::Builder::new()
-            .prefix("symlinked-root-")
-            .tempdir_in(std::env::current_dir().unwrap())
-            .unwrap();
-        let base = base_dir.path().to_path_buf();
-        let real = base.join("real-app");
+        let real = temp.path().join("real-app");
         std::fs::create_dir_all(real.join("bin")).unwrap();
-        let alias = base.join("alias-app");
+        let alias = temp.path().join("alias-app");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let insert = format!(
-            "INSERT OR IGNORE INTO workspaces (id, name, created_at, updated_at) VALUES ('w-sym', 'W', 1, 1);
-             INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-sym', 'w-sym', 'sym', 'sym', '{}', 1, 1);",
-            alias.display()
+        let target = real
+            .canonicalize()
+            .unwrap()
+            .join("bin/service")
+            .to_string_lossy()
+            .into_owned();
+        let spellings = [target.clone(), target];
+        let roots = vec![(
+            alias.to_string_lossy().into_owned(),
+            "a project checkout".to_string(),
+        )];
+        assert_eq!(
+            place_holding(&spellings, roots, true, false).as_deref(),
+            Some("a project checkout")
         );
-        orch.db.local.execute_script(insert).await.unwrap();
-        let target = real.canonicalize().unwrap().join("bin/service");
-        let result = write(
-            &orch,
-            &probe_change(overriding(&target.to_string_lossy())),
-            &MachineServiceAuthority::Operator(Box::new(test_operator())),
-        )
-        .await;
-        drop(base_dir);
-        result.unwrap_err();
+        // Without that root nothing names a checkout. (The temp directory may
+        // itself sit in a Cairn home by shape, so the answer need not be None.)
+        assert_ne!(
+            place_holding(&spellings, Vec::new(), true, false).as_deref(),
+            Some("a project checkout")
+        );
     }
 
     fn plan_on(
