@@ -69,6 +69,58 @@ async fn heads(db: &LocalDb, ids: &[&str]) -> HashMap<String, HeadOfLine> {
     .unwrap()
 }
 
+/// Each lookup seeks its table by the issue id, never a project-wide index
+/// prefix or an intersection of the two.
+#[tokio::test]
+async fn every_lookup_seeks_by_issue() {
+    let db = fixture().await;
+    for (sql, seeks) in [
+        (
+            incident_issue_sql(2),
+            &[
+                "idx_main_incidents_issue",
+                "sqlite_autoindex_issues_1 (id=?)",
+            ][..],
+        ),
+        (
+            stamped_sql(2),
+            &[
+                "idx_main_incidents_issue",
+                "sqlite_autoindex_issues_1 (id=?)",
+            ][..],
+        ),
+        (
+            queue_fix_sql(2),
+            &["SEARCH n USING INDEX idx_merge_queue_entries_issue (issue_id=?)"][..],
+        ),
+    ] {
+        let plan = db
+            .query_all(
+                format!("EXPLAIN QUERY PLAN {sql}"),
+                text_values(&["a".into(), "b".into()]),
+                |row| row.text(3),
+            )
+            .await
+            .unwrap();
+        for seek in seeks {
+            assert!(
+                plan.iter().any(|line| line.contains(seek)),
+                "{seek}: {plan:#?}"
+            );
+        }
+        for trap in [
+            "idx_issues_project",
+            "sqlite_autoindex_main_incidents_1 (project_id=?",
+            "MULTI-INDEX AND",
+        ] {
+            assert!(
+                !plan.iter().any(|line| line.contains(trap)),
+                "{trap}: {plan:#?}"
+            );
+        }
+    }
+}
+
 fn break_fix(incident: &str, class: BreakClass, lane: &str, link: FixLink) -> HeadOfLine {
     HeadOfLine::MainBreakFix {
         incident: incident.into(),

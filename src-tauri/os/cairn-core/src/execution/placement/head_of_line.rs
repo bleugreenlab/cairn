@@ -150,12 +150,17 @@ fn break_filter() -> String {
     format!("m.class IN ('no-verdict', 'lane-failure') AND {OPEN_INCIDENT_ISSUE_SQL}")
 }
 
+// Each `+x.project_id` below keeps a project-wide index out of the planner's
+// reach: without statistics Turso otherwise seeks `issues`, `main_incidents`
+// or `merge_queue_entries` by project instead of by the issue id beside it.
+// `head_of_line_tests::every_lookup_seeks_by_issue` pins the plans.
+
 /// Open incidents filed on any of `n` issues: the incident's own issue fixes it.
 pub fn incident_issue_sql(n: usize) -> String {
     format!(
         "SELECT m.issue_id, {BREAK_COLUMNS}
            FROM main_incidents m
-           JOIN issues i ON i.id = m.issue_id AND i.project_id = m.project_id
+           JOIN issues i ON i.id = m.issue_id AND +i.project_id = m.project_id
            JOIN projects p ON p.id = i.project_id
           WHERE m.issue_id IN ({}) AND {}",
         placeholders(n),
@@ -169,10 +174,10 @@ pub fn stamped_sql(n: usize) -> String {
         "SELECT f.fix_issue_id, {BREAK_COLUMNS}
            FROM main_incident_fixes f
            JOIN main_incidents m ON m.issue_id = f.incident_issue_id
-           JOIN issues i ON i.id = m.issue_id AND i.project_id = m.project_id
+           JOIN issues i ON i.id = m.issue_id AND +i.project_id = m.project_id
            JOIN projects p ON p.id = i.project_id
           WHERE f.fix_issue_id IN ({}) AND f.cleared_at IS NULL
-            AND m.project_id = f.project_id AND {}",
+            AND +m.project_id = f.project_id AND {}",
         placeholders(n),
         break_filter()
     )
@@ -186,7 +191,7 @@ pub fn queue_fix_sql(n: usize) -> String {
           WHERE q.issue_id IN ({}) AND q.state = 'ejected'
             AND q.fix_round < {MERGE_QUEUE_FIX_ROUNDS}
             AND NOT EXISTS (SELECT 1 FROM merge_queue_entries n
-                             WHERE n.issue_id = q.issue_id AND n.project_id = q.project_id
+                             WHERE n.issue_id = q.issue_id AND +n.project_id = q.project_id
                                AND (n.checked_in_at_ms > q.checked_in_at_ms
                                     OR (n.checked_in_at_ms = q.checked_in_at_ms AND n.id > q.id)))",
         placeholders(n)

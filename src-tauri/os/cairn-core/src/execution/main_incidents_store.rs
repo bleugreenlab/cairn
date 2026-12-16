@@ -245,13 +245,7 @@ async fn linked_target_conn(
     if let Some(observed_at) = observed_at {
         let mut rows = conn
             .query(
-                "SELECT m.issue_id,m.generation FROM main_incidents m
-             JOIN issues i ON i.id=m.issue_id AND i.project_id=m.project_id
-             WHERE m.project_id=?1 AND m.fingerprint=?2
-             AND ((i.closed_at IS NOT NULL AND ?3<=i.closed_at)
-                  OR (i.merged_at IS NOT NULL AND ?3<=i.merged_at)
-                  OR (i.done_at IS NOT NULL AND ?3<=i.done_at))
-             ORDER BY m.generation LIMIT 1",
+                COVERING_GENERATION_SQL,
                 params![project_id, fingerprint, observed_at],
             )
             .await?;
@@ -266,6 +260,16 @@ async fn linked_target_conn(
     }
     Ok((None, generation))
 }
+
+/// The first generation of a fingerprint whose issue resolved at or after `?3`.
+/// `+i.project_id`: see [`OPEN_INCIDENT_ISSUE_SQL`].
+const COVERING_GENERATION_SQL: &str = "SELECT m.issue_id,m.generation FROM main_incidents m
+     JOIN issues i ON i.id=m.issue_id AND +i.project_id=m.project_id
+     WHERE m.project_id=?1 AND m.fingerprint=?2
+     AND ((i.closed_at IS NOT NULL AND ?3<=i.closed_at)
+          OR (i.merged_at IS NOT NULL AND ?3<=i.merged_at)
+          OR (i.done_at IS NOT NULL AND ?3<=i.done_at))
+     ORDER BY m.generation LIMIT 1";
 
 /// Test incidents are owned per test: while one is unresolved for a class and
 /// test identity, every later red of that test is evidence on it, whatever its
@@ -472,6 +476,13 @@ pub async fn fix_links(db: &LocalDb, incident_issue_id: &str) -> DbResult<Vec<Fi
 }
 
 /// An incident is open while its issue, aliased `i`, is unresolved.
+///
+/// Every read here that finds an issue by its id and also states its project
+/// writes that term as `+i.project_id`. Without statistics, Turso otherwise
+/// seeks `idx_issues_project_number (project_id=?)` and walks every issue of
+/// the project per joined row instead of `sqlite_autoindex_issues_1 (id=?)`:
+/// minutes per read on a project with thousands of issues.
+/// `filed_compile_observation_tests::every_issue_lookup_seeks_its_id` pins it.
 pub(crate) const OPEN_INCIDENT_ISSUE_SQL: &str = concat!(
     "i.status NOT IN (",
     cairn_db::resolved_issue_statuses_sql!(),
@@ -491,13 +502,7 @@ async fn open_identity_incident_conn(
     }
     let mut rows = conn
         .query(
-            &format!(
-                "SELECT m.issue_id, m.fingerprint, m.signature FROM main_incidents m
-             JOIN issues i ON i.id=m.issue_id AND i.project_id=m.project_id
-             WHERE m.project_id=?1 AND m.class=?2 AND m.identity=?3
-               AND {OPEN_INCIDENT_ISSUE_SQL}
-             ORDER BY i.number, m.created_at DESC, m.generation DESC LIMIT 1"
-            ),
+            open_identity_incident_sql(),
             params![project_id, class, identity],
         )
         .await?;
@@ -511,6 +516,16 @@ async fn open_identity_incident_conn(
             })
         })
         .transpose()
+}
+
+fn open_identity_incident_sql() -> String {
+    format!(
+        "SELECT m.issue_id, m.fingerprint, m.signature FROM main_incidents m
+         JOIN issues i ON i.id=m.issue_id AND +i.project_id=m.project_id
+         WHERE m.project_id=?1 AND m.class=?2 AND m.identity=?3
+           AND {OPEN_INCIDENT_ISSUE_SQL}
+         ORDER BY i.number, m.created_at DESC, m.generation DESC LIMIT 1"
+    )
 }
 
 /// Attribution's view of the identity owner [`file_conn`] will attach to.
@@ -551,17 +566,7 @@ pub(super) async fn open_repair_for_observation(
     observation_uri: &str,
 ) -> DbResult<Option<String>> {
     db.query_opt_text(
-        concat!(
-            "SELECT e.issue_uri FROM main_incident_evidence e
-             JOIN issues i ON i.id=e.issue_id AND i.project_id=e.project_id
-             WHERE e.project_id=?1 AND e.observation_id IN (?2,?3)
-               AND e.issue_uri IS NOT NULL
-               AND i.status NOT IN (",
-            cairn_db::resolved_issue_statuses_sql!(),
-            ")
-               AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
-             ORDER BY e.filed_at DESC LIMIT 1"
-        ),
+        OPEN_REPAIR_SQL,
         (
             project.to_string(),
             observation_id.to_string(),
@@ -570,6 +575,18 @@ pub(super) async fn open_repair_for_observation(
     )
     .await
 }
+
+const OPEN_REPAIR_SQL: &str = concat!(
+    "SELECT e.issue_uri FROM main_incident_evidence e
+     JOIN issues i ON i.id=e.issue_id AND +i.project_id=e.project_id
+     WHERE e.project_id=?1 AND e.observation_id IN (?2,?3)
+       AND e.issue_uri IS NOT NULL
+       AND i.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ")
+       AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
+     ORDER BY e.filed_at DESC LIMIT 1"
+);
 
 pub(super) struct FiledCompileObservation {
     pub(super) issue_id: String,
@@ -586,10 +603,9 @@ pub(super) struct FiledCompileObservation {
 /// observations matter scans all of them.
 fn open_filed_evidence_sql() -> String {
     format!(
-        "SELECT DISTINCT e.issue_id,e.observation_id,lower(p.key)
+        "SELECT DISTINCT e.issue_id,e.observation_id
          FROM main_incident_evidence e
-         JOIN issues i ON i.id=e.issue_id AND i.project_id=e.project_id
-         JOIN projects p ON p.id=e.project_id
+         JOIN issues i ON i.id=e.issue_id AND +i.project_id=e.project_id
          WHERE e.project_id=?1 AND e.filed_at IS NOT NULL AND e.observation_id IS NOT NULL
            AND {OPEN_INCIDENT_ISSUE_SQL}"
     )
@@ -663,16 +679,23 @@ pub(super) async fn filed_compile_observations(
                     .await?;
                 let mut issues_by_observation =
                     std::collections::BTreeMap::<String, Vec<String>>::new();
-                let mut project_key = None;
                 while let Some(row) = evidence.next().await? {
                     issues_by_observation
                         .entry(row.text(1)?)
                         .or_default()
                         .push(row.text(0)?);
-                    project_key.get_or_insert(row.text(2)?);
                 }
                 drop(evidence);
-                let Some(project_key) = project_key else {
+                if issues_by_observation.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let Some(project_key) = crate::storage::query_opt_text_conn(
+                    conn,
+                    "SELECT lower(key) FROM projects WHERE id=?1",
+                    params![project.as_str()],
+                )
+                .await?
+                else {
                     return Ok(Vec::new());
                 };
                 // Sorted as the advisory reads them: newest first, then by
@@ -758,15 +781,15 @@ pub(super) async fn compile_incident_links(
     db.read(|conn| {
         let (project, issue) = (project.clone(), issue.clone());
         Box::pin(async move {
-            let mut rows = conn.query(format!(
-                "SELECT 0,i.id,{OPEN_INCIDENT_ISSUE_SQL} FROM issues i WHERE i.project_id=?1 AND i.id=?2
-                 UNION ALL
-                 SELECT 1,i.id,{OPEN_INCIDENT_ISSUE_SQL} FROM main_incident_fixes f
-                 JOIN issues i ON i.id=f.fix_issue_id
-                 WHERE f.project_id=?1 AND f.incident_issue_id=?2 AND f.cleared_at IS NULL
-                 ORDER BY 1,2"
-            ), params![project.as_str(),issue.as_str()]).await?;
-            let Some(incident) = rows.next().await? else { return Ok(None) };
+            let mut rows = conn
+                .query(
+                    compile_incident_owners_sql(),
+                    params![project.as_str(), issue.as_str()],
+                )
+                .await?;
+            let Some(incident) = rows.next().await? else {
+                return Ok(None);
+            };
             if incident.i64(0)? != 0 || incident.i64(2)? == 0 {
                 return Ok(None);
             }
@@ -776,32 +799,53 @@ pub(super) async fn compile_incident_links(
             while let Some(fix) = rows.next().await? {
                 let id = fix.text(1)?;
                 if fix.i64(2)? != 0 {
-                    fixes.push(relations::issue_uri_for_id(conn,&id).await?);
+                    fixes.push(relations::issue_uri_for_id(conn, &id).await?);
                 }
                 owners.push(id);
             }
             fixes.sort_unstable();
             let owners = serde_json::to_string(&owners).map_err(|e| DbError::Row(e.to_string()))?;
-            let mut rows = conn.query(
-                "SELECT DISTINCT m.merged_commit FROM merge_requests m
+            let mut rows = conn
+                .query(
+                    "SELECT DISTINCT m.merged_commit FROM merge_requests m
                  LEFT JOIN jobs j ON j.project_id=m.project_id AND j.id=COALESCE(
                      (SELECT a.parent_job_id FROM action_runs a WHERE a.id=m.job_id),m.job_id)
                  WHERE m.project_id=?1 AND m.status='merged'
                    AND m.merged_commit IS NOT NULL
                    AND COALESCE(m.issue_id,j.issue_id) IN (SELECT value FROM json_each(?2))
                  ORDER BY m.merged_commit LIMIT 129",
-                params![project.as_str(),owners.as_str()],
-            ).await?;
+                    params![project.as_str(), owners.as_str()],
+                )
+                .await?;
             let mut landings = Vec::new();
             while let Some(row) = rows.next().await? {
                 landings.push(row.text(0)?);
                 if landings.len() > 128 {
-                    return Err(DbError::Row("repair landings exceeded the advisory bound".into()));
+                    return Err(DbError::Row(
+                        "repair landings exceeded the advisory bound".into(),
+                    ));
                 }
             }
-            Ok(Some(CompileIncidentLinks { uri,fixes,landings }))
+            Ok(Some(CompileIncidentLinks {
+                uri,
+                fixes,
+                landings,
+            }))
         })
-    }).await
+    })
+    .await
+}
+
+/// The incident issue `?2` and its stamped fixes, each with whether it is open.
+fn compile_incident_owners_sql() -> String {
+    format!(
+        "SELECT 0,i.id,{OPEN_INCIDENT_ISSUE_SQL} FROM issues i WHERE +i.project_id=?1 AND i.id=?2
+         UNION ALL
+         SELECT 1,i.id,{OPEN_INCIDENT_ISSUE_SQL} FROM main_incident_fixes f
+         JOIN issues i ON i.id=f.fix_issue_id
+         WHERE f.project_id=?1 AND f.incident_issue_id=?2 AND f.cleared_at IS NULL
+         ORDER BY 1,2"
+    )
 }
 
 fn signature_change_note(prior: &OpenIdentityIncident, draft: &IncidentDraft) -> String {
@@ -847,11 +891,7 @@ pub(super) async fn linked_issue_uri(
                 return Ok(None);
             };
             let mut rows = conn
-                .query(
-                    "SELECT p.key,i.number FROM issues i JOIN projects p ON p.id=i.project_id
-                 WHERE i.id=?1 AND i.project_id=?2",
-                    params![issue_id, project_id],
-                )
+                .query(LINKED_ISSUE_KEY_SQL, params![issue_id, project_id])
                 .await?;
             rows.next()
                 .await?
@@ -868,6 +908,27 @@ pub(super) async fn linked_issue_uri(
     .await
 }
 
+const LINKED_ISSUE_KEY_SQL: &str = "SELECT p.key,i.number FROM issues i
+     JOIN projects p ON p.id=i.project_id WHERE i.id=?1 AND +i.project_id=?2";
+
+const LEGACY_INFRASTRUCTURE_OWNER_SQL: &str = concat!(
+    "SELECT DISTINCT i.id,i.number FROM main_incidents m
+     JOIN issues i ON i.id=m.issue_id AND +i.project_id=m.project_id
+     WHERE m.project_id=?1 AND m.class='infrastructure' AND m.identity=?2
+       AND m.signature NOT LIKE 'infra-shape-v1:%'
+       AND i.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ")
+       AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
+       AND NOT EXISTS (
+           SELECT 1 FROM main_incidents s
+           WHERE s.project_id=m.project_id AND s.issue_id=m.issue_id
+             AND s.class=m.class AND s.identity=m.identity
+             AND s.signature LIKE 'infra-shape-v1:%'
+       )
+     ORDER BY i.number,i.id LIMIT 1"
+);
+
 /// Legacy prose ownership is upgraded once, within the filing transaction.
 /// An issue that already owns a structured shape cannot claim another through
 /// its old row. Duplicate legacy owners choose the lowest open issue number,
@@ -883,23 +944,7 @@ async fn legacy_infrastructure_owner_conn(
     }
     let mut rows = conn
         .query(
-            concat!(
-                "SELECT DISTINCT i.id,i.number FROM main_incidents m
-         JOIN issues i ON i.id=m.issue_id AND i.project_id=m.project_id
-         WHERE m.project_id=?1 AND m.class='infrastructure' AND m.identity=?2
-           AND m.signature NOT LIKE 'infra-shape-v1:%'
-           AND i.status NOT IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ")
-           AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
-           AND NOT EXISTS (
-               SELECT 1 FROM main_incidents s
-               WHERE s.project_id=m.project_id AND s.issue_id=m.issue_id
-                 AND s.class=m.class AND s.identity=m.identity
-                 AND s.signature LIKE 'infra-shape-v1:%'
-           )
-         ORDER BY i.number,i.id LIMIT 1"
-            ),
+            LEGACY_INFRASTRUCTURE_OWNER_SQL,
             params![project_id, draft.identity.as_str()],
         )
         .await?;
@@ -1093,6 +1138,9 @@ async fn file_conn(
     Ok(Some(IncidentLink { issue_uri, created }))
 }
 
+const ISSUE_RESOLUTION_SQL: &str = "SELECT status, COALESCE(closed_at, done_at), merged_at
+     FROM issues WHERE id=?1 AND +project_id=?2";
+
 async fn issue_accepts_evidence(
     conn: &TrackedConnection,
     project_id: &str,
@@ -1100,10 +1148,7 @@ async fn issue_accepts_evidence(
     observed_at: Option<i64>,
 ) -> DbResult<bool> {
     let mut rows = conn
-        .query(
-            "SELECT status, COALESCE(closed_at, done_at), merged_at FROM issues WHERE id=?1 AND project_id=?2",
-            params![id, project_id],
-        )
+        .query(ISSUE_RESOLUTION_SQL, params![id, project_id])
         .await?;
     let Some(row) = rows.next().await? else {
         return Ok(false);
@@ -2347,6 +2392,74 @@ mod filed_compile_observation_tests {
             .unwrap();
         let error = filed(&db, &["c1"]).await.unwrap_err();
         assert!(error.to_string().contains("advisory bound"), "{error}");
+    }
+
+    /// Every read that finds an issue by id beside its project seeks the
+    /// primary key, never a project-prefixed index of `issues`.
+    #[tokio::test]
+    async fn every_issue_lookup_seeks_its_id() {
+        use cairn_db::turso::Value;
+        let (_temp, db) = fixture().await;
+        let text = |v: &str| Value::Text(v.into());
+        let reads: [(&str, String, Vec<Value>); 8] = [
+            (
+                "covering generation",
+                COVERING_GENERATION_SQL.into(),
+                vec![text("p"), text("fp"), Value::Integer(1)],
+            ),
+            (
+                "identity owner",
+                open_identity_incident_sql(),
+                vec![text("p"), text("test-failure"), text("crate::t")],
+            ),
+            (
+                "open repair",
+                OPEN_REPAIR_SQL.into(),
+                vec![
+                    text("p"),
+                    text("o"),
+                    text("cairn://p/proj/check-observations/o"),
+                ],
+            ),
+            ("filed evidence", open_filed_evidence_sql(), vec![text("p")]),
+            (
+                "compile owners",
+                compile_incident_owners_sql(),
+                vec![text("p"), text("open-a")],
+            ),
+            (
+                "linked issue key",
+                LINKED_ISSUE_KEY_SQL.into(),
+                vec![text("open-a"), text("p")],
+            ),
+            (
+                "legacy infrastructure owner",
+                LEGACY_INFRASTRUCTURE_OWNER_SQL.into(),
+                vec![text("p"), text("lane")],
+            ),
+            (
+                "issue resolution",
+                ISSUE_RESOLUTION_SQL.into(),
+                vec![text("open-a"), text("p")],
+            ),
+        ];
+        for (name, sql, binds) in reads {
+            let plan = db
+                .query_all(format!("EXPLAIN QUERY PLAN {sql}"), binds, |row| {
+                    row.text(3)
+                })
+                .await
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("sqlite_autoindex_issues_1 (id=?)")),
+                "{name}: {plan:#?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.contains("idx_issues_project")),
+                "{name}: {plan:#?}"
+            );
+        }
     }
 
     #[tokio::test]
