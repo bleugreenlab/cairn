@@ -210,6 +210,13 @@ mod tests {
             state_reason: None,
             state_since_ms: at,
             owner_batch_id: None,
+            publication_id: None,
+            execution_id: None,
+            node_id: None,
+            submission_id: None,
+            wait: None,
+            wait_since_ms: None,
+            wait_notified_ms: None,
         }
     }
 

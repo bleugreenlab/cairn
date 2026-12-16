@@ -1,4 +1,4 @@
-//! The merge queue coordinator's pure core (docs/checks.md, "Merge queue").
+//! The merge queue coordinator (docs/checks.md, "Merge queue").
 //!
 //! The queue's durable state lives in `cairn_db::storage::merge_queue`. This
 //! module decides what that state should become: which checked-in heads form
@@ -6,10 +6,22 @@
 //! size adapts ([`BatchSizing`]), which heads combine textually onto the
 //! exact base ([`screen`]), which lanes and pool a candidate's diff needs
 //! ([`scope`]), and the sealed tree the queue tests and publishes ([`seal`]).
-//! None of it performs a transition, files a check or publishes; the effect
-//! driver that does is wired separately, behind the project's opt-in.
+//!
+//! Its boundaries: the harness checks heads in and withdraws them
+//! ([`check_in`]), the base-merge policy gates check-in and publication
+//! ([`policy`]), siblings are reached through installed [`ports`] whose real
+//! delegates are [`adapters`], and lane observations are read as verdicts and
+//! failure identities ([`evidence`]). The effect driver that runs a batch
+//! end to end is wired separately, behind the project's opt-in and
+//! [`ports::capabilities`].
 
+pub mod adapters;
+pub mod check_in;
+pub mod evidence;
 pub mod planner;
+pub mod policy;
+pub mod ports;
+pub mod regenerator;
 pub mod scope;
 pub mod screen;
 pub mod seal;

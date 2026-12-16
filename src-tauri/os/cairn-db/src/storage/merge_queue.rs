@@ -102,6 +102,33 @@ text_enum!(
 );
 
 text_enum!(
+    /// The operational wait a queued entry stands in. A wait is never a
+    /// verdict, and never withdraws the entry or its authorization.
+    EntryWait {
+        /// The base-merge policy does not let the queue land.
+        PolicyBlocked => "policy_blocked",
+        /// A platform lane it needs cannot be placed.
+        AwaitingPlatform => "awaiting_platform",
+        /// Its batch's lanes cannot all be placed at once.
+        AwaitingPlacement => "awaiting_placement",
+        /// A live batch holds an identifier rule it touches.
+        IdentifierRules => "identifier_rules",
+        /// Held for the coalescing window to gather a fuller batch.
+        Coalescing => "coalescing",
+    }
+);
+
+text_enum!(
+    /// Where a recovery incident stands.
+    IncidentState {
+        Open => "open",
+        /// The breaker's round bound was reached; a person was asked.
+        Escalated => "escalated",
+        Resolved => "resolved",
+    }
+);
+
+text_enum!(
     /// The admission pool a batch runs in. Pool M runs declared fast lanes and
     /// never waits on Pool H.
     Pool {
@@ -213,6 +240,12 @@ pub struct NewEntry {
     /// time carries forward.
     pub reentry_of: Option<String>,
     pub fix_round: i64,
+    /// The harness publication, execution and node that asked for the head.
+    pub publication_id: Option<String>,
+    pub execution_id: Option<String>,
+    pub node_id: Option<String>,
+    /// The harness submission the head came from.
+    pub submission_id: Option<String>,
     pub now_ms: i64,
 }
 
@@ -240,12 +273,22 @@ pub struct QueueEntry {
     /// The batch holding a batched entry's claim, the only one that may
     /// settle it. `None` exactly when the entry is not batched.
     pub owner_batch_id: Option<String>,
+    pub publication_id: Option<String>,
+    pub execution_id: Option<String>,
+    pub node_id: Option<String>,
+    pub submission_id: Option<String>,
+    /// The wait the entry stands in, cleared whenever its state changes.
+    pub wait: Option<EntryWait>,
+    pub wait_since_ms: Option<i64>,
+    /// When the wait's owner was last told of it.
+    pub wait_notified_ms: Option<i64>,
 }
 
 const ENTRY_COLUMNS: &str = "id, project_id, issue_id, branch, head_sha, authorization_ref, \
      priority, risk_tier, risk_reason, scope_json, evaluated_base_sha, quarantine_ref, \
      reentry_of, fix_round, checked_in_at_ms, first_checked_in_at_ms, state, state_reason, \
-     state_since_ms, owner_batch_id";
+     state_since_ms, owner_batch_id, publication_id, execution_id, node_id, submission_id, \
+     wait, wait_since_ms, wait_notified_ms";
 
 fn map_entry(row: &turso::Row) -> DbResult<QueueEntry> {
     Ok(QueueEntry {
@@ -269,6 +312,16 @@ fn map_entry(row: &turso::Row) -> DbResult<QueueEntry> {
         state_reason: row.opt_text(17)?,
         state_since_ms: row.i64(18)?,
         owner_batch_id: row.opt_text(19)?,
+        publication_id: row.opt_text(20)?,
+        execution_id: row.opt_text(21)?,
+        node_id: row.opt_text(22)?,
+        submission_id: row.opt_text(23)?,
+        wait: row
+            .opt_text(24)?
+            .map(|wait| EntryWait::parse(&wait))
+            .transpose()?,
+        wait_since_ms: row.opt_i64(25)?,
+        wait_notified_ms: row.opt_i64(26)?,
     })
 }
 
@@ -369,6 +422,30 @@ fn map_batch(row: &turso::Row) -> DbResult<QueueBatch> {
 /// opens its fix. A transition may owe one only for an entry it ejects.
 pub const CONFIRMED_EJECTION: &str = "confirmed_ejection";
 
+/// The outbox kind that owes the cancellation of a batch's open lanes.
+pub const ABORT_BATCH: &str = "abort_batch";
+
+/// Owe a follow-up effect outside a batch transition (a withdrawal's abort).
+/// Deduplicated by `dedupe_key`, like a transition's.
+pub async fn enqueue_outbox(
+    db: &LocalDb,
+    project_id: &str,
+    item: &NewOutboxItem,
+    now_ms: i64,
+) -> DbResult<()> {
+    if item.kind == CONFIRMED_EJECTION {
+        return Err(DbError::internal(
+            "a confirmed ejection is owed only by the transition that ejects",
+        ));
+    }
+    let (project_id, item) = (project_id.to_string(), item.clone());
+    db.write(move |conn| {
+        let (project_id, item) = (project_id.clone(), item.clone());
+        Box::pin(async move { enqueue_outbox_conn(conn, &project_id, &item, now_ms).await })
+    })
+    .await
+}
+
 /// A follow-up effect a transition owes, deduplicated per project by
 /// `dedupe_key` so a replayed transition never owes it twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,7 +523,7 @@ async fn record_event_conn(
     subject_id: &str,
     from: Option<&str>,
     to: &str,
-    wait: Option<BatchWait>,
+    wait: Option<&str>,
     reason: Option<&str>,
     at_ms: i64,
 ) -> DbResult<()> {
@@ -460,7 +537,7 @@ async fn record_event_conn(
             text(subject_id),
             opt_text(from),
             text(to),
-            opt_text(wait.map(BatchWait::as_str)),
+            opt_text(wait),
             opt_text(reason),
             Value::Integer(at_ms),
         ],
@@ -621,7 +698,8 @@ async fn set_entry_state_conn(
     let changed = conn
         .execute(
             "UPDATE merge_queue_entries SET state = ?1, owner_batch_id = ?2, state_reason = ?3, \
-             state_since_ms = ?4, updated_ms = ?4 \
+             state_since_ms = ?4, updated_ms = ?4, wait = NULL, wait_since_ms = NULL, \
+             wait_notified_ms = NULL \
              WHERE id = ?5 AND state = ?6 AND owner_batch_id IS ?7",
             vec![
                 text(to.as_str()),
@@ -655,102 +733,127 @@ async fn set_entry_state_conn(
     .await
 }
 
-/// Check an authorized exact head into the queue. Idempotent for the same
-/// head; a PR active at another head is refused until that entry leaves.
+/// Check an authorized exact head into the queue in its own transaction.
 pub async fn check_in(db: &LocalDb, entry: &NewEntry) -> DbResult<CheckIn> {
     let entry = entry.clone();
     db.write(move |conn| {
         let entry = entry.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT id, head_sha FROM merge_queue_entries \
-                     WHERE project_id = ?1 AND issue_id = ?2 AND state IN ('queued', 'batched')",
-                    vec![text(&entry.project_id), text(&entry.issue_id)],
-                )
-                .await?;
-            if let Some(row) = rows.next().await? {
-                let (entry_id, head_sha) = (row.text(0)?, row.text(1)?);
-                return Ok(if head_sha == entry.head_sha {
-                    CheckIn::AlreadyActive(entry_id)
-                } else {
-                    CheckIn::ActiveAtOtherHead { entry_id, head_sha }
-                });
-            }
-            drop(rows);
-            let first_checked_in_at_ms = match &entry.reentry_of {
-                Some(previous) => match entry_conn(conn, previous).await? {
-                    Some(previous)
-                        if previous.project_id == entry.project_id
-                            && previous.issue_id == entry.issue_id =>
-                    {
-                        previous.first_checked_in_at_ms
-                    }
-                    _ => {
-                        let refusal = format!("merge queue re-entry {previous} is another PR's");
-                        return Err(DbError::internal(refusal));
-                    }
-                },
-                None => entry.now_ms,
-            };
-            let id = uuid::Uuid::new_v4().to_string();
-            conn.execute(
-                "INSERT INTO merge_queue_entries (id, project_id, issue_id, branch, head_sha, \
-                 authorization_ref, priority, risk_tier, risk_reason, scope_json, reentry_of, \
-                 fix_round, checked_in_at_ms, first_checked_in_at_ms, state, state_since_ms, \
-                 updated_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued', \
-                 ?13, ?13)",
-                vec![
-                    text(&id),
-                    text(&entry.project_id),
-                    text(&entry.issue_id),
-                    text(&entry.branch),
-                    text(&entry.head_sha),
-                    text(&entry.authorization_ref),
-                    text(entry.priority.as_str()),
-                    text(entry.risk_tier.as_str()),
-                    opt_text(entry.risk_reason.as_deref()),
-                    opt_text(entry.scope_json.as_deref()),
-                    opt_text(entry.reentry_of.as_deref()),
-                    Value::Integer(entry.fix_round),
-                    Value::Integer(entry.now_ms),
-                    Value::Integer(first_checked_in_at_ms),
-                ],
-            )
-            .await?;
-            record_event_conn(
-                conn,
-                &entry.project_id,
-                "entry",
-                &id,
-                None,
-                EntryState::Queued.as_str(),
-                None,
-                None,
-                entry.now_ms,
-            )
-            .await?;
-            Ok(CheckIn::Inserted(id))
-        })
+        Box::pin(async move { check_in_tx(conn, &entry).await })
     })
     .await
+}
+
+/// Check an authorized exact head into the queue inside the caller's
+/// transaction, so the check-in commits or rolls back with the caller's own
+/// writes. Idempotent for the same head; a PR active at another head is
+/// refused until that entry leaves.
+pub async fn check_in_tx(conn: &TrackedConnection, entry: &NewEntry) -> DbResult<CheckIn> {
+    let mut rows = conn
+        .query(
+            "SELECT id, head_sha FROM merge_queue_entries \
+             WHERE project_id = ?1 AND issue_id = ?2 AND state IN ('queued', 'batched')",
+            vec![text(&entry.project_id), text(&entry.issue_id)],
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        let (entry_id, head_sha) = (row.text(0)?, row.text(1)?);
+        return Ok(if head_sha == entry.head_sha {
+            CheckIn::AlreadyActive(entry_id)
+        } else {
+            CheckIn::ActiveAtOtherHead { entry_id, head_sha }
+        });
+    }
+    drop(rows);
+    let first_checked_in_at_ms = match &entry.reentry_of {
+        Some(previous) => match entry_conn(conn, previous).await? {
+            Some(previous)
+                if previous.project_id == entry.project_id
+                    && previous.issue_id == entry.issue_id =>
+            {
+                previous.first_checked_in_at_ms
+            }
+            _ => {
+                let refusal = format!("merge queue re-entry {previous} is another PR's");
+                return Err(DbError::internal(refusal));
+            }
+        },
+        None => entry.now_ms,
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO merge_queue_entries (id, project_id, issue_id, branch, head_sha, \
+         authorization_ref, priority, risk_tier, risk_reason, scope_json, reentry_of, \
+         fix_round, checked_in_at_ms, first_checked_in_at_ms, state, state_since_ms, \
+         updated_ms, publication_id, execution_id, node_id, submission_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued', \
+         ?13, ?13, ?15, ?16, ?17, ?18)",
+        vec![
+            text(&id),
+            text(&entry.project_id),
+            text(&entry.issue_id),
+            text(&entry.branch),
+            text(&entry.head_sha),
+            text(&entry.authorization_ref),
+            text(entry.priority.as_str()),
+            text(entry.risk_tier.as_str()),
+            opt_text(entry.risk_reason.as_deref()),
+            opt_text(entry.scope_json.as_deref()),
+            opt_text(entry.reentry_of.as_deref()),
+            Value::Integer(entry.fix_round),
+            Value::Integer(entry.now_ms),
+            Value::Integer(first_checked_in_at_ms),
+            opt_text(entry.publication_id.as_deref()),
+            opt_text(entry.execution_id.as_deref()),
+            opt_text(entry.node_id.as_deref()),
+            opt_text(entry.submission_id.as_deref()),
+        ],
+    )
+    .await?;
+    record_event_conn(
+        conn,
+        &entry.project_id,
+        "entry",
+        &id,
+        None,
+        EntryState::Queued.as_str(),
+        None,
+        None,
+        entry.now_ms,
+    )
+    .await?;
+    Ok(CheckIn::Inserted(id))
 }
 
 /// How a withdrawal ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Withdrawal {
-    /// Withdrawn. `live_batch` names the live batch it was a member of, which
-    /// the coordinator must abort: the candidate no longer has its authority.
+    /// Withdrawn. `live_batch` names the live batch it was a member of, whose
+    /// abort the withdrawal owes through the outbox ([`abort_batch_key`]),
+    /// written in the same transaction: the candidate no longer has its
+    /// authority.
     Withdrawn {
         live_batch: Option<String>,
+    },
+    /// The entry's batch was admitted to publication before this withdrawal
+    /// ([`admit_publication`]), so the publication is ordered first and the
+    /// entry is unchanged. Its landing outcome follows; a withdrawal after a
+    /// publication that did not land applies.
+    Publishing {
+        batch_id: String,
     },
     /// Already out of the queue; nothing changed.
     AlreadyInactive(EntryState),
     Unknown,
 }
 
-/// Withdraw an entry. Idempotent.
+/// The outbox key of the abort owed for `batch_id`, one per batch.
+pub fn abort_batch_key(batch_id: &str) -> String {
+    format!("{ABORT_BATCH}:{batch_id}")
+}
+
+/// Withdraw an entry. Idempotent. A withdrawal from a live batch owes that
+/// batch's abort in the same transaction, so no crash can leave the entry
+/// withdrawn and the abort unowed.
 pub async fn withdraw(
     db: &LocalDb,
     entry_id: &str,
@@ -768,6 +871,16 @@ pub async fn withdraw(
                 return Ok(Withdrawal::AlreadyInactive(entry.state));
             }
             let live_batch = entry.owner_batch_id.clone();
+            if let Some(batch_id) = &live_batch {
+                let publishing = batch_conn(conn, batch_id).await?.is_some_and(|batch| {
+                    !batch.state.is_terminal() && batch.wait == Some(BatchWait::Publishing)
+                });
+                if publishing {
+                    return Ok(Withdrawal::Publishing {
+                        batch_id: batch_id.clone(),
+                    });
+                }
+            }
             set_entry_state_conn(
                 conn,
                 &entry,
@@ -777,10 +890,230 @@ pub async fn withdraw(
                 now_ms,
             )
             .await?;
+            if let Some(batch_id) = &live_batch {
+                enqueue_outbox_conn(
+                    conn,
+                    &entry.project_id,
+                    &NewOutboxItem {
+                        dedupe_key: abort_batch_key(batch_id),
+                        kind: ABORT_BATCH.to_string(),
+                        subject_id: batch_id.clone(),
+                        payload_json: format!(r#"{{"reason":"withdrawn:{}"}}"#, reason.as_str()),
+                    },
+                    now_ms,
+                )
+                .await?;
+            }
             Ok(Withdrawal::Withdrawn { live_batch })
         })
     })
     .await
+}
+
+/// Whether a batch was admitted to publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicationAdmission {
+    /// Admitted under `policy_json`, the stored base-merge policy the gate
+    /// read in the admitting transaction. The batch now waits `publishing`.
+    Admitted {
+        generation: i64,
+        policy_json: Option<String>,
+    },
+    /// Not admitted; nothing changed.
+    Refused(String),
+}
+
+/// The stored base-merge policy (`None`: the project has none) decides
+/// whether the queue may land: `Err` names why not.
+pub type PolicyOpen = std::sync::Arc<dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync>;
+
+/// Admit batch `batch_id` to publication as attempt `publication_id`: the one
+/// point publication is ordered against withdrawal and the base-merge policy.
+/// In one transaction it checks the batch is live and not already publishing,
+/// that each `(entry_id, head_sha)` in `members` is still batched by it at
+/// that head with an authorization, and that `policy_open` accepts the
+/// project's stored policy, then marks the batch `publishing` and records the
+/// attempt as its `publication_ref`. A withdrawal or policy change that
+/// committed earlier refuses here; one that commits later is ordered after the
+/// publication (a withdrawal answers [`Withdrawal::Publishing`]). The recorded
+/// attempt is what lets an admission a crash left behind be reconciled against
+/// the attempt's journal ([`publishing_batches`]).
+pub async fn admit_publication(
+    db: &LocalDb,
+    batch_id: &str,
+    publication_id: &str,
+    members: Vec<(String, String)>,
+    policy_open: PolicyOpen,
+    now_ms: i64,
+) -> DbResult<PublicationAdmission> {
+    let (batch_id, publication_id) = (batch_id.to_string(), publication_id.to_string());
+    db.write(move |conn| {
+        let (batch_id, publication_id, members, policy_open) = (
+            batch_id.clone(),
+            publication_id.clone(),
+            members.clone(),
+            policy_open.clone(),
+        );
+        Box::pin(async move {
+            let refused = |why: String| Ok(PublicationAdmission::Refused(why));
+            let Some(batch) = batch_conn(conn, &batch_id).await? else {
+                return refused("the batch no longer exists".to_string());
+            };
+            if batch.state.is_terminal() {
+                return refused(format!("the batch is already {}", batch.state.as_str()));
+            }
+            if batch.wait == Some(BatchWait::Publishing) {
+                return refused("the batch is already being published".to_string());
+            }
+            if members.is_empty() {
+                return refused("the candidate seals no member".to_string());
+            }
+            let held = member_ids_conn(conn, &batch_id).await?;
+            for (entry_id, head_sha) in &members {
+                if !held.contains(entry_id) {
+                    return refused(format!("entry {entry_id} is not a member of the batch"));
+                }
+                let Some(entry) = entry_conn(conn, entry_id).await? else {
+                    return refused(format!("entry {entry_id} no longer exists"));
+                };
+                if entry.state != EntryState::Batched
+                    || entry.owner_batch_id.as_deref() != Some(batch_id.as_str())
+                {
+                    return refused(format!(
+                        "entry {entry_id} is {} held by {}, not batched by this batch",
+                        entry.state.as_str(),
+                        entry.owner_batch_id.as_deref().unwrap_or("no batch")
+                    ));
+                }
+                if entry.head_sha != *head_sha {
+                    return refused(format!(
+                        "entry {entry_id}'s head is {}, not the sealed {head_sha}",
+                        entry.head_sha
+                    ));
+                }
+                if entry.authorization_ref.is_empty() {
+                    return refused(format!("entry {entry_id} holds no authorization"));
+                }
+            }
+            let mut rows = conn
+                .query(
+                    "SELECT human_base_merge_policy FROM projects WHERE id = ?1",
+                    vec![text(&batch.project_id)],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return refused(format!("project {} is gone", batch.project_id));
+            };
+            let policy_json = row.opt_text(0)?;
+            drop(rows);
+            if let Err(why) = policy_open(policy_json.as_deref()) {
+                return refused(why);
+            }
+            let generation = set_batch_wait_conn(
+                conn,
+                &batch,
+                Some(BatchWait::Publishing),
+                Some(&publication_id),
+                now_ms,
+            )
+            .await?;
+            Ok(PublicationAdmission::Admitted {
+                generation,
+                policy_json,
+            })
+        })
+    })
+    .await
+}
+
+/// Release batch `batch_id`'s admission to publication as attempt
+/// `publication_id`, after that attempt published nothing (refused, stale,
+/// never sent, or settled not landed), so its members may be withdrawn and it
+/// may be published again. `false` when the batch is finished, is not
+/// publishing, or is publishing as another attempt.
+pub async fn release_publication(
+    db: &LocalDb,
+    batch_id: &str,
+    publication_id: &str,
+    now_ms: i64,
+) -> DbResult<bool> {
+    let (batch_id, publication_id) = (batch_id.to_string(), publication_id.to_string());
+    db.write(move |conn| {
+        let (batch_id, publication_id) = (batch_id.clone(), publication_id.clone());
+        Box::pin(async move {
+            let Some(batch) = batch_conn(conn, &batch_id).await? else {
+                return Ok(false);
+            };
+            if batch.state.is_terminal()
+                || batch.wait != Some(BatchWait::Publishing)
+                || batch.publication_ref.as_deref() != Some(publication_id.as_str())
+            {
+                return Ok(false);
+            }
+            set_batch_wait_conn(conn, &batch, None, None, now_ms).await?;
+            Ok(true)
+        })
+    })
+    .await
+}
+
+/// Every live batch admitted to publication, across projects: each names the
+/// attempt it was admitted as in `publication_ref`.
+pub async fn publishing_batches(db: &LocalDb) -> DbResult<Vec<QueueBatch>> {
+    db.query_all(
+        format!(
+            "SELECT {BATCH_COLUMNS} FROM merge_queue_batches \
+             WHERE wait = 'publishing' AND state NOT IN ('landed', 'ejected', 'aborted') \
+             ORDER BY id"
+        ),
+        Vec::<Value>::new(),
+        map_batch,
+    )
+    .await
+}
+
+/// Set a live batch's wait to `wait` in its current state, advancing its
+/// claim generation and recording the event. `publication_ref`, when given,
+/// replaces the batch's recorded publication attempt.
+async fn set_batch_wait_conn(
+    conn: &TrackedConnection,
+    batch: &QueueBatch,
+    wait: Option<BatchWait>,
+    publication_ref: Option<&str>,
+    now_ms: i64,
+) -> DbResult<i64> {
+    let generation = batch.claim_generation + 1;
+    conn.execute(
+        "UPDATE merge_queue_batches SET wait = ?1, claim_generation = ?2, updated_ms = ?3, \
+         publication_ref = COALESCE(?6, publication_ref) \
+         WHERE id = ?4 AND claim_generation = ?5",
+        vec![
+            opt_text(wait.map(BatchWait::as_str)),
+            Value::Integer(generation),
+            Value::Integer(now_ms),
+            text(&batch.id),
+            Value::Integer(batch.claim_generation),
+            opt_text(publication_ref),
+        ],
+    )
+    .await?;
+    record_event_conn(
+        conn,
+        &batch.project_id,
+        "batch",
+        &batch.id,
+        Some(batch.state.as_str()),
+        batch.state.as_str(),
+        wait.map(BatchWait::as_str),
+        Some(if wait.is_some() {
+            "publication admitted"
+        } else {
+            "publication released"
+        }),
+        now_ms,
+    )
+    .await?;
+    Ok(generation)
 }
 
 /// Assemble a batch and claim its members in one transaction. An ordinary or
@@ -1094,7 +1427,7 @@ pub async fn transition_batch(db: &LocalDb, transition: &BatchTransition) -> DbR
                 &batch.id,
                 Some(batch.state.as_str()),
                 t.to.as_str(),
-                t.wait,
+                t.wait.map(BatchWait::as_str),
                 t.reason.as_deref(),
                 t.now_ms,
             )
@@ -1359,6 +1692,23 @@ pub async fn due_outbox(db: &LocalDb, now_ms: i64, limit: usize) -> DbResult<Vec
     .await
 }
 
+/// Mark the outbox item `dedupe_key` of `project_id` delivered, for an effect
+/// delivered eagerly by the writer that owed it. Idempotent.
+pub async fn mark_outbox_delivered_by_key(
+    db: &LocalDb,
+    project_id: &str,
+    dedupe_key: &str,
+    now_ms: i64,
+) -> DbResult<()> {
+    db.execute(
+        "UPDATE merge_queue_outbox SET delivered_at_ms = ?1, attempts = attempts + 1 \
+         WHERE project_id = ?2 AND dedupe_key = ?3 AND delivered_at_ms IS NULL",
+        vec![Value::Integer(now_ms), text(project_id), text(dedupe_key)],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Mark an outbox item delivered. Idempotent.
 pub async fn mark_outbox_delivered(db: &LocalDb, id: i64, now_ms: i64) -> DbResult<()> {
     db.execute(
@@ -1415,6 +1765,253 @@ pub async fn set_batch_cap(db: &LocalDb, project_id: &str, cap: i64, now_ms: i64
     Ok(())
 }
 
+/// Put an active entry in `wait`, or take it out of any with `None`. A change
+/// starts the wait's clock, clears its last notice, and appends an entry event
+/// naming the wait; setting the wait it already stands in changes nothing.
+/// False when the entry is unknown or no longer active.
+pub async fn set_entry_wait(
+    db: &LocalDb,
+    entry_id: &str,
+    wait: Option<EntryWait>,
+    now_ms: i64,
+) -> DbResult<bool> {
+    let entry_id = entry_id.to_string();
+    db.write(move |conn| {
+        let entry_id = entry_id.clone();
+        Box::pin(async move {
+            let Some(entry) = entry_conn(conn, &entry_id).await? else {
+                return Ok(false);
+            };
+            if !entry.state.is_active() {
+                return Ok(false);
+            }
+            set_entry_wait_conn(conn, &entry, wait, now_ms).await?;
+            Ok(true)
+        })
+    })
+    .await
+}
+
+async fn set_entry_wait_conn(
+    conn: &TrackedConnection,
+    entry: &QueueEntry,
+    wait: Option<EntryWait>,
+    now_ms: i64,
+) -> DbResult<()> {
+    if entry.wait == wait {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE merge_queue_entries SET wait = ?1, wait_since_ms = ?2, wait_notified_ms = NULL, \
+         updated_ms = ?3 WHERE id = ?4",
+        vec![
+            opt_text(wait.map(EntryWait::as_str)),
+            wait.map_or(Value::Null, |_| Value::Integer(now_ms)),
+            Value::Integer(now_ms),
+            text(&entry.id),
+        ],
+    )
+    .await?;
+    record_event_conn(
+        conn,
+        &entry.project_id,
+        "entry",
+        &entry.id,
+        Some(entry.state.as_str()),
+        entry.state.as_str(),
+        wait.map(EntryWait::as_str),
+        Some("wait"),
+        now_ms,
+    )
+    .await
+}
+
+/// Stand every active entry of a project in the policy-blocked wait, in one
+/// transaction. Rows are neither withdrawn nor re-authorized: each keeps its
+/// frozen authorization for when the policy lets the queue land again.
+/// Returns how many entries moved into the wait.
+pub async fn mark_policy_blocked(db: &LocalDb, project_id: &str, now_ms: i64) -> DbResult<usize> {
+    let project_id = project_id.to_string();
+    db.write(move |conn| {
+        let project_id = project_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    format!(
+                        "SELECT {ENTRY_COLUMNS} FROM merge_queue_entries \
+                         WHERE project_id = ?1 AND state IN ('queued', 'batched') \
+                         ORDER BY checked_in_at_ms, id"
+                    ),
+                    vec![text(&project_id)],
+                )
+                .await?;
+            let mut entries = Vec::new();
+            while let Some(row) = rows.next().await? {
+                entries.push(map_entry(&row)?);
+            }
+            drop(rows);
+            let mut moved = 0;
+            for entry in entries {
+                if entry.wait != Some(EntryWait::PolicyBlocked) {
+                    set_entry_wait_conn(conn, &entry, Some(EntryWait::PolicyBlocked), now_ms)
+                        .await?;
+                    moved += 1;
+                }
+            }
+            Ok(moved)
+        })
+    })
+    .await
+}
+
+/// Record that an entry's wait was told to its owner, so a renotify interval
+/// counts from here. Only the wait the caller told of is stamped.
+pub async fn mark_wait_notified(
+    db: &LocalDb,
+    entry_id: &str,
+    wait: EntryWait,
+    now_ms: i64,
+) -> DbResult<bool> {
+    let changed = db
+        .execute(
+            "UPDATE merge_queue_entries SET wait_notified_ms = ?1 WHERE id = ?2 AND wait = ?3",
+            vec![Value::Integer(now_ms), text(entry_id), text(wait.as_str())],
+        )
+        .await?;
+    Ok(changed == 1)
+}
+
+/// One recovery incident: the breaker's persisted count of fix rounds spent
+/// on a failure signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueIncident {
+    pub id: String,
+    pub project_id: String,
+    pub signature_json: String,
+    pub opened_at_ms: i64,
+    pub rounds: i64,
+    pub state: IncidentState,
+    pub escalated_at_ms: Option<i64>,
+    pub updated_ms: i64,
+}
+
+const INCIDENT_COLUMNS: &str =
+    "id, project_id, signature_json, opened_at_ms, rounds, state, escalated_at_ms, updated_ms";
+
+fn map_incident(row: &turso::Row) -> DbResult<QueueIncident> {
+    Ok(QueueIncident {
+        id: row.text(0)?,
+        project_id: row.text(1)?,
+        signature_json: row.text(2)?,
+        opened_at_ms: row.i64(3)?,
+        rounds: row.i64(4)?,
+        state: IncidentState::parse(&row.text(5)?)?,
+        escalated_at_ms: row.opt_i64(6)?,
+        updated_ms: row.i64(7)?,
+    })
+}
+
+/// Open an incident on `signature_json` with no rounds spent.
+pub async fn open_incident(
+    db: &LocalDb,
+    project_id: &str,
+    signature_json: &str,
+    now_ms: i64,
+) -> DbResult<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    db.execute(
+        "INSERT INTO merge_queue_incidents (id, project_id, signature_json, opened_at_ms, rounds, \
+         state, updated_ms) VALUES (?1, ?2, ?3, ?4, 0, 'open', ?4)",
+        vec![
+            text(&id),
+            text(project_id),
+            text(signature_json),
+            Value::Integer(now_ms),
+        ],
+    )
+    .await?;
+    Ok(id)
+}
+
+pub async fn get_incident(db: &LocalDb, incident_id: &str) -> DbResult<Option<QueueIncident>> {
+    db.query_opt(
+        format!("SELECT {INCIDENT_COLUMNS} FROM merge_queue_incidents WHERE id = ?1"),
+        vec![text(incident_id)],
+        map_incident,
+    )
+    .await
+}
+
+/// A project's open incidents, oldest first.
+pub async fn open_incidents(db: &LocalDb, project_id: &str) -> DbResult<Vec<QueueIncident>> {
+    db.query_all(
+        format!(
+            "SELECT {INCIDENT_COLUMNS} FROM merge_queue_incidents \
+             WHERE project_id = ?1 AND state = 'open' ORDER BY opened_at_ms, id"
+        ),
+        vec![text(project_id)],
+        map_incident,
+    )
+    .await
+}
+
+/// Count one more fix round on an open incident and return the new count, or
+/// `None` when the incident is unknown or no longer open.
+pub async fn record_incident_round(
+    db: &LocalDb,
+    incident_id: &str,
+    now_ms: i64,
+) -> DbResult<Option<i64>> {
+    let incident_id = incident_id.to_string();
+    db.write(move |conn| {
+        let incident_id = incident_id.clone();
+        Box::pin(async move {
+            let changed = conn
+                .execute(
+                    "UPDATE merge_queue_incidents SET rounds = rounds + 1, updated_ms = ?1 \
+                     WHERE id = ?2 AND state = 'open'",
+                    vec![Value::Integer(now_ms), text(&incident_id)],
+                )
+                .await?;
+            if changed != 1 {
+                return Ok(None);
+            }
+            let mut rows = conn
+                .query(
+                    "SELECT rounds FROM merge_queue_incidents WHERE id = ?1",
+                    vec![text(&incident_id)],
+                )
+                .await?;
+            rows.next().await?.map(|row| row.i64(0)).transpose()
+        })
+    })
+    .await
+}
+
+/// Move an open incident to `to`. Escalation stamps when it happened. False
+/// when the incident is unknown or already closed.
+pub async fn settle_incident(
+    db: &LocalDb,
+    incident_id: &str,
+    to: IncidentState,
+    now_ms: i64,
+) -> DbResult<bool> {
+    if to == IncidentState::Open {
+        return Err(DbError::internal(
+            "an incident is opened, never settled open",
+        ));
+    }
+    let changed = db
+        .execute(
+            "UPDATE merge_queue_incidents SET state = ?1, updated_ms = ?2, \
+             escalated_at_ms = CASE WHEN ?1 = 'escalated' THEN ?2 ELSE escalated_at_ms END \
+             WHERE id = ?3 AND state = 'open'",
+            vec![text(to.as_str()), Value::Integer(now_ms), text(incident_id)],
+        )
+        .await?;
+    Ok(changed == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,6 +2037,10 @@ mod tests {
             scope_json: None,
             reentry_of: None,
             fix_round: 0,
+            publication_id: None,
+            execution_id: None,
+            node_id: None,
+            submission_id: None,
             now_ms,
         }
     }
@@ -1683,6 +2284,115 @@ mod tests {
             BatchAssembly::Created(id) => id,
             other => panic!("expected a batch, got {other:?}"),
         }
+    }
+
+    fn open_policy(open: bool) -> PolicyOpen {
+        std::sync::Arc::new(move |_| match open {
+            true => Ok(()),
+            false => Err("approval required".into()),
+        })
+    }
+
+    async fn owed_aborts(db: &LocalDb) -> Vec<String> {
+        due_outbox(db, i64::MAX, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.kind == ABORT_BATCH)
+            .map(|item| item.dedupe_key)
+            .collect()
+    }
+
+    /// Admission orders a publication against withdrawal and the policy: a
+    /// withdrawal or closed policy before it refuses it, a withdrawal after it
+    /// leaves the entry to the publication, and releasing the admission lets
+    /// the withdrawal apply, owing the batch's abort in the same transaction.
+    #[tokio::test]
+    async fn publication_admission_orders_withdrawal_and_policy() {
+        let db = db().await;
+        let a = inserted(&db, entry("a", "ha", 1)).await;
+        let b = inserted(&db, entry("b", "hb", 2)).await;
+        let batch = created(&db, ordinary(vec![a.clone(), b.clone()])).await;
+        let members = vec![(a.clone(), "ha".to_string()), (b.clone(), "hb".to_string())];
+
+        assert!(matches!(
+            admit_publication(&db, &batch, "pub-0", members.clone(), open_policy(false), 30)
+                .await
+                .unwrap(),
+            PublicationAdmission::Refused(why) if why == "approval required"
+        ));
+        let stale_head = vec![(a.clone(), "other".to_string())];
+        assert!(matches!(
+            admit_publication(&db, &batch, "pub-0", stale_head, open_policy(true), 30)
+                .await
+                .unwrap(),
+            PublicationAdmission::Refused(_)
+        ));
+
+        assert!(matches!(
+            admit_publication(&db, &batch, "pub-1", members.clone(), open_policy(true), 30)
+                .await
+                .unwrap(),
+            PublicationAdmission::Admitted { .. }
+        ));
+        assert_eq!(
+            publishing_batches(&db)
+                .await
+                .unwrap()
+                .iter()
+                .map(|batch| (batch.id.clone(), batch.publication_ref.clone()))
+                .collect::<Vec<_>>(),
+            vec![(batch.clone(), Some("pub-1".to_string()))]
+        );
+        assert!(matches!(
+            admit_publication(&db, &batch, "pub-2", members.clone(), open_policy(true), 31)
+                .await
+                .unwrap(),
+            PublicationAdmission::Refused(_)
+        ));
+        assert_eq!(
+            withdraw(&db, &a, WithdrawReason::FilerRequested, 32)
+                .await
+                .unwrap(),
+            Withdrawal::Publishing {
+                batch_id: batch.clone()
+            }
+        );
+        assert_eq!(
+            get_entry(&db, &a).await.unwrap().unwrap().state,
+            EntryState::Batched
+        );
+        assert!(owed_aborts(&db).await.is_empty());
+
+        assert!(
+            !release_publication(&db, &batch, "pub-other", 33)
+                .await
+                .unwrap(),
+            "only the admitted attempt releases its admission"
+        );
+        assert!(release_publication(&db, &batch, "pub-1", 33).await.unwrap());
+        assert!(!release_publication(&db, &batch, "pub-1", 34).await.unwrap());
+        assert!(publishing_batches(&db).await.unwrap().is_empty());
+        assert_eq!(
+            withdraw(&db, &a, WithdrawReason::FilerRequested, 35)
+                .await
+                .unwrap(),
+            Withdrawal::Withdrawn {
+                live_batch: Some(batch.clone())
+            }
+        );
+        assert_eq!(owed_aborts(&db).await, vec![abort_batch_key(&batch)]);
+        assert!(matches!(
+            admit_publication(&db, &batch, "pub-3", members, open_policy(true), 36)
+                .await
+                .unwrap(),
+            PublicationAdmission::Refused(why) if why.contains(&a)
+        ));
+
+        mark_outbox_delivered_by_key(&db, "project", &abort_batch_key(&batch), 37)
+            .await
+            .unwrap();
+        assert!(owed_aborts(&db).await.is_empty());
     }
 
     fn recovery(purpose: BatchPurpose, parent: &str, base: &str, ids: Vec<String>) -> NewBatch {
@@ -2100,5 +2810,122 @@ mod tests {
         for terminal in [Landed, Ejected, Aborted] {
             assert!(!terminal.can_become(terminal));
         }
+    }
+
+    async fn entry_events(db: &LocalDb, entry_id: &str) -> Vec<(String, Option<String>)> {
+        db.query_all(
+            "SELECT to_state, wait FROM merge_queue_events \
+             WHERE subject_kind = 'entry' AND subject_id = ?1 ORDER BY id",
+            vec![text(entry_id)],
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_entry_wait_is_timed_evented_and_cleared_by_a_state_change() {
+        let db = db().await;
+        let mut new = entry("a", "ha", 1);
+        new.publication_id = Some("pub-1".into());
+        new.submission_id = Some("sub-1".into());
+        let a = inserted(&db, new).await;
+        let stored = get_entry(&db, &a).await.unwrap().unwrap();
+        assert_eq!(stored.publication_id.as_deref(), Some("pub-1"));
+        assert_eq!(stored.submission_id.as_deref(), Some("sub-1"));
+
+        assert!(
+            set_entry_wait(&db, &a, Some(EntryWait::AwaitingPlatform), 5)
+                .await
+                .unwrap()
+        );
+        // The same wait again neither restarts its clock nor adds an event.
+        assert!(
+            set_entry_wait(&db, &a, Some(EntryWait::AwaitingPlatform), 9)
+                .await
+                .unwrap()
+        );
+        assert!(mark_wait_notified(&db, &a, EntryWait::AwaitingPlatform, 7)
+            .await
+            .unwrap());
+        assert!(!mark_wait_notified(&db, &a, EntryWait::Coalescing, 8)
+            .await
+            .unwrap());
+        let waiting = get_entry(&db, &a).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                waiting.wait,
+                waiting.wait_since_ms,
+                waiting.wait_notified_ms
+            ),
+            (Some(EntryWait::AwaitingPlatform), Some(5), Some(7))
+        );
+
+        let BatchAssembly::Created(_) =
+            create_batch(&db, &ordinary(vec![a.clone()])).await.unwrap()
+        else {
+            panic!("batch should assemble");
+        };
+        let batched = get_entry(&db, &a).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                batched.wait,
+                batched.wait_since_ms,
+                batched.wait_notified_ms
+            ),
+            (None, None, None)
+        );
+        assert_eq!(
+            entry_events(&db, &a).await,
+            vec![
+                ("queued".to_string(), None),
+                ("queued".to_string(), Some("awaiting_platform".to_string())),
+                ("batched".to_string(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_block_marks_every_active_entry_once_and_withdraws_none() {
+        let db = db().await;
+        let a = inserted(&db, entry("a", "ha", 1)).await;
+        let b = inserted(&db, entry("b", "hb", 2)).await;
+        let gone = inserted(&db, entry("c", "hc", 3)).await;
+        withdraw(&db, &gone, WithdrawReason::FilerRequested, 4)
+            .await
+            .unwrap();
+        assert_eq!(mark_policy_blocked(&db, "project", 10).await.unwrap(), 2);
+        assert_eq!(mark_policy_blocked(&db, "project", 11).await.unwrap(), 0);
+        for id in [&a, &b] {
+            let blocked = get_entry(&db, id).await.unwrap().unwrap();
+            assert_eq!(blocked.state, EntryState::Queued);
+            assert_eq!(blocked.wait, Some(EntryWait::PolicyBlocked));
+            assert_eq!(blocked.wait_since_ms, Some(10));
+        }
+        assert_eq!(get_entry(&db, &gone).await.unwrap().unwrap().wait, None);
+    }
+
+    #[tokio::test]
+    async fn an_incident_counts_rounds_until_it_settles() {
+        let db = db().await;
+        let id = open_incident(&db, "project", r#"{"test":"t"}"#, 1)
+            .await
+            .unwrap();
+        assert_eq!(record_incident_round(&db, &id, 2).await.unwrap(), Some(1));
+        assert_eq!(record_incident_round(&db, &id, 3).await.unwrap(), Some(2));
+        assert_eq!(open_incidents(&db, "project").await.unwrap().len(), 1);
+        assert!(settle_incident(&db, &id, IncidentState::Escalated, 4)
+            .await
+            .unwrap());
+        assert!(!settle_incident(&db, &id, IncidentState::Resolved, 5)
+            .await
+            .unwrap());
+        assert_eq!(record_incident_round(&db, &id, 6).await.unwrap(), None);
+        let settled = get_incident(&db, &id).await.unwrap().unwrap();
+        assert_eq!(
+            (settled.rounds, settled.state, settled.escalated_at_ms),
+            (2, IncidentState::Escalated, Some(4))
+        );
+        assert!(open_incidents(&db, "project").await.unwrap().is_empty());
     }
 }

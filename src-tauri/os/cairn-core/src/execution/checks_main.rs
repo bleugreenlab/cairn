@@ -1949,7 +1949,7 @@ impl LaneVerdict {
         }
     }
 
-    fn classify(self, row: CadenceRow) -> CadenceVerdict {
+    pub(crate) fn classify(self, row: CadenceRow) -> CadenceVerdict {
         match self {
             LaneVerdict::PerTest => classify_row(row),
             LaneVerdict::Exit => classify_exit_row(row),
@@ -2420,7 +2420,7 @@ async fn refresh_default_branch(
     Ok(())
 }
 
-async fn project_key(db: &LocalDb, project_id: &str) -> Result<String, String> {
+pub(crate) async fn project_key(db: &LocalDb, project_id: &str) -> Result<String, String> {
     Ok(db
         .query_opt_text(
             "SELECT key FROM projects WHERE id = ?1",
@@ -5339,7 +5339,9 @@ async fn load_promoted_row(
     Ok(row)
 }
 
-async fn load_row(
+/// One observation read back as a [`CadenceRow`]: its verdict, per-test
+/// outcomes (plain passes included), audit and governing revision.
+pub(crate) async fn load_row(
     db: &LocalDb,
     project_key: &str,
     observation_id: &str,

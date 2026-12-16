@@ -891,6 +891,7 @@ impl OrchestratorBuilder {
             browser_command_tx: self.browser_command_tx,
             browser_loading: Arc::new(Mutex::new(HashMap::new())),
             executor: Arc::new(OnceLock::new()),
+            merge_queue: Default::default(),
             mcp_gateway: Arc::new(OnceLock::new()),
             model_catalog: self.model_catalog,
             settings_memo: Arc::default(),
@@ -1930,6 +1931,10 @@ pub struct Orchestrator {
     /// may need a reference to the host's wrapper (e.g. `Arc<ServerState>`)
     /// which isn't available until after the Orchestrator is built.
     pub(crate) executor: Arc<OnceLock<Arc<dyn EffectExecutor>>>,
+
+    /// The merge queue's ports onto its siblings and its wake signals
+    /// (`merge_queue::ports`), installed after construction like `executor`.
+    merge_queue: merge_queue::ports::MergeQueuePorts,
 
     /// Host-specific gateway to external MCP servers (the `cairn://mcp/...`
     /// family). `None` until a host sets it; `read`/`run` MCP dispatch returns a

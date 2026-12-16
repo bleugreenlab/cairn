@@ -66,12 +66,17 @@ use crate::execution::check_parsers::{
     shown_failure_names, ParsedCheckResult, PLAN_AUDIT_FAILURE_PREFIX,
 };
 use crate::execution::checks::CheckOutcome;
+use crate::execution::checks_main::promotion::MERGE_QUEUE_CADENCE;
 use crate::execution::checks_main::{
     failure_signature, first_parent_ancestry, rates_on_chain, row_at_base, BaseMatch, BaseRowRead,
-    CadenceRow, ExecutorNames, MainChain, TestOutcome, TestRate, PER_TEST_WHOLE_SUITE,
+    CadenceRow, CadenceVerdict, ExecutorNames, MainChain, TestOutcome, TestRate,
+    PER_TEST_WHOLE_SUITE,
 };
 use crate::execution::checks_status::{row_existence, LaneExistence};
 use crate::execution::checks_turn_end::JobCoords;
+use crate::orchestrator::merge_queue::evidence::{
+    read_observation, ExactBaseEvidence, ObservationRead,
+};
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 use cairn_db::storage::RowExt;
@@ -1648,6 +1653,207 @@ async fn verdict_platform(
         .map_err(|error| error.to_string())
 }
 
+/// How many rows at the base [`exact_base_evidence`] reads, newest first.
+const EXACT_BASE_SCAN: i64 = 64;
+
+/// The lane contract a row must have run under to answer for the base: the
+/// input key and verdict environment main seals for the lane at the base
+/// (`checks_main::promotion::main_lane_seal_at`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpectedLaneSeal {
+    pub(crate) input_hash: String,
+    pub(crate) verdict_environment_hash: String,
+}
+
+/// What the merge queue may reuse as `suite`'s verdict on `platform` at
+/// exactly `base_sha`, for a P0 unblock. Only a row whose own commit is the
+/// base answers: a row of this project's main ledger (any cadence but the
+/// queue's own), or a queue row promoted onto the base whose source ran on the
+/// base itself. It is [`ExactBaseEvidence::Strict`] when it is complete,
+/// selected the whole suite (`full`, nothing deferred), carries no failure
+/// kind, is reusable under the current result schema, ran under `expected`
+/// (the base's lane contract and verdict environment), and main's lane
+/// classifier reads it as a verdict; its failures are the identities the
+/// per-test ledger and the compile record name. Rows at the base that are none
+/// of that, or evidence at the base that names another commit's run (a commit
+/// alias, a promotion of another commit's observation), are
+/// [`ExactBaseEvidence::Unusable`], never green. Only nothing at all at the
+/// base is [`ExactBaseEvidence::Absent`]: an ancestor's row is never read.
+pub(crate) async fn exact_base_evidence(
+    db: &LocalDb,
+    project_id: &str,
+    base_sha: &str,
+    suite: &str,
+    platform: &str,
+    expected: &ExpectedLaneSeal,
+) -> Result<ExactBaseEvidence, String> {
+    let platform = platform.trim().to_ascii_lowercase();
+    let direct = db
+        .query_all(
+            format!(
+                "SELECT id FROM check_result_observations
+                  WHERE project_id = ?1 AND commit_sha = ?2 AND check_name = ?3
+                    AND LOWER(TRIM(COALESCE(verdict_platform, ''))) = ?4
+                    AND cadence != '{MERGE_QUEUE_CADENCE}'
+                  ORDER BY ran_at DESC LIMIT {EXACT_BASE_SCAN}"
+            ),
+            (
+                project_id.to_string(),
+                base_sha.to_string(),
+                suite.to_string(),
+                platform.clone(),
+            ),
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut saturated = direct.len() as i64 >= EXACT_BASE_SCAN;
+    let (promoted, full) = cairn_db::storage::check_promotions::promotions_on_commits(
+        db,
+        project_id,
+        suite,
+        &platform,
+        vec![base_sha.to_string()],
+        EXACT_BASE_SCAN,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    saturated |= full;
+    let mut ids: Vec<String> = direct;
+    for entry in promoted {
+        if !ids.contains(&entry.source_observation_id) {
+            ids.push(entry.source_observation_id);
+        }
+    }
+    let mut reads = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let read = read_observation(db, id)
+            .await
+            .map_err(|error| format!("observation {id} at the base could not be read: {error}"))?
+            .ok_or_else(|| format!("observation {id} at the base does not exist"))?;
+        reads.push(read);
+    }
+    reads.sort_by_key(|read| std::cmp::Reverse(read.row.ran_at_ms));
+    let mut newest_unfit: Option<String> = None;
+    for read in &reads {
+        match strict_at_base(read, base_sha, expected) {
+            Ok(()) => {
+                return Ok(ExactBaseEvidence::Strict {
+                    observation_id: read.row.id.clone(),
+                    failures: read.failures(),
+                })
+            }
+            Err(reason) => {
+                newest_unfit.get_or_insert_with(|| format!("{}: {reason}", read.row.reference));
+            }
+        }
+    }
+    if let Some(reason) = newest_unfit {
+        let older = match saturated {
+            true => format!("; older rows past the newest {EXACT_BASE_SCAN} were not read"),
+            false => String::new(),
+        };
+        return Ok(ExactBaseEvidence::Unusable {
+            reason: format!(
+                "no {suite} row on {platform} at {} is a strict whole-suite verdict; the newest is {reason}{older}",
+                short(base_sha)
+            ),
+        });
+    }
+    let alias = db
+        .query_opt(
+            "SELECT a.source_observation_id, o.commit_sha FROM check_result_commit_aliases a
+               JOIN check_result_observations o ON o.id = a.source_observation_id
+              WHERE a.project_id = ?1 AND a.commit_sha = ?2 AND a.check_name = ?3
+                AND LOWER(TRIM(COALESCE(o.verdict_platform, ''))) = ?4
+              LIMIT 1",
+            (
+                project_id.to_string(),
+                base_sha.to_string(),
+                suite.to_string(),
+                platform.clone(),
+            ),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(match alias {
+        Some((source, commit)) => ExactBaseEvidence::Unusable {
+            reason: format!(
+                "the only {suite} evidence on {platform} at {} is an alias of observation {source}, which ran on {}",
+                short(base_sha),
+                short(&commit)
+            ),
+        },
+        None => ExactBaseEvidence::Absent,
+    })
+}
+
+/// Why `read` is not a strict whole-suite verdict at exactly `base`, if it is
+/// not one.
+fn strict_at_base(
+    read: &ObservationRead,
+    base: &str,
+    expected: &ExpectedLaneSeal,
+) -> Result<(), String> {
+    let row = &read.row;
+    let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
+    if row.commit != base {
+        return Err(format!(
+            "a promotion of a run on {}, not the base",
+            short(&row.commit)
+        ));
+    }
+    if !row.complete {
+        return Err("incomplete: its own result says it did not run to completion".into());
+    }
+    if let Some(kind) = &row.failure_kind {
+        return Err(format!("it ended with a {} failure", kind.as_str()));
+    }
+    match row.selection.as_deref() {
+        Some("full") => {}
+        other => {
+            return Err(format!(
+                "its selection is {}, not the whole suite",
+                other.unwrap_or("unrecorded")
+            ))
+        }
+    }
+    if read.deferred > 0 {
+        return Err(format!("{} tests were deferred", read.deferred));
+    }
+    if !read.reusable {
+        return Err("it is marked not reusable".into());
+    }
+    if read.schema_version != schema {
+        return Err(format!(
+            "result schema version {} is not the current {schema}",
+            read.schema_version
+        ));
+    }
+    if row.input_hash != expected.input_hash {
+        return Err(format!(
+            "it ran under input key {}, not the base's lane contract {}",
+            row.input_hash, expected.input_hash
+        ));
+    }
+    if read.verdict_environment_hash.as_deref() != Some(expected.verdict_environment_hash.as_str())
+    {
+        return Err(format!(
+            "it ran in verdict environment {}, not the base's {}",
+            read.verdict_environment_hash
+                .as_deref()
+                .unwrap_or("unrecorded"),
+            expected.verdict_environment_hash
+        ));
+    }
+    match read.classified() {
+        CadenceVerdict::Complete(_) => Ok(()),
+        CadenceVerdict::NoVerdict { cause, .. } | CadenceVerdict::Death { cause, .. } => Err(cause),
+        other => Err(format!("not a verdict: {other:?}")),
+    }
+}
+
 /// Whether the job's base branch is the project's default branch, the only
 /// branch the main ledger observes.
 async fn cut_from_default_branch(db: &LocalDb, coords: &JobCoords) -> Result<bool, String> {
@@ -3099,5 +3305,157 @@ pub(crate) mod tests {
             attribution.headline(),
             "1 failed here, passed at base on linux"
         );
+    }
+
+    mod exact_base {
+        use super::*;
+        use crate::orchestrator::merge_queue::evidence::tests::{
+            ledger, record, test_failure, Obs,
+        };
+
+        async fn evidence(db: &LocalDb) -> ExactBaseEvidence {
+            let expected = ExpectedLaneSeal {
+                input_hash: "input".into(),
+                verdict_environment_hash: "venv".into(),
+            };
+            exact_base_evidence(db, "p", "base", "rust-tests", "linux", &expected)
+                .await
+                .unwrap()
+        }
+
+        /// A whole-suite row at the base under another lane contract, or in
+        /// another verdict environment, is not the base's verdict.
+        #[tokio::test]
+        async fn a_row_at_the_base_under_another_contract_or_environment_is_unusable() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = ledger(&temp).await;
+            record(
+                &db,
+                Obs {
+                    input: "other-command",
+                    ..Obs::red("other-contract", "base")
+                },
+            )
+            .await;
+            let reason = unusable(evidence(&db).await);
+            assert!(reason.contains("input key other-command"), "{reason}");
+
+            let temp = tempfile::tempdir().unwrap();
+            let db = ledger(&temp).await;
+            record(
+                &db,
+                Obs {
+                    environment: "other-runner",
+                    ..Obs::red("other-environment", "base")
+                },
+            )
+            .await;
+            let reason = unusable(evidence(&db).await);
+            assert!(
+                reason.contains("verdict environment other-runner"),
+                "{reason}"
+            );
+        }
+
+        fn unusable(evidence: ExactBaseEvidence) -> String {
+            match evidence {
+                ExactBaseEvidence::Unusable { reason } => reason,
+                other => panic!("expected Unusable, got {other:?}"),
+            }
+        }
+
+        /// The strict row at the base answers with its failures, past a newer
+        /// filtered row at the base; an ancestor's row never does.
+        #[tokio::test]
+        async fn a_strict_row_at_the_base_answers_with_its_failures() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = ledger(&temp).await;
+            record(&db, Obs::red("at-base", "base")).await;
+            record(
+                &db,
+                Obs {
+                    ran_at: 5,
+                    selection: Some("filtered"),
+                    ..Obs::green("filtered", "base")
+                },
+            )
+            .await;
+            record(
+                &db,
+                Obs {
+                    ran_at: 9,
+                    ..Obs::green("ancestor", "c1")
+                },
+            )
+            .await;
+            assert_eq!(
+                evidence(&db).await,
+                ExactBaseEvidence::Strict {
+                    observation_id: "at-base".into(),
+                    failures: [test_failure("a")].into(),
+                }
+            );
+        }
+
+        #[tokio::test]
+        async fn nothing_at_the_base_is_absent_whatever_an_ancestor_ran() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = ledger(&temp).await;
+            record(&db, Obs::green("ancestor", "c1")).await;
+            assert_eq!(evidence(&db).await, ExactBaseEvidence::Absent);
+        }
+
+        #[tokio::test]
+        async fn a_filtered_row_at_the_base_is_unusable() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = ledger(&temp).await;
+            record(
+                &db,
+                Obs {
+                    selection: Some("filtered"),
+                    ..Obs::green("filtered", "base")
+                },
+            )
+            .await;
+            let reason = unusable(evidence(&db).await);
+            assert!(reason.contains("filtered"), "{reason}");
+        }
+
+        #[tokio::test]
+        async fn an_incomplete_row_at_the_base_is_unusable() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = ledger(&temp).await;
+            record(
+                &db,
+                Obs {
+                    complete: false,
+                    ..Obs::green("incomplete", "base")
+                },
+            )
+            .await;
+            let reason = unusable(evidence(&db).await);
+            assert!(reason.contains("incomplete"), "{reason}");
+        }
+
+        /// An alias at the base names an ancestor's run: evidence at the base,
+        /// but not of the base.
+        #[tokio::test]
+        async fn an_alias_of_an_ancestors_row_at_the_base_is_unusable() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = ledger(&temp).await;
+            record(&db, Obs::green("ancestor", "c1")).await;
+            db.execute_script(
+                "INSERT INTO check_result_commit_aliases (
+                    project_id, commit_sha, check_name, environment_fingerprint,
+                    result_schema_version, source_observation_id, tree_hash, input_hash,
+                    disposition, evaluated_at)
+                 VALUES ('p', 'base', 'rust-tests', 'env', 1, 'ancestor', 't-c1',
+                         'i-ancestor', 'cached', 2);",
+            )
+            .await
+            .unwrap();
+            let reason = unusable(evidence(&db).await);
+            assert!(reason.contains("alias of observation ancestor"), "{reason}");
+        }
     }
 }

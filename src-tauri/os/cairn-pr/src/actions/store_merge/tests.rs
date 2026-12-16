@@ -1476,6 +1476,7 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
 }
 
 mod identifier_repair;
+mod merge_queue_batch;
 mod operator_save_tests;
 mod request_landing;
 mod upstream_sync;

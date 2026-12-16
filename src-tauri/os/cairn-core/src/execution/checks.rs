@@ -1187,7 +1187,7 @@ impl CheckConsumer {
         }
     }
 
-    pub(crate) fn cadence(self) -> &'static str {
+    pub(crate) const fn cadence(self) -> &'static str {
         match self {
             Self::Requested => "manual",
             Self::Write => "write",

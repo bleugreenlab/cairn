@@ -66,7 +66,7 @@ pub struct MergeQueuePlatformTrigger {
 }
 
 /// The project's `mergeQueue:` block. Absent, the queue is unavailable.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MergeQueueSettings {
     /// The project's opt-in. The queue also refuses to run until every port
@@ -84,6 +84,38 @@ pub struct MergeQueueSettings {
     pub breaker: BreakerPolicy,
     #[serde(default)]
     pub platform_wait: PlatformWaitPolicy,
+    /// How long an ordinary batch below its cap waits, from its oldest
+    /// member's check-in, for more heads before it dispatches. Absent, a batch
+    /// dispatches at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesce_window: Option<ConfigDuration>,
+    /// How often the driver re-reads config and policy when nothing else
+    /// wakes it.
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat: ConfigDuration,
+    /// The thread the queue's operational notices (platform waits,
+    /// escalations) are sent to. Enabling the queue requires one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_thread: Option<String>,
+}
+
+fn default_heartbeat() -> ConfigDuration {
+    ConfigDuration("1m".into())
+}
+
+impl Default for MergeQueueSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            barriers: Vec::new(),
+            sizing: BatchSizing::default(),
+            breaker: BreakerPolicy::default(),
+            platform_wait: PlatformWaitPolicy::default(),
+            coalesce_window: None,
+            heartbeat: default_heartbeat(),
+            notice_thread: None,
+        }
+    }
 }
 
 /// The incident-wide circuit breaker: after `rounds` fix rounds within
@@ -240,6 +272,21 @@ impl MergeQueueSettings {
             .renotify
             .seconds()
             .map_err(|error| format!("platformWait.renotify: {error}"))?;
+        if let Some(window) = &self.coalesce_window {
+            window
+                .seconds()
+                .map_err(|error| format!("coalesceWindow: {error}"))?;
+        }
+        self.heartbeat
+            .seconds()
+            .map_err(|error| format!("heartbeat: {error}"))?;
+        if self
+            .notice_thread
+            .as_deref()
+            .is_some_and(|thread| thread.trim().is_empty())
+        {
+            return Err("noticeThread must name a thread".into());
+        }
         Ok(())
     }
 }

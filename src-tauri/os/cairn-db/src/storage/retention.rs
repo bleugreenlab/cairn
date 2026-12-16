@@ -216,6 +216,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("merge_queue_events", "projects"),
     owned("merge_queue_outbox", "projects"),
     owned("merge_queue_project_state", "projects"),
+    owned("merge_queue_incidents", "projects"),
     // Whole-machine leases: a few rows per lease acquired, released or not.
     owned("executor_leases", "projects"),
     // One row per previewed branch, and the preview instrument's events.

@@ -46,8 +46,9 @@ use std::sync::Arc;
 use crate::config::project_settings::IdentifierRule;
 use crate::merge_requests::context::LandingSubject;
 use crate::merge_requests::landing_journal::{
-    journal_publication_intent, journal_publication_outcome, LandedShape, MergeAttemptJournal,
-    Publication, PublicationInFlight, PublicationOutcome, PublicationShape, PublishedLanding,
+    journal_publication_intent, journal_publication_outcome, short, LandedShape,
+    MergeAttemptJournal, Publication, PublicationInFlight, PublicationOutcome, PublicationShape,
+    PublishedLanding,
 };
 use crate::orchestrator::base_advance::preparation::PreparedBranch;
 use crate::orchestrator::{BranchReservation, JjStoreGuard, Orchestrator};
@@ -251,14 +252,15 @@ pub fn object_lease(
     })
 }
 
-/// Whether `reservation` holds both of the landing's bookmarks, which is what
-/// lets it publish with the store lock released.
+/// Whether `reservation` holds every one of the landing's bookmarks
+/// ([`LandingSubject::landing_bookmarks`]), which is what lets it publish with
+/// the store lock released.
 pub fn reservation_covers(
     reservation: &BranchReservation,
     store: &Store,
     merge_context: &LandingSubject,
 ) -> Result<(), String> {
-    for branch in [&merge_context.source_branch, &merge_context.target_branch] {
+    for branch in merge_context.landing_bookmarks() {
         if !reservation.covers(&store.path, branch) {
             return Err(format!(
                 "the landing does not hold `{branch}` reserved, so it cannot publish with the \
@@ -292,13 +294,11 @@ pub async fn admit_landing_writers(
     let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&merge_context.repo_path));
     let fence_db = crate::orchestrator::base_advance::recovery_fence_db(orch, &store).await;
     let fence_db_found = started.elapsed();
+    let bookmarks = merge_context.landing_bookmarks();
     crate::orchestrator::branch_recovery::refuse_if_fenced(
         &fence_db,
         &store,
-        &[
-            merge_context.source_branch.as_str(),
-            merge_context.target_branch.as_str(),
-        ],
+        &bookmarks,
         "Merging this pull request",
     )
     .await?;
@@ -307,8 +307,8 @@ pub async fn admit_landing_writers(
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let db_found = started.elapsed();
-    let mut permits = Vec::with_capacity(2);
-    for branch in [&merge_context.source_branch, &merge_context.target_branch] {
+    let mut permits = Vec::with_capacity(bookmarks.len());
+    for branch in bookmarks {
         let permit_started = std::time::Instant::now();
         guard
             .branch_write_permit(
@@ -371,10 +371,11 @@ pub enum PublishRefs {
 /// still while the lock is free. The push moves the refs `refs` names, each
 /// leased on its exact expected old value; the target's is the prepared
 /// target, and the landing must descend from it. Only an accepted push moves
-/// the store: both bookmarks forward to the landing, each only from its
-/// expected value ([`advance_landing_bookmarks`]), then origin's new value is
-/// recorded. A refusal leaves the store as it was; so does an unknown outcome,
-/// for recovery.
+/// the store: the landing's bookmarks forward to the landing, each only from
+/// its expected value ([`advance_landing_bookmarks`]), then origin's new value
+/// is recorded. A landing with no source bookmark (a merge-queue batch)
+/// advances its target alone. A refusal leaves the store as it was; so does an
+/// unknown outcome, for recovery.
 pub async fn publish_released(
     orch: &Orchestrator,
     store: &Store,
@@ -393,6 +394,14 @@ pub async fn publish_released(
     let outcome = tokio::task::spawn_blocking(move || {
         #[cfg(any(test, feature = "test-utils"))]
         publication_barrier::reached(&path);
+        #[cfg(any(test, feature = "test-utils"))]
+        let injected = publication_outcome::take(&path);
+        #[cfg(any(test, feature = "test-utils"))]
+        if injected == Some(publication_outcome::Injected::UnknownUnsent) {
+            return Err(crate::jj::LeasedPushError::Unknown(
+                "injected: the push's outcome is unknown and nothing was sent".to_string(),
+            ));
+        }
         let heads = match refs {
             PublishRefs::Target => crate::jj::push_commit_expecting_unrecorded(
                 &jj,
@@ -420,6 +429,12 @@ pub async fn publish_released(
                 &pushed.target_before,
             ),
         }?;
+        #[cfg(any(test, feature = "test-utils"))]
+        if injected == Some(publication_outcome::Injected::AcknowledgementLost) {
+            return Err(crate::jj::LeasedPushError::Unknown(
+                "injected: origin accepted the push, but its acknowledgement was lost".to_string(),
+            ));
+        }
         // Reading origin back is network I/O too, so it stays off the lock.
         let readback = crate::jj::readback_leased_push_exact(&jj, &path, &heads);
         Ok((heads, readback))
@@ -459,18 +474,19 @@ pub async fn publish_released(
                 Err(error) => Err(error),
             };
             drop(admission);
-            let moves = [
-                (
-                    publication.target_branch.as_str(),
-                    publication.target_before.as_str(),
-                    publication.landing_commit.as_str(),
-                ),
-                (
+            let source_bookmark = merge_context.source_bookmark();
+            let mut moves = vec![(
+                publication.target_branch.as_str(),
+                publication.target_before.as_str(),
+                publication.landing_commit.as_str(),
+            )];
+            if let Some(source) = source_bookmark {
+                moves.push((
                     source,
                     publication.source_before.as_str(),
                     publication.landing_commit.as_str(),
-                ),
-            ];
+                ));
+            }
             let advanced = admitted.and_then(|()| {
                 let _install = crate::merge_requests::merge_metrics::time(
                     crate::merge_requests::merge_metrics::Phase::Install,
@@ -492,18 +508,22 @@ pub async fn publish_released(
                     )
                     .await
                     {
-                        Ok(db) => project_landing_heads(
-                            &db,
-                            &merge_context.project_id,
-                            &landed_heads(
+                        Ok(db) => {
+                            let heads = landed_heads(
                                 &publication.target_branch,
                                 &publication.landing_commit,
                                 source,
                                 &publication.source_before,
-                            ),
-                        )
-                        .await
-                        .err(),
+                            );
+                            let heads = if source_bookmark.is_some() {
+                                &heads[..]
+                            } else {
+                                &heads[..1]
+                            };
+                            project_landing_heads(&db, &merge_context.project_id, heads)
+                                .await
+                                .err()
+                        }
                         Err(error) => Some(format!(
                             "the landed heads were not recorded on their pull requests: the \
                              project's database is unavailable ({error})"
@@ -512,8 +532,10 @@ pub async fn publish_released(
                 }
                 Err(_) => None,
             };
+            // Children are cut from a source bookmark; a landing without one
+            // has none to re-point.
             let repointed = match &advanced {
-                Ok(()) => {
+                Ok(()) if source_bookmark.is_some() => {
                     let _recording = crate::merge_requests::merge_metrics::time(
                         crate::merge_requests::merge_metrics::Phase::Bookkeeping,
                     );
@@ -521,7 +543,7 @@ pub async fn publish_released(
                         .await
                         .err()
                 }
-                Err(_) => None,
+                Ok(()) | Err(_) => None,
             };
             // Recording origin's value moves exactly the accepted refs' tracked
             // copies (no import), which the landing's own permits cover, so
@@ -602,8 +624,8 @@ async fn checkpoint_publication(
         }
     };
     let mut missed = Vec::new();
-    for branch in [&merge_context.target_branch, &merge_context.source_branch] {
-        if *branch == merge_context.default_branch {
+    for branch in merge_context.landing_bookmarks() {
+        if branch == merge_context.default_branch {
             continue;
         }
         match live_branch_owner(&db, project, branch).await {
@@ -678,6 +700,39 @@ pub mod publication_barrier {
 /// guard, so tests can cancel the landing mid-take. Same contract as
 /// [`publication_barrier`]; a separate point so publication tests never stop
 /// here.
+/// Test-only outcomes for a landing's push, injected per store and taken by
+/// the next publication from it: an unknown outcome with nothing sent, or one
+/// whose push origin accepted but whose acknowledgement never came back, the
+/// window landing recovery exists for. Either way the store is left unmoved.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod publication_outcome {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Injected {
+        UnknownUnsent,
+        AcknowledgementLost,
+    }
+
+    fn injected() -> &'static Mutex<HashMap<PathBuf, Injected>> {
+        static INJECTED: OnceLock<Mutex<HashMap<PathBuf, Injected>>> = OnceLock::new();
+        INJECTED.get_or_init(Default::default)
+    }
+
+    pub fn inject(store: &Path, outcome: Injected) {
+        injected()
+            .lock()
+            .unwrap()
+            .insert(store.to_path_buf(), outcome);
+    }
+
+    pub(crate) fn take(store: &Path) -> Option<Injected> {
+        injected().lock().ok()?.remove(store)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod origin_take_barrier {
     use std::collections::HashMap;
@@ -783,6 +838,56 @@ pub fn unpin_landing(repo_path: &str, attempt_id: &str) {
         ),
         Err(error) => log::warn!("landing: {pin} was not released: {error}"),
     }
+}
+
+/// The ref that holds a merge-queue batch's sealed candidate in the store's
+/// backing repository from sealing until the batch is settled. Sealing writes
+/// the candidate's commits with `git commit-tree` and moves no ref, so this is
+/// what keeps them from reclamation and lets executor cells fetch the exact
+/// candidate. The batch's publication names it as its source.
+pub fn merge_queue_pin_ref(batch_id: &str) -> String {
+    format!("refs/cairn/merge-queue/{batch_id}")
+}
+
+/// Pin batch `batch_id`'s sealed candidate as [`merge_queue_pin_ref`]. A
+/// batch seals once, so pinning its candidate again is a no-op and pinning a
+/// different commit is refused.
+///
+/// No import into the jj store is needed: the store's Git backend is the
+/// project's own repository, so execution's tree check
+/// (`crate::jj::logical_tree_hash`) reads the candidate by id, and a landing's
+/// install indexes it (`install_default_landing` adds it as a head).
+pub fn pin_merge_queue_candidate(
+    repo_path: &str,
+    batch_id: &str,
+    candidate: &str,
+) -> Result<(), String> {
+    let pin = merge_queue_pin_ref(batch_id);
+    let created = crate::env::git()
+        .args(["update-ref", &pin, candidate, ""])
+        .current_dir(repo_path)
+        .output()
+        .map_err(|error| format!("pin the merge-queue candidate as {pin}: {error}"))?;
+    if created.status.success() {
+        return Ok(());
+    }
+    let held = crate::env::git()
+        .args(["rev-parse", "--verify", "--quiet", &pin])
+        .current_dir(repo_path)
+        .output()
+        .map_err(|error| format!("read {pin}: {error}"))?;
+    let held = String::from_utf8_lossy(&held.stdout).trim().to_string();
+    if held == candidate {
+        return Ok(());
+    }
+    Err(format!(
+        "pin the merge-queue candidate {candidate} as {pin}: {}",
+        if held.is_empty() {
+            String::from_utf8_lossy(&created.stderr).trim().to_string()
+        } else {
+            format!("it already pins {held}")
+        }
+    ))
 }
 
 /// Move a landing's bookmarks forward once origin accepted it, as `(bookmark,
@@ -1267,6 +1372,574 @@ pub async fn land_upstream_sync(
     )
     .await
 }
+
+// ─── A merge-queue batch's landing ──────────────────────────────────────────────────────────────
+
+/// What publishing a merge-queue batch's sealed candidate came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchPublication {
+    /// Origin's target is the candidate. `publication_id` is the journal
+    /// attempt that recorded it.
+    Landed {
+        landed_sha: String,
+        publication_id: String,
+    },
+    /// The store's or origin's target is no longer the base the candidate was
+    /// sealed on. Nothing was published: the queue seals again on the new
+    /// tip, never republishes this candidate.
+    Stale(String),
+    /// Refused before or by origin. Nothing was published.
+    Refused(String),
+    /// Origin may hold the candidate. The publication stays pinned and
+    /// pending, and landing recovery settles it from origin's target
+    /// ([`batch_landing_evidence`]).
+    Unknown {
+        publication_id: String,
+        error: String,
+    },
+}
+
+/// Publish merge-queue batch `batch`'s sealed candidate to `project_id`'s
+/// default branch, exactly as it was sealed and tested: origin's target is
+/// advanced from the batch's base to the candidate by one leased push, with no
+/// preparation, binding or validation (the seal already did each), and the
+/// store's target bookmark follows once origin accepts.
+///
+/// Everything is revalidated first, against the rows as they stand now: the
+/// batch row still carries this candidate and tree, its `sealed_json` parses
+/// to `sealed`, and the candidate was sealed on the batch's base; every sealed
+/// member is still `batched` by this batch at the head it was sealed from; the
+/// base-merge policy is open by the queue's gate and by the gate every
+/// ownerless landing passes; and the store's default bookmark is still the
+/// base. Once the target is reserved and the store lock held, the batch is
+/// admitted to publication ([`cairn_db::storage::merge_queue::admit_publication`]),
+/// which reads the members and the policy again in the transaction that marks
+/// it publishing: that admission is the point publication is ordered against
+/// withdrawal and policy changes. Then the candidate is pinned, the intent
+/// journaled, and the push sent with the store lock released
+/// (`publish_pinned_settled`). An outcome that published nothing releases
+/// the admission.
+pub async fn land_merge_queue_batch(
+    orch: &Orchestrator,
+    project_id: &str,
+    batch: &cairn_db::storage::merge_queue::QueueBatch,
+    sealed: &crate::orchestrator::merge_queue::seal::SealedCandidate,
+) -> Result<BatchPublication, String> {
+    use crate::merge_requests::context::{LandingJournal, MergeQueueBatchLanding};
+    use crate::merge_requests::landing_journal::MERGE_QUEUE_ATTEMPT_PREFIX;
+    use crate::merge_requests::landing_policy::{enforce_human_base_merge_policy, BaseMergeGate};
+    use crate::orchestrator::merge_queue::policy::{read_gate, PolicyGate};
+    use cairn_db::models::HumanBaseMergePolicyReadState;
+    let refused = |why: String| {
+        Ok(BatchPublication::Refused(format!(
+            "Refusing to land merge-queue batch {}: {why}. Nothing was published.",
+            batch.id
+        )))
+    };
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
+    let (repo_path, stored_default, stored_policy) = db
+        .query_opt(
+            "SELECT repo_path, default_branch, human_base_merge_policy FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .map_err(|error| format!("the project is unreadable: {error}"))?
+        .ok_or_else(|| format!("project {project_id} is gone"))?;
+    if let Err(why) = sealed_candidate_holds(&db, project_id, batch, sealed).await? {
+        return refused(why);
+    }
+    let members = match sealed_members_hold(&db, &batch.id, sealed).await? {
+        Ok(members) => members,
+        Err(why) => return refused(why),
+    };
+    // The queue's gate and the gate every ownerless landing passes: they are
+    // one decision, read twice so neither can drift from the other.
+    let gate = read_gate(&db, project_id).await;
+    let enforced = stored_policy.as_deref().map(|stored| {
+        enforce_human_base_merge_policy(&HumanBaseMergePolicyReadState::from_stored(stored), true)
+    });
+    let stored_policy = match (gate, enforced, stored_policy) {
+        (PolicyGate::Open, Some(BaseMergeGate::Disabled), Some(stored)) => stored,
+        (PolicyGate::Refused(why), ..) => return refused(why),
+        _ => return refused("the base-merge policy does not let the queue land".to_string()),
+    };
+    if !crate::git::has_remote(Path::new(&repo_path)) {
+        return refused("the project has no remote to publish to".to_string());
+    }
+    let stored_default = stored_default.unwrap_or_else(|| "main".to_string());
+    let default_branch =
+        super::checkout::resolve_project_default_branch(orch, project_id, &stored_default).await?;
+    let publication_id = format!(
+        "{MERGE_QUEUE_ATTEMPT_PREFIX}{}-{}",
+        batch.id,
+        uuid::Uuid::new_v4().simple()
+    );
+    let pin = merge_queue_pin_ref(&batch.id);
+    let subject = LandingSubject {
+        project_id: project_id.to_string(),
+        repo_path: repo_path.clone(),
+        is_local: false,
+        source_branch: pin.clone(),
+        target_branch: default_branch.clone(),
+        default_branch: default_branch.clone(),
+        issue_id: None,
+        title: format!("merge queue batch {}", batch.id),
+        journal: LandingJournal::MergeQueueBatch(MergeQueueBatchLanding {
+            batch_id: batch.id.clone(),
+            candidate_sha: sealed.candidate_sha.clone(),
+            base_sha: batch.base_sha.clone(),
+            members: members.clone(),
+            publication_id: publication_id.clone(),
+        }),
+    };
+    let store = store_of(orch, &subject);
+    let reservation = orch
+        .reserve_branches(
+            &store.path,
+            &[default_branch.as_str()],
+            &format!("landing merge queue batch {}", batch.id),
+            LANDING_RESERVATION_WAIT,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "merge-queue batch {} could not reserve `{default_branch}`: {error}. Nothing \
+                 was published.",
+                batch.id
+            )
+        })?;
+    let _lease = object_lease(&store, &subject)?;
+    let guard = orch
+        .acquire_jj_store_lock(
+            &store.path,
+            crate::orchestrator::StoreLockClass::Foreground,
+            format!("landing merge queue batch {}", batch.id),
+        )
+        .await;
+    let tip = crate::jj::bookmark_commit(&store.jj, &store.path, &default_branch);
+    if tip.as_deref() != Some(batch.base_sha.as_str()) {
+        return Ok(BatchPublication::Stale(format!(
+            "the store's `{default_branch}` is {}, not the base {} merge-queue batch {} was \
+             sealed on. Nothing was published.",
+            tip.as_deref().unwrap_or("<absent>"),
+            batch.base_sha,
+            batch.id
+        )));
+    }
+    admit_landing_writers(orch, &guard, &reservation, &subject).await?;
+    // Admission, now that every wait is behind it, is the point publication
+    // is ordered at: the members and the policy are read again in the
+    // transaction that marks the batch publishing, so a withdrawal or policy
+    // change that committed while this call waited refuses it, and one that
+    // commits later is ordered after this publication.
+    // Held from before admission until this call settles, so the
+    // reconciliation of publishing batches never releases an admission a live
+    // landing in this process still drives; a crash drops it with the process.
+    let _admitted = crate::merge_requests::landing_journal::InFlight::enter(
+        &merge_queue_admission_key(&publication_id),
+    );
+    let policy_open: cairn_db::storage::merge_queue::PolicyOpen =
+        std::sync::Arc::new(|stored: Option<&str>| {
+            match crate::orchestrator::merge_queue::policy::gate_of_stored(stored) {
+                PolicyGate::Open => Ok(()),
+                PolicyGate::Refused(why) => Err(why),
+            }
+        });
+    let admission = cairn_db::storage::merge_queue::admit_publication(
+        &db,
+        &batch.id,
+        &publication_id,
+        members,
+        policy_open,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "merge-queue batch {} could not be admitted to publication: {error}. Nothing was \
+             published.",
+            batch.id
+        )
+    })?;
+    let stored_policy = match admission {
+        cairn_db::storage::merge_queue::PublicationAdmission::Admitted { policy_json, .. } => {
+            policy_json.unwrap_or(stored_policy)
+        }
+        cairn_db::storage::merge_queue::PublicationAdmission::Refused(why) => return refused(why),
+    };
+    let admitted_as = publication_id.clone();
+    let outcome: Result<BatchPublication, String> = async {
+        pin_merge_queue_candidate(&repo_path, &batch.id, &sealed.candidate_sha)?;
+        pin_landing(&repo_path, &publication_id, &sealed.candidate_sha)?;
+        let journal = MergeAttemptJournal {
+            attempt_id: &publication_id,
+            project_id,
+            merge_request_id: None,
+            job_id: &publication_id,
+            target_ref: &default_branch,
+            source_ref: &pin,
+            policy_json: &stored_policy,
+        };
+        let publication = Publication {
+            target_branch: default_branch.clone(),
+            expected_old: batch.base_sha.clone(),
+            target_before: batch.base_sha.clone(),
+            landing_commit: sealed.candidate_sha.clone(),
+            landing_tree: sealed.tree_oid.clone(),
+            source_branch: pin.clone(),
+            source_before: sealed.candidate_sha.clone(),
+            source_after: sealed.candidate_sha.clone(),
+            shape: PublicationShape::Chain,
+            merge_parent: None,
+        };
+        let settled = publish_pinned_settled(
+            orch,
+            &store,
+            &subject,
+            guard,
+            &reservation,
+            &journal,
+            publication.clone(),
+            None,
+            PublishRefs::Target,
+            None,
+        )
+        .await?;
+        Ok(match settled {
+            PinnedPublication::Accepted(landed) => {
+                // A landing whose store recording is still pending keeps its
+                // intent executing, so landing recovery records it.
+                if let Some(published) = landed
+                    .published
+                    .filter(|published| published.recording_pending.is_none())
+                {
+                    let detail = serde_json::json!({ "landedCommit": sealed.candidate_sha });
+                    if let Err(error) = journal_publication_outcome(
+                        &db,
+                        &journal,
+                        &published.publication,
+                        &PublicationOutcome::Accepted {
+                            detail: Some(detail.to_string()),
+                        },
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "merge-queue batch {}: publication outcome not journaled: {error}",
+                            batch.id
+                        );
+                    }
+                }
+                BatchPublication::Landed {
+                    landed_sha: sealed.candidate_sha.clone(),
+                    publication_id,
+                }
+            }
+            PinnedPublication::Unaccepted(settled) => match settled.outcome {
+                PublicationOutcome::TargetMoved { observed } => BatchPublication::Stale(format!(
+                    "origin's `{default_branch}` is {}, not the base {} merge-queue batch {} was \
+                 sealed on. Nothing was published.",
+                    observed.as_deref().unwrap_or("<absent>"),
+                    batch.base_sha,
+                    batch.id
+                )),
+                PublicationOutcome::Refused(why) => BatchPublication::Refused(why),
+                PublicationOutcome::Unknown(error) => BatchPublication::Unknown {
+                    publication_id,
+                    error,
+                },
+                PublicationOutcome::Accepted { .. } => {
+                    return Err("an unaccepted publication settled as accepted".to_string())
+                }
+            },
+        })
+    }
+    .await;
+    // A landed batch is the driver's to finish, and an unknown one stays
+    // publishing until landing recovery settles it. Anything else published
+    // nothing, so the batch's members may be withdrawn and it may publish again.
+    if !matches!(
+        outcome,
+        Ok(BatchPublication::Landed { .. } | BatchPublication::Unknown { .. })
+    ) {
+        if let Err(error) = cairn_db::storage::merge_queue::release_publication(
+            &db,
+            &batch.id,
+            &admitted_as,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        {
+            log::warn!(
+                "merge-queue batch {}: its admission to publication was not released: {error}",
+                batch.id
+            );
+        }
+    }
+    outcome
+}
+
+/// The in-process mark a live landing holds over its batch's admission
+/// ([`land_merge_queue_batch`]), which [`reconcile_publishing_batches`]
+/// leaves alone.
+fn merge_queue_admission_key(publication_id: &str) -> String {
+    format!("mq-admission:{publication_id}")
+}
+
+/// What [`reconcile_publishing_batches`] did with one publishing batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishingReconciled {
+    /// Its admission was released: its attempt journaled no intent (a crash
+    /// before the push could be sent) or settled without landing.
+    Released,
+    /// Left as it is: its attempt is pending landing recovery, or it landed
+    /// and the driver finishes it.
+    Kept(crate::merge_requests::landing_journal::AttemptSettlement),
+    /// A live landing in this process still drives it.
+    Driven,
+}
+
+/// Reconcile every merge-queue batch admitted to publication in `db` against
+/// the journal of the attempt it was admitted as, so an admission a crash
+/// left behind never holds a batch `publishing`. A batch no live landing in
+/// this process drives is released when its attempt journaled no intent (the
+/// intent precedes every push, so nothing was sent) or settled without
+/// landing (a crash between that settlement and the release). A pending
+/// attempt is landing recovery's to settle first, and a landed one is the
+/// driver's to finish. Landing recovery runs this after settling pending
+/// publications, so one pass settles an attempt and releases its batch.
+pub async fn reconcile_publishing_batches(
+    db: &LocalDb,
+) -> Result<Vec<(String, PublishingReconciled)>, String> {
+    use crate::merge_requests::landing_journal::{
+        is_in_flight, publication_settlement, AttemptSettlement,
+    };
+    let batches = cairn_db::storage::merge_queue::publishing_batches(db)
+        .await
+        .map_err(|error| format!("publishing merge-queue batches are unreadable: {error}"))?;
+    let mut reconciled = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let Some(attempt) = batch.publication_ref.clone() else {
+            continue;
+        };
+        if is_in_flight(&merge_queue_admission_key(&attempt)) || is_in_flight(&attempt) {
+            reconciled.push((batch.id, PublishingReconciled::Driven));
+            continue;
+        }
+        let settlement = publication_settlement(db, &attempt).await?;
+        let outcome = match settlement {
+            AttemptSettlement::NoIntent | AttemptSettlement::NotLanded => {
+                cairn_db::storage::merge_queue::release_publication(
+                    db,
+                    &batch.id,
+                    &attempt,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .await
+                .map_err(|error| {
+                    format!(
+                        "merge-queue batch {}'s admission was not released: {error}",
+                        batch.id
+                    )
+                })?;
+                PublishingReconciled::Released
+            }
+            AttemptSettlement::Pending | AttemptSettlement::Landed => {
+                PublishingReconciled::Kept(settlement)
+            }
+        };
+        reconciled.push((batch.id, outcome));
+    }
+    Ok(reconciled)
+}
+
+/// Whether batch `batch` (re-read now) still carries `sealed`: same project,
+/// candidate and tree on the row, a `sealed_json` that parses to exactly
+/// `sealed`, sealed on the batch's base, and the batch not finished. `Err`
+/// only when the row cannot be read.
+async fn sealed_candidate_holds(
+    db: &LocalDb,
+    project_id: &str,
+    batch: &cairn_db::storage::merge_queue::QueueBatch,
+    sealed: &crate::orchestrator::merge_queue::seal::SealedCandidate,
+) -> Result<Result<(), String>, String> {
+    let row = cairn_db::storage::merge_queue::get_batch(db, &batch.id)
+        .await
+        .map_err(|error| format!("merge-queue batch {} is unreadable: {error}", batch.id))?;
+    let Some(row) = row else {
+        return Ok(Err("the batch no longer exists".to_string()));
+    };
+    if row.project_id != project_id {
+        return Ok(Err(format!(
+            "the batch belongs to project {}",
+            row.project_id
+        )));
+    }
+    if row.state.is_terminal() {
+        return Ok(Err(format!("the batch is already {}", row.state.as_str())));
+    }
+    if row.base_sha != batch.base_sha || sealed.base != row.base_sha {
+        return Ok(Err(format!(
+            "the candidate was sealed on {}, not the batch's base {}",
+            sealed.base, row.base_sha
+        )));
+    }
+    if row.candidate_sha.as_deref() != Some(sealed.candidate_sha.as_str())
+        || row.tree_oid.as_deref() != Some(sealed.tree_oid.as_str())
+    {
+        return Ok(Err(format!(
+            "the batch records candidate {:?} with tree {:?}, not {} with {}",
+            row.candidate_sha, row.tree_oid, sealed.candidate_sha, sealed.tree_oid
+        )));
+    }
+    let recorded = row
+        .sealed_json
+        .as_deref()
+        .map(serde_json::from_str::<crate::orchestrator::merge_queue::seal::SealedCandidate>);
+    match recorded {
+        Some(Ok(recorded)) if recorded == *sealed => Ok(Ok(())),
+        Some(Ok(_)) => Ok(Err(
+            "the batch's recorded seal is not the candidate being published".to_string(),
+        )),
+        Some(Err(error)) => Ok(Err(format!(
+            "the batch's recorded seal does not parse: {error}"
+        ))),
+        None => Ok(Err("the batch records no seal".to_string())),
+    }
+}
+
+/// Each sealed member as `(entry_id, head_sha)` when every one is still a
+/// member `batched` by `batch_id` at the head it was sealed from, holding an
+/// authorization. An entry is only ever checked in with its authorization, and
+/// a new authorization is a new entry, so an entry still held by this batch
+/// holds the authorization it was batched under. `Err` only when a row cannot
+/// be read.
+async fn sealed_members_hold(
+    db: &LocalDb,
+    batch_id: &str,
+    sealed: &crate::orchestrator::merge_queue::seal::SealedCandidate,
+) -> Result<Result<Vec<(String, String)>, String>, String> {
+    use cairn_db::storage::merge_queue::{batch_members, get_entry, EntryState};
+    let unreadable = |error: &dyn std::fmt::Display| {
+        format!("merge-queue batch {batch_id}'s members are unreadable: {error}")
+    };
+    let members = batch_members(db, batch_id)
+        .await
+        .map_err(|error| unreadable(&error))?;
+    if sealed.members.is_empty() {
+        return Ok(Err("the candidate seals no member".to_string()));
+    }
+    let mut held = Vec::with_capacity(sealed.members.len());
+    for member in &sealed.members {
+        if !members.contains(&member.entry_id) {
+            return Ok(Err(format!(
+                "entry {} is not a member of the batch",
+                member.entry_id
+            )));
+        }
+        let Some(entry) = get_entry(db, &member.entry_id)
+            .await
+            .map_err(|error| unreadable(&error))?
+        else {
+            return Ok(Err(format!("entry {} no longer exists", member.entry_id)));
+        };
+        if entry.state != EntryState::Batched || entry.owner_batch_id.as_deref() != Some(batch_id) {
+            return Ok(Err(format!(
+                "entry {} is {} held by {}, not batched by this batch",
+                entry.id,
+                entry.state.as_str(),
+                entry.owner_batch_id.as_deref().unwrap_or("no batch")
+            )));
+        }
+        if entry.head_sha != member.head_sha {
+            return Ok(Err(format!(
+                "entry {}'s head is {}, not the sealed {}",
+                entry.id, entry.head_sha, member.head_sha
+            )));
+        }
+        if entry.authorization_ref.is_empty() {
+            return Ok(Err(format!("entry {} holds no authorization", entry.id)));
+        }
+        held.push((entry.id, entry.head_sha));
+    }
+    Ok(Ok(held))
+}
+
+/// What origin's target says of a merge-queue batch's publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchLandingEvidence {
+    /// The candidate is origin's target tip or an ancestor of it.
+    Landed,
+    /// Origin's target is a tip that does not contain the candidate: the
+    /// leased push was refused, or never reached origin.
+    NotLanded(String),
+    /// Origin could not be read, or holds no target.
+    Unknown(String),
+}
+
+/// Judge `publication`, a merge-queue batch's, from origin's target alone. The
+/// queue publishes the exact sealed commit, so its landing is decided by
+/// exact identity: landed exactly when the candidate is origin's tip or an
+/// ancestor of it. Origin is fetched into the store's observation ref, never
+/// its tracking ref, and the candidate is read from its pin.
+pub async fn batch_landing_evidence(
+    orch: &Orchestrator,
+    project_id: &str,
+    repo_path: &str,
+    publication: &Publication,
+) -> BatchLandingEvidence {
+    let target = publication.target_branch.as_str();
+    let tip = match crate::orchestrator::base_branch_sync::fetch_origin_observation_serialized(
+        orch,
+        Path::new(repo_path),
+        target,
+        crate::orchestrator::base_branch_sync::FetchRecord {
+            project_id,
+            source: crate::orchestrator::base_branch_sync::Source::Fetch,
+        },
+    )
+    .await
+    {
+        Ok(Some(tip)) => tip,
+        Ok(None) => return BatchLandingEvidence::Unknown(format!("origin has no `{target}`")),
+        Err(error) => return BatchLandingEvidence::Unknown(error),
+    };
+    let candidate = publication.landing_commit.clone();
+    if tip == candidate {
+        return BatchLandingEvidence::Landed;
+    }
+    let (repo, observed) = (repo_path.to_string(), tip.clone());
+    let contained = tokio::task::spawn_blocking(move || {
+        crate::env::git()
+            .args(["merge-base", "--is-ancestor", &candidate, &observed])
+            .current_dir(&repo)
+            .output()
+    })
+    .await;
+    match contained {
+        Ok(Ok(output)) if output.status.success() => BatchLandingEvidence::Landed,
+        Ok(Ok(output)) if output.status.code() == Some(1) => {
+            BatchLandingEvidence::NotLanded(format!(
+                "origin's `{target}` is {}, which does not contain the candidate {}",
+                short(&tip),
+                short(&publication.landing_commit)
+            ))
+        }
+        Ok(Ok(output)) => BatchLandingEvidence::Unknown(format!(
+            "whether origin's `{target}` contains {} is unreadable: {}",
+            short(&publication.landing_commit),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Ok(Err(error)) => BatchLandingEvidence::Unknown(format!("git merge-base: {error}")),
+        Err(error) => BatchLandingEvidence::Unknown(format!("git merge-base task: {error}")),
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod merge_queue_testing;
 
 /// A landing no merge request owns, as [`land_ownerless`] takes it.
 struct Ownerless<'a> {
@@ -2262,6 +2935,49 @@ pub async fn publish_pinned(
     refs: PublishRefs,
     sync_admission: Option<crate::orchestrator::upstream_merge::SyncAdmission>,
 ) -> Result<Attempt, String> {
+    match publish_pinned_settled(
+        orch,
+        store,
+        merge_context,
+        guard,
+        reservation,
+        journal,
+        publication,
+        preview_relevant,
+        refs,
+        sync_admission,
+    )
+    .await?
+    {
+        PinnedPublication::Accepted(landed) => Ok(Attempt::Landed(landed)),
+        PinnedPublication::Unaccepted(settled) => settled.result,
+    }
+}
+
+/// How a pinned publication that reached origin ended: accepted, or settled
+/// by an answer origin did not accept, with the outcome its journal records.
+pub enum PinnedPublication {
+    Accepted(Box<Landed>),
+    Unaccepted(Unaccepted),
+}
+
+/// [`publish_pinned`], answering with the settlement itself, so a caller can
+/// tell a refusal from a moved target or an unknown outcome. `Err` is a
+/// publication that was never sent: nothing was journaled and the pin is
+/// released.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_pinned_settled(
+    orch: &Orchestrator,
+    store: &Store,
+    merge_context: &LandingSubject,
+    guard: JjStoreGuard,
+    reservation: &BranchReservation,
+    journal: &MergeAttemptJournal<'_>,
+    publication: Publication,
+    preview_relevant: Option<bool>,
+    refs: PublishRefs,
+    sync_admission: Option<crate::orchestrator::upstream_merge::SyncAdmission>,
+) -> Result<PinnedPublication, String> {
     let source = merge_context.source_branch.as_str();
     let repo_path = merge_context.repo_path.as_str();
     let commit = publication.landing_commit.clone();
@@ -2326,8 +3042,8 @@ pub async fn publish_pinned(
             if !settled.keeps_pin {
                 unpin_landing(repo_path, journal.attempt_id);
             }
-            outcome(settled.outcome).await;
-            settled.result
+            outcome(settled.outcome.clone()).await;
+            Ok(PinnedPublication::Unaccepted(settled))
         }
         Err(unconfirmed) => {
             unpin_landing(repo_path, journal.attempt_id);
@@ -2338,7 +3054,7 @@ pub async fn publish_pinned(
                     merge_context.target_branch
                 );
             }
-            Ok(Attempt::Landed(Box::new(Landed {
+            Ok(PinnedPublication::Accepted(Box::new(Landed {
                 commit: Some(commit),
                 // The caller journals the outcome once the landing is
                 // recorded; the attempt stays driven until then.

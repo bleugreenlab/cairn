@@ -1001,6 +1001,38 @@ fn make_delta_available(
     })
 }
 
+/// Install a routed delta's objects into its repository and pin them, the
+/// step every publication takes first, without sealing anything onto a
+/// branch: for a caller that reads what the delta changed instead of landing
+/// it. Nothing retries the import, so an upload is consumed whether or not it
+/// installed. Returns the canonical repository and the pin, which keeps the
+/// objects reachable while it is held.
+pub(crate) fn import_routed_delta(
+    orch: &Orchestrator,
+    request: &CellRequest,
+    delta: &crate::fleet::MutationDelta,
+) -> Result<(std::path::PathBuf, AvailableDelta), String> {
+    let repository = request
+        .repository
+        .colocated_path()
+        .ok_or_else(|| "a delta is imported only into a colocated repository".to_string())?;
+    let repository = std::fs::canonicalize(repository)
+        .map_err(|error| format!("canonicalize the delta's repository: {error}"))?;
+    let imported = make_delta_available(orch, &repository, request, delta);
+    let staged = match &imported {
+        Ok(available) => available.consume_receipt,
+        Err(unavailable) => unavailable.upload_staged,
+    };
+    if staged {
+        if let Err(error) = finalize_delta_receipt(orch, delta) {
+            log::warn!("imported delta upload staging cleanup failed: {error}");
+        }
+    }
+    imported
+        .map(|available| (repository, available))
+        .map_err(|unavailable| unavailable.error)
+}
+
 /// A branch prepared for publication: its immutable coordinate, and the
 /// database its base relationship is revalidated against under the store lock.
 pub struct PublicationCoordinate {

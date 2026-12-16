@@ -100,6 +100,12 @@ pub enum PublicationShape {
     /// validated tree: a fork's default branch taking upstream in. Only an
     /// upstream sync lands this shape.
     Merge,
+    /// A merge-queue batch's sealed candidate, published unchanged: a chain of
+    /// member and regeneration commits above the expected old target, none of
+    /// whose trees but the last is the validated one. It is recognised only by
+    /// exact identity: landed exactly when the landing commit is the target's
+    /// tip or an ancestor of it.
+    Chain,
 }
 
 /// The `executing` event's detail. `publication` must stay its first and only
@@ -132,7 +138,8 @@ pub struct PublicationDetail {
 }
 
 /// The `subject` key of the journal rows of a landing no merge request owns:
-/// an operator request's, or an upstream sync's (`merge::ownerless_subject`).
+/// an operator request's, an upstream sync's, or a merge-queue batch's
+/// ([`ownerless_subject`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalSubject {
@@ -140,10 +147,23 @@ pub struct JournalSubject {
     pub operator_request: Option<OperatorRequestSubject>,
     #[serde(default)]
     pub upstream_sync: Option<OperatorRequestSubject>,
+    /// A merge-queue batch's publication. Its `source` is the batch's pin
+    /// (`transaction::merge_queue_pin_ref`), which names the batch.
+    #[serde(default)]
+    pub merge_queue_batch: Option<OperatorRequestSubject>,
 }
 
-/// The ownerless attempt a journal row belongs to: an operator request's, or
-/// an upstream sync's, each by the same four facts.
+/// The attempt-id prefix of a merge-queue batch's publication, which the
+/// journal's `job_id` column carries as its owner.
+pub const MERGE_QUEUE_ATTEMPT_PREFIX: &str = "mq-";
+
+/// Whether `attempt_id` is a merge-queue batch's publication.
+pub fn is_merge_queue_attempt(attempt_id: &str) -> bool {
+    attempt_id.starts_with(MERGE_QUEUE_ATTEMPT_PREFIX)
+}
+
+/// The ownerless attempt a journal row belongs to: an operator request's, an
+/// upstream sync's, or a merge-queue batch's, each by the same four facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorRequestSubject {
@@ -378,6 +398,8 @@ pub struct PendingPublication {
     pub request: Option<OperatorRequestSubject>,
     /// The upstream sync a publication with no merge request belongs to.
     pub sync: Option<OperatorRequestSubject>,
+    /// The merge-queue batch a publication with no merge request belongs to.
+    pub batch: Option<OperatorRequestSubject>,
     pub job_id: String,
     pub target_ref: String,
     pub source_ref: String,
@@ -393,7 +415,10 @@ pub struct PendingPublication {
 /// the request's own recovery leaves the attempt claimed.
 pub async fn request_publication_pending(db: &LocalDb, attempt_id: &str) -> Result<bool, String> {
     Ok(pending_publications(db, None).await?.iter().any(|pending| {
-        pending.merge_request_id.is_none() && pending.sync.is_none() && pending.job_id == attempt_id
+        pending.merge_request_id.is_none()
+            && pending.sync.is_none()
+            && pending.batch.is_none()
+            && pending.job_id == attempt_id
     }))
 }
 
@@ -405,6 +430,60 @@ pub async fn sync_publication_pending(db: &LocalDb, attempt_id: &str) -> Result<
         .await?
         .iter()
         .any(|pending| pending.sync.is_some() && pending.job_id == attempt_id))
+}
+
+/// Whether merge-queue batch `batch_id` has a publication whose outcome is not
+/// yet settled. Until landing recovery settles it, the batch's landing is
+/// unknown: the driver neither lands its members nor publishes it again.
+pub async fn batch_publication_pending(db: &LocalDb, batch_id: &str) -> Result<bool, String> {
+    let pin = crate::orchestrator::landing::transaction::merge_queue_pin_ref(batch_id);
+    Ok(pending_publications(db, None).await?.iter().any(|pending| {
+        pending
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.source == pin)
+    }))
+}
+
+/// Where publication attempt `attempt_id` stands in the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptSettlement {
+    /// No publication intent was journaled. A publication journals its
+    /// intent before it pushes, so nothing was pushed.
+    NoIntent,
+    /// The intent is journaled and its outcome is not settled: landing
+    /// recovery's to settle.
+    Pending,
+    /// Origin accepted it.
+    Landed,
+    /// It settled without landing.
+    NotLanded,
+}
+
+/// How publication attempt `attempt_id` settled, from its journal.
+pub async fn publication_settlement(
+    db: &LocalDb,
+    attempt_id: &str,
+) -> Result<AttemptSettlement, String> {
+    let latest = db
+        .query_opt(
+            "SELECT e.state FROM merge_attempt_events e
+              WHERE e.attempt_id = ?1
+                AND EXISTS (SELECT 1 FROM merge_attempt_events i
+                             WHERE i.attempt_id = e.attempt_id AND i.state = 'executing'
+                               AND i.detail LIKE '{\"publication\":%')
+              ORDER BY e.sequence DESC LIMIT 1",
+            params![attempt_id],
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| format!("publication {attempt_id}'s journal is unreadable: {error}"))?;
+    Ok(match latest.as_deref() {
+        None => AttemptSettlement::NoIntent,
+        Some("executing" | "indeterminate") => AttemptSettlement::Pending,
+        Some("succeeded") => AttemptSettlement::Landed,
+        Some(_) => AttemptSettlement::NotLanded,
+    })
 }
 
 pub async fn pending_publications(
@@ -473,15 +552,20 @@ pub async fn pending_publications(
                     .unwrap_or(false);
                 let generation = metadata.as_ref().and_then(|value| value.issue_generation);
                 let subject = metadata.and_then(|value| value.subject);
-                let (request, sync) = match subject {
-                    Some(subject) => (subject.operator_request, subject.upstream_sync),
-                    None => (None, None),
+                let (request, sync, batch) = match subject {
+                    Some(subject) => (
+                        subject.operator_request,
+                        subject.upstream_sync,
+                        subject.merge_queue_batch,
+                    ),
+                    None => (None, None, None),
                 };
                 Some(PendingPublication {
                     local,
                     generation,
                     request,
                     sync,
+                    batch,
                     attempt_id,
                     project_id,
                     merge_request_id: mr,
@@ -542,12 +626,15 @@ pub struct JournalEntry {
 /// The `subject` key every row of an ownerless attempt carries, built from the
 /// attempt's own identity: no merge request, and the attempt's id in `job_id`.
 /// An upstream sync's attempt (`crate::jj::is_upstream_sync_attempt`) is
-/// `upstreamSync`, every other one an operator request's `operatorRequest`.
+/// `upstreamSync`, a merge-queue batch's ([`is_merge_queue_attempt`])
+/// `mergeQueueBatch`, every other one an operator request's `operatorRequest`.
 /// `None` for a merge request's attempt.
 fn ownerless_subject(attempt: &MergeAttemptJournal<'_>) -> Option<serde_json::Value> {
     attempt.merge_request_id.is_none().then(|| {
         let kind = if crate::jj::is_upstream_sync_attempt(attempt.job_id) {
             "upstreamSync"
+        } else if is_merge_queue_attempt(attempt.job_id) {
+            "mergeQueueBatch"
         } else {
             "operatorRequest"
         };

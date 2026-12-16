@@ -1338,6 +1338,18 @@ async fn merge_attributed(key: &str, agent: bool) -> (String, Vec<String>, Strin
         .unwrap();
         (reply, Vec::new())
     } else {
+        // The operator's direct merge never passes through the merge queue:
+        // it succeeds with every queue table gone.
+        orch.db
+            .local
+            .execute_script(
+                "DROP TABLE merge_queue_incidents; DROP TABLE merge_queue_outbox; \
+                 DROP TABLE merge_queue_events; DROP TABLE merge_queue_batch_lanes; \
+                 DROP TABLE merge_queue_batch_members; DROP TABLE merge_queue_batches; \
+                 DROP TABLE merge_queue_entries; DROP TABLE merge_queue_project_state;",
+            )
+            .await
+            .unwrap();
         let attribution = actions::PrResolutionAttribution::operator_ui();
         let merged = actions::merge_pr_for_operator(&orch, &job, None, Some(attribution))
             .await

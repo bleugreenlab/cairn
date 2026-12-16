@@ -76,11 +76,12 @@ use crate::config::project_settings::{CheckCommand, CheckResourceClass, LandingR
 use crate::execution::cache::InfraScopes;
 use crate::execution::checks::{
     submit_regeneration_lease, CheckExecutionFailure, PlannedCheckBatchItem,
-    PlannedCheckBatchRequest,
+    PlannedCheckBatchOutcome, PlannedCheckBatchRequest,
 };
 use crate::execution::wire::CheckResourceIdentityInput;
 use crate::fleet::{CellPriority, MutationPolicy};
 use crate::messages::queued::DeliveryUrgency;
+use crate::orchestrator::merge_queue::seal::RegeneratedPaths;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 
@@ -95,7 +96,7 @@ pub(crate) const CLEARED: &str = "cleared";
 const DEFAULT_TIMEOUT_SECONDS: u32 = 600;
 /// What the wait on a whole batch adds to its two commands' bounds: queueing,
 /// placement, materialization and the seal.
-const BATCH_SLACK: Duration = Duration::from_secs(300);
+pub(crate) const BATCH_SLACK: Duration = Duration::from_secs(300);
 /// How much of a failing command's output the row and the notice keep.
 const OUTPUT_TAIL_CHARS: usize = 4_000;
 /// How many batches one row may run: its first, and one more after the branch
@@ -222,18 +223,23 @@ impl Regeneration {
         ))
     }
 
-    /// Each command's bound.
-    fn command_timeout(&self) -> Duration {
-        Duration::from_secs(u64::from(
-            self.rule.timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS),
-        ))
-    }
-
     /// How long a batch of this row may take before it is given up on, and
     /// how long a merge waits on it.
     pub(crate) fn settle_bound(&self) -> Duration {
-        self.command_timeout() * 2 + BATCH_SLACK
+        rule_settle_bound(&self.rule, BATCH_SLACK)
     }
+}
+
+/// Each command of `rule`'s bound.
+fn command_timeout(rule: &LandingRegenerateRule) -> Duration {
+    Duration::from_secs(u64::from(rule.timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS)))
+}
+
+/// How long one regeneration of `rule` may take before it is given up on: its
+/// two commands' bounds, and `slack` for queueing, placement, materialization
+/// and reading back what they changed.
+pub(crate) fn rule_settle_bound(rule: &LandingRegenerateRule, slack: Duration) -> Duration {
+    command_timeout(rule) * 2 + slack
 }
 
 /// The job id a regeneration's cell is requested under. Its sealed result is
@@ -1345,15 +1351,25 @@ pub async fn redispatch(
 
 // --- dispatch ---------------------------------------------------------------
 
-/// What a regeneration batch is asked to do.
-pub(crate) struct RegenerationJob {
-    pub(crate) row: Regeneration,
-    /// The project's repository, which a sealed delta publishes into.
+/// Where a regeneration's lease runs and whose work it is counted as. It names
+/// no branch and no row: a merge-queue candidate is regenerated at a commit no
+/// bookmark carries ([`regenerate_at`]).
+#[derive(Debug, Clone)]
+pub(crate) struct CandidateRegenerationJob {
+    pub(crate) project_id: String,
+    /// The project's repository, which the lease's delta is imported into.
     pub(crate) repository: PathBuf,
     pub(crate) store: PathBuf,
     pub(crate) project_key: String,
-    /// The branch's owner, whose work the batch is counted as.
+    /// The job the cell is counted as; `None` for work no job owns.
     pub(crate) owner_job_id: Option<String>,
+}
+
+/// What a regeneration batch is asked to do.
+pub(crate) struct RegenerationJob {
+    pub(crate) row: Regeneration,
+    /// Where it runs; its owner is the branch's.
+    pub(crate) lease: CandidateRegenerationJob,
 }
 
 /// How one command of the batch ended.
@@ -1580,7 +1596,7 @@ async fn catch_up(
     row: Regeneration,
     after_owner_batch: bool,
 ) -> Option<Regeneration> {
-    let (head, blobs) = match read_head(orch, &job.store, &row.bookmark).await {
+    let (head, blobs) = match read_head(orch, &job.lease.store, &row.bookmark).await {
         Ok(read) => read,
         Err(error) => {
             fail(
@@ -1598,7 +1614,7 @@ async fn catch_up(
     }
     let contains_install = crate::env::git()
         .args(["merge-base", "--is-ancestor", &row.installed_head, &head])
-        .current_dir(&job.repository)
+        .current_dir(&job.lease.repository)
         .status()
         .map(|status| status.success())
         // An unreadable ancestry is not evidence the install never happened.
@@ -1692,25 +1708,10 @@ async fn run_once(
         (&row.rule.regenerate, &regenerate),
         (&row.rule.check, &check),
     ] {
-        let failure = match ending {
-            Ok(ending) if ending.passed() => continue,
-            Ok(ending) => RegenerationFailure {
-                command: command.clone(),
-                exit: ending.exit,
-                output_tail: tail(&ending.output),
-                reason: ending.timed_out.then(|| "timed out".to_string()),
-                executor: ending.executor.clone(),
-            },
-            Err(reason) => RegenerationFailure {
-                command: command.clone(),
-                exit: None,
-                output_tail: String::new(),
-                reason: Some(reason.clone()),
-                executor: None,
-            },
-        };
-        fail(orch, db, &row, failure).await;
-        return Next::Done;
+        if let Some(failure) = command_failure(command, ending) {
+            fail(orch, db, &row, failure).await;
+            return Next::Done;
+        }
     }
     let Some(delta) = delta else {
         // The branch's bytes were already what its sources derive.
@@ -1736,7 +1737,7 @@ async fn run_once(
             // `row` was read before this dispatch was counted, as in
             // `superseded`: a deferral spends the row's second dispatch.
             if row.dispatches < MAX_DISPATCHES - 1 {
-                let owner = job.owner_job_id.clone();
+                let owner = job.lease.owner_job_id.clone();
                 if let Some(next) = defer(orch, db, &row, owner, &reason).await {
                     return next;
                 }
@@ -1895,6 +1896,30 @@ async fn revive(db: &LocalDb, row: &Regeneration, ids: &[i64]) {
     }
 }
 
+/// How `command` failed, ending as `ending`; `None` when it passed.
+fn command_failure(
+    command: &str,
+    ending: &Result<CommandEnding, String>,
+) -> Option<RegenerationFailure> {
+    match ending {
+        Ok(ending) if ending.passed() => None,
+        Ok(ending) => Some(RegenerationFailure {
+            command: command.to_string(),
+            exit: ending.exit,
+            output_tail: tail(&ending.output),
+            reason: ending.timed_out.then(|| "timed out".to_string()),
+            executor: ending.executor.clone(),
+        }),
+        Err(reason) => Some(RegenerationFailure {
+            command: command.to_string(),
+            exit: None,
+            output_tail: String::new(),
+            reason: Some(reason.clone()),
+            executor: None,
+        }),
+    }
+}
+
 fn not_run(row: &Regeneration, reason: String) -> RegenerationFailure {
     RegenerationFailure {
         command: row.rule.regenerate.clone(),
@@ -1991,16 +2016,22 @@ fn released(orch: &Orchestrator, row: &Regeneration) {
     });
 }
 
-async fn job_for(db: &LocalDb, row: &Regeneration) -> Result<RegenerationJob, String> {
-    let (project_key, repository) = db
+/// `project_id`'s key and repository.
+async fn project_repository(db: &LocalDb, project_id: &str) -> Result<(String, PathBuf), String> {
+    let (key, repository) = db
         .query_opt(
             "SELECT key, repo_path FROM projects WHERE id = ?1",
-            params![row.project_id.as_str()],
+            params![project_id],
             |found| Ok((found.text(0)?, found.text(1)?)),
         )
         .await
         .map_err(|error| format!("the project is unreadable: {error}"))?
-        .ok_or_else(|| format!("project {} no longer exists", row.project_id))?;
+        .ok_or_else(|| format!("project {project_id} no longer exists"))?;
+    Ok((key, PathBuf::from(repository)))
+}
+
+async fn job_for(db: &LocalDb, row: &Regeneration) -> Result<RegenerationJob, String> {
+    let (project_key, repository) = project_repository(db, &row.project_id).await?;
     let owner_job_id = super::load_on_branch_jobs(db, &row.project_id, &row.bookmark)
         .await
         .ok()
@@ -2011,10 +2042,32 @@ async fn job_for(db: &LocalDb, row: &Regeneration) -> Result<RegenerationJob, St
         });
     Ok(RegenerationJob {
         row: row.clone(),
-        repository: PathBuf::from(repository),
-        store: PathBuf::from(&row.store_path),
+        lease: CandidateRegenerationJob {
+            project_id: row.project_id.clone(),
+            repository,
+            store: PathBuf::from(&row.store_path),
+            project_key,
+            owner_job_id,
+        },
+    })
+}
+
+/// Where `project_id`'s merge-queue candidates regenerate: its repository and
+/// the store production derives for it. No job owns the work.
+pub(crate) async fn candidate_job(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Result<CandidateRegenerationJob, String> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
+    let (project_key, repository) = project_repository(&db, project_id).await?;
+    Ok(CandidateRegenerationJob {
+        project_id: project_id.to_string(),
+        store: crate::jj::project_store_dir(&orch.config_dir, &repository),
+        repository,
         project_key,
-        owner_job_id,
+        owner_job_id: None,
     })
 }
 
@@ -2107,52 +2160,149 @@ async fn regeneration_refusal(db: &LocalDb, home: &Path, project_id: &str) -> Op
 
 async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcome {
     let row = &job.row;
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &row.project_id).await;
-    let db = match db {
-        Ok(db) => db,
-        Err(error) => {
-            let reason = format!(
-                "its regeneration rule did not run: the project's database is unavailable: {error}"
-            );
-            return BatchOutcome::NotRun { reason };
-        }
+    let lease = LeaseAt {
+        requester: &batch_job_id(row.id),
+        commit: &row.installed_head,
+        config_commit: &row.base_commit,
+        rule: &row.rule,
     };
-    if let Some(reason) = regeneration_refusal(&db, &orch.config_dir, &row.project_id).await {
-        return BatchOutcome::NotRun { reason };
+    match run_lease(orch, &job.lease, &lease).await {
+        Err(reason) => BatchOutcome::NotRun { reason },
+        Ok(ran) => BatchOutcome::Ran {
+            request_id: ran.request_id,
+            regenerate: ran.regenerate,
+            check: ran.check,
+            delta: ran
+                .delta
+                .map(|delta| Box::new(delta) as Box<dyn RegeneratedDelta>),
+        },
     }
-    let platforms = match placement_platforms(orch, &db, row).await {
-        Ok(platforms) => platforms,
-        Err(error) => {
-            return BatchOutcome::NotRun {
-                reason: format!("its regeneration rule did not run: {error}"),
-            }
-        }
+}
+
+/// Run `rule` at `commit`, a commit no branch need carry, and read back what it
+/// changed: each changed path's new content, or `None` for a deletion. Nothing
+/// is recorded and no ref moves: the delta's objects are imported into the
+/// project repository as a publication imports them and read through git.
+/// A command that failed or timed out, a lease that did not run, and a delta
+/// that cannot be read are each `Err`.
+pub(crate) async fn regenerate_at(
+    orch: &Orchestrator,
+    job: &CandidateRegenerationJob,
+    rule: &LandingRegenerateRule,
+    commit: &str,
+) -> Result<RegeneratedPaths, String> {
+    let requester = candidate_requester(rule);
+    let lease = LeaseAt {
+        requester: &requester,
+        commit,
+        config_commit: commit,
+        rule,
     };
-    let requester = batch_job_id(row.id);
-    let head = row.installed_head.clone();
-    // A Workspace project's lease runs under one sealed store snapshot, as its
-    // checks do; dispatch refuses a Workspace check-class cell without one.
-    let sealed_workspace_check = match crate::execution::checks::seal_workspace_command(
+    let ran = run_lease(orch, job, &lease).await?;
+    for (command, ending) in [
+        (&rule.regenerate, &ran.regenerate),
+        (&rule.check, &ran.check),
+    ] {
+        if let Some(failure) = command_failure(command, ending) {
+            let output = if failure.output_tail.is_empty() {
+                String::new()
+            } else {
+                format!(":\n{}", failure.output_tail)
+            };
+            return Err(format!(
+                "`{}` failed ({}){output}",
+                failure.command,
+                failure.how()
+            ));
+        }
+    }
+    let Some(delta) = ran.delta else {
+        return Ok(RegeneratedPaths::new());
+    };
+    if delta.delta.base_commit != commit {
+        return Err(format!(
+            "the regeneration's changes are against {}, not {commit}",
+            delta.delta.base_commit
+        ));
+    }
+    let orch = orch.clone();
+    tokio::task::spawn_blocking(move || delta.changed_paths(&orch))
+        .await
+        .map_err(|error| format!("reading the regeneration's changes failed: {error}"))?
+}
+
+/// The job a candidate's lease is requested under: one per rule, so two rules
+/// regenerating the same commit never share a lease's identity.
+fn candidate_requester(rule: &LandingRegenerateRule) -> String {
+    let rule = serde_json::to_string(rule).unwrap_or_else(|_| rule.paths.join("\n"));
+    let digest = crate::orchestrator::object_plane::content_sha256(rule.as_bytes());
+    format!("merge-queue-regenerate:{}", &digest[..16])
+}
+
+/// One regeneration lease: the job its cell is requested under, the commit
+/// it runs at, the commit whose config places it, and the rule it runs.
+struct LeaseAt<'a> {
+    requester: &'a str,
+    commit: &'a str,
+    config_commit: &'a str,
+    rule: &'a LandingRegenerateRule,
+}
+
+/// What a lease came back with: each command's ending, or why it has none,
+/// and what the commands changed, sealed nowhere yet.
+struct LeaseRan {
+    request_id: Option<String>,
+    regenerate: Result<CommandEnding, String>,
+    check: Result<CommandEnding, String>,
+    delta: Option<FleetDelta>,
+}
+
+/// The one lease path: run `lease`'s rule as a two-item cell whose changes
+/// come back, a branch's regeneration ([`run_in_fleet`]) and a merge-queue
+/// candidate's ([`regenerate_at`]) alike. `Err` says why nothing ran.
+async fn run_lease(
+    orch: &Orchestrator,
+    job: &CandidateRegenerationJob,
+    lease: &LeaseAt<'_>,
+) -> Result<LeaseRan, String> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &job.project_id)
+        .await
+        .map_err(|error| {
+            format!(
+                "its regeneration rule did not run: the project's database is unavailable: {error}"
+            )
+        })?;
+    if let Some(reason) = regeneration_refusal(&db, &orch.config_dir, &job.project_id).await {
+        return Err(reason);
+    }
+    let platforms = placement_platforms(
         orch,
         &db,
-        &row.project_id,
+        &job.project_id,
         &job.store,
-        &head,
+        lease.rule,
+        lease.config_commit,
     )
     .await
-    {
-        Ok(sealed) => sealed,
-        Err(error) => {
-            return BatchOutcome::NotRun {
-                reason: format!(
-                    "its regeneration rule did not run: its Workspace configuration could not be sealed: {error}"
-                ),
-            }
-        }
-    };
+    .map_err(|error| format!("its regeneration rule did not run: {error}"))?;
+    // A Workspace project's lease runs under one sealed store snapshot, as its
+    // checks do; dispatch refuses a Workspace check-class cell without one.
+    let sealed_workspace_check = crate::execution::checks::seal_workspace_command(
+        orch,
+        &db,
+        &job.project_id,
+        &job.store,
+        lease.commit,
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "its regeneration rule did not run: its Workspace configuration could not be sealed: {error}"
+        )
+    })?;
     let item = |index: usize, name: &str, command: &str| {
-        lease_item(
-            row,
+        lease_item_at(
+            lease,
             &platforms,
             &sealed_workspace_check,
             index,
@@ -2160,20 +2310,20 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
             command,
         )
     };
-    let submitted = submit_regeneration_lease(
+    let submitted = submit_lease(
         orch,
         PlannedCheckBatchRequest {
             producer: crate::execution::checks::CheckProducer::new(
                 crate::execution::checks::CheckConsumer::Requested,
-                &requester,
+                lease.requester,
             ),
-            project_id: row.project_id.clone(),
+            project_id: job.project_id.clone(),
             repository: job.repository.to_string_lossy().into_owned(),
             store_dir: job.store.clone(),
-            sealed_commit: head.clone(),
-            requesting_job_id: requester.clone(),
+            sealed_commit: lease.commit.to_string(),
+            requesting_job_id: lease.requester.to_string(),
             owner: CellOwnerRef {
-                project_id: row.project_id.clone(),
+                project_id: job.project_id.clone(),
                 project_key: Some(job.project_key.clone()),
                 issue_number: None,
                 job_id: job.owner_job_id.clone(),
@@ -2183,8 +2333,8 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
             priority: CellPriority::WriteCheck,
             env: Vec::new(),
             items: vec![
-                item(0, "regenerate", &row.rule.regenerate),
-                item(1, "regenerate check", &row.rule.check),
+                item(0, "regenerate", &lease.rule.regenerate),
+                item(1, "regenerate check", &lease.rule.check),
             ],
             run_context: None,
             mutation_policy: MutationPolicy::AllowDelta,
@@ -2195,14 +2345,8 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
         },
     )
     .await;
-    let mut outcome = match submitted {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            return BatchOutcome::NotRun {
-                reason: format!("the batch could not be submitted: {error}"),
-            }
-        }
-    };
+    let mut outcome =
+        submitted.map_err(|error| format!("the batch could not be submitted: {error}"))?;
     let mut ending = |index: usize| match outcome.results.remove(&index) {
         Some(Ok(ran)) => Ok(CommandEnding {
             exit: ran.exit_code,
@@ -2219,9 +2363,7 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
     let (regenerate, check) = (ending(0), ending(1));
     if let (Err(reason), Err(_)) = (&regenerate, &check) {
         if outcome.request.is_none() {
-            return BatchOutcome::NotRun {
-                reason: reason.clone(),
-            };
+            return Err(reason.clone());
         }
     }
     let request_id = outcome
@@ -2229,26 +2371,63 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
         .as_ref()
         .map(|request| request.request_id.clone());
     let delta = match (outcome.delta, outcome.request, outcome.store_dir) {
-        (Some(delta), Some(request), Some(store_dir)) => Some(Box::new(FleetDelta {
+        (Some(delta), Some(request), Some(store_dir)) => Some(FleetDelta {
             store_dir,
             request,
             delta,
-        })
-            as Box<dyn RegeneratedDelta>),
+        }),
         _ => None,
     };
-    BatchOutcome::Ran {
+    Ok(LeaseRan {
         request_id,
         regenerate,
         check,
         delta,
-    }
+    })
 }
 
-/// One command of `row`'s lease. It is placed where the rule's selector
-/// matches and, through `verdict_platforms`, only on a platform in
-/// `platforms` ([`placement_platforms`]): placement refuses a machine on any
-/// other.
+/// A scripted answer to a regeneration lease, standing in for the fleet.
+#[cfg(test)]
+pub(crate) type ScriptedLease = dyn Fn(PlannedCheckBatchRequest) -> BoxFuture<'static, Result<PlannedCheckBatchOutcome, String>>
+    + Send
+    + Sync;
+
+#[cfg(test)]
+fn test_leases() -> &'static Mutex<HashMap<String, Arc<ScriptedLease>>> {
+    static LEASES: LazyLock<Mutex<HashMap<String, Arc<ScriptedLease>>>> =
+        LazyLock::new(Default::default);
+    &LEASES
+}
+
+/// Answer the regeneration leases of `store` with `lease` instead of the fleet.
+#[cfg(test)]
+pub(crate) fn install_test_lease(store: &Path, lease: Arc<ScriptedLease>) {
+    test_leases()
+        .lock()
+        .unwrap()
+        .insert(store_key(store), lease);
+}
+
+async fn submit_lease(
+    orch: &Orchestrator,
+    lease: PlannedCheckBatchRequest,
+) -> Result<PlannedCheckBatchOutcome, String> {
+    #[cfg(test)]
+    {
+        let scripted = test_leases()
+            .lock()
+            .unwrap()
+            .get(&store_key(&lease.store_dir))
+            .cloned();
+        if let Some(scripted) = scripted {
+            return scripted(lease).await;
+        }
+    }
+    submit_regeneration_lease(orch, lease).await
+}
+
+/// One command of `row`'s lease ([`lease_item_at`]).
+#[cfg(test)]
 fn lease_item(
     row: &Regeneration,
     platforms: &[String],
@@ -2257,52 +2436,83 @@ fn lease_item(
     name: &str,
     command: &str,
 ) -> PlannedCheckBatchItem {
-    let head = &row.installed_head;
+    let lease = LeaseAt {
+        requester: &batch_job_id(row.id),
+        commit: &row.installed_head,
+        config_commit: &row.base_commit,
+        rule: &row.rule,
+    };
+    lease_item_at(
+        &lease,
+        platforms,
+        sealed_workspace_check,
+        index,
+        name,
+        command,
+    )
+}
+
+/// One command of a lease. It is placed where the rule's selector matches
+/// and, through `verdict_platforms`, only on a platform in `platforms`
+/// ([`placement_platforms`]): placement refuses a machine on any other.
+fn lease_item_at(
+    lease: &LeaseAt<'_>,
+    platforms: &[String],
+    sealed_workspace_check: &Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
+    index: usize,
+    name: &str,
+    command: &str,
+) -> PlannedCheckBatchItem {
+    let (requester, head) = (lease.requester, lease.commit);
     PlannedCheckBatchItem {
         sealed_workspace_check: sealed_workspace_check.clone(),
         recording_plan: None,
         index,
         name: name.to_string(),
-        input_hash: format!("regenerate:{}:{head}:{index}", row.id),
+        input_hash: format!("{requester}:{head}:{index}"),
         resource_identity: CheckResourceIdentityInput::Checkpoint {
             name: name.to_string(),
             command: command.to_string(),
         },
         command: command.to_string(),
-        stream_id: format!("regenerate:{}:{index}", row.id),
+        stream_id: format!("{requester}:{index}"),
         env: Vec::new(),
         verdict_environment_names: Vec::new(),
-        timeout_ms: u64::try_from(row.command_timeout().as_millis()).unwrap_or(u64::MAX),
-        executor: row.rule.executor.clone(),
+        timeout_ms: u64::try_from(command_timeout(lease.rule).as_millis()).unwrap_or(u64::MAX),
+        executor: lease.rule.executor.clone(),
         verdict_platforms: platforms.to_vec(),
         resource_class: CheckResourceClass::Shared,
-        infra_scopes: InfraScopes::head_only(&batch_job_id(row.id), head),
+        infra_scopes: InfraScopes::head_only(requester, head),
         avoid_executor_ids: Vec::new(),
     }
 }
 
-/// The platforms `row`'s batch may be placed on: those its proving lane's
-/// verdict counts on, read from the config at the base commit the rule was
-/// read at. A regeneration on a platform whose answer its own lane would not
-/// count proves nothing that lane accepts, and a generator may not run there
-/// at all. Empty, so anywhere the selector matches, for a rule naming no lane.
+/// The platforms a lease of `rule` may be placed on: those its proving lane's
+/// verdict counts on, read from the config at `commit` (for a branch's row,
+/// the base commit the rule was read at). A regeneration on a platform whose
+/// answer its own lane would not count proves nothing that lane accepts, and
+/// a generator may not run there at all. Empty, so anywhere the selector
+/// matches, for a rule naming no lane.
 async fn placement_platforms(
     orch: &Orchestrator,
     db: &LocalDb,
-    row: &Regeneration,
+    project_id: &str,
+    store: &Path,
+    rule: &LandingRegenerateRule,
+    commit: &str,
 ) -> Result<Vec<String>, String> {
-    let Some(lane) = row.rule.lane.clone() else {
+    let Some(lane) = rule.lane.clone() else {
         return Ok(Vec::new());
     };
     let context = crate::config::project_source_context::ProjectSourceContext::load_in(
         db,
         &orch.config_dir,
-        &row.project_id,
+        project_id,
     )
     .await
     .map_err(|error| format!("the project's config source is unavailable: {error}"))?;
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let (store, commit) = (PathBuf::from(&row.store_path), row.base_commit.clone());
+    let (store, commit) = (store.to_path_buf(), commit.to_string());
     let checks =
         tokio::task::spawn_blocking(move || checks_at(&context.source(), &jj, &store, &commit))
             .await
@@ -2409,6 +2619,75 @@ impl RegeneratedDelta for FleetDelta {
             .map(|published| published.map(|published| published.commit))
         })
     }
+}
+
+impl FleetDelta {
+    /// Import the delta's objects into the project repository, the step a
+    /// publication takes first, and read what it changed against its base.
+    /// Nothing is sealed and no ref moves.
+    fn changed_paths(self, orch: &Orchestrator) -> Result<RegeneratedPaths, String> {
+        let (repository, _pin) =
+            crate::runs::publication::import_routed_delta(orch, &self.request, &self.delta)?;
+        delta_paths(
+            &repository,
+            &self.delta.base_commit,
+            &self.delta.delta_commit,
+        )
+    }
+}
+
+/// Each path `delta` changes against `base` in `repository`, with its new
+/// content, or `None` where it was deleted. A submodule is refused: its
+/// content is not bytes a regeneration could have written.
+fn delta_paths(repository: &Path, base: &str, delta: &str) -> Result<RegeneratedPaths, String> {
+    let git = |args: &[&str], what: &str| -> Result<Vec<u8>, String> {
+        let output = crate::env::git()
+            .args(args)
+            .current_dir(repository)
+            .output()
+            .map_err(|error| format!("{what}: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{what}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(output.stdout)
+    };
+    let raw = git(
+        &["diff-tree", "-r", "--no-renames", "-z", base, delta],
+        "read the regeneration's changed paths",
+    )?;
+    // `-z` records are `:<old mode> <new mode> <old blob> <new blob> <status>`
+    // then the path, each NUL-terminated.
+    let mut fields = raw
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
+    let mut paths = RegeneratedPaths::new();
+    while let Some(meta) = fields.next() {
+        let meta = String::from_utf8_lossy(meta);
+        let path = fields
+            .next()
+            .ok_or_else(|| format!("diff-tree record `{meta}` names no path"))?;
+        let path = String::from_utf8(path.to_vec())
+            .map_err(|_| format!("a regenerated path is not UTF-8: {meta}"))?;
+        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let &[_, new_mode, _, new_blob, status] = parts.as_slice() else {
+            return Err(format!("unreadable diff-tree record `{meta}` for `{path}`"));
+        };
+        let content = if status.starts_with('D') {
+            None
+        } else if new_mode == "160000" {
+            return Err(format!("the regeneration changed submodule `{path}`"));
+        } else {
+            Some(git(
+                &["cat-file", "blob", new_blob],
+                "read a regenerated blob",
+            )?)
+        };
+        paths.insert(path, content);
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]

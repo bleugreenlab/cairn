@@ -301,7 +301,7 @@ async fn remote_publication_evidence(
             )
             .await
         }
-        PublicationShape::FastForward | PublicationShape::Merge => {
+        PublicationShape::FastForward | PublicationShape::Merge | PublicationShape::Chain => {
             remote_history_evidence(
                 orch,
                 repo_path,
@@ -320,7 +320,7 @@ async fn remote_publication_evidence(
 fn publication_step(commit: String, shape: LandedShape, publication: &Publication) -> HistoryStep {
     match publication.shape {
         PublicationShape::Merge => merge_step(commit, shape, publication),
-        PublicationShape::Squash | PublicationShape::FastForward => {
+        PublicationShape::Squash | PublicationShape::FastForward | PublicationShape::Chain => {
             fast_forward_step(commit, shape, publication)
         }
     }
@@ -736,6 +736,73 @@ async fn settle_sync_publication(
     Ok(outcome)
 }
 
+/// Settle a merge-queue batch's publication as an operator request's is
+/// settled ([`settle_request_publication`]), judged by exact identity
+/// ([`PublicationShape::Chain`]). Only the outcome is journaled: the queue's
+/// driver reads it on its next tick and carries out the batch's landing, the
+/// same way for a recovered landing as for a live one.
+async fn settle_batch_publication(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    pending: &PendingPublication,
+    batch: &OperatorRequestSubject,
+) -> Result<LandingRecovery, String> {
+    let Some(_driving) = InFlight::try_enter(&pending.attempt_id) else {
+        return Ok(LandingRecovery::Busy);
+    };
+    if pending.publication.shape != PublicationShape::Chain {
+        return Ok(LandingRecovery::Undetermined(
+            "a merge-queue batch's publication is not its sealed chain".to_string(),
+        ));
+    }
+    settle_ownerless_publication(orch, db, pending, batch).await
+}
+
+/// What the evidence for an ownerless publication comes to.
+enum OwnerlessEvidence {
+    Landed(String),
+    NotLanded(String),
+    Unknown(String),
+}
+
+/// The evidence for an ownerless publication, by its shape: a merge-queue
+/// batch's chain by exact identity on origin's target, every other by the
+/// store's history for a local landing or origin's for a remote one.
+async fn ownerless_evidence(
+    orch: &Orchestrator,
+    pending: &PendingPublication,
+    repo_path: &str,
+) -> OwnerlessEvidence {
+    let publication = &pending.publication;
+    if publication.shape == PublicationShape::Chain && !pending.local {
+        use super::default_landing::BatchLandingEvidence;
+        return match super::default_landing::batch_landing_evidence(
+            orch,
+            &pending.project_id,
+            repo_path,
+            publication,
+        )
+        .await
+        {
+            BatchLandingEvidence::Landed => {
+                OwnerlessEvidence::Landed(publication.landing_commit.clone())
+            }
+            BatchLandingEvidence::NotLanded(reason) => OwnerlessEvidence::NotLanded(reason),
+            BatchLandingEvidence::Unknown(reason) => OwnerlessEvidence::Unknown(reason),
+        };
+    }
+    let evidence = if pending.local {
+        local_publication_evidence(orch, repo_path, publication).await
+    } else {
+        remote_publication_evidence(orch, repo_path, publication).await
+    };
+    match evidence {
+        LandingEvidence::Landed { commit, .. } => OwnerlessEvidence::Landed(commit),
+        LandingEvidence::DefinitelyNotLanded(reason) => OwnerlessEvidence::NotLanded(reason),
+        LandingEvidence::Unknown(reason) => OwnerlessEvidence::Unknown(reason),
+    }
+}
+
 /// The settlement shared by every publication no merge request owns, from
 /// the publication evidence alone. The caller drives the attempt.
 async fn settle_ownerless_publication(
@@ -782,14 +849,8 @@ async fn settle_ownerless_publication(
         .await
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .ok_or_else(|| format!("project {} is gone", pending.project_id))?;
-    let publication = &pending.publication;
-    let evidence = if pending.local {
-        local_publication_evidence(orch, &repo_path, publication).await
-    } else {
-        remote_publication_evidence(orch, &repo_path, publication).await
-    };
-    match evidence {
-        LandingEvidence::Landed { commit, .. } => {
+    match ownerless_evidence(orch, pending, &repo_path).await {
+        OwnerlessEvidence::Landed(commit) => {
             settle(
                 "succeeded",
                 serde_json::json!({"reconciled": true, "landedCommit": commit}),
@@ -798,7 +859,7 @@ async fn settle_ownerless_publication(
             release_landing_pin(orch, &repo_path, &pending.attempt_id);
             Ok(LandingRecovery::Recorded(commit))
         }
-        LandingEvidence::DefinitelyNotLanded(reason) => {
+        OwnerlessEvidence::NotLanded(reason) => {
             settle(
                 "failed",
                 serde_json::json!({"reconciled": true, "reason": reason}),
@@ -807,7 +868,7 @@ async fn settle_ownerless_publication(
             release_landing_pin(orch, &repo_path, &pending.attempt_id);
             Ok(LandingRecovery::NotLanded(reason))
         }
-        LandingEvidence::Unknown(reason) => Ok(LandingRecovery::Undetermined(reason)),
+        OwnerlessEvidence::Unknown(reason) => Ok(LandingRecovery::Undetermined(reason)),
     }
 }
 
@@ -1204,10 +1265,11 @@ async fn reconcile(
     for pending in pending_publications(db, mr_id).await? {
         // Which arm settles a publication is what its intent says it is, never
         // what a job or merge-request lookup fails to find.
-        let outcome = match (&pending.request, &pending.sync) {
-            (Some(request), _) => settle_request_publication(orch, db, &pending, request).await,
-            (None, Some(sync)) => settle_sync_publication(orch, db, &pending, sync).await,
-            (None, None) => settle_publication(orch, db, &pending).await,
+        let outcome = match (&pending.request, &pending.sync, &pending.batch) {
+            (Some(request), ..) => settle_request_publication(orch, db, &pending, request).await,
+            (None, Some(sync), _) => settle_sync_publication(orch, db, &pending, sync).await,
+            (None, None, Some(batch)) => settle_batch_publication(orch, db, &pending, batch).await,
+            (None, None, None) => settle_publication(orch, db, &pending).await,
         };
         match &outcome {
             Ok(outcome) => log::info!(
@@ -1222,6 +1284,19 @@ async fn reconcile(
         }
         if let Ok(outcome) = outcome {
             outcomes.push(outcome);
+        }
+    }
+    // After settlement, so an attempt settled not landed above releases its
+    // batch in the same pass, and an admission a crash left without an intent
+    // is released too.
+    if mr_id.is_none() {
+        match super::default_landing::reconcile_publishing_batches(db).await {
+            Ok(reconciled) => {
+                for (batch_id, outcome) in reconciled {
+                    log::info!("landing recovery: merge-queue batch {batch_id}: {outcome:?}");
+                }
+            }
+            Err(error) => log::warn!("landing recovery: {error}"),
         }
     }
     for (job_id, exact_mr, generation, commit) in proven_unrecorded_landings(db, mr_id).await? {

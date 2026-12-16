@@ -70,6 +70,28 @@ pub enum LandingJournal {
     /// when the default branch is only behind it. Like an operator request it
     /// has no job and no merge request.
     UpstreamSync(UpstreamSyncLanding),
+    /// A merge-queue batch's sealed candidate, published to the default
+    /// branch exactly as it was sealed and tested. It has no job, no merge
+    /// request and no source bookmark: the candidate is held by the batch's
+    /// pin (`refs/cairn/merge-queue/<batch_id>`), which the publication names
+    /// as its source.
+    MergeQueueBatch(MergeQueueBatchLanding),
+}
+
+/// What a merge-queue batch's landing is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeQueueBatchLanding {
+    pub batch_id: String,
+    /// The sealed candidate: the exact commit origin's target is advanced to.
+    pub candidate_sha: String,
+    /// The base the candidate was sealed on, which origin's target must still
+    /// hold.
+    pub base_sha: String,
+    /// Each member as `(entry_id, head_sha)`, in candidate order.
+    pub members: Vec<(String, String)>,
+    /// The publication's journal attempt, prefixed `mq-`
+    /// (`landing_journal::is_merge_queue_attempt`).
+    pub publication_id: String,
 }
 
 /// What an upstream sync's landing is bound to.
@@ -113,27 +135,32 @@ impl LandingSubject {
     pub fn merge_request_id(&self) -> Option<&str> {
         match &self.journal {
             LandingJournal::MergeRequest { mr_id, .. } => Some(mr_id),
-            LandingJournal::OperatorRequest { .. } | LandingJournal::UpstreamSync(_) => None,
+            LandingJournal::OperatorRequest { .. }
+            | LandingJournal::UpstreamSync(_)
+            | LandingJournal::MergeQueueBatch(_) => None,
         }
     }
 
     /// The id the journal's `job_id` column carries: the owning job, or the
-    /// operator request's or upstream sync's attempt (migration 0019's owner
-    /// convention).
+    /// operator request's, upstream sync's or merge-queue publication's
+    /// attempt (migration 0019's owner convention).
     pub fn owner_id(&self) -> &str {
         match &self.journal {
             LandingJournal::MergeRequest { job_id, .. } => job_id,
             LandingJournal::OperatorRequest { attempt_id } => attempt_id,
             LandingJournal::UpstreamSync(sync) => &sync.attempt_id,
+            LandingJournal::MergeQueueBatch(batch) => &batch.publication_id,
         }
     }
 
-    /// The record a refusal names: the merge request, or the attempt.
+    /// The record a refusal names: the merge request, the attempt, or the
+    /// batch.
     pub fn record_id(&self) -> &str {
         match &self.journal {
             LandingJournal::MergeRequest { mr_id, .. } => mr_id,
             LandingJournal::OperatorRequest { attempt_id } => attempt_id,
             LandingJournal::UpstreamSync(sync) => &sync.attempt_id,
+            LandingJournal::MergeQueueBatch(batch) => &batch.batch_id,
         }
     }
 
@@ -148,6 +175,35 @@ impl LandingSubject {
             LandingJournal::UpstreamSync(sync) => Some(sync),
             _ => None,
         }
+    }
+
+    /// The merge-queue batch landing, when one is.
+    pub fn merge_queue_batch(&self) -> Option<&MergeQueueBatchLanding> {
+        match &self.journal {
+            LandingJournal::MergeQueueBatch(batch) => Some(batch),
+            _ => None,
+        }
+    }
+
+    /// The store bookmark the landing's source is, when it has one. A
+    /// merge-queue batch has none: its source is the batch's pin ref, which no
+    /// landing reserves, admits or moves, so only its target advances.
+    pub fn source_bookmark(&self) -> Option<&str> {
+        match &self.journal {
+            LandingJournal::MergeQueueBatch(_) => None,
+            LandingJournal::MergeRequest { .. }
+            | LandingJournal::OperatorRequest { .. }
+            | LandingJournal::UpstreamSync(_) => Some(&self.source_branch),
+        }
+    }
+
+    /// The store bookmarks the landing reserves, admits and moves: its source
+    /// bookmark, when it has one, then its target.
+    pub fn landing_bookmarks(&self) -> Vec<&str> {
+        self.source_bookmark()
+            .into_iter()
+            .chain(std::iter::once(self.target_branch.as_str()))
+            .collect()
     }
 
     /// The upstream commit an upstream sync takes in, when one is landing.

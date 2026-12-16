@@ -27,7 +27,8 @@ use cairn_db::storage::check_promotions::{
 };
 
 /// The cadence a merge-queue batch observation records.
-pub(crate) const MERGE_QUEUE_CADENCE: &str = "merge_queue";
+pub(crate) const MERGE_QUEUE_CADENCE: &str =
+    crate::execution::checks::CheckConsumer::MergeQueue.cadence();
 
 /// Where the batch landed, as the coordinator observed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,83 +409,24 @@ pub(crate) async fn promote_landed_batch_observation(
         .ok_or(PromotionError::ObservationNotFound)?;
     let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
     let source = load_source(&db, project_id, &project_key, observation_id, &names).await?;
-    let repo_root = PathBuf::from(&repo_path);
-    let repository = crate::jj::project_store_dir(&orch.config_dir, &repo_root);
+    let repository = crate::jj::project_store_dir(&orch.config_dir, &PathBuf::from(&repo_path));
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let landed_tree = landed_tree(&jj, &repository, &default_branch, &receipt).await?;
-    let source_context = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let lane_seal = main_lane_seal_at(
+        orch,
         &db,
-        &orch.config_dir,
         project_id,
-    )
-    .await
-    .map_err(unavailable)?;
-    let governing_revision = match source_context.workspace.as_ref() {
-        Some(snapshot) => ConfigRevision::WorkspaceCommit {
-            project_id: project_id.to_string(),
-            sha: snapshot.sha().to_string(),
-        },
-        None => ConfigRevision::InTreeCommit(receipt.landed_oid.clone()),
-    };
-    let declared = crate::execution::checks::load_checks_contract_at_revision(
-        &db,
-        &orch.config_dir,
-        project_id,
-        &repo_root,
         &receipt.landed_oid,
-        &governing_revision,
+        &source.check,
+        &source.row.platform,
     )
-    .await;
-    let check = match declared {
-        Ok(contract) => contract.contract.checks.get(&source.check).cloned(),
-        Err(
-            CommitChecksContractError::Missing
-            | CommitChecksContractError::NoChecks
-            | CommitChecksContractError::Untrusted(_),
-        ) => None,
-        Err(error) => return Err(unavailable(error.manual_diagnostic(&receipt.landed_oid))),
-    };
-    let Some(check) = check else {
-        return Err(PromotionError::ContractSealMismatch {
-            field: SealField::ConfigRevision,
-            expected: format!("check {} declared at the landed commit", source.check),
-            found: "not declared".into(),
-        });
-    };
-    let declared_platforms = crate::execution::check_identity::verdict_platforms(&check);
-    if !declared_platforms.contains(&source.row.platform) {
-        return Err(PromotionError::ContractSealMismatch {
-            field: SealField::Platform,
-            expected: declared_platforms.join(", "),
-            found: source.row.platform.clone(),
-        });
-    }
-    let lane = CadenceLane {
-        check: source.check.clone(),
-        platform: source.row.platform.clone(),
-        notify: String::new(),
-        verdict: LaneVerdict::of(&check),
-    };
-    let context = PassContext {
-        project_id,
-        project_key: &project_key,
-        repo_path: &repo_path,
-        default_branch: &default_branch,
-        repository: &repository,
-        commit: &receipt.landed_oid,
-        governing_revision: &governing_revision,
-        trigger: Trigger::Merge,
-        independent: false,
-    };
-    let contract = resolve_lane_contract(orch, db.clone(), &context, &lane)
-        .await
-        .map_err(unavailable)?;
-    let (verdict_environment_hash, platforms) = contract.reuse_seal();
+    .await?;
+    let governing_revision = lane_seal.governing_revision.clone();
     let seal = Seal {
-        verdict: lane.verdict,
-        platforms,
-        input_hash: contract.context.input_hash.clone(),
-        verdict_environment_hash,
+        verdict: lane_seal.verdict,
+        platforms: lane_seal.platforms,
+        input_hash: lane_seal.input_hash,
+        verdict_environment_hash: lane_seal.verdict_environment_hash,
         governing_revision: governing_revision.clone(),
         landed_tree,
         receipt_tree: receipt.tree_oid.clone(),
@@ -520,6 +462,125 @@ pub(crate) async fn promote_landed_batch_observation(
         .await
         .map_err(unavailable)?;
     Ok(disposition(ledger, observation_id, already_present))
+}
+
+/// The contract main seals for lane `check` on `platform` at `commit`: what a
+/// row of the lane must carry to stand as main's verdict there.
+#[derive(Debug, Clone)]
+pub(crate) struct MainLaneSeal {
+    pub(crate) verdict: LaneVerdict,
+    /// The verdict platforms the lane's environment seal covers.
+    pub(crate) platforms: Vec<String>,
+    /// The lane contract's input key: the command and inputs it plans.
+    pub(crate) input_hash: String,
+    /// The environment a verdict of the lane is reused under.
+    pub(crate) verdict_environment_hash: String,
+    pub(crate) governing_revision: ConfigRevision,
+}
+
+/// Resolve [`MainLaneSeal`] for `check` on `platform` at `commit`, as main's
+/// own pass would at that commit: the governing configuration revision, the
+/// check declared there, and the lane contract's input key and verdict
+/// environment. A check or platform the commit does not declare is a
+/// [`PromotionError::ContractSealMismatch`]; a read that failed is
+/// [`PromotionError::Unavailable`].
+pub(crate) async fn main_lane_seal_at(
+    orch: &Orchestrator,
+    db: &std::sync::Arc<LocalDb>,
+    project_id: &str,
+    commit: &str,
+    check_name: &str,
+    platform: &str,
+) -> Result<MainLaneSeal, PromotionError> {
+    let (project_key, repo_path, default_branch) = db
+        .query_opt(
+            "SELECT key, repo_path, COALESCE(default_branch, '') FROM projects WHERE id = ?1",
+            (project_id.to_string(),),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+        )
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| unavailable(format!("project {project_id} does not exist")))?;
+    let repo_root = PathBuf::from(&repo_path);
+    let repository = crate::jj::project_store_dir(&orch.config_dir, &repo_root);
+    let source_context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        db,
+        &orch.config_dir,
+        project_id,
+    )
+    .await
+    .map_err(unavailable)?;
+    let governing_revision = match source_context.workspace.as_ref() {
+        Some(snapshot) => ConfigRevision::WorkspaceCommit {
+            project_id: project_id.to_string(),
+            sha: snapshot.sha().to_string(),
+        },
+        None => ConfigRevision::InTreeCommit(commit.to_string()),
+    };
+    let declared = crate::execution::checks::load_checks_contract_at_revision(
+        db,
+        &orch.config_dir,
+        project_id,
+        &repo_root,
+        commit,
+        &governing_revision,
+    )
+    .await;
+    let check = match declared {
+        Ok(contract) => contract.contract.checks.get(check_name).cloned(),
+        Err(
+            CommitChecksContractError::Missing
+            | CommitChecksContractError::NoChecks
+            | CommitChecksContractError::Untrusted(_),
+        ) => None,
+        Err(error) => return Err(unavailable(error.manual_diagnostic(commit))),
+    };
+    let Some(check) = check else {
+        return Err(PromotionError::ContractSealMismatch {
+            field: SealField::ConfigRevision,
+            expected: format!("check {check_name} declared at {commit}"),
+            found: "not declared".into(),
+        });
+    };
+    let declared_platforms = crate::execution::check_identity::verdict_platforms(&check);
+    if !declared_platforms
+        .iter()
+        .any(|declared| declared == platform)
+    {
+        return Err(PromotionError::ContractSealMismatch {
+            field: SealField::Platform,
+            expected: declared_platforms.join(", "),
+            found: platform.to_string(),
+        });
+    }
+    let lane = CadenceLane {
+        check: check_name.to_string(),
+        platform: platform.to_string(),
+        notify: String::new(),
+        verdict: LaneVerdict::of(&check),
+    };
+    let context = PassContext {
+        project_id,
+        project_key: &project_key,
+        repo_path: &repo_path,
+        default_branch: &default_branch,
+        repository: &repository,
+        commit,
+        governing_revision: &governing_revision,
+        trigger: Trigger::Merge,
+        independent: false,
+    };
+    let contract = resolve_lane_contract(orch, db.clone(), &context, &lane)
+        .await
+        .map_err(unavailable)?;
+    let (verdict_environment_hash, platforms) = contract.reuse_seal();
+    Ok(MainLaneSeal {
+        verdict: lane.verdict,
+        platforms,
+        input_hash: contract.context.input_hash.clone(),
+        verdict_environment_hash,
+        governing_revision,
+    })
 }
 
 async fn load_source(
