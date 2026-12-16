@@ -4605,8 +4605,8 @@ fn push_check_lines(
     full_account: Option<&str>,
 ) {
     use crate::execution::checks_status::{
-        format_status_annotation, formatted_failure_names, lane_existence, LaneExistence,
-        LaneProgress, NodeCheckState,
+        format_status_annotation, formatted_failure_names, lane_existence, unverified_words,
+        LaneExistence, LaneProgress, NodeCheckState,
     };
     let now = now_unix_ms();
     let mut summarized = false;
@@ -4678,11 +4678,9 @@ fn push_check_lines(
                 ));
             }
             NodeCheckState::Unverified => {
-                let annotation = format_status_annotation(status)
-                    .map(|a| format!(": unverified \u{2014} {a}"))
-                    .unwrap_or_else(|| ": unverified".to_string());
+                let words = unverified_words(format_status_annotation(status).as_deref());
                 out.push_str(&format!(
-                    "- ⚠ {}{annotation}{}\n",
+                    "- ⚠ {}: {words}{}\n",
                     status.name,
                     status.citation_suffix()
                 ));
@@ -7078,6 +7076,25 @@ mod tests {
         failed.output_tail = Some("assertion failed: left == right".to_string());
         let s = format_checks_section(&[passed, failed], WaveCadence::default()).unwrap();
         assert!(s.contains("assertion failed: left == right"));
+    }
+
+    /// An unverified lane says `unverified` once, whether its reason was
+    /// declared (a lint lane with no baseline) or derived from its result.
+    #[test]
+    fn an_unverified_lane_says_unverified_once_on_checks() {
+        let mut lint = status("rust-lint", NodeCheckState::Unverified);
+        lint.declared_unverified = Some("no baseline for main tree abc".to_string());
+        let plain = status("rust-tests", NodeCheckState::Unverified);
+        let s = format_checks_section(&[lint, plain], WaveCadence::default()).unwrap();
+        assert!(
+            s.contains("- ⚠ rust-lint: unverified \u{2014} no baseline for main tree abc\n"),
+            "{s}"
+        );
+        assert!(
+            s.contains("- ⚠ rust-tests: unverified \u{2014} no structured coverage result\n"),
+            "{s}"
+        );
+        assert!(!s.contains("unverified \u{2014} unverified"), "{s}");
     }
 
     /// An unverified lint lane lists its tree beneath its line, the branch's

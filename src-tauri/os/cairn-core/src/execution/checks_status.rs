@@ -4163,6 +4163,18 @@ pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<Strin
     }
 }
 
+/// An unverified lane's words after its name, as every lane line prints them.
+/// [`format_status_annotation`] already leads an unverified lane's annotation
+/// with `unverified — `, so that is said once; an annotation that does not
+/// (a compile-held or suppressed lane's notice) gains the prefix.
+pub(crate) fn unverified_words(annotation: Option<&str>) -> String {
+    match annotation {
+        Some(annotation) if annotation.starts_with("unverified") => annotation.to_string(),
+        Some(annotation) => format!("unverified \u{2014} {annotation}"),
+        None => "unverified".to_string(),
+    }
+}
+
 fn short_commit(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }

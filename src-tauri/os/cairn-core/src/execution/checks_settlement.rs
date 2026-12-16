@@ -16,7 +16,8 @@
 
 use crate::execution::checks_status::{
     format_status_annotation, main_only_notice, main_only_rollup, node_check_statuses,
-    node_retirement, platform_gaps_for_job, NodeCheckState, NodeCheckStatus, RetiredNode,
+    node_retirement, platform_gaps_for_job, unverified_words, NodeCheckState, NodeCheckStatus,
+    RetiredNode,
 };
 use crate::execution::platform_gaps::{notice_lines, LaneVerdict, PlatformGap};
 
@@ -550,8 +551,9 @@ impl ChecksSnapshot {
         let line = match annotation {
             // A green its run disowned reads in the words every surface uses.
             Some(annotation) if state == "unverified" => format!(
-                "- {}: unverified \u{2014} {annotation}{citation}",
-                status.name
+                "- {}: {}{citation}",
+                status.name,
+                unverified_words(Some(&annotation))
             ),
             Some(annotation) => format!("- {} [{state}] {annotation}{citation}", status.name),
             None => format!("- {} [{state}]{citation}", status.name),
@@ -1312,6 +1314,27 @@ mod tests {
             retired: None,
             platform_gaps: Vec::new(),
         }
+    }
+
+    /// An unverified lane's resume line says `unverified` once, whether its
+    /// reason was declared (a lint lane with no baseline) or derived from its
+    /// result.
+    #[test]
+    fn an_unverified_lane_line_says_unverified_once() {
+        let mut lint = lane("rust-lint", NodeCheckState::Unverified);
+        lint.declared_unverified = Some("no baseline for main tree abc".to_string());
+        let plain = lane("rust-tests", NodeCheckState::Unverified);
+        let snap = snapshot(vec![lint, plain], HeadTurn::Idle, false);
+        let line =
+            |status: &NodeCheckStatus| snap.lane_line(status, format_status_annotation(status));
+        assert_eq!(
+            line(&snap.statuses[0]),
+            "- rust-lint: unverified \u{2014} no baseline for main tree abc"
+        );
+        assert_eq!(
+            line(&snap.statuses[1]),
+            "- rust-tests: unverified \u{2014} no structured coverage result"
+        );
     }
 
     /// The resume names the row a lane's reds were compared against: its own

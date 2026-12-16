@@ -1670,10 +1670,14 @@ fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
     );
     assert!(
         message.contains(
-            "- lint: unverified \u{2014} unverified \u{2014} no baseline for main tree abc\n\
+            "- lint: unverified \u{2014} no baseline for main tree abc\n\
              \x20 - 1 eslint finding(s) in the tree\n\
              \x20 - src/app.ts rule \u{2014} message"
         ),
+        "{message}"
+    );
+    assert!(
+        !message.contains("unverified \u{2014} unverified"),
         "{message}"
     );
     assert!(message.contains("- rust-tests [passed]"), "{message}");
