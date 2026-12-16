@@ -197,6 +197,12 @@ pub struct WavePlan {
     /// from a plan recorded before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_lint: Option<crate::execution::lint_baseline::ReaderBaseKeys>,
+    /// The repo-relative paths `head` changes from `base`, which tell an
+    /// unverified lint lane's findings in the branch's diff from the rest
+    /// while the wave runs and after the node retires. Absent from a plan
+    /// recorded before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_paths: Option<std::collections::BTreeSet<String>>,
 }
 
 /// [`WavePlan::unsupported`] as recorded in `plan_json`: each check together
@@ -3013,6 +3019,7 @@ async fn run_turn_end_checks_inner(
         expected_toolchain,
         unsupported,
         capture: Some(crate::execution::checks::CheckCapture::of(&capture)),
+        changed_paths: Some(changed.iter().map(|change| change.path.clone()).collect()),
         base_lint: base_findings
             .as_ref()
             .map(crate::execution::lint_baseline::reader_base_keys),
@@ -4679,6 +4686,11 @@ fn push_check_lines(
                     status.name,
                     status.citation_suffix()
                 ));
+                if let Some(findings) = &status.lint_findings {
+                    for line in findings.lines(status.citation.as_deref()) {
+                        out.push_str(&format!("  - {line}\n"));
+                    }
+                }
             }
             NodeCheckState::Failed => {
                 let annotation = format_status_annotation(status)
@@ -6330,6 +6342,7 @@ mod tests {
                 transition_turn_end_attempt(&orch, job, id, "submitted", None).unwrap();
             }
             let plan = std::sync::Arc::new(WavePlan {
+                changed_paths: None,
                 base_lint: None,
                 capture: None,
                 head: "old-head-0123456789".into(),
@@ -6534,6 +6547,7 @@ mod tests {
             executor: None,
             verified_on: None,
             notice: None,
+            lint_findings: None,
             declared_unverified: None,
             progress: None,
             base_attribution: None,
@@ -7064,6 +7078,57 @@ mod tests {
         failed.output_tail = Some("assertion failed: left == right".to_string());
         let s = format_checks_section(&[passed, failed], WaveCadence::default()).unwrap();
         assert!(s.contains("assertion failed: left == right"));
+    }
+
+    /// An unverified lint lane lists its tree beneath its line, the branch's
+    /// diff first; a judged lint lane renders as it always has.
+    #[test]
+    fn an_unverified_lint_lane_lists_its_tree_findings_beneath_it() {
+        use crate::execution::lint_baseline::{ShownLintFinding, UnattributedLintFindings};
+        let citation = "[rust-lint@1542233c033a](cairn://p/cairn/check-observations/424649)";
+        let mut unverified = status("rust-lint", NodeCheckState::Unverified);
+        unverified.declared_unverified = Some("no baseline for main tree abc".to_string());
+        unverified.citation = Some(citation.to_string());
+        unverified.lint_findings = Some(UnattributedLintFindings {
+            tool: "clippy".to_string(),
+            total: 9,
+            in_branch_diff: Some(1),
+            shown: vec![
+                ShownLintFinding {
+                    file: "src/wakes/tests.rs".to_string(),
+                    rule: Some("needless_borrows_for_generic_args".to_string()),
+                    message: Some("the borrowed expression".to_string()),
+                    count: 1,
+                    in_branch_diff: true,
+                },
+                ShownLintFinding {
+                    file: "src/foo.rs".to_string(),
+                    rule: Some("dead_code".to_string()),
+                    message: None,
+                    count: 2,
+                    in_branch_diff: false,
+                },
+            ],
+            more: 6,
+        });
+        let passed = status("lint", NodeCheckState::Passed);
+        let before =
+            format_checks_section(std::slice::from_ref(&passed), WaveCadence::default()).unwrap();
+        let s = format_checks_section(&[unverified, passed], WaveCadence::default()).unwrap();
+        assert!(
+            s.contains(&format!(
+                "no baseline for main tree abc {citation}\n\
+                 \x20 - 9 clippy finding(s) in the tree, 1 in branch diff\n\
+                 \x20 - [in branch diff] src/wakes/tests.rs needless_borrows_for_generic_args \u{2014} the borrowed expression\n\
+                 \x20 - src/foo.rs dead_code (\u{d7}2)\n\
+                 \x20 - \u{2026} and 6 more: {citation}\n"
+            )),
+            "{s}"
+        );
+        assert!(
+            s.ends_with(&before["\n### Systematic checks\n\n".len()..]),
+            "{s}"
+        );
     }
 
     #[test]

@@ -1010,22 +1010,178 @@ fn with_judgment(
     row
 }
 
-/// A recorded fingerprint, `tool|rule|file|message`, as the failure site it
-/// names. The fingerprint is line-insensitive, so the site is its file.
-fn finding_failure(print: &str) -> CheckFailure {
+/// A recorded fingerprint, `tool|rule|file|message`, as its rule, file and
+/// message (`None` when empty), or `None` for a print not in that shape.
+fn split_fingerprint(print: &str) -> Option<(&str, &str, Option<&str>)> {
     let mut parts = print.splitn(4, '|');
     let (_tool, rule, file, message) = (parts.next(), parts.next(), parts.next(), parts.next());
-    match (rule, file) {
-        (Some(rule), Some(file)) => CheckFailure {
+    Some((rule?, file?, message.filter(|message| !message.is_empty())))
+}
+
+/// A recorded fingerprint as the failure site it names. The fingerprint is
+/// line-insensitive, so the site is its file.
+fn finding_failure(print: &str) -> CheckFailure {
+    match split_fingerprint(print) {
+        Some((rule, file, message)) => CheckFailure {
             name: format!("{file} {rule}"),
-            message: message
-                .filter(|message| !message.is_empty())
-                .map(str::to_string),
+            message: message.map(str::to_string),
         },
-        _ => CheckFailure {
+        None => CheckFailure {
             name: print.to_string(),
             message: None,
         },
+    }
+}
+
+/// The most distinct findings a surface lists beneath an unverified lint lane;
+/// the rest are counted and left to the lane's observation.
+pub(crate) const LINT_FINDINGS_SHOWN: usize = 5;
+
+/// The most characters of a finding's text one listed line shows. A rustc
+/// message can run to several lines of notes; the observation keeps it whole.
+const LINT_FINDING_TEXT_CHARS: usize = 160;
+
+/// `text` on one line, its whitespace runs collapsed, clipped to
+/// [`LINT_FINDING_TEXT_CHARS`]. Display only: fingerprints stay as recorded.
+fn one_line(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(LINT_FINDING_TEXT_CHARS) {
+        Some((end, _)) => format!("{}\u{2026}", line[..end].trim_end()),
+        None => line,
+    }
+}
+
+/// The tree findings of a lint lane that is no verdict because its base
+/// recorded no finding set: what the run measured, none of it attributed to
+/// the branch or to its base. `in_branch_diff` counts those in files the
+/// branch changed, `None` when the changed files are unknown.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnattributedLintFindings {
+    pub(crate) tool: String,
+    pub(crate) total: usize,
+    pub(crate) in_branch_diff: Option<usize>,
+    /// At most [`LINT_FINDINGS_SHOWN`] distinct findings, branch-diff first.
+    pub(crate) shown: Vec<ShownLintFinding>,
+    /// Findings beyond `shown`, counted with multiplicity.
+    pub(crate) more: usize,
+}
+
+/// One distinct finding, `count` times in the tree. A fingerprint not in the
+/// `tool|rule|file|message` shape is kept whole as `file` with no rule.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShownLintFinding {
+    pub(crate) file: String,
+    pub(crate) rule: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) count: usize,
+    pub(crate) in_branch_diff: bool,
+}
+
+/// The recorded tree findings of `check_name`'s result when the run declared
+/// it no verdict for want of a base set, with the ones in `changed` (the
+/// branch's changed paths, repo-relative) first. `None` for any result that
+/// is a verdict, carries failures, is incomplete, or records no findings.
+pub(crate) fn unattributed_findings(
+    check_name: &str,
+    parsed: &ParsedCheckResult,
+    changed: Option<&BTreeSet<String>>,
+) -> Option<UnattributedLintFindings> {
+    if finding_set_parser(check_name) != Some(parsed.parser.as_str())
+        || !parsed.complete
+        || parsed.unverified.is_none()
+        || !parsed.failures.is_empty()
+    {
+        return None;
+    }
+    let tree = parsed
+        .lint_tree_findings()
+        .filter(|tree| !tree.is_empty())?;
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for print in tree {
+        *counts.entry(print.as_str()).or_default() += 1;
+    }
+    let mut findings: Vec<ShownLintFinding> = counts
+        .into_iter()
+        .map(|(print, count)| match split_fingerprint(print) {
+            Some((rule, file, message)) => ShownLintFinding {
+                file: file.to_string(),
+                rule: Some(rule.to_string()),
+                message: message.map(str::to_string),
+                count,
+                in_branch_diff: changed.is_some_and(|changed| changed.contains(file)),
+            },
+            None => ShownLintFinding {
+                file: print.to_string(),
+                rule: None,
+                message: None,
+                count,
+                in_branch_diff: false,
+            },
+        })
+        .collect();
+    findings.sort_by(|a, b| {
+        (!a.in_branch_diff, &a.file, &a.rule, &a.message).cmp(&(
+            !b.in_branch_diff,
+            &b.file,
+            &b.rule,
+            &b.message,
+        ))
+    });
+    let in_branch_diff = changed.map(|_| {
+        findings
+            .iter()
+            .filter(|finding| finding.in_branch_diff)
+            .map(|finding| finding.count)
+            .sum()
+    });
+    let hidden = findings.split_off(findings.len().min(LINT_FINDINGS_SHOWN));
+    Some(UnattributedLintFindings {
+        tool: if parsed.parser == RUST_LINT_PARSER {
+            "clippy"
+        } else {
+            "eslint"
+        }
+        .to_string(),
+        total: tree.len(),
+        in_branch_diff,
+        shown: findings,
+        more: hidden.iter().map(|finding| finding.count).sum(),
+    })
+}
+
+impl UnattributedLintFindings {
+    /// The lines every surface prints beneath the lane: a count, the shown
+    /// findings, and what was left out, which `citation` (the lane's
+    /// observation) carries in full.
+    pub(crate) fn lines(&self, citation: Option<&str>) -> Vec<String> {
+        let mut summary = format!("{} {} finding(s) in the tree", self.total, self.tool);
+        if let Some(in_diff) = self.in_branch_diff {
+            summary.push_str(&format!(", {in_diff} in branch diff"));
+        }
+        let shown = self.shown.iter().map(|finding| {
+            let mut line = String::new();
+            if finding.in_branch_diff {
+                line.push_str("[in branch diff] ");
+            }
+            line.push_str(&one_line(&finding.file));
+            if let Some(rule) = &finding.rule {
+                line.push_str(&format!(" {}", one_line(rule)));
+            }
+            if let Some(message) = &finding.message {
+                line.push_str(&format!(" \u{2014} {}", one_line(message)));
+            }
+            if finding.count > 1 {
+                line.push_str(&format!(" (\u{d7}{})", finding.count));
+            }
+            line
+        });
+        let more = (self.more > 0).then(|| match citation {
+            Some(citation) => format!("\u{2026} and {} more: {citation}", self.more),
+            None => format!("\u{2026} and {} more on the lane's observation", self.more),
+        });
+        std::iter::once(summary).chain(shown).chain(more).collect()
     }
 }
 
@@ -1803,5 +1959,195 @@ mod tests {
         assert!(parsers
             .iter()
             .all(|parser| crate::execution::check_parsers::is_lint_parser(parser)));
+    }
+
+    /// A lint result in the stored shape: `tree` recorded, declared
+    /// `unverified` when given, with `failures` named.
+    fn lint_result(
+        parser: &str,
+        tree: &[&str],
+        unverified: Option<&str>,
+        failures: &[&str],
+    ) -> ParsedCheckResult {
+        let failures: Vec<_> = failures
+            .iter()
+            .map(|name| serde_json::json!({ "name": name }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
+            "passed": 0, "failed": failures.len(), "skipped": 0, "failures": failures,
+            "unverified": unverified,
+            "lintFindings": { "tree": tree }
+        }))
+        .unwrap()
+    }
+
+    fn changed(paths: &[&str]) -> BTreeSet<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    const CITATION: &str = "[rust-lint@1542233c033a](cairn://p/cairn/check-observations/424649)";
+
+    #[test]
+    fn an_unverified_lane_lists_its_branch_diff_findings_first() {
+        let parsed = lint_result(
+            RUST_LINT_PARSER,
+            &[
+                "clippy|dead_code|src/a.rs|function `bar` is never used",
+                "clippy|needless_borrow|src/z.rs|the borrowed expression",
+                "clippy|dead_code|src/a.rs|function `bar` is never used",
+            ],
+            Some("no baseline for main"),
+            &[],
+        );
+        let findings =
+            unattributed_findings("rust-lint", &parsed, Some(&changed(&["src/z.rs"]))).unwrap();
+        assert_eq!(findings.total, 3);
+        assert_eq!(findings.in_branch_diff, Some(1));
+        assert_eq!(
+            findings.lines(Some(CITATION)),
+            [
+                "3 clippy finding(s) in the tree, 1 in branch diff",
+                "[in branch diff] src/z.rs needless_borrow \u{2014} the borrowed expression",
+                "src/a.rs dead_code \u{2014} function `bar` is never used (\u{d7}2)",
+            ]
+        );
+
+        let eslint = lint_result(
+            ESLINT_PARSER,
+            &["eslint|no-unused-vars|src/app.ts|x is unused"],
+            Some("no baseline for main"),
+            &[],
+        );
+        let findings =
+            unattributed_findings("lint", &eslint, Some(&changed(&["src/app.ts"]))).unwrap();
+        assert_eq!(
+            findings.lines(None),
+            [
+                "1 eslint finding(s) in the tree, 1 in branch diff",
+                "[in branch diff] src/app.ts no-unused-vars \u{2014} x is unused",
+            ]
+        );
+    }
+
+    /// A multiline rustc message stays inside its one list item, clipped;
+    /// the fingerprint it came from is untouched.
+    #[test]
+    fn a_multiline_message_lists_on_one_clipped_line() {
+        let message = format!(
+            "use of deprecated function\n  = note: {}\n  = help: see the docs",
+            "x".repeat(400)
+        );
+        let print = format!("clippy|deprecated|src/a.rs|{message}");
+        let parsed = lint_result(RUST_LINT_PARSER, &[&print], Some("no baseline"), &[]);
+        let findings = unattributed_findings("rust-lint", &parsed, None).unwrap();
+        assert_eq!(findings.shown[0].message.as_deref(), Some(message.as_str()));
+        let line = &findings.lines(None)[1];
+        assert!(!line.contains('\n'), "{line}");
+        assert!(
+            line.starts_with("src/a.rs deprecated \u{2014} use of deprecated function = note: xxx"),
+            "{line}"
+        );
+        assert!(line.ends_with("x\u{2026}"), "{line}");
+        let message_shown = line.split(" \u{2014} ").nth(1).unwrap();
+        assert_eq!(
+            message_shown.chars().count(),
+            LINT_FINDING_TEXT_CHARS + 1,
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn unknown_changed_files_tag_nothing() {
+        let parsed = lint_result(
+            RUST_LINT_PARSER,
+            &["clippy|dead_code|src/a.rs|", "not a fingerprint"],
+            Some("no baseline for main"),
+            &[],
+        );
+        let findings = unattributed_findings("rust-lint", &parsed, None).unwrap();
+        assert_eq!(findings.in_branch_diff, None);
+        assert_eq!(
+            findings.lines(None),
+            [
+                "2 clippy finding(s) in the tree",
+                "not a fingerprint",
+                "src/a.rs dead_code",
+            ]
+        );
+    }
+
+    #[test]
+    fn findings_beyond_the_bound_are_counted_with_multiplicity() {
+        let prints: Vec<String> = (0..LINT_FINDINGS_SHOWN + 2)
+            .map(|index| format!("clippy|rule|src/f{index}.rs|m"))
+            .chain([format!("clippy|rule|src/f{}.rs|m", LINT_FINDINGS_SHOWN + 1)])
+            .collect();
+        let prints: Vec<&str> = prints.iter().map(String::as_str).collect();
+        let parsed = lint_result(RUST_LINT_PARSER, &prints, Some("no baseline"), &[]);
+        let findings = unattributed_findings("rust-lint", &parsed, Some(&changed(&[]))).unwrap();
+        assert_eq!(findings.shown.len(), LINT_FINDINGS_SHOWN);
+        assert_eq!(findings.more, 3, "two distinct left out, one of them twice");
+        let lines = findings.lines(Some(CITATION));
+        assert_eq!(lines.len(), LINT_FINDINGS_SHOWN + 2);
+        assert_eq!(
+            lines[0],
+            format!(
+                "{} clippy finding(s) in the tree, 0 in branch diff",
+                prints.len()
+            )
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            &format!("\u{2026} and 3 more: {CITATION}")
+        );
+        assert_eq!(
+            findings.lines(None).last().unwrap(),
+            "\u{2026} and 3 more on the lane's observation"
+        );
+    }
+
+    /// Only a lint result that is no verdict for want of a base set lists its
+    /// tree: a verdict, judged or whole-tree, says what it says already.
+    #[test]
+    fn only_an_unverified_lint_result_has_unattributed_findings() {
+        let finding = "clippy|rule|src/a.rs|m";
+        let unverified = Some("no baseline for main");
+        let changed = changed(&["src/a.rs"]);
+        let none = |name: &str, parsed: ParsedCheckResult| {
+            unattributed_findings(name, &parsed, Some(&changed)).is_none()
+        };
+        assert!(none(
+            "rust-lint",
+            lint_result(RUST_LINT_PARSER, &[], unverified, &[])
+        ));
+        assert!(
+            none(
+                "rust-lint",
+                lint_result(RUST_LINT_PARSER, &[finding], None, &[])
+            ),
+            "a whole-tree or judged-clean result"
+        );
+        assert!(
+            none(
+                "rust-lint",
+                lint_result(RUST_LINT_PARSER, &[finding], unverified, &["src/a.rs rule"])
+            ),
+            "a judged failure"
+        );
+        assert!(
+            none(
+                "lint",
+                lint_result(RUST_LINT_PARSER, &[finding], unverified, &[])
+            ),
+            "another check's parser"
+        );
+        assert!(none(
+            "rust-tests",
+            lint_result(RUST_LINT_PARSER, &[finding], unverified, &[])
+        ));
+        let mut incomplete = lint_result(RUST_LINT_PARSER, &[finding], unverified, &[]);
+        incomplete.complete = false;
+        assert!(none("rust-lint", incomplete));
     }
 }

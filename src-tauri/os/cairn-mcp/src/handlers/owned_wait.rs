@@ -1266,6 +1266,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"command": "true", "when": "review"}))
                 .unwrap();
         let plan = cairn_core::internal::execution::checks_turn_end::WavePlan {
+            changed_paths: None,
             base_lint: None,
             capture: None,
             governing_revision: None,

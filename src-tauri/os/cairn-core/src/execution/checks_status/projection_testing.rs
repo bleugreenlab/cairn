@@ -358,6 +358,7 @@ pub async fn landed_wave() -> Option<LandedWaveFixture> {
     let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
     let judged = captured_keys(&f, &jj, &store, &head, &base);
     let plan = Arc::new(WavePlan {
+        changed_paths: None,
         base_lint: None,
         capture: None,
         governing_revision: None,

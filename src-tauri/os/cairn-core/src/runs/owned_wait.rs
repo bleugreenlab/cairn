@@ -1551,6 +1551,7 @@ mod tests {
             executor: None,
             verified_on: None,
             notice: None,
+            lint_findings: None,
             declared_unverified: None,
             progress: None,
             base_attribution: None,

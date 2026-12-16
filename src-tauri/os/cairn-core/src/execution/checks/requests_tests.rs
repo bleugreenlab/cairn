@@ -837,6 +837,7 @@ impl HeadBusy {
                         expected_toolchain: String::new(),
                         unsupported: Default::default(),
                         capture: None,
+                        changed_paths: None,
                         base_lint: None,
                     }),
                 );

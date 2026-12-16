@@ -558,14 +558,22 @@ impl ChecksSnapshot {
         };
         // The buckets themselves are on `/checks`; the resume carries the row
         // they were compared against and the headline of what it observed.
-        match &status.base_attribution {
+        let mut line = match &status.base_attribution {
             Some(attribution) => format!(
                 "{line}; against {}: {}",
                 attribution.compared(),
                 attribution.headline()
             ),
             None => line,
+        };
+        // An unverified lint lane lists what its tree holds beneath it, so a
+        // reader can see whether the branch's own files are among it.
+        if let Some(findings) = &status.lint_findings {
+            for finding in findings.lines(status.citation.as_deref()) {
+                line.push_str(&format!("\n  - {finding}"));
+            }
         }
+        line
     }
 }
 
@@ -586,10 +594,12 @@ pub(crate) struct LaneAccount {
 }
 
 /// Whether a lane's line says something of its own beyond its state and
-/// annotation: the observation it cites, test counts, or what the base saw.
+/// annotation: the observation it cites, test counts, what the base saw, or
+/// the findings an unverified lint lane lists.
 fn has_own_detail(status: &NodeCheckStatus) -> bool {
     status.citation.is_some()
         || status.base_attribution.is_some()
+        || status.lint_findings.is_some()
         || status.passed.is_some()
         || status.failed.is_some()
         || status.skipped.is_some()
@@ -1155,6 +1165,7 @@ mod tests {
             executor: None,
             verified_on: None,
             notice: None,
+            lint_findings: None,
             declared_unverified: None,
             progress: None,
             base_attribution: None,

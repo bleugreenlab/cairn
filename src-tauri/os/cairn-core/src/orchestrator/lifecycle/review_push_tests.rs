@@ -86,6 +86,7 @@ fn waited_on_lanes(
                 executor: None,
                 verified_on: None,
                 notice: None,
+                lint_findings: None,
                 declared_unverified: None,
                 progress: None,
                 base_attribution: None,
@@ -2441,6 +2442,7 @@ fn claimed_slot(orch: &Orchestrator, job_id: &str) -> (String, crate::orchestrat
 /// The immutable facts a wave that sealed `head` publishes.
 fn plan_at(head: &str) -> Arc<crate::execution::checks_turn_end::WavePlan> {
     Arc::new(crate::execution::checks_turn_end::WavePlan {
+        changed_paths: None,
         base_lint: None,
         capture: None,
         governing_revision: None,

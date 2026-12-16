@@ -1425,6 +1425,7 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
             executor: None,
             verified_on: None,
             notice: None,
+            lint_findings: None,
             declared_unverified: None,
             progress: None,
             base_attribution: None,
@@ -1505,6 +1506,7 @@ fn handoff_lane(
         executor: None,
         verified_on: None,
         notice: None,
+        lint_findings: None,
         declared_unverified: None,
         progress: None,
         base_attribution: None,
@@ -1608,6 +1610,74 @@ async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
     assert!(message.contains("- rust-tests [passed]"), "{message}");
     assert!(message.contains("- migrations [passed]"), "{message}");
     assert!(message.contains(HANDOFF_CHECKS), "{message}");
+}
+
+/// A reviewer gating on a handoff wave sees what an unverified lint lane's
+/// tree holds, beneath that lane, and never rolled up with others.
+#[test]
+fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
+    use crate::execution::checks_status::NodeCheckState::{Failed, Passed, Unverified};
+    use crate::execution::lint_baseline::{ShownLintFinding, UnattributedLintFindings};
+    let finding = |file: &str, in_branch_diff: bool| ShownLintFinding {
+        file: file.to_string(),
+        rule: Some("rule".to_string()),
+        message: Some("message".to_string()),
+        count: 1,
+        in_branch_diff,
+    };
+    let citation = "[rust-lint@1542233c033a](cairn://p/cairn/check-observations/424649)";
+    let mut rust_lint = handoff_lane("rust-lint", Unverified, Some("obs-rl"));
+    rust_lint.declared_unverified = Some("no baseline for main tree abc".to_string());
+    rust_lint.citation = Some(citation.to_string());
+    rust_lint.lint_findings = Some(UnattributedLintFindings {
+        tool: "clippy".to_string(),
+        total: 7,
+        in_branch_diff: Some(1),
+        shown: vec![finding("src/mine.rs", true), finding("src/old.rs", false)],
+        more: 5,
+    });
+    let mut lint = handoff_lane("lint", Unverified, None);
+    lint.declared_unverified = Some("no baseline for main tree abc".to_string());
+    lint.lint_findings = Some(UnattributedLintFindings {
+        tool: "eslint".to_string(),
+        total: 1,
+        in_branch_diff: None,
+        shown: vec![finding("src/app.ts", false)],
+        more: 0,
+    });
+    let snapshot = handoff_snapshot(
+        vec![
+            rust_lint,
+            lint,
+            handoff_lane("rust-tests", Passed, Some("obs-rust")),
+            handoff_lane("migrations", Failed, Some("obs-mig")),
+        ],
+        false,
+    );
+    let message = super::checks::format_handoff_checks_message(
+        &handoff_wave("af7994f8892eb430e9b4d8928adb98677a9755aa"),
+        &snapshot,
+    );
+    assert!(
+        message.contains(&format!(
+            "no baseline for main tree abc {citation}\n\
+             \x20 - 7 clippy finding(s) in the tree, 1 in branch diff\n\
+             \x20 - [in branch diff] src/mine.rs rule \u{2014} message\n\
+             \x20 - src/old.rs rule \u{2014} message\n\
+             \x20 - \u{2026} and 5 more: {citation}"
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains(
+            "- lint: unverified \u{2014} unverified \u{2014} no baseline for main tree abc\n\
+             \x20 - 1 eslint finding(s) in the tree\n\
+             \x20 - src/app.ts rule \u{2014} message"
+        ),
+        "{message}"
+    );
+    assert!(message.contains("- rust-tests [passed]"), "{message}");
+    assert!(message.contains("- migrations [failed]"), "{message}");
 }
 
 /// A red wave is what a merge gate is waiting for as much as a green one, and a
@@ -1902,6 +1972,7 @@ async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
         executor: None,
         verified_on: None,
         notice: None,
+        lint_findings: None,
         declared_unverified: None,
         progress: None,
         base_attribution: None,
@@ -1989,6 +2060,7 @@ fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
         executor: None,
         verified_on: None,
         notice: None,
+        lint_findings: None,
         declared_unverified: None,
         progress: None,
         base_attribution: None,
@@ -2055,6 +2127,7 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
         executor: None,
         verified_on: None,
         notice: None,
+        lint_findings: None,
         declared_unverified: None,
         progress: None,
         base_attribution: None,
@@ -2245,6 +2318,7 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         executor: None,
         verified_on: None,
         notice: (when == "main").then(|| main_only_notice(name)),
+        lint_findings: None,
         declared_unverified: None,
         progress: None,
         base_attribution: None,
@@ -5384,6 +5458,7 @@ mod settled_endings {
                 executor: None,
                 verified_on: None,
                 notice: None,
+                lint_findings: None,
                 declared_unverified: None,
                 progress: None,
                 base_attribution: None,

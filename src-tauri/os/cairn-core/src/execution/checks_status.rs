@@ -28,7 +28,7 @@ use crate::orchestrator::Orchestrator;
 use crate::runs::batches::types::CheckStatusEntry;
 use crate::storage::{LocalDb, RowExt};
 use cairn_config::project_source::ConfigRevision;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -191,6 +191,10 @@ struct RangeKeys {
     /// The range's base keyed for each subtracting check
     /// ([`HeadVerdictKeys::base_lint`]).
     base_lint: Option<crate::execution::lint_baseline::ReaderBaseKeys>,
+    /// The paths the range changes, repo-relative, which tell an unverified
+    /// lint lane's findings in the branch's diff from the rest. `None` when
+    /// the range has no base or its changes were unreadable.
+    changed_paths: Option<Arc<BTreeSet<String>>>,
 }
 
 /// Range keys by range, under the contract memo's discipline: no
@@ -1368,6 +1372,7 @@ pub fn test_status(name: &str, policy: &str, when: &str, state: NodeCheckState) 
         executor: None,
         verified_on: None,
         notice: None,
+        lint_findings: None,
         declared_unverified: None,
         progress: None,
         base_attribution: None,
@@ -1537,6 +1542,12 @@ pub struct NodeCheckStatus {
     /// reconciles against the store.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) evidence: Option<EvidenceReconciliation>,
+    /// An unverified lint lane's recorded tree findings, the branch's diff
+    /// first ([`crate::execution::lint_baseline::unattributed_findings`]).
+    /// `None` for every other lane, including a lint lane judged against a
+    /// base set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lint_findings: Option<crate::execution::lint_baseline::UnattributedLintFindings>,
 }
 
 /// [`reconcile_evidence`] of one lane row, where the lane's command says
@@ -1891,6 +1902,7 @@ fn unsupported_lanes<'a>(
             executor: None,
             verified_on: None,
             notice: Some(check.notice.clone()),
+            lint_findings: None,
             declared_unverified: None,
             progress: None,
             base_attribution: None,
@@ -2342,6 +2354,7 @@ async fn live_statuses(
             verified_on: HashMap::new(),
             attributions,
             handoff: Some(handoff),
+            changed_paths: plan.changed_paths.clone().map(Arc::new),
         },
         Some(&plan.applicable_names),
         &status.request_ids,
@@ -2507,6 +2520,7 @@ async fn retired_statuses(
             verified_on: HashMap::new(),
             attributions,
             handoff: None,
+            changed_paths: plan.changed_paths.clone().map(Arc::new),
         },
         None,
         &orch.recent_turn_end_check_request_ids(job_id),
@@ -3089,7 +3103,7 @@ async fn statuses_at_range(
     let ranges = orch.node_check_status_cache.ranges.clone();
     clock.tag("head", short_commit(&logical_head));
     clock.tag("base", base.as_deref().map_or("none", short_commit));
-    let (rows_by_name, applicable_names, runner_refusal, phases, range) =
+    let (rows_by_name, applicable_names, runner_refusal, changed_paths, phases, range) =
         tokio::task::spawn_blocking(move || {
             let mut phases = Vec::new();
             // What a wave planned at this checkout would expect, so the
@@ -3174,6 +3188,7 @@ async fn statuses_at_range(
                 rows_by_name(rows),
                 keys.applicable_names.clone(),
                 keys.runner_refusal.clone(),
+                keys.changed_paths.clone(),
                 phases,
                 range,
             ))
@@ -3220,6 +3235,7 @@ async fn statuses_at_range(
             verified_on: HashMap::new(),
             attributions,
             handoff: Some(handoff),
+            changed_paths,
         },
         applicable_names.as_ref(),
         request_ids,
@@ -3457,6 +3473,9 @@ fn derive_range_keys(
             base_lint: lint
                 .as_ref()
                 .map(|keys| crate::execution::lint_baseline::reader_base_keys(keys.unread())),
+            changed_paths: changed.as_ref().map(|changed| {
+                Arc::new(changed.iter().map(|change| change.path.clone()).collect())
+            }),
         },
         complete,
     }
@@ -3520,6 +3539,9 @@ struct LaneVerdicts {
     /// `None` for a retired node, whose rowless handoff lane is simply not
     /// applicable.
     handoff: Option<crate::execution::checks::handoff::HandoffLanes>,
+    /// The paths the projected range changes ([`RangeKeys::changed_paths`]);
+    /// `None` for a projection that did not derive its range.
+    changed_paths: Option<Arc<BTreeSet<String>>>,
 }
 
 /// One status row per configured check, in name order, from what the branch
@@ -3610,6 +3632,7 @@ fn assemble_statuses(
         verified_on,
         attributions,
         handoff,
+        changed_paths,
     } = verdicts;
     let mut names = checks.keys().cloned().collect::<Vec<_>>();
     names.sort();
@@ -3655,6 +3678,7 @@ fn assemble_statuses(
                     row.executor_id
                         .as_deref()
                         .map(|id| orch.fleet.executor_name_for_text(id)),
+                    changed_paths.as_deref(),
                 );
                 status.verified_on = verified_on.get(&name).cloned();
                 status.base_attribution = attributions.get(&name).cloned();
@@ -3738,6 +3762,7 @@ fn assemble_statuses(
                 executor,
                 verified_on: None,
                 notice,
+                lint_findings: None,
                 declared_unverified: None,
                 progress,
                 base_attribution: None,
@@ -3849,6 +3874,7 @@ pub(crate) fn lane_evidence(has_row: bool, not_applicable: bool, started: bool) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn status_from_row(
     job_id: &str,
     request_id: Option<String>,
@@ -3857,6 +3883,7 @@ fn status_from_row(
     when: CheckWhen,
     row: &CheckResultCacheEntry,
     executor: Option<String>,
+    changed: Option<&BTreeSet<String>>,
 ) -> NodeCheckStatus {
     let parsed = row
         .target_results_json
@@ -3890,28 +3917,40 @@ fn status_from_row(
     let attempted_nothing = failure_kind.is_some_and(CheckFailureKind::attempted_nothing);
     let expects_enumeration = command.map(crate::execution::check_parsers::is_test_runner_command);
     let evidence = row_evidence(row, parsed.as_ref(), expects_enumeration);
+    let state = if attempted_nothing {
+        NodeCheckState::Unverified
+    } else {
+        match verdict_evidence_with_expectation(
+            row.passed,
+            parsed
+                .as_ref()
+                .map(ParsedCheckResult::verdict_facts)
+                .as_ref(),
+            expects_enumeration,
+        ) {
+            VerdictEvidence::Failed => NodeCheckState::Failed,
+            VerdictEvidence::Verified => NodeCheckState::Passed,
+            VerdictEvidence::Unverified(_) => NodeCheckState::Unverified,
+        }
+    };
+    let lint_findings = (state == NodeCheckState::Unverified)
+        .then(|| {
+            parsed.as_ref().and_then(|parsed| {
+                crate::execution::lint_baseline::unattributed_findings(
+                    &row.check_name,
+                    parsed,
+                    changed,
+                )
+            })
+        })
+        .flatten();
     NodeCheckStatus {
         observation_id: row.source_observation_id.clone(),
         citation: None,
         job_id: job_id.to_string(),
         request_id,
         name: row.check_name.clone(),
-        state: if attempted_nothing {
-            NodeCheckState::Unverified
-        } else {
-            match verdict_evidence_with_expectation(
-                row.passed,
-                parsed
-                    .as_ref()
-                    .map(ParsedCheckResult::verdict_facts)
-                    .as_ref(),
-                expects_enumeration,
-            ) {
-                VerdictEvidence::Failed => NodeCheckState::Failed,
-                VerdictEvidence::Verified => NodeCheckState::Passed,
-                VerdictEvidence::Unverified(_) => NodeCheckState::Unverified,
-            }
-        },
+        state,
         policy: policy.as_str().to_string(),
         when: when.as_str().to_string(),
         cached: row.cached,
@@ -3946,6 +3985,7 @@ fn status_from_row(
         plan_audit_note: parsed
             .as_ref()
             .and_then(ParsedCheckResult::plan_audit_not_evaluated),
+        lint_findings,
         declared_unverified: parsed.and_then(|p| p.unverified),
         progress: None,
         base_attribution: None,
@@ -5224,6 +5264,7 @@ mod tests {
             CheckWhen::Review,
             &current,
             None,
+            None,
         );
         assert!(status
             .output_tail
@@ -5272,6 +5313,7 @@ mod tests {
             panic!("`when: landing` is unsupported without the variant");
         };
         let plan = WavePlan {
+            changed_paths: None,
             base_lint: None,
             capture: None,
             governing_revision: None,
@@ -5455,6 +5497,7 @@ mod tests {
             CheckWhen::Review,
             &row,
             None,
+            None,
         );
         assert_eq!(status.observation_id.as_deref(), Some("obs-1"));
         assert_eq!(
@@ -5470,6 +5513,7 @@ mod tests {
             CheckPolicy::Advisory,
             CheckWhen::Review,
             &infra,
+            None,
             None,
         );
         assert_eq!(status.observation_id, None);
@@ -5487,6 +5531,7 @@ mod tests {
                 CheckPolicy::Advisory,
                 CheckWhen::Review,
                 &retained,
+                None,
                 None,
             );
             assert_eq!(status.observation_id, None);
@@ -5759,6 +5804,7 @@ mod tests {
                 CheckWhen::Review,
                 &row,
                 None,
+                None,
             );
             assert_eq!(status.state, NodeCheckState::Unverified);
             assert!(
@@ -5788,6 +5834,7 @@ mod tests {
             CheckPolicy::Advisory,
             CheckWhen::Write,
             &row,
+            None,
             None,
         );
         assert_eq!(status.state, NodeCheckState::Unverified);
@@ -5853,6 +5900,7 @@ mod tests {
                 CheckWhen::Review,
                 &row,
                 None,
+                None,
             );
             assert_eq!(status.state, state, "{command}");
             assert_eq!(status.evidence.as_ref().unwrap().class, class, "{command}");
@@ -5892,6 +5940,7 @@ mod tests {
                 CheckWhen::Review,
                 &row,
                 None,
+                None,
             );
             assert_eq!(status.state, NodeCheckState::Unverified, "{status:?}");
             if row.failure_kind.is_some() {
@@ -5910,6 +5959,7 @@ mod tests {
             CheckPolicy::Advisory,
             CheckWhen::Review,
             &row,
+            None,
             None,
         );
         assert_eq!(status.state, NodeCheckState::Unverified);
@@ -5945,6 +5995,7 @@ mod tests {
             CheckPolicy::Advisory,
             CheckWhen::Review,
             &tsc,
+            None,
             None,
         );
         assert_eq!(status.state, NodeCheckState::Passed);
@@ -5994,6 +6045,7 @@ mod tests {
             CheckPolicy::Advisory,
             CheckWhen::Review,
             row,
+            None,
             None,
         );
         let annotation = format_status_annotation(&status).unwrap_or_default();
@@ -6083,6 +6135,7 @@ mod tests {
             CheckWhen::Review,
             &row,
             None,
+            None,
         );
         assert_eq!(status.output_tail.as_deref(), Some(LINT_REPORT));
     }
@@ -6100,6 +6153,7 @@ mod tests {
             CheckPolicy::Advisory,
             CheckWhen::Review,
             &row,
+            None,
             None,
         );
         let excerpt = status.output_tail.unwrap();
@@ -6177,6 +6231,7 @@ mod tests {
                 CheckPolicy::Advisory,
                 CheckWhen::Review,
                 &row,
+                None,
                 None
             )
             .suppressed_after,
@@ -6192,6 +6247,7 @@ mod tests {
                 CheckPolicy::Advisory,
                 CheckWhen::Review,
                 &row,
+                None,
                 None
             )
             .suppressed_after,
@@ -7186,6 +7242,7 @@ pub(crate) mod complete_input_projection_tests {
         .await
         .unwrap();
         let plan = WavePlan {
+            changed_paths: None,
             base_lint: None,
             capture: None,
             governing_revision: None,
@@ -8059,6 +8116,7 @@ mod moved_wave_projection_tests {
         let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         let plan = WavePlan {
+            changed_paths: None,
             base_lint: None,
             capture: None,
             governing_revision: None,
@@ -8200,6 +8258,7 @@ mod moved_wave_projection_tests {
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         // The head declares four lanes; the change selected two of them.
         let plan = WavePlan {
+            changed_paths: None,
             base_lint: None,
             capture: None,
             governing_revision: None,
@@ -8480,15 +8539,29 @@ mod moved_wave_projection_tests {
         let tree = first.tree_hash.clone().unwrap();
 
         // Each lint lane ran before its base's set was recorded: it recorded
-        // its tree's one finding and no verdict.
+        // its tree's two findings, one in a file the branch changes, and no
+        // verdict.
         let lanes = [
-            ("lint", "eslint", "eslint|rule|src/app.ts|message"),
+            (
+                "lint",
+                "eslint",
+                "eslint|rule|src/app.ts|message",
+                "eslint|rule|src-tauri/turso_migrations/0291_shared.sql|message",
+            ),
             (
                 "rust-lint",
                 "rust-lint",
                 "clippy|rule|src-tauri/a.rs|message",
+                "clippy|rule|src-tauri/turso_migrations/0291_shared.sql|message",
             ),
         ];
+        let lane = |statuses: &[NodeCheckStatus], name: &str| {
+            statuses
+                .iter()
+                .find(|status| status.name == name)
+                .unwrap()
+                .clone()
+        };
         let insert = |check: &str,
                       input_hash: &str,
                       tree_hash: &str,
@@ -8517,7 +8590,7 @@ mod moved_wave_projection_tests {
                 .unwrap();
             }
         };
-        for (name, parser, finding) in lanes {
+        for (name, parser, finding, in_diff) in lanes {
             insert(
                 name,
                 &first.input_hashes[name],
@@ -8526,7 +8599,7 @@ mod moved_wave_projection_tests {
                     "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
                     "passed": 0, "failed": 0, "skipped": 0, "failures": [],
                     "unverified": "no baseline for main",
-                    "lintFindings": { "tree": [finding], "baseline": {
+                    "lintFindings": { "tree": [finding, in_diff], "baseline": {
                         "base": "main", "commit": base, "tree": "base-tree",
                         "inputHash": format!("base-{name}"), "missing": "no recorded finding set"
                     } }
@@ -8536,13 +8609,33 @@ mod moved_wave_projection_tests {
         }
         let (unjudged, reads) = read().await;
         assert_eq!(reads, warm);
+        // Unjudged, each lane lists its tree, the finding in the branch's
+        // changed file first: jj's changed paths and the fingerprints' paths
+        // are the same repo-relative strings.
         for (name, ..) in lanes {
             assert_eq!(state(&unjudged, name), NodeCheckState::Unverified, "{name}");
+            let findings = lane(&unjudged, name).lint_findings.expect(name);
+            assert_eq!(
+                (findings.total, findings.in_branch_diff),
+                (2, Some(1)),
+                "{name}"
+            );
+            assert!(findings.shown[0].in_branch_diff, "{name}");
+            assert_eq!(
+                findings.shown[0].file,
+                "src-tauri/turso_migrations/0291_shared.sql"
+            );
+            assert!(!findings.shown[1].in_branch_diff, "{name}");
         }
 
-        // The bases land: lint's holds the lane's finding, rust-lint's is clean.
-        for (name, parser, finding) in lanes {
-            let set: &[&str] = if name == "lint" { &[finding] } else { &[] };
+        // The bases land: lint's holds both of the lane's findings, rust-lint's
+        // only the one in the changed file.
+        for (name, parser, finding, in_diff) in lanes {
+            let set: &[&str] = if name == "lint" {
+                &[finding, in_diff]
+            } else {
+                &[in_diff]
+            };
             insert(
                 name,
                 &format!("base-{name}"),
@@ -8563,6 +8656,13 @@ mod moved_wave_projection_tests {
             .find(|status| status.name == "rust-lint")
             .unwrap();
         assert_eq!(rust_lint.failure_names, ["src-tauri/a.rs rule"]);
+        for (name, ..) in lanes {
+            assert_eq!(
+                lane(&judged, name).lint_findings,
+                None,
+                "{name}: a judged lane lists nothing beneath its verdict"
+            );
+        }
         assert_eq!(
             crate::execution::checks::requests::projected_seat_reason_for_test(rust_lint.clone()),
             "verdict-on-head",
@@ -8611,6 +8711,94 @@ mod moved_wave_projection_tests {
         assert_eq!(read().await.1, moved, "and only once");
     }
 
+    /// While a wave is in flight `/checks` reads lanes from the wave's plan,
+    /// not the derived range: a lint lane that finished unverified before its
+    /// siblings still lists the branch's own finding first, from the changed
+    /// paths the plan recorded, with no repository read of its own.
+    #[tokio::test]
+    async fn a_running_waves_finished_lint_lane_tags_its_branch_diff_findings() {
+        let Some(RangeFixture {
+            f,
+            store,
+            head,
+            base,
+            ..
+        }) = range_fixture(true).await
+        else {
+            return;
+        };
+        node_check_statuses(&f.orch, "job-a").await.unwrap();
+        let [keys] = f
+            .orch
+            .node_check_status_cache
+            .remembered_ranges()
+            .try_into()
+            .unwrap();
+        // A path the fixture branch does not change, so only the plan's
+        // record can tag it: a fallback to the derived range would not.
+        let in_diff = "src-tauri/z.rs";
+        let plan = Arc::new(WavePlan {
+            head: head.clone(),
+            governing_revision: None,
+            base: base.clone(),
+            tree_hash: keys.tree_hash.clone().unwrap(),
+            checks: f.checks.clone(),
+            applicable_names: f.checks.keys().cloned().collect(),
+            input_hashes: keys.input_hashes.clone(),
+            expected_toolchain: f.tools.clone(),
+            unsupported: BTreeMap::new(),
+            capture: None,
+            changed_paths: Some(BTreeSet::from([in_diff.to_string()])),
+            base_lint: None,
+        });
+        let slot = f.orch.try_begin_turn_end_checks("job-a", "wave-1").unwrap();
+        slot.cancel().set_runtime_status("wave-1", plan.clone());
+        f.db.execute(
+            "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name,
+                     exit_code, passed, output_tail, duration_ms, ran_at, target_results_json,
+                     verdict_platform)
+                 VALUES ('project-a', ?1, ?2, 'rust-lint', 0, 1, '', 1, 1, ?3, ?4)",
+            (
+                plan.tree_hash.clone(),
+                plan.input_hashes["rust-lint"].clone(),
+                serde_json::json!({
+                    "schemaVersion": 1, "parser": "rust-lint", "complete": true,
+                    "selection": "unknown", "passed": 0, "failed": 0, "skipped": 0,
+                    "failures": [], "unverified": "no baseline for main",
+                    "lintFindings": { "tree": [
+                        "clippy|a_rule|src-tauri/a.rs|message",
+                        format!("clippy|z_rule|{in_diff}|message"),
+                    ] }
+                })
+                .to_string(),
+                crate::execution::check_identity::gating_platform().to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        let reads = crate::jj::repository_reads(&store);
+        f.orch.invalidate_project_check_results("project-a");
+        let statuses = node_check_statuses(&f.orch, "job-a").await.unwrap();
+        let rust_lint = statuses
+            .iter()
+            .find(|status| status.name == "rust-lint")
+            .unwrap();
+        assert_eq!(rust_lint.state, NodeCheckState::Unverified);
+        let findings = rust_lint.lint_findings.as_ref().unwrap();
+        assert_eq!(findings.in_branch_diff, Some(1));
+        assert_eq!(findings.shown[0].file, in_diff);
+        assert!(findings.shown[0].in_branch_diff);
+        assert!(
+            statuses.iter().any(|status| matches!(
+                status.state,
+                NodeCheckState::Pending | NodeCheckState::Running
+            )),
+            "the wave's other lanes are still to come: {statuses:#?}"
+        );
+        assert_eq!(crate::jj::repository_reads(&store), reads);
+        drop(slot);
+    }
+
     /// A derivation that names an absence which could be a failed read is
     /// answered but never remembered: here the base declares no checks
     /// contract, so its lint key cannot be formed.
@@ -8639,6 +8827,7 @@ mod capture_provenance_tests {
 
     fn plan() -> WavePlan {
         WavePlan {
+            changed_paths: None,
             base_lint: None,
             head: "judged-original-head".into(),
             governing_revision: None,
