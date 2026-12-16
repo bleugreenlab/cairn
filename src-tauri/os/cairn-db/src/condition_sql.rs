@@ -176,25 +176,33 @@ macro_rules! pending_question_sql {
 /// True when permission request `pr` owns a turn wait, regardless of status.
 /// Independent queue cards ask the operator without suspending the caller.
 /// Legacy tool inputs need not be JSON.
+///
+/// The permission predicates compare JSON values with `=` and fold the
+/// conjunction's NULL (a missing key) to false with `COALESCE`, rather than
+/// comparing null-safely with `IS`: a NULL then has one spelled-out meaning,
+/// and the predicate never rests on how the engine plans a null-safe
+/// comparison. `condition_sql::tests` holds the truth table.
 #[macro_export]
 macro_rules! permission_owns_wait_sql {
     () => {
-        "(CASE WHEN json_valid(pr.tool_input) THEN NOT (\
-            json_extract(pr.tool_input, '$.kind') IS 'authority_request' AND \
-            json_type(pr.tool_input, '$.queue_move_ask') IS 'true') ELSE 1 END)"
+        "(CASE WHEN json_valid(pr.tool_input) THEN NOT COALESCE(\
+            json_extract(pr.tool_input, '$.kind') = 'authority_request' AND \
+            json_type(pr.tool_input, '$.queue_move_ask') = 'true', 0) ELSE 1 END)"
     };
 }
 
 /// Whether `pr` is an agent's fenced run batch, not a terminal permission
-/// or a provider-native prompt. Legacy tool inputs can be non-JSON.
+/// or a provider-native prompt. Legacy tool inputs can be non-JSON. A batch
+/// without an `origin` is not a terminal's.
 #[macro_export]
 macro_rules! batch_fence_permission_sql {
     () => {
-        "(CASE WHEN json_valid(pr.tool_input) THEN
-          json_extract(pr.tool_input, '$.verb') IS 'run' AND
-          json_type(pr.tool_input, '$.descriptor') IS 'text' AND
-          json_type(pr.tool_input, '$.request') IS 'object' AND
-          json_extract(pr.tool_input, '$.origin') IS NOT 'terminal' ELSE 0 END)"
+        "(CASE WHEN json_valid(pr.tool_input) THEN COALESCE(
+          json_extract(pr.tool_input, '$.verb') = 'run' AND
+          json_type(pr.tool_input, '$.descriptor') = 'text' AND
+          json_type(pr.tool_input, '$.request') = 'object' AND
+          (json_extract(pr.tool_input, '$.origin') IS NULL OR
+           json_extract(pr.tool_input, '$.origin') <> 'terminal'), 0) ELSE 0 END)"
     };
 }
 
@@ -203,9 +211,10 @@ macro_rules! batch_fence_permission_sql {
 #[macro_export]
 macro_rules! resuming_authority_permission_sql {
     () => {
-        "(CASE WHEN json_valid(pr.tool_input) THEN
-          json_extract(pr.tool_input, '$.kind') IS 'authority_request' AND
-          json_type(pr.tool_input, '$.queue_move_ask') IS NOT 'true' ELSE 0 END)"
+        "(CASE WHEN json_valid(pr.tool_input) THEN COALESCE(
+          json_extract(pr.tool_input, '$.kind') = 'authority_request' AND
+          (json_type(pr.tool_input, '$.queue_move_ask') IS NULL OR
+           json_type(pr.tool_input, '$.queue_move_ask') <> 'true'), 0) ELSE 0 END)"
     };
 }
 
@@ -440,6 +449,93 @@ macro_rules! still_blocked_condition_sql {
 #[cfg(test)]
 mod tests {
     use crate::storage::{LocalDb, RowExt};
+
+    /// The permission predicates as they were spelled with null-safe `IS`,
+    /// whose SQLite answers the `=` and `COALESCE` spellings must keep.
+    const OWNS_WAIT_WITH_IS: &str = "(CASE WHEN json_valid(pr.tool_input) THEN NOT (
+        json_extract(pr.tool_input, '$.kind') IS 'authority_request' AND
+        json_type(pr.tool_input, '$.queue_move_ask') IS 'true') ELSE 1 END)";
+    const BATCH_FENCE_WITH_IS: &str = "(CASE WHEN json_valid(pr.tool_input) THEN
+        json_extract(pr.tool_input, '$.verb') IS 'run' AND
+        json_type(pr.tool_input, '$.descriptor') IS 'text' AND
+        json_type(pr.tool_input, '$.request') IS 'object' AND
+        json_extract(pr.tool_input, '$.origin') IS NOT 'terminal' ELSE 0 END)";
+    const RESUMING_AUTHORITY_WITH_IS: &str = "(CASE WHEN json_valid(pr.tool_input) THEN
+        json_extract(pr.tool_input, '$.kind') IS 'authority_request' AND
+        json_type(pr.tool_input, '$.queue_move_ask') IS NOT 'true' ELSE 0 END)";
+
+    #[tokio::test]
+    async fn the_permission_predicates_keep_their_null_safe_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(dir.path().join("truth.db"))
+            .await
+            .unwrap();
+        let batch = r#""verb":"run","descriptor":"ls","request":{}"#;
+        let authority = r#""kind":"authority_request""#;
+        // (tool_input, owns a wait, is a fenced batch, is a resuming authority card)
+        let table = [
+            ("not json".to_string(), [1, 0, 0]),
+            ("{}".to_string(), [1, 0, 0]),
+            (format!("{{{batch}}}"), [1, 1, 0]),
+            (format!(r#"{{{batch},"origin":"agent"}}"#), [1, 1, 0]),
+            (format!(r#"{{{batch},"origin":"terminal"}}"#), [1, 0, 0]),
+            (format!(r#"{{{batch},"origin":null}}"#), [1, 1, 0]),
+            (
+                r#"{"verb":"run","descriptor":null,"request":{}}"#.to_string(),
+                [1, 0, 0],
+            ),
+            (
+                r#"{"verb":null,"descriptor":"ls","request":{}}"#.to_string(),
+                [1, 0, 0],
+            ),
+            (
+                r#"{"verb":"run","descriptor":"ls","request":[]}"#.to_string(),
+                [1, 0, 0],
+            ),
+            (format!(r#"{{{batch},"queue_move_ask":true}}"#), [1, 1, 0]),
+            (format!("{{{authority}}}"), [1, 0, 1]),
+            (
+                format!(r#"{{{authority},"queue_move_ask":true}}"#),
+                [0, 0, 0],
+            ),
+            (
+                format!(r#"{{{authority},"queue_move_ask":false}}"#),
+                [1, 0, 1],
+            ),
+            (
+                format!(r#"{{{authority},"queue_move_ask":null}}"#),
+                [1, 0, 1],
+            ),
+            (
+                format!(r#"{{{authority},"queue_move_ask":"true"}}"#),
+                [1, 0, 1],
+            ),
+            (
+                r#"{"kind":null,"queue_move_ask":true}"#.to_string(),
+                [1, 0, 0],
+            ),
+            (r#"{"kind":null}"#.to_string(), [1, 0, 0]),
+        ];
+        let sql = format!(
+            "SELECT {}, {}, {}, {OWNS_WAIT_WITH_IS}, {BATCH_FENCE_WITH_IS}, {RESUMING_AUTHORITY_WITH_IS}
+               FROM (SELECT ?1 AS tool_input) pr",
+            permission_owns_wait_sql!(),
+            batch_fence_permission_sql!(),
+            resuming_authority_permission_sql!(),
+        );
+        for (input, expected) in table {
+            let rows = db
+                .query_all(sql.clone(), (input.clone(),), |row| {
+                    Ok((
+                        [row.i64(0)?, row.i64(1)?, row.i64(2)?],
+                        [row.i64(3)?, row.i64(4)?, row.i64(5)?],
+                    ))
+                })
+                .await
+                .unwrap();
+            assert_eq!(rows, [(expected, expected)], "tool_input {input}");
+        }
+    }
 
     /// A project, a thread `th`, and a parent issue 9 for grandchildren.
     async fn world() -> LocalDb {

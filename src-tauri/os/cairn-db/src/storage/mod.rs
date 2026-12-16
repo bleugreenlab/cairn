@@ -32,6 +32,8 @@ mod search_index;
 mod statement_cache;
 #[cfg(test)]
 mod tenet_revisions_migration_tests;
+#[cfg(test)]
+mod turso_null_safe_tests;
 pub use statement_cache::StatementCache;
 #[cfg(any(test, feature = "test-utils"))]
 mod test_template;

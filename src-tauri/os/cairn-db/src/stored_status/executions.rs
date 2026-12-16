@@ -382,6 +382,22 @@ pub async fn artifact_version_inserted(
     add_awaiting(conn, &execution_id, delta).await
 }
 
+/// True when artifact `a` is the newest version of its chain. A legacy chain
+/// with a NULL `output_name` is compared among its own versions by the second
+/// probe, because `NULL = NULL` is never true. Two probes rather than one `OR`
+/// keep both on the `idx_artifacts_output_job_version` seek, where the `OR`
+/// plans as a multi-index union.
+macro_rules! newest_in_chain_sql {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM artifacts newer
+                     WHERE newer.output_name = a.output_name AND newer.job_id = a.job_id
+                       AND newer.version > a.version)
+         AND NOT EXISTS (SELECT 1 FROM artifacts legacy
+                     WHERE a.output_name IS NULL AND legacy.output_name IS NULL
+                       AND legacy.job_id = a.job_id AND legacy.version > a.version)"
+    };
+}
+
 /// Artifact `artifact_id` was just confirmed; `was_confirmed` is what the
 /// confirming site read before its write. A chain head that was waiting stops
 /// waiting.
@@ -395,12 +411,11 @@ pub async fn artifact_confirmed(
     }
     let mut rows = conn
         .query(
-            "SELECT j.execution_id FROM artifacts a JOIN jobs j ON j.id = a.job_id
-              WHERE a.id = ?1 AND a.artifact_type <> ?2
-                AND NOT EXISTS (
-                    SELECT 1 FROM artifacts newer
-                     WHERE newer.job_id = a.job_id AND newer.output_name IS a.output_name
-                       AND newer.version > a.version)",
+            concat!(
+                "SELECT j.execution_id FROM artifacts a JOIN jobs j ON j.id = a.job_id
+                  WHERE a.id = ?1 AND a.artifact_type <> ?2 AND ",
+                newest_in_chain_sql!()
+            ),
             params![artifact_id, CREATE_PR_TYPE],
         )
         .await?;
@@ -424,13 +439,12 @@ pub async fn job_artifacts_removing(
 ) -> DbResult<StatusWritten> {
     let mut rows = conn
         .query(
-            "SELECT j.execution_id, COUNT(a.id) FROM jobs j JOIN artifacts a ON a.job_id = j.id
-              WHERE j.id = ?1 AND a.confirmed = 0 AND a.artifact_type <> ?2
-                AND NOT EXISTS (
-                    SELECT 1 FROM artifacts newer
-                     WHERE newer.job_id = a.job_id AND newer.output_name IS a.output_name
-                       AND newer.version > a.version)
-              GROUP BY j.execution_id",
+            concat!(
+                "SELECT j.execution_id, COUNT(a.id) FROM jobs j JOIN artifacts a ON a.job_id = j.id
+                  WHERE j.id = ?1 AND a.confirmed = 0 AND a.artifact_type <> ?2 AND ",
+                newest_in_chain_sql!(),
+                " GROUP BY j.execution_id"
+            ),
             params![job_id, CREATE_PR_TYPE],
         )
         .await?;
@@ -462,7 +476,7 @@ pub async fn artifact_chain_removing(
               WHERE j.id = ?1 AND a.output_name = ?2 AND a.confirmed = 0 AND a.artifact_type <> ?3
                 AND NOT EXISTS (
                     SELECT 1 FROM artifacts newer
-                     WHERE newer.job_id = a.job_id AND newer.output_name IS a.output_name
+                     WHERE newer.job_id = a.job_id AND newer.output_name = a.output_name
                        AND newer.version > a.version)
               GROUP BY j.execution_id",
             params![job_id, output_name, CREATE_PR_TYPE],
@@ -519,5 +533,88 @@ pub async fn pr_opened(
             Ok(StatusWritten { changed: true })
         }
         None => Ok(StatusWritten::UNCHANGED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::storage::{LocalDb, RowExt};
+
+    /// Execution `e` with job `j`, holding a legacy chain with a NULL
+    /// `output_name` (versions `n1`, `n2`) and a named chain `plan` (`p1`,
+    /// `p2`), all unconfirmed, and an awaiting count of `awaiting`.
+    async fn world(awaiting: i64) -> LocalDb {
+        let db = crate::storage::migrated_test_db("artifact-chains.db").await;
+        db.execute_script(format!(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, status, progress, attention,
+                                created_at, updated_at)
+               VALUES('i', 'p', 1, 'I', 'active', 'active', 'none', 1, 1);
+             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES('e', 'r', 'i', 'p', 'running', 1, 1);
+             UPDATE executions SET awaiting_artifacts = {awaiting} WHERE id = 'e';
+             INSERT INTO jobs(id, execution_id, project_id, issue_id, node_name, status,
+                              created_at, updated_at)
+               VALUES('j', 'e', 'p', 'i', 'builder', 'running', 1, 1);
+             INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name,
+                                   confirmed, created_at, updated_at)
+               VALUES('n1', 'j', 'plan', '{{}}', 1, NULL, 0, 1, 1),
+                     ('n2', 'j', 'plan', '{{}}', 2, NULL, 0, 2, 2),
+                     ('p1', 'j', 'plan', '{{}}', 1, 'plan', 0, 1, 1),
+                     ('p2', 'j', 'plan', '{{}}', 2, 'plan', 0, 2, 2);"
+        ))
+        .await
+        .unwrap();
+        db
+    }
+
+    async fn awaiting(db: &LocalDb) -> i64 {
+        db.query_all(
+            "SELECT awaiting_artifacts FROM executions WHERE id = 'e'",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap()[0]
+    }
+
+    /// Only a chain's newest version moves the count, and a legacy chain's
+    /// versions are one chain: its older version is not mistaken for a head.
+    /// The starting count sits above the true one so the floor at zero cannot
+    /// hide an extra decrement.
+    #[tokio::test]
+    async fn only_a_chains_newest_version_moves_the_awaiting_count() {
+        let db = world(5).await;
+        for older in ["n1", "p1"] {
+            let written = db
+                .write(|conn| Box::pin(super::artifact_confirmed(conn, older, false)))
+                .await
+                .unwrap();
+            assert!(!written.changed, "confirming older version {older}");
+        }
+        assert_eq!(awaiting(&db).await, 5);
+        let written = db
+            .write(|conn| Box::pin(super::artifact_confirmed(conn, "n2", false)))
+            .await
+            .unwrap();
+        assert!(written.changed);
+        assert_eq!(awaiting(&db).await, 4, "confirming the legacy head");
+
+        let db = world(5).await;
+        let written = db
+            .write(|conn| Box::pin(super::job_artifacts_removing(conn, "j")))
+            .await
+            .unwrap();
+        assert!(written.changed);
+        assert_eq!(awaiting(&db).await, 3, "removing the job counts two heads");
+
+        let db = world(5).await;
+        let written = db
+            .write(|conn| Box::pin(super::artifact_chain_removing(conn, "j", "plan")))
+            .await
+            .unwrap();
+        assert!(written.changed);
+        assert_eq!(awaiting(&db).await, 4, "removing a chain counts its head");
     }
 }

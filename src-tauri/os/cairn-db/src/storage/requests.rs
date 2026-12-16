@@ -3395,7 +3395,7 @@ pub async fn mark_attempt_granted_for_issue(
                      WHERE id=?1 AND claim_id=?2 AND state='acting' AND settled=0
                        AND granted_at IS NULL
                        AND (?4 IS NULL OR EXISTS (
-                           SELECT 1 FROM issues i WHERE i.id=?4 AND i.status IS NOT 'closed'
+                           SELECT 1 FROM issues i WHERE i.id=?4 AND i.status <> 'closed'
                        ))
                        AND EXISTS (
                            SELECT 1 FROM request_cohorts c
