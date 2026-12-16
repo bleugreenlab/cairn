@@ -119,6 +119,25 @@ impl ReleaseVersion {
             }
         }
     }
+
+    /// Accepts a plain `X.Y.Z` no greater than `self`: a version that a bump
+    /// already set, which is all a publish `action` can release or rehearse
+    /// (its commit is that version's tag or accepted bump). The `sm`, `md` and
+    /// `lg` tiers only ever name a version not bumped yet, so they are refused.
+    pub(crate) fn resolve_existing(self, requested: &str) -> Result<Self, String> {
+        if matches!(requested, "sm" | "md" | "lg") {
+            return Err(format!(
+                "`{requested}` names a version not bumped yet; a publish action takes the X.Y.Z it releases, at most current version {self}"
+            ));
+        }
+        let target = Self::parse(requested)?;
+        if target > self {
+            return Err(format!(
+                "release version {target} is newer than current version {self}: bump it first"
+            ));
+        }
+        Ok(target)
+    }
 }
 
 impl std::fmt::Display for ReleaseVersion {
@@ -319,10 +338,16 @@ pub fn resolve(
         let (resolved, current) = match declared {
             ApprovedCommandParam::ReleaseVersion { current } => {
                 let value = read_current(&current.path, &current.json_key)?;
-                let resolved = ReleaseVersion::parse(&value)
-                    .map_err(|error| format!("the current version in {}: {error}", current.path))?
-                    .resolve(asked)
-                    .map_err(|error| format!("param `{param}`: {error}"))?;
+                let current_version = ReleaseVersion::parse(&value)
+                    .map_err(|error| format!("the current version in {}: {error}", current.path))?;
+                // A command proposes the next version; a publish action
+                // names one a bump already set.
+                let resolved = if spec.action.is_some() {
+                    current_version.resolve_existing(asked)
+                } else {
+                    current_version.resolve(asked)
+                }
+                .map_err(|error| format!("param `{param}`: {error}"))?;
                 (
                     resolved.to_string(),
                     Some(DeclaredVersionRead {
@@ -1158,6 +1183,28 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_version_is_the_current_one_or_older_and_never_a_tier() {
+        let current = ReleaseVersion::parse("1.2.3").unwrap();
+        for existing in ["1.2.3", "1.2.2", "0.9.0"] {
+            assert_eq!(
+                current.resolve_existing(existing).unwrap().to_string(),
+                existing
+            );
+        }
+        assert!(current
+            .resolve_existing("1.2.4")
+            .unwrap_err()
+            .contains("bump it first"));
+        for tier in ["sm", "md", "lg"] {
+            assert!(current
+                .resolve_existing(tier)
+                .unwrap_err()
+                .contains("not bumped yet"));
+        }
+        assert!(current.resolve_existing("v1.2.3").is_err());
+    }
+
+    #[test]
     fn only_plain_release_versions_parse() {
         let current = ReleaseVersion(1, 2, 3);
         for bad in [
@@ -1193,14 +1240,52 @@ mod tests {
         }
     }
 
-    /// Cairn's own declaration, as the repository's config holds it.
-    fn cairn_bump() -> ApprovedCommandSpec {
+    /// One of Cairn's own declarations, as the repository's config holds it.
+    fn cairn_declared(name: &str) -> ApprovedCommandSpec {
         let config = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.cairn/config.yaml"),
         )
         .unwrap();
         let (settings, _) = parse_project_settings(&config).unwrap();
-        settings.approved_commands.unwrap().remove("bump").unwrap()
+        settings.approved_commands.unwrap().remove(name).unwrap()
+    }
+
+    fn cairn_bump() -> ApprovedCommandSpec {
+        cairn_declared("bump")
+    }
+
+    /// Cairn's `release` and `rehearse-release` file for the version main is
+    /// at (the retry after a bump) and for an older one, and refuse a version
+    /// no bump has set; `bump` still refuses the current one.
+    #[test]
+    fn cairns_publish_acts_file_for_the_version_a_bump_already_set() {
+        for (name, rehearsal) in [("release", false), ("rehearse-release", true)] {
+            let spec = cairn_declared(name);
+            for version in ["0.14.2", "0.14.1"] {
+                let declared = resolve(name, &spec, &asked(version), "c", &at("0.14.2"))
+                    .unwrap_or_else(|error| panic!("{name} {version}: {error}"))
+                    .declaration;
+                assert_eq!(
+                    declared.action,
+                    Some(DeclaredPublish {
+                        kind: "desktopRelease".into(),
+                        version: version.into(),
+                        rehearsal,
+                        channel: None,
+                        release_version: None,
+                    }),
+                    "{name}"
+                );
+                assert!(declared.consequence.contains(version), "{name}");
+            }
+            for (version, refusal) in [("0.14.3", "bump it first"), ("sm", "not bumped yet")] {
+                let error = resolve(name, &spec, &asked(version), "c", &at("0.14.2")).unwrap_err();
+                assert!(error.contains(refusal), "{name} {version}: {error}");
+            }
+        }
+        let error =
+            resolve("bump", &cairn_bump(), &asked("0.14.2"), "c", &at("0.14.2")).unwrap_err();
+        assert!(error.contains("must be greater"), "{error}");
     }
 
     fn at(version: &str) -> impl Fn(&str, &str) -> Result<String, String> + '_ {
@@ -1285,6 +1370,7 @@ mod tests {
         );
 
         let mut choice = spec.clone();
+        choice.then = None;
         choice.params = BTreeMap::from([(
             "version".to_string(),
             ApprovedCommandParam::Choice {
@@ -1352,9 +1438,11 @@ mod tests {
         );
         // A list changes the declaration, so its digest differs from the
         // single rebuild's.
+        let mut rebuild_only = cairn_bump();
+        rebuild_only.then = None;
         assert_ne!(
             declared.declaration_digest,
-            declaration_digest(&cairn_bump()).unwrap()
+            declaration_digest(&rebuild_only).unwrap()
         );
 
         let release = ApprovedCommandSpec {

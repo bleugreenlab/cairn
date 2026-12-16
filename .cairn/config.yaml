@@ -2134,7 +2134,10 @@ approvedCommands:
       Moves the unreleased changelog entries into changelog for {version}, sets {version} in
       package.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml and src-tauri/Cargo.lock,
       lands that one commit on main, then rebuilds and reinstalls the desktop app
-      at exactly that commit. Does not push a release tag.
+      at exactly that commit. After the landing it also tags v{version}, builds, signs and
+      notarizes Cairn {version} on Cairn's publisher machines (Windows in GitHub Actions on
+      the tag), and publishes it publicly at github.com/bleugreenlab/cairn as the latest
+      release, which macOS and Windows installs on the stable update channel can then update to.
     params:
       version:
         type: releaseVersion
@@ -2145,8 +2148,32 @@ approvedCommands:
     lands:
       paths: [package.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml, src-tauri/Cargo.lock, changelog/**]
       message: "Bump version to {version}"
-    then: rebuild
-  # The pre-cutover rehearsal (docs/releases.md, "Rehearsal before cutover").
+    then: [rebuild, {publish: {kind: desktopRelease, version: "{version}"}}]
+  # Retries a release the bump started, or releases a tag that never finished.
+  release:
+    label: Publish Cairn's release
+    consequence: >-
+      Releases Cairn v{version} from its tag on main, or else from the accepted "Bump version
+      to {version}" commit. Rebuilds only the targets not already on the release's draft; a
+      failed Windows build needs its GitHub job re-run for the tag first. Then publishes
+      Cairn {version} publicly at github.com/bleugreenlab/cairn as the latest release, which
+      macOS and Windows installs on the stable update channel can then update to.
+    params:
+      version:
+        type: releaseVersion
+        current: {path: package.json, jsonKey: version}
+    action: {publish: {kind: desktopRelease, version: "{version}"}}
+  rehearse-release:
+    label: Rehearse Cairn's release
+    consequence: >-
+      Builds and signs Cairn {version} at its tag or accepted bump on the macOS and Linux
+      publishers in shadow mode. Creates no tag or draft and publishes nothing.
+    params:
+      version:
+        type: releaseVersion
+        current: {path: package.json, jsonKey: version}
+    action: {publish: {kind: desktopRelease, version: "{version}", rehearsal: true}}
+  # Rehearses code no bump has released yet (docs/releases.md, "Rehearsing main").
   rehearse-main:
     label: Rehearse Cairn's desktop release from main
     consequence: >-
@@ -2159,17 +2186,22 @@ approvedCommands:
 # time against this, with the critical cell's queue/compile/test split.
 checkBudgets:
   reviewWaveSeconds: 120
-# Executor-protocol targets Cairn's publication actor builds and uploads on a
-# publishOnly executor instead of GitHub Actions (docs/releases.md, "Publish as
-# placement"). The workflow's planner reads this same list
-# (--cairn-owned-targets-from-config) and leaves these targets alone.
+# What Cairn's publication actor publishes (docs/releases.md).
+# liveTargets: the executor-protocol targets it builds and uploads on a
+# publishOnly executor instead of GitHub Actions ("Publish as placement"). The
+# workflow's planner reads this same list (--cairn-owned-targets-from-config)
+# and leaves these targets alone.
+# desktop: who builds each desktop target of a desktopRelease, and the thread a
+# failed, refused or stalled release leg messages ("Releasing from the fleet").
 publish:
   liveTargets:
   - x86_64-unknown-linux-gnu
   - aarch64-unknown-linux-gnu
-  # Only `notify` until the cutover: with no `targets` a live desktop release
-  # stays refused, while rehearsals report here (docs/releases.md).
   desktop:
+    targets:
+      aarch64-apple-darwin: fleet
+      x86_64-unknown-linux-gnu: fleet
+      x86_64-pc-windows-msvc: githubActions
     notify: cairn://p/cairn/devops
 # When a merged change counts as live, which is when an issue's success
 # criteria start their clock (docs/metrics.md, "Success criteria"): the first

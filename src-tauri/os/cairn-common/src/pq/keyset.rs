@@ -18,8 +18,8 @@ use super::sig::{self, SigAlg, SigError};
 /// What a key may sign. A key never verifies for another purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Purpose {
-    /// A desktop update announced in `latest.json`. Signed by `release.yml`
-    /// alone, behind a reviewer-gated environment.
+    /// A desktop update announced in `latest.json`. Signed by the desktop
+    /// release's combine leg alone, on the Linux release publisher account.
     Release,
     /// An executor, CLI and sidecar distribution manifest, published
     /// unattended on qualifying pushes, so it holds a separate key.

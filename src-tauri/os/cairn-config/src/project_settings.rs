@@ -4091,9 +4091,10 @@ approvedCommands:
         }
     }
 
-    /// Cairn's own `bump` declaration parses and chains into a rebuild. Read
-    /// at runtime and skipped when absent: the public mirror carries no
-    /// `.cairn/`.
+    /// Cairn's own `bump` declaration parses and chains into a rebuild and the
+    /// desktop release; `release` and `rehearse-release` start it directly,
+    /// and `publish.desktop` declares every target. Read at runtime and
+    /// skipped when absent: the public mirror carries no `.cairn/`.
     #[test]
     fn the_repository_config_declares_the_bump_command() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.cairn/config.yaml");
@@ -4106,15 +4107,54 @@ approvedCommands:
             .as_ref()
             .and_then(|commands| commands.get("bump"))
             .expect("the repository config declares approvedCommands.bump");
-        assert!(bump
-            .then
-            .as_ref()
-            .is_some_and(|then| then.0.contains(&ApprovedCommandThen::Rebuild)));
+        let release = |rehearsal| ApprovedCommandPublish {
+            kind: "desktopRelease".into(),
+            version: "{version}".into(),
+            rehearsal,
+            channel: None,
+        };
+        let then = &bump.then.as_ref().expect("bump chains its follow-ons").0;
+        assert!(then.contains(&ApprovedCommandThen::Rebuild), "{then:?}");
+        assert!(
+            then.contains(&ApprovedCommandThen::Publish(release(false))),
+            "{then:?}"
+        );
         assert!(bump.lands.is_some());
         assert!(matches!(
             bump.params.get("version"),
             Some(ApprovedCommandParam::ReleaseVersion { .. })
         ));
+        let commands = settings.approved_commands.as_ref().unwrap();
+        for (name, rehearsal) in [("release", false), ("rehearse-release", true)] {
+            let command = commands.get(name).unwrap_or_else(|| {
+                panic!("the repository config declares approvedCommands.{name}")
+            });
+            assert_eq!(
+                command.action,
+                Some(ApprovedCommandAction::Publish(release(rehearsal))),
+                "{name}"
+            );
+        }
+        let desktop = settings
+            .publish
+            .as_ref()
+            .and_then(|publish| publish.desktop.as_ref())
+            .expect("the repository config declares publish.desktop");
+        assert_eq!(
+            desktop.targets,
+            BTreeMap::from([
+                ("aarch64-apple-darwin".to_string(), DesktopBuilder::Fleet),
+                (
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    DesktopBuilder::Fleet
+                ),
+                (
+                    "x86_64-pc-windows-msvc".to_string(),
+                    DesktopBuilder::GithubActions
+                ),
+            ])
+        );
+        assert!(desktop.notify.is_some());
     }
 
     /// An install's regenerations run in declaration order, and the notices'
