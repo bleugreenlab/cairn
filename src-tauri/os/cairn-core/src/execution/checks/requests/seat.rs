@@ -4,7 +4,7 @@ use crate::execution::checks_status::{self, NodeCheckState, NodeCheckStatus};
 use crate::fleet::seat::CheckSeat;
 use crate::merge_requests::lane_snapshot::{classify_lane, NoVerdict, LANE_SNAPSHOT_BOUND};
 use crate::orchestrator::Orchestrator;
-use crate::runs::branch::RevisionAuthority;
+use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
 use crate::storage::RowExt;
 
 pub(crate) struct RequestedSeat {
@@ -82,6 +82,27 @@ fn target_job<'a>(row: &'a CheckRequestRow, revision: &'a ManualCheckRevision) -
     }
 }
 
+/// Whether `filed` is the full id of the commit `judged` captured, captured
+/// exactly and never prepared. `main` and unmanaged refs are not.
+/// `ExactRevisionKind::Commit` only labels a hex spelling, and a short one
+/// resolves through bookmarks before commit prefixes, so only a full id, which
+/// the store reads as an object directly, names a commit for certain.
+fn names_exact_commit(filed: &ManualCheckRevision, judged: &ManualCheckRevision) -> bool {
+    let (ManualCheckRevision::Captured(filed), ManualCheckRevision::Captured(judged)) =
+        (filed, judged)
+    else {
+        return false;
+    };
+    let RevisionAuthority::Exact {
+        rev,
+        kind: ExactRevisionKind::Commit,
+    } = &filed.revision.authority
+    else {
+        return false;
+    };
+    judged.commit_id.eq_ignore_ascii_case(rev)
+}
+
 /// Whether a paced turn filed this request (`check_requests.paced_origin`,
 /// decided at filing and cleared when ordinary demand joins it). A read that
 /// fails answers paced.
@@ -151,26 +172,43 @@ async fn target(
     if let Some(job_id) = target_job(row, revision) {
         return JudgeTarget::Job(job_id.to_string());
     }
-    // A re-drive keeps its captured commit even if the branch moved. Recover
-    // its original head authority only to decide the seat; the judgment then
-    // holds only while that commit is still the target's logical head.
-    if let (true, ManualCheckRevision::Captured(_), Some(subject)) =
-        (redrive, revision, row.subject_job_id.as_deref())
-    {
-        let original = match row.revision_spec.as_deref() {
-            Some(spec) if spec.starts_with("cairn://") => {
-                super::super::classify_manual_check_revision(orch, subject, spec)
+    let Some(subject) = row.subject_job_id.as_deref() else {
+        return JudgeTarget::Decided(SeatReason::NotANodeHead);
+    };
+    // A re-drive keeps its captured commit even if the branch moved, and that
+    // capture is always of the recorded commit, so the form the request was
+    // filed in is read back from its spec, only to decide the seat. The
+    // judgment then holds only while that commit is still the target's
+    // logical head.
+    let recovered;
+    let filed = match (redrive, revision) {
+        (true, ManualCheckRevision::Captured(_)) => {
+            recovered = match row.revision_spec.as_deref() {
+                Some(spec) => super::super::classify_manual_check_revision(orch, subject, spec)
                     .await
-                    .ok()
+                    .ok(),
+                None if super::owns_managed_branch(orch, subject).await == Ok(true) => {
+                    Some(ManualCheckRevision::OwnHead)
+                }
+                None => None,
+            };
+            let Some(filed) = recovered.as_ref() else {
+                return JudgeTarget::Decided(SeatReason::NotANodeHead);
+            };
+            if let Some(job_id) = target_job(row, filed) {
+                return JudgeTarget::Job(job_id.to_string());
             }
-            None if super::owns_managed_branch(orch, subject).await == Ok(true) => {
-                Some(ManualCheckRevision::OwnHead)
-            }
-            _ => None,
-        };
-        if let Some(job_id) = original.as_ref().and_then(|rev| target_job(row, rev)) {
-            return JudgeTarget::Job(job_id.to_string());
+            filed
         }
+        _ => revision,
+    };
+    // A commit filed on a node's own checks judges that node's head while it
+    // is that head; `decide` refuses any other commit as not a node head. A
+    // node without a branch (a thread) has no head to name.
+    if names_exact_commit(filed, revision)
+        && super::owns_managed_branch(orch, subject).await == Ok(true)
+    {
+        return JudgeTarget::Job(subject.to_string());
     }
     JudgeTarget::Decided(SeatReason::NotANodeHead)
 }

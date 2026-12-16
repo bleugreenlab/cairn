@@ -514,17 +514,32 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
             seat::SeatReason::MissingVerdictOnHandedOffHead
         );
     }
-    for (revision, expected) in [
-        (NODE_URI, seat::SeatReason::MissingVerdictOnHandedOffHead),
-        (AGENT_BRANCH, seat::SeatReason::NotANodeHead),
-        (carried.as_str(), seat::SeatReason::NotANodeHead),
+    for (revision, judged, expected) in [
+        (
+            NODE_URI,
+            &carried,
+            seat::SeatReason::MissingVerdictOnHandedOffHead,
+        ),
+        (AGENT_BRANCH, &carried, seat::SeatReason::NotANodeHead),
+        (
+            carried.as_str(),
+            &carried,
+            seat::SeatReason::MissingVerdictOnHandedOffHead,
+        ),
+        (
+            fixture.main.as_str(),
+            &fixture.main,
+            seat::SeatReason::NotANodeHead,
+        ),
+        ("main", &fixture.main, seat::SeatReason::NotANodeHead),
     ] {
-        let (revision, _) = accepted_revision(orch, SUBJECT_JOB, Some(revision))
+        let (filed, _) = accepted_revision(orch, SUBJECT_JOB, Some(revision))
             .await
             .unwrap();
         assert_eq!(
-            judged_reason(orch, &pinned, &revision, false, &carried).await,
-            expected
+            judged_reason(orch, &pinned, &filed, false, judged).await,
+            expected,
+            "{revision:?}"
         );
     }
     for (suite, expected) in [
@@ -587,6 +602,163 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         }
         other => panic!("a re-drive did not judge the recorded commit: {other:?}"),
     }
+}
+
+/// A commit filed on a handed-off node's own checks that is that node's
+/// current head is seated as branch review and judged exactly as it stands:
+/// a branch behind its base is not carried, so verdicts on that head stay
+/// valid. Any other commit, a commit on a branchless node's checks, and a
+/// re-drive whose head moved on do not name a node head.
+#[tokio::test]
+async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
+    use crate::fleet::seat::CheckSeat;
+    use seat::SeatReason::{MissingVerdictOnHandedOffHead, NotANodeHead};
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = declared_behind_base_fixture(&bin).await;
+    let orch = &fixture.orch;
+    hand_off(orch).await;
+    let agent = fixture.agent.clone();
+
+    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, Some(agent.as_str()))
+        .await
+        .unwrap();
+    match &revision {
+        ManualCheckRevision::Captured(captured) => {
+            assert!(
+                captured.prepared.is_none(),
+                "an exact commit is never prepared"
+            );
+        }
+        other => panic!("a commit id was not captured exactly: {other:?}"),
+    }
+    assert_eq!(coordinate, Coordinate::Commit(agent.clone()));
+    assert_eq!(pending_carry(orch, SUBJECT_JOB, &revision).await, None);
+    let accepted = accept(
+        &orch.db.local,
+        &spec("unit", Some(agent.as_str())),
+        "unit",
+        &coordinate,
+    )
+    .await
+    .unwrap();
+    let filed = row(orch, &accepted.id).await;
+    let decision = seat::judge_for(orch, &filed, &revision, false)
+        .await
+        .decide(orch, &agent)
+        .await;
+    assert_eq!(
+        (decision.reason, decision.seat),
+        (MissingVerdictOnHandedOffHead, CheckSeat::Ordinary)
+    );
+    assert_eq!(
+        fixture.tips().await,
+        vec![fixture.main.clone(), agent.clone()],
+        "nothing was carried"
+    );
+
+    let fork = crate::jj::testing::git_stdout(&fixture.repo, &["rev-parse", &format!("{agent}~1")]);
+    for other in [&fork, &fixture.main] {
+        let (revision, _) = accepted_revision(orch, SUBJECT_JOB, Some(other.as_str()))
+            .await
+            .unwrap();
+        assert_eq!(
+            judged_reason(orch, &filed, &revision, false, other).await,
+            NotANodeHead,
+            "{other}"
+        );
+    }
+
+    // A short id resolves through bookmarks first, so only a full id names
+    // the head: an abbreviation of it, or an unmanaged bookmark spelled as
+    // that abbreviation and pointing at the head, is not one.
+    let short = &agent[..12];
+    let (abbreviated, _) = accepted_revision(orch, SUBJECT_JOB, Some(short))
+        .await
+        .unwrap();
+    assert_eq!(
+        judged_reason(orch, &filed, &abbreviated, false, &agent).await,
+        NotANodeHead,
+        "an abbreviated id"
+    );
+    let hex_bookmark = short;
+    let created = std::process::Command::new(&bin)
+        .args(["--ignore-working-copy", "bookmark", "create", hex_bookmark])
+        .args(["-r", agent.as_str(), "-R"])
+        .arg(&fixture.store)
+        .env("JJ_CONFIG", fixture.store.join("no-such-config.toml"))
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let (by_bookmark, _) = accepted_revision(orch, SUBJECT_JOB, Some(hex_bookmark))
+        .await
+        .unwrap();
+    match &by_bookmark {
+        ManualCheckRevision::Captured(captured) => assert_eq!(captured.commit_id, agent),
+        other => panic!("a hex bookmark was not captured exactly: {other:?}"),
+    }
+    assert_eq!(
+        judged_reason(orch, &filed, &by_bookmark, false, &agent).await,
+        NotANodeHead,
+        "a hex-spelled bookmark names no node head"
+    );
+
+    // A branchless node that has handed off: the branch gate, not the
+    // handoff gate, decides it.
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
+               VALUES('t','p','i','e','running','thread','thread',NULL,NULL,1,1);
+             INSERT INTO artifacts (id,job_id,artifact_type,schema_version,data,version,
+                                    output_name,confirmed,created_at,updated_at)
+               VALUES ('pr-t','t','create-pr',1,'{}',1,'create-pr',1,1,1);",
+        )
+        .await
+        .unwrap();
+    let (thread_revision, _) = accepted_revision(orch, "t", Some(agent.as_str()))
+        .await
+        .unwrap();
+    let mut on_thread = filed.clone();
+    on_thread.subject_job_id = Some("t".into());
+    assert_eq!(
+        judged_reason(orch, &on_thread, &thread_revision, false, &agent).await,
+        NotANodeHead
+    );
+
+    // A re-drive reads the filed form back from its spec.
+    let mut pinned = filed.clone();
+    pinned.commit_sha = Some(agent.clone());
+    pinned.revision_spec = Some(agent.clone());
+    let replay = revision_for_redrive(orch, &pinned, SUBJECT_JOB)
+        .await
+        .unwrap();
+    assert_eq!(
+        judged_reason(orch, &pinned, &replay, true, &agent).await,
+        MissingVerdictOnHandedOffHead
+    );
+    let mut by_branch = pinned.clone();
+    by_branch.revision_spec = Some(AGENT_BRANCH.into());
+    assert_eq!(
+        judged_reason(orch, &by_branch, &replay, true, &agent).await,
+        NotANodeHead,
+        "a bare branch names no node head"
+    );
+
+    // The head moves on after the capture.
+    let moved = std::process::Command::new(&bin)
+        .args(["--ignore-working-copy", "bookmark", "set", AGENT_BRANCH])
+        .args(["-r", fixture.main.as_str(), "--allow-backwards", "-R"])
+        .arg(&fixture.store)
+        .env("JJ_CONFIG", fixture.store.join("no-such-config.toml"))
+        .output()
+        .unwrap();
+    assert!(moved.status.success(), "{moved:?}");
+    assert_eq!(
+        judged_reason(orch, &pinned, &replay, true, &agent).await,
+        NotANodeHead
+    );
 }
 
 /// The reason a request is seated for when its capture fixed `commit`.
