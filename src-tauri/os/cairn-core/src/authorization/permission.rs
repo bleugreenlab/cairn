@@ -137,19 +137,33 @@ impl From<String> for InlinePermissionAnswer {
     }
 }
 
-/// Live receivers for the exact request attached to a fenced batch's call.
+/// Live inline waiters that own their answer's delivery, keyed by what the
+/// resolver can name: a fenced batch's exact request id, or an authority
+/// card's tool call ([`call_waiter_key`]), which a superseding card keeps.
+///
+/// Delivery and the waiter's departure are one handoff under the lock: a
+/// resolver whose [`PermissionWaiters::deliver`] succeeds has handed the
+/// answer to the waiter, and one whose delivery fails knows the waiter has
+/// relinquished and owns the durable resume itself.
 #[derive(Default)]
-pub(crate) struct BatchPermissionWaiters(
+pub(crate) struct PermissionWaiters(
     std::sync::Mutex<
         std::collections::HashMap<String, tokio::sync::oneshot::Sender<InlinePermissionAnswer>>,
     >,
 );
 
-impl BatchPermissionWaiters {
-    fn register<'a>(&'a self, id: &'a str) -> BatchPermissionWait<'a> {
+/// The key an authority card's live waiter registers under: its tool call.
+/// `None` for a call with no tool-use id, which keeps waiting on the
+/// broadcast alone.
+fn call_waiter_key(run_id: &str, tool_use_id: &str) -> Option<String> {
+    (!tool_use_id.is_empty()).then(|| format!("call\u{0}{run_id}\u{0}{tool_use_id}"))
+}
+
+impl PermissionWaiters {
+    fn register(&self, id: String) -> PermissionWaiter<'_> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.0.lock().unwrap().insert(id.to_string(), sender);
-        BatchPermissionWait {
+        self.0.lock().unwrap().insert(id.clone(), sender);
+        PermissionWaiter {
             waiters: self,
             id,
             receiver,
@@ -172,22 +186,22 @@ impl BatchPermissionWaiters {
     }
 }
 
-struct BatchPermissionWait<'a> {
-    waiters: &'a BatchPermissionWaiters,
-    id: &'a str,
+struct PermissionWaiter<'a> {
+    waiters: &'a PermissionWaiters,
+    id: String,
     receiver: tokio::sync::oneshot::Receiver<InlinePermissionAnswer>,
 }
 
-impl BatchPermissionWait<'_> {
+impl PermissionWaiter<'_> {
     fn relinquish(&mut self) -> Option<InlinePermissionAnswer> {
-        self.waiters.0.lock().unwrap().remove(self.id);
+        self.waiters.0.lock().unwrap().remove(&self.id);
         self.receiver.try_recv().ok()
     }
 }
 
-impl Drop for BatchPermissionWait<'_> {
+impl Drop for PermissionWaiter<'_> {
     fn drop(&mut self) {
-        self.waiters.0.lock().unwrap().remove(self.id);
+        self.waiters.0.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -247,7 +261,16 @@ pub(crate) async fn await_permission_decision(
         .as_ref()
         .is_some_and(CrossingDetail::is_batch);
     let mut batch_wait =
-        batch_crossing.then(|| orch.batch_permission_waiters.register(&request_id));
+        batch_crossing.then(|| orch.permission_waiters.register(request_id.clone()));
+    // An authority card can be superseded by a fresh card for the same call
+    // while this waits, so its waiter registers under the call: the answer to
+    // whichever card owns the call is handed to it, or, once it has
+    // relinquished, resumed durably by the resolver.
+    let mut call_wait = (!batch_crossing
+        && super::authority_prompt::parse_authority_detail(&tool_input_json).is_some())
+    .then(|| call_waiter_key(run_id, tool_use_id))
+    .flatten()
+    .map(|key| orch.permission_waiters.register(key));
 
     let (yielded_turn, perm_segment, current_turn_id) = match orch
         .db
@@ -493,17 +516,45 @@ pub(crate) async fn await_permission_decision(
         Budget,
         Closed(HandoffClosed),
     }
+    // The request this wait answers. A drifted card is superseded by a fresh
+    // card for the same call ([`REPLACED_BY_KEY`]); the wait follows it, so the
+    // replacement's answer reaches the one consumer of this call.
+    let mut waiting_on = request_id.clone();
     // An answer that is already here wins over everything else.
     let woke = {
+        let waiting_on = &mut waiting_on;
         let answer = async {
             if let Some(wait) = batch_wait.as_mut() {
                 return (&mut wait.receiver)
                     .await
                     .map_err(|_| "Batch answer channel closed");
             }
+            let mut delivered = call_wait.as_mut().map(|wait| &mut wait.receiver);
             loop {
-                match rx.recv().await {
-                    Ok((id, response)) if id == request_id => return Ok(response.into()),
+                let message = tokio::select! {
+                    biased;
+                    answer = async {
+                        match delivered.as_mut() {
+                            Some(receiver) => (&mut **receiver).await,
+                            None => std::future::pending().await,
+                        }
+                    } => match answer {
+                        Ok(answer) => return Ok(answer),
+                        Err(_) => {
+                            delivered = None;
+                            continue;
+                        }
+                    },
+                    message = rx.recv() => message,
+                };
+                match message {
+                    Ok((id, response)) if id == *waiting_on => match replaced_by(&response) {
+                        // The replacement answers the same call, so its answer
+                        // arrives through the call's registration; only the
+                        // card a park would name moves.
+                        Some(replacement) => *waiting_on = replacement,
+                        None => return Ok(response.into()),
+                    },
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         return Err("Channel closed");
@@ -518,10 +569,14 @@ pub(crate) async fn await_permission_decision(
             _ = &mut budget => Woke::Budget,
         }
     };
+    // Leave the registration before deciding to park or withdraw: an answer
+    // delivered first is taken here, and one recorded afterwards finds no
+    // waiter, so its resolver resumes the run durably.
     let woke = match woke {
-        Woke::Budget | Woke::Closed(_) => match batch_wait
+        Woke::Budget | Woke::Closed(_) | Woke::Answer(Err(_)) => match batch_wait
             .as_mut()
-            .and_then(BatchPermissionWait::relinquish)
+            .or(call_wait.as_mut())
+            .and_then(PermissionWaiter::relinquish)
         {
             Some(response) => Woke::Answer(Ok(response)),
             None => woke,
@@ -537,13 +592,18 @@ pub(crate) async fn await_permission_decision(
         },
         woke => woke,
     };
+    // About to park: name the card that owns this call now, which a
+    // supersession the wait never heard about may have moved.
+    if matches!(woke, Woke::Answer(Err(_)) | Woke::Budget) {
+        waiting_on = card_owning_call(&orch.db.local, waiting_on).await;
+    }
 
     match woke {
         Woke::Closed(cause) => {
             withdraw_inline_wait(
                 orch,
                 run_id,
-                &request_id,
+                &waiting_on,
                 tool_use_id,
                 current_turn_id.as_deref(),
                 cause,
@@ -571,7 +631,7 @@ pub(crate) async fn await_permission_decision(
                         orch,
                         &orch.db.local,
                         HostWaitKind::Permission,
-                        &request_id,
+                        &waiting_on,
                         &error,
                     )
                     .await;
@@ -582,7 +642,7 @@ pub(crate) async fn await_permission_decision(
                         tell_job_of_unperformed_answer(
                             orch,
                             run_id,
-                            &request_id,
+                            &waiting_on,
                             &unperformed_answer_notice(
                                 &prompt_subject(tool_name, tool_input),
                                 answer,
@@ -608,7 +668,7 @@ pub(crate) async fn await_permission_decision(
                 "permission_wait_suspended",
                 turn_owner,
                 GoalPauseOwner::UserInput {
-                    request_id: request_id.clone(),
+                    request_id: waiting_on.clone(),
                 },
             );
             PermissionWait::Suspended
@@ -623,7 +683,7 @@ pub(crate) async fn await_permission_decision(
                 "permission_wait_suspended",
                 turn_owner,
                 GoalPauseOwner::UserInput {
-                    request_id: request_id.clone(),
+                    request_id: waiting_on.clone(),
                 },
             );
             PermissionWait::Suspended
@@ -2546,14 +2606,24 @@ async fn resolve_permission_request_impl(
     // windows, an inline waiter and a slow-path answer), so the caller is the
     // one that has to know which effects are once-only.
     let mut mint_failure: Option<String> = None;
+    // An allow whose asker's holder drifted mints nothing and is not a
+    // failure: the waiter, or the re-dispatched verb on a durable resume,
+    // reaches the gate again with fresh facts and a new card is raised.
+    let mut holder_drift: Option<String> = None;
     if let Some(detail) = authority.as_ref() {
         if matches!(decision, PermissionDecision::Allow) && !resume.duplicate {
-            if let Err(error) = mint_authority_grant(orch, &record, detail, &answer, &resume).await
-            {
-                log::warn!(
-                    "permission {request_id}: could not record the authority grant: {error}"
-                );
-                mint_failure = Some(error);
+            match mint_authority_grant(orch, &record, detail, &answer, &resume).await {
+                Ok(()) => {}
+                Err(error) if error == super::authority_prompt::HOLDER_DRIFT_REFUSAL => {
+                    log::info!("permission {request_id}: {error}");
+                    holder_drift = Some(error);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "permission {request_id}: could not record the authority grant: {error}"
+                    );
+                    mint_failure = Some(error);
+                }
             }
         }
     }
@@ -2630,6 +2700,19 @@ async fn resolve_permission_request_impl(
     }
 
     let batch_crossing = crossing.as_ref().is_some_and(CrossingDetail::is_batch);
+    // The decision as it finally stands, not the row's provisional allow: a
+    // grant that could not be minted, or a holder that drifted, travels with it.
+    let finalized_json = match (mint_failure.as_deref(), holder_drift.as_deref()) {
+        (Some(error), _) => with_grant_error(&response_json, error),
+        (None, Some(note)) => with_holder_drift(&response_json, note),
+        (None, None) => response_json.clone(),
+    };
+    // An authority card's live waiter registered under its tool call, which a
+    // superseding card keeps, so this answer reaches it whichever card in the
+    // chain it last heard of.
+    let call_key = (authority.is_some() && !batch_crossing)
+        .then(|| call_waiter_key(&record.run_id, &record.tool_use_id))
+        .flatten();
     // Snapshot the live-wait state before broadcasting. The broadcast can wake
     // an inline waiter immediately; that waiter then transitions the process out
     // of `AwaitingHost` while this resolver is still running. If we checked after
@@ -2649,13 +2732,20 @@ async fn resolve_permission_request_impl(
             None
         };
         !resume.duplicate
-            && orch.batch_permission_waiters.deliver(
+            && orch.permission_waiters.deliver(
                 request_id,
                 InlinePermissionAnswer {
                     response: response_json.clone(),
                     session_grant,
                 },
             )
+    } else if let Some(key) = call_key.as_deref() {
+        // A failed delivery means the waiter relinquished: it is parking or
+        // parked, and this answer's resume is this resolver's to drive.
+        !resume.duplicate
+            && orch
+                .permission_waiters
+                .deliver(key, finalized_json.clone().into())
     } else {
         orch.process_state
             .is_awaiting_host(&resume.run_id, resume.predecessor_turn_id.as_deref())
@@ -2707,14 +2797,10 @@ async fn resolve_permission_request_impl(
     // Provider prompts, non-batch crossings and unowned batch answers use the
     // native broadcast.
     if !resume.duplicate && !batch_owned {
-        let broadcast_json = match mint_failure.as_deref() {
-            None => response_json.clone(),
-            Some(error) => with_grant_error(&response_json, error),
-        };
         let broadcast_json = if should_resume {
-            with_resumed_by_answer(&broadcast_json)
+            with_resumed_by_answer(&finalized_json)
         } else {
-            broadcast_json
+            finalized_json
         };
         let _ = orch
             .permission_responses
@@ -2734,7 +2820,9 @@ async fn resolve_permission_request_impl(
     }
 
     if should_resume {
-        let park_owner = batch_crossing
+        // A waiter that relinquished may still be handing its turn to the
+        // park; resume only once that park has landed.
+        let park_owner = (batch_crossing || call_key.is_some())
             .then_some(resume.predecessor_turn_id.as_deref())
             .flatten()
             .and_then(|turn_id| {
@@ -3062,6 +3150,23 @@ fn with_grant_error(response_json: &str, error: &str) -> String {
 
 /// Key carrying a grant-minting failure on an otherwise-allowing response.
 pub(crate) const GRANT_ERROR_KEY: &str = "grantError";
+
+/// Key marking an allow that minted nothing because the asker's holder
+/// changed since its card was raised. The waiter asks again rather than
+/// treating it as a refusal or an approval.
+pub(crate) const HOLDER_DRIFT_KEY: &str = "holderDrift";
+
+fn with_holder_drift(response_json: &str, note: &str) -> String {
+    let mut value = serde_json::from_str::<serde_json::Value>(response_json)
+        .unwrap_or_else(|_| serde_json::json!({"behavior": "allow"}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            HOLDER_DRIFT_KEY.to_string(),
+            serde_json::Value::String(note.to_string()),
+        );
+    }
+    value.to_string()
+}
 
 /// Key marking a broadcast answer whose resolver resumes the run itself.
 const RESUMED_BY_ANSWER_KEY: &str = "resumedByAnswer";
@@ -3425,26 +3530,36 @@ async fn resume_suspended_permission(
 }
 
 /// Continue a permission the previous host answered but did not get as far
-/// as starting. The transcript is the result ledger. Once an approval is
-/// recorded, absence of a result does not prove the command never ran.
-pub(crate) async fn recover_batch_permission_answers(
-    orch: &Orchestrator,
-    boot_at: i64,
-) -> DbResult<()> {
+/// as starting: a fenced batch or an authority card. The transcript is the
+/// result ledger. Once an approval is recorded, absence of a result does not
+/// prove the act never ran, so an approval is reported with its outcome
+/// unknown and never replayed; a retry passes the gate again, which acts only
+/// on a grant the approval actually recorded.
+///
+/// Several parked calls of one turn can share a successor. Every one of their
+/// results is stored, in the order the turn issued the calls, before that
+/// successor starts once: a successor started on the first answer would leave
+/// the rest to a later boundary, and a host lost after that start would
+/// strand them outside the next boot's unstarted-successor query. A write that
+/// still fails after a few attempts settles the group as failed, recording the
+/// reason on every answer in it, so the outcome is visible rather than a
+/// successor left pending until some later boot.
+pub(crate) async fn recover_permission_answers(orch: &Orchestrator, boot_at: i64) -> DbResult<()> {
     let db = &orch.db.local;
     let pending = db
         .query_all(
             concat!(
                 "SELECT pr.id, pr.run_id, pr.turn_id, r.session_id, t.job_id, t.id,
                     pr.resolution_id, pr.resolution_surface, pr.resolution_provider,
-                    pr.resolution_conversation, pr.resolution_actor, pr.responded_at
+                    pr.resolution_conversation, pr.resolution_actor, pr.responded_at,
+                    pr.tool_use_id
              FROM jobs j JOIN turns t ON t.id = j.current_turn_id
              JOIN permission_requests pr ON pr.job_id = j.id
              JOIN runs r ON r.id = pr.run_id
              WHERE t.state = 'pending' AND t.started_at IS NULL AND pr.responded_at < ?1
                AND r.session_id IS NOT NULL AND COALESCE(r.exit_reason, '') <> 'user_stop'
                AND ",
-                cairn_db::batch_permission_owns_successor_sql!(),
+                cairn_db::permission_owns_successor_sql!(),
                 " AND NOT EXISTS (
                      SELECT 1 FROM permission_requests later
                      WHERE later.run_id = pr.run_id AND later.tool_use_id = pr.tool_use_id
@@ -3474,17 +3589,76 @@ pub(crate) async fn recover_batch_permission_answers(
                         actor: row.opt_text(10)?,
                         resolved_at: row.i64(11)? * 1000,
                     },
+                    row.text(12)?,
                 ))
             },
         )
         .await?;
 
-    for (id, run_id, predecessor, session_id, job_id, turn_id, receipt) in pending {
+    let mut groups: Vec<(String, Vec<_>)> = Vec::new();
+    for answer in pending {
+        match groups.iter_mut().find(|(turn, _)| *turn == answer.5) {
+            Some((_, answers)) => answers.push(answer),
+            None => groups.push((answer.5.clone(), vec![answer])),
+        }
+    }
+    for (turn_id, mut answers) in groups {
+        let (_, run_id, predecessor, ..) = &answers[0];
+        let order = crate::orchestrator::lifecycle::call_order(db, run_id, predecessor)
+            .await
+            .unwrap_or_default();
+        answers.sort_by_key(|answer| {
+            order
+                .iter()
+                .position(|id| *id == answer.7)
+                .unwrap_or(usize::MAX)
+        });
+        recover_shared_successor(orch, db, &turn_id, answers).await?;
+    }
+    Ok(())
+}
+
+/// Writes a recovered result is given before its group is settled as failed.
+const RECOVERED_RESULT_WRITE_ATTEMPTS: u64 = 3;
+
+/// One recovered answer: its request, run, predecessor turn, session, job,
+/// successor turn, resolution receipt and tool call.
+type RecoveredAnswer = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    cairn_db::models::ResolutionReceipt,
+    String,
+);
+
+/// Store every answer's result for the calls sharing `turn_id`, in call order,
+/// then start that successor once with all of them.
+async fn recover_shared_successor(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    turn_id: &str,
+    answers: Vec<RecoveredAnswer>,
+) -> DbResult<()> {
+    let group: Vec<String> = answers.iter().map(|answer| answer.0.clone()).collect();
+    let mut delivered: Vec<(String, String, String)> = Vec::new();
+    for (id, run_id, predecessor, session_id, job_id, _, receipt, _) in answers {
+        let turn_id = turn_id.to_string();
         let record = get_permission_request_record(db, &id).await?;
-        let Some(crossing) =
-            parse_crossing_detail(&record.tool_input).filter(CrossingDetail::is_batch)
-        else {
-            continue;
+        let crossing = parse_crossing_detail(&record.tool_input).filter(CrossingDetail::is_batch);
+        let authority = super::authority_prompt::parse_authority_detail(&record.tool_input)
+            .filter(|detail| !detail.queue_move_ask);
+        // What the call was asked about, as its denial names it.
+        let subject = match (&crossing, &authority) {
+            (Some(crossing), _) => crossing.summary.clone(),
+            (None, Some(detail)) => format!(
+                "{} (scope: {})",
+                detail.authority.summary,
+                detail.scope_shorthand()
+            ),
+            (None, None) => continue,
         };
         let resume = PermissionResponseResume {
             run_id,
@@ -3521,40 +3695,91 @@ pub(crate) async fn recover_batch_permission_answers(
             let content = stored.unwrap_or_else(|| {
                 "This call's result was recorded before Cairn restarted and has since been archived. Cairn did not deliver or rerun it again.".to_string()
             });
-            continue_into_host_wait_successor(
-                orch,
-                db,
-                &HostWaitAnswer::permission(&id),
-                &job_id,
-                &turn_id,
-                &content,
-            )
-            .await;
+            delivered.push((id, job_id, content));
             continue;
         }
         let text = if record.status == "denied" {
-            denial_text(
-                &crossing.summary,
-                record.response.as_deref().unwrap_or("{}"),
-            )
-        } else {
+            denial_text(&subject, record.response.as_deref().unwrap_or("{}"))
+        } else if crossing.is_some() {
             "This batch was approved before Cairn restarted, but its execution outcome is unknown. Cairn did not rerun it. Check the target before retrying.".to_string()
+        } else {
+            "This request was approved before Cairn restarted, but its outcome is unknown. Cairn did not rerun it. Check the target before retrying: a retry passes the authority check again, which acts only on a grant the approval recorded and asks again otherwise.".to_string()
         };
-        if let Err(error) = finish_resume(
-            orch,
-            db,
-            &record,
-            &resume,
-            &session_id,
-            &job_id,
-            (text, true),
-            Some(&receipt),
-        )
-        .await
-        {
-            record_permission_driver_failure(orch, db, &id, &resume, &error).await;
+        let mut attempt = 1;
+        let stored = loop {
+            match crate::execution::jobs::store_tool_result_event_with_resolution(
+                orch,
+                &resume.run_id,
+                &session_id,
+                &record.tool_use_id,
+                &text,
+                true,
+                chrono::Utc::now().timestamp() as i32,
+                resume.predecessor_turn_id.as_deref(),
+                Some(&receipt),
+            ) {
+                Ok(_) => break Ok(()),
+                Err(error) if attempt < RECOVERED_RESULT_WRITE_ATTEMPTS => {
+                    log::warn!(
+                        "permission {id}: could not store its recovered result \
+                         (attempt {attempt}): {error}; retrying"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(250 * attempt)).await;
+                    attempt += 1;
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        match stored {
+            Ok(()) => delivered.push((id, job_id, text)),
+            // A result that cannot be written fails the whole group, never
+            // this answer alone: its siblings share the successor, so it is
+            // settled once and every answer in the group records why, in one
+            // transaction. If that cannot commit, nothing changes and the next
+            // boot selects the group again. Nothing is rerun, and the stored
+            // approval grants nothing.
+            Err(error) => {
+                let reason = format!(
+                    "Cairn restarted before this answer's continuation began and could not \
+                     record the call's result ({error}). Nothing was rerun; ask again if the \
+                     work is still needed."
+                );
+                match crate::runs::host_wait_successor::settle_failed_permission_group(
+                    orch, db, &job_id, &turn_id, &group, &reason,
+                )
+                .await
+                {
+                    Ok(true) => log::warn!("permission {id}: {reason}"),
+                    Ok(false) => log::warn!(
+                        "permission {id}: could not store its recovered result ({error}), and \
+                         successor {turn_id} is no longer pending to settle"
+                    ),
+                    Err(settle) => log::warn!(
+                        "permission {id}: could not store its recovered result ({error}) or \
+                         settle its group ({settle}); the next boot recovers it again"
+                    ),
+                }
+                return Ok(());
+            }
         }
     }
+    let Some((first, job_id, _)) = delivered.first() else {
+        return Ok(());
+    };
+    let content = delivered
+        .iter()
+        .map(|(_, _, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    continue_into_host_wait_successor(
+        orch,
+        db,
+        &HostWaitAnswer::permission(first),
+        job_id,
+        turn_id,
+        &content,
+    )
+    .await;
     Ok(())
 }
 
@@ -3646,7 +3871,7 @@ async fn journal_permission_authority_refusal(
         .unwrap_or((None, None));
     let event = cairn_db::storage::authority::NewAuthorizationEvent {
         scope: detail.authority.scope.clone(),
-        mutation: detail.authority.mutation.as_str().to_string(),
+        mutation: detail.authority.mutation_str().map(str::to_string),
         summary: detail.authority.summary.clone(),
         outcome: "forbidden".to_string(),
         reason: detail.reason.as_str().to_string(),
@@ -3793,11 +4018,21 @@ async fn mint_authority_grant(
     } else {
         answer.grant_lifetime()
     };
-    let constraints = cairn_common::authorization::AuthorityConstraintSet::for_approval(
-        &detail.authority,
-        detail.act.as_ref(),
-        lifetime,
-    )?;
+    // A bucket card froze what each lifetime mints; the answer mints exactly
+    // that, once the asker's holder, read now, still derives it.
+    let fresh = if detail.minted.is_empty() {
+        None
+    } else {
+        Some(crate::authorization::holder::holder_facts_for_run(orch, &record.run_id).await?)
+    };
+    let constraints = match detail.minted_for_answer(fresh, lifetime)? {
+        Some(frozen) => frozen,
+        None => cairn_common::authorization::AuthorityConstraintSet::for_approval(
+            &detail.authority,
+            detail.act.as_ref(),
+            lifetime,
+        )?,
+    };
 
     let (decision_actor, appearance_snapshot) = answer.decision_attribution().ok_or_else(|| {
         "an authority grant requires authenticated decision attribution".to_string()
@@ -3842,6 +4077,7 @@ async fn mint_authority_grant(
             request_uri: Some(record.id.clone()),
             node_uri: detail.principal.node_uri.clone(),
             rationale: None,
+            delegated_from: Vec::new(),
         },
         constraints,
     };
@@ -3960,6 +4196,10 @@ fn re_dispatched_reply(verb: &str, output: String) -> (String, bool) {
 /// Facts shown by a native ceremony for a durable permission answer.
 pub enum PermissionVerificationFacts {
     Lifetime {
+        /// The scope as the summary shows it; `None` for a place whose scope
+        /// is an internal key (a bucket), which the binding names instead.
+        place: Option<String>,
+        /// The canonical scope the signed act binds.
         scope: String,
         mode: String,
         binding: String,
@@ -4012,18 +4252,428 @@ pub async fn permission_verification_facts(
     if detail.queue_move_ask || detail.authority.is_queue_move() {
         return Err("A queue move can only be approved once".into());
     }
+    // What the operator signs is rendered from the set the answer mints.
+    let minted = if detail.minted.is_empty() {
+        None
+    } else {
+        let fresh =
+            crate::authorization::holder::holder_facts_for_run(orch, &record.run_id).await?;
+        match detail.minted_for_answer(Some(fresh), lifetime) {
+            Ok(set) => set,
+            // The card no longer says what an answer would mint. Nothing is
+            // approved; the card is withdrawn and its asker asks again.
+            Err(error) if error == super::authority_prompt::HOLDER_DRIFT_REFUSAL => {
+                return Err(retire_drifted_card(orch, &db, &record).await);
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let labels = binding_labels(&db, minted.as_ref(), &detail.authority.scope).await;
     Ok(PermissionVerificationFacts::Lifetime {
+        // A bucket place's scope is an id-keyed authority key, never shown;
+        // its binding names the bucket instead.
+        place: detail
+            .authority
+            .bucket_place()
+            .is_none()
+            .then(|| detail.scope_shorthand()),
         scope: detail.scope_shorthand(),
-        mode: detail.authority.mutation.as_str().into(),
-        binding: grant_verification_binding(&detail.principal, &detail.audience, lifetime)?,
+        mode: detail.authority.mutation_str().unwrap_or("read").into(),
+        binding: grant_verification_binding(
+            &detail.principal,
+            &detail.audience,
+            minted.as_ref(),
+            &detail.authority.scope,
+            lifetime,
+            &labels,
+        )?,
     })
 }
 
+/// Replace a card whose asker's holder changed before the operator verified
+/// an answer to it. No answer is recorded, so nothing unverified is approved.
+/// Returns what the operator is told.
+///
+/// The replacement never depends on who still waits. The stale row is
+/// withdrawn and a fresh pending card for the same tool call is filed from the
+/// run's current facts, in one transaction, and the turn is left as the wait
+/// left it. Then the old card's id is sent the replacement's id
+/// ([`REPLACED_BY_KEY`]): an inline waiter still holding it follows to the
+/// replacement and keeps waiting (taking its recorded answer if one already
+/// landed), and a run that already parked is waiting on the same tool call the
+/// replacement answers. Whichever order the notice, the budget and an answer
+/// arrive in, the call has exactly one consumer of the replacement's answer.
+async fn retire_drifted_card(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &PermissionRequestRecord,
+) -> String {
+    let drift = super::authority_prompt::HOLDER_DRIFT_REFUSAL;
+    match supersede_drifted_card(orch, db, record).await {
+        Ok(Some(replacement)) => {
+            let notice = serde_json::json!({
+                "withdrawn": { "cause": super::handoff::WithdrawalCause::Superseded },
+                HOLDER_DRIFT_KEY: drift,
+                REPLACED_BY_KEY: replacement,
+            })
+            .to_string();
+            let _ = orch.permission_responses.send((record.id.clone(), notice));
+            format!(
+                "Nothing was approved: {drift}. The card was replaced by request {replacement}, \
+                 which shows the holder as it is now."
+            )
+        }
+        Ok(None) => "That permission request is no longer pending".into(),
+        Err(error) => {
+            format!("Nothing was approved: {drift}, and the card could not be replaced: {error}")
+        }
+    }
+}
+
+/// Key naming the request that superseded a drifted card for the same call.
+pub(crate) const REPLACED_BY_KEY: &str = "replacedBy";
+
+/// The card that owns a parking wait's call: follow the supersessions its
+/// request's row records. Only the park's name for the wait depends on it;
+/// an answer to any card in the chain reaches the call through its
+/// registration or, once the wait relinquished, through the durable resume.
+async fn card_owning_call(db: &LocalDb, mut request_id: String) -> String {
+    // A chain longer than this would need a drift per hop while one call
+    // waits; stop rather than walk an unbounded chain.
+    for _ in 0..8 {
+        let next = db
+            .query_opt(
+                "SELECT response FROM permission_requests \
+                 WHERE id = ?1 AND status = 'withdrawn'"
+                    .to_string(),
+                (request_id.clone(),),
+                |row| row.opt_text(0),
+            )
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+            .and_then(|response| replaced_by(&response));
+        match next {
+            Some(next) => request_id = next,
+            None => break,
+        }
+    }
+    request_id
+}
+
+/// The request a broadcast says superseded the one being waited on.
+fn replaced_by(response_json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(response_json)
+        .ok()?
+        .get(REPLACED_BY_KEY)?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Supersede a drifted card: withdraw it and file the same tool call's card
+/// again from the run's current holder facts, in one transaction. Returns the
+/// new request's id, or `None` when the old one was no longer pending.
+async fn supersede_drifted_card(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &PermissionRequestRecord,
+) -> Result<Option<String>, String> {
+    let detail = super::authority_prompt::parse_authority_detail(&record.tool_input)
+        .ok_or("the stored card is not an authority request")?;
+    let fresh = crate::authorization::holder::holder_facts_for_run(orch, &record.run_id).await?;
+    let card = detail.refreshed(fresh);
+    let tool_input = serde_json::to_string(&card).map_err(|error| error.to_string())?;
+    let replacement = ids::mint_child(&record.run_id);
+    // The superseded row names its replacement, so a wait that parks before
+    // the broadcast notice reaches it still finds the card that owns its call.
+    let withdrawn = serde_json::json!({
+        "withdrawn": { "cause": super::handoff::WithdrawalCause::Superseded },
+        REPLACED_BY_KEY: replacement,
+    })
+    .to_string();
+    let now = chrono::Utc::now().timestamp() as i32;
+    let filed = db
+        .write(|conn| {
+            let (old, replacement, run_id, tool_use_id, tool_name, tool_input, withdrawn) = (
+                record.id.clone(),
+                replacement.clone(),
+                record.run_id.clone(),
+                record.tool_use_id.clone(),
+                record.tool_name.clone(),
+                tool_input.clone(),
+                withdrawn.clone(),
+            );
+            Box::pin(async move {
+                let changed = conn
+                    .execute(
+                        "UPDATE permission_requests \
+                         SET status = 'withdrawn', response = ?2, responded_at = ?3 \
+                         WHERE id = ?1 AND status = 'pending'",
+                        params![old.as_str(), withdrawn.as_str(), now],
+                    )
+                    .await?;
+                if changed == 0 {
+                    return Ok(None);
+                }
+                let _ = cairn_db::stored_status::notifications::permission_closed(
+                    conn,
+                    &old,
+                    i64::from(now),
+                )
+                .await?;
+                let mut rows = conn
+                    .query(
+                        "SELECT job_id, turn_id FROM permission_requests WHERE id = ?1",
+                        params![old.as_str()],
+                    )
+                    .await?;
+                let (job_id, turn_id) = match rows.next().await? {
+                    Some(row) => (row.opt_text(0)?, row.opt_text(1)?),
+                    None => (None, None),
+                };
+                drop(rows);
+                let uri_segment = match job_id.as_deref() {
+                    Some(job_id) => {
+                        let mut rows = conn
+                            .query(
+                                "SELECT COUNT(*) FROM permission_requests pr \
+                                 JOIN runs r ON pr.run_id = r.id WHERE r.job_id = ?1",
+                                params![job_id],
+                            )
+                            .await?;
+                        let ordinal = rows
+                            .next()
+                            .await?
+                            .and_then(|row| row.i64(0).ok())
+                            .unwrap_or(0)
+                            + 1;
+                        Some(format!("perm-{ordinal}"))
+                    }
+                    None => None,
+                };
+                conn.execute(
+                    "INSERT INTO permission_requests (\
+                        id, run_id, job_id, tool_use_id, tool_name, tool_input, \
+                        status, created_at, turn_id, uri_segment\
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?9)",
+                    params![
+                        replacement.as_str(),
+                        run_id.as_str(),
+                        job_id.as_deref(),
+                        tool_use_id.as_str(),
+                        tool_name.as_str(),
+                        tool_input.as_str(),
+                        now,
+                        turn_id.as_deref(),
+                        uri_segment.as_deref()
+                    ],
+                )
+                .await?;
+                let _ = cairn_db::stored_status::notifications::permission_filed(
+                    conn,
+                    &replacement,
+                    job_id.as_deref(),
+                    i64::from(now),
+                )
+                .await?;
+                Ok(Some(replacement))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(replacement) = filed else {
+        return Ok(None);
+    };
+    let emitter = &*orch.services.emitter;
+    for (id, action) in [
+        (record.id.as_str(), "update"),
+        (replacement.as_str(), "insert"),
+    ] {
+        let change = crate::notify::permission_request_db_change_for_id(db, id, action).await;
+        let _ = emitter.emit("db-change", change);
+    }
+    let _ = emitter.emit(
+        "permission-request",
+        serde_json::json!({
+            "requestId": replacement,
+            "runId": record.run_id,
+            "toolUseId": record.tool_use_id,
+            "toolName": record.tool_name,
+            "input": serde_json::to_value(&card).unwrap_or_default(),
+        }),
+    );
+    Ok(Some(replacement))
+}
+
+/// The names a signed summary shows for the ids a grant binds: the holder's
+/// issue, thread or project address, and a bucket place's owning thread.
+/// Resolved when the summary is rendered; an id stands in only when its
+/// address cannot be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BindingLabels {
+    pub holder: Option<String>,
+    pub bucket_thread: Option<String>,
+    /// The bucket's name, read from the bucket index by the place's bucket id.
+    pub bucket_name: Option<String>,
+}
+
+async fn binding_labels(
+    db: &LocalDb,
+    constraints: Option<&cairn_common::authorization::AuthorityConstraintSet>,
+    scope: &cairn_common::authorization::AuthorityScope,
+) -> BindingLabels {
+    use cairn_common::standing_grant::GrantHolder;
+    let holder = constraints.and_then(|set| set.holder()).cloned();
+    let place = scope.bucket_place();
+    let bucket_thread = place.as_ref().map(|place| place.thread_id.clone());
+    let bucket_id = place.map(|place| place.bucket_id);
+    db.read(move |conn| {
+        let (holder, bucket_thread, bucket_id) =
+            (holder.clone(), bucket_thread.clone(), bucket_id.clone());
+        Box::pin(async move {
+            async fn thread_uri(
+                conn: &cairn_db::storage::TrackedConnection,
+                thread_id: &str,
+            ) -> Option<String> {
+                cairn_db::lineage::home_for_thread_conn(conn, thread_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(project, home)| cairn_uri::build_thread_uri(&project, &home))
+            }
+            let holder = match holder {
+                Some(GrantHolder::Issue { issue_id, .. }) => {
+                    cairn_db::lineage::issue_uri_conn(conn, &issue_id)
+                        .await
+                        .ok()
+                }
+                Some(GrantHolder::Thread { thread_id, .. }) => thread_uri(conn, &thread_id).await,
+                _ => None,
+            };
+            let bucket_thread = match bucket_thread {
+                Some(thread_id) => thread_uri(conn, &thread_id).await,
+                None => None,
+            };
+            // The bucket index is storage's (cairn/9601). Until it exists, or
+            // when the bucket is gone, no name is read and no durable approval
+            // is offered.
+            let bucket_name = match bucket_id {
+                Some(bucket_id) => match conn
+                    .query(
+                        "SELECT name FROM buckets WHERE id = ?1",
+                        cairn_db::turso::params![bucket_id.as_str()],
+                    )
+                    .await
+                {
+                    Ok(mut rows) => match rows.next().await {
+                        Ok(Some(row)) => row.opt_text(0).ok().flatten(),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            Ok(BindingLabels {
+                holder,
+                bucket_thread,
+                bucket_name,
+            })
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The signed summary of who a grant binds and, at a bucket place, what it
+/// opens there. A bound holder is named first; "any caller" is said only of
+/// a standing grant that truly binds no one.
 fn grant_verification_binding(
     principal: &cairn_common::authorization::AuthorityPrincipal,
     audience: &cairn_common::authorization::AuthorityAudience,
+    constraints: Option<&cairn_common::authorization::AuthorityConstraintSet>,
+    scope: &cairn_common::authorization::AuthorityScope,
     lifetime: AuthorityLifetimeKind,
+    labels: &BindingLabels,
 ) -> Result<String, String> {
+    if let Some(place) = scope.bucket_place() {
+        // What the operator signs must say which bucket opens, by name, and
+        // whose runs hold it, by address; an id is not something a person
+        // can check.
+        let unnamed = labels.bucket_name.is_none()
+            || labels.bucket_thread.is_none()
+            || matches!(
+                constraints.and_then(|set| set.holder()),
+                Some(
+                    cairn_common::standing_grant::GrantHolder::Issue { .. }
+                        | cairn_common::standing_grant::GrantHolder::Thread { .. }
+                )
+            ) && labels.holder.is_none();
+        if unnamed {
+            return Err(format!(
+                "The bucket {} opens could not be named, so a lasting approval cannot say what it \
+                 grants. Answer it once, or deny it.",
+                if place.path.is_empty() {
+                    "this request".to_string()
+                } else {
+                    format!("path {}", place.display_path())
+                }
+            ));
+        }
+    }
+    let mut binding = who_binding(principal, audience, constraints, lifetime, labels)?;
+    if let Some(place) = scope.bucket_place() {
+        let append = constraints.is_some_and(|set| {
+            set.constraints.iter().any(|constraint| {
+                matches!(
+                    constraint,
+                    cairn_common::authorization::AuthorityConstraint::MutationModes { modes }
+                        if modes == &[cairn_common::authorization::AuthorityMutation::Create]
+                )
+            })
+        });
+        let mode = match scope.action {
+            cairn_common::authorization::AuthorityAction::Read => "read",
+            _ if append => "append (create only)",
+            _ => "write",
+        };
+        let (name, thread) = (
+            labels.bucket_name.as_deref().unwrap_or_default(),
+            labels.bucket_thread.as_deref().unwrap_or_default(),
+        );
+        binding.push_str(&format!("; {mode} in bucket {name} of {thread}"));
+        if !place.path.is_empty() {
+            binding.push_str(&format!(" at {}", place.display_path()));
+        }
+    }
+    Ok(binding)
+}
+
+fn who_binding(
+    principal: &cairn_common::authorization::AuthorityPrincipal,
+    audience: &cairn_common::authorization::AuthorityAudience,
+    constraints: Option<&cairn_common::authorization::AuthorityConstraintSet>,
+    lifetime: AuthorityLifetimeKind,
+    labels: &BindingLabels,
+) -> Result<String, String> {
+    if lifetime == AuthorityLifetimeKind::Standing {
+        use cairn_common::standing_grant::GrantHolder;
+        if let Some(holder) = constraints.and_then(|set| set.holder()) {
+            let label = |id: &str| labels.holder.clone().unwrap_or_else(|| id.to_string());
+            return Ok(match holder {
+                GrantHolder::Issue { issue_id, .. } => {
+                    format!("runs of issue {} until it resolves", label(issue_id))
+                }
+                GrantHolder::Thread { thread_id, .. } => {
+                    format!("runs acting for thread {}", label(thread_id))
+                }
+                GrantHolder::Run { run_id, .. } => format!("run {run_id}"),
+                GrantHolder::Project { project_id } => {
+                    format!("every run in project {}", label(project_id))
+                }
+            });
+        }
+    }
     if lifetime != AuthorityLifetimeKind::Standing {
         let run = principal
             .run_id
@@ -4087,15 +4737,31 @@ fn verification_label_follows_the_grants_actual_actor_binding() {
         ..Default::default()
     };
     let mut audience = AuthorityAudience::workspace("desk");
+    let labels = BindingLabels::default();
+    let scope = cairn_common::authorization::AuthorityScope::new(
+        cairn_common::authorization::AuthorityPlace::Project {
+            project_id: "demo".into(),
+        },
+        cairn_common::authorization::AuthorityAction::Write,
+    );
+    let bind = |principal: &AuthorityPrincipal,
+                audience: &AuthorityAudience,
+                constraints: Option<&cairn_common::authorization::AuthorityConstraintSet>,
+                scope: &cairn_common::authorization::AuthorityScope,
+                lifetime,
+                labels: &BindingLabels| {
+        grant_verification_binding(principal, audience, constraints, scope, lifetime, labels)
+            .unwrap()
+    };
     for lifetime in [AuthorityLifetimeKind::Turn, AuthorityLifetimeKind::Session] {
         assert_eq!(
-            grant_verification_binding(&principal, &audience, lifetime).unwrap(),
+            bind(&principal, &audience, None, &scope, lifetime, &labels),
             "cairn://p/demo/1/1/builder in run run-1",
         );
     }
     let standing = AuthorityLifetimeKind::Standing;
     assert_eq!(
-        grant_verification_binding(&principal, &audience, standing).unwrap(),
+        bind(&principal, &audience, None, &scope, standing, &labels),
         "any caller in workspace desk",
     );
     audience.project_id = Some("demo".into());
@@ -4103,9 +4769,90 @@ fn verification_label_follows_the_grants_actual_actor_binding() {
         device_id: "mac".into(),
     });
     assert_eq!(
-        grant_verification_binding(&principal, &audience, standing).unwrap(),
+        bind(&principal, &audience, None, &scope, standing, &labels),
         "machine mac in project demo",
     );
+
+    // A holder-bound standing grant names its holder, never "any caller".
+    use cairn_common::authorization::{AuthorityConstraint, AuthorityConstraintSet};
+    use cairn_common::standing_grant::GrantHolder;
+    let held = |holder| AuthorityConstraintSet::new(vec![AuthorityConstraint::Holder { holder }]);
+    let unbound = AuthorityPrincipal::default();
+    let lease = held(GrantHolder::Thread {
+        project_id: "demo".into(),
+        thread_id: "t-1".into(),
+    });
+    let thread_label = BindingLabels {
+        holder: Some("cairn://p/demo/storage".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        bind(
+            &unbound,
+            &audience,
+            Some(&lease),
+            &scope,
+            standing,
+            &thread_label
+        ),
+        "runs acting for thread cairn://p/demo/storage",
+    );
+    let place =
+        cairn_common::bucket_place::BucketPlace::new("demo", "t-1", "b", vec!["runs".into()])
+            .unwrap();
+    let mut issue = held(GrantHolder::Issue {
+        project_id: "demo".into(),
+        issue_id: "i-1".into(),
+        under_thread: None,
+    });
+    let issue_labels = BindingLabels {
+        holder: Some("cairn://p/demo/9612".into()),
+        bucket_thread: Some("cairn://p/demo/storage".into()),
+        bucket_name: Some("runs".into()),
+    };
+    // A bucket that cannot be named is not offered for a lasting approval.
+    let unnamed = grant_verification_binding(
+        &unbound,
+        &audience,
+        Some(&issue),
+        &place.scope(cairn_common::authorization::AuthorityAction::Read),
+        standing,
+        &BindingLabels {
+            bucket_name: None,
+            ..issue_labels.clone()
+        },
+    )
+    .unwrap_err();
+    assert!(unnamed.contains("could not be named"), "{unnamed}");
+    let read = bind(
+        &unbound,
+        &audience,
+        Some(&issue),
+        &place.scope(cairn_common::authorization::AuthorityAction::Read),
+        standing,
+        &issue_labels,
+    );
+    assert_eq!(
+        read,
+        "runs of issue cairn://p/demo/9612 until it resolves; read in bucket runs of cairn://p/demo/storage at runs"
+    );
+    issue.constraints.push(AuthorityConstraint::MutationModes {
+        modes: vec![cairn_common::authorization::AuthorityMutation::Create],
+    });
+    let append = bind(
+        &unbound,
+        &audience,
+        Some(&issue),
+        &place.scope(cairn_common::authorization::AuthorityAction::Write),
+        standing,
+        &issue_labels,
+    );
+    assert!(
+        append.ends_with("append (create only) in bucket runs of cairn://p/demo/storage at runs")
+    );
+    for summary in [read, append] {
+        assert!(!summary.contains("any caller"), "{summary}");
+    }
 }
 
 async fn get_permission_request_record(
@@ -4307,6 +5054,13 @@ async fn record_permission_response_with(
                     ),
                     _ => None,
                 };
+                if let Some(HostWaitSuccessor::Successor { turn_id, .. }) = successor.as_ref() {
+                    conn.execute(
+                        "UPDATE permission_requests SET successor_turn_id = ?2 WHERE id = ?1",
+                        params![request_id.as_str(), turn_id.as_str()],
+                    )
+                    .await?;
+                }
 
                 Ok(PermissionResponseResume {
                     run_id,
@@ -4643,6 +5397,404 @@ pub(crate) mod tests {
             .await
             .unwrap()
     }
+    /// An operator allows a standing bucket grant after the asker's issue
+    /// resolved: nothing is minted, the answer is not a failure, and the
+    /// waiter is told to ask again rather than to proceed or refuse.
+    #[tokio::test]
+    async fn an_allow_whose_holder_drifted_mints_nothing_and_asks_again() {
+        use cairn_common::authorization::{
+            AuthorityAudience, AuthorityPrincipal, AuthorityRequest,
+        };
+        use cairn_common::bucket_place::{BucketAct, BucketPlace};
+        let orch = test_orchestrator().await;
+        seed_allow_all_permission(&orch).await;
+        let facts = orch
+            .db
+            .local
+            .read(|conn| {
+                Box::pin(async move {
+                    crate::authorization::holder::holder_facts_conn(conn, "run-1").await
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(facts.issue.as_ref().is_some_and(|issue| !issue.resolved));
+        let place = BucketPlace::new("project-1", "t-owner", "b", vec!["runs".into()]).unwrap();
+        let request =
+            AuthorityRequest::bucket(&place, BucketAct::Read, facts, "read runs".into()).unwrap();
+        let detail = crate::authorization::authority_prompt::AuthorityPromptDetail::new(
+            "read",
+            &request,
+            cairn_common::authorization::AuthorityReason::BucketAccess,
+            AuthorityPrincipal {
+                run_id: Some("run-1".into()),
+                ..Default::default()
+            },
+            AuthorityAudience::workspace(crate::authorization::WORKSPACE_ID),
+            McpCallbackRequest::default(),
+        );
+        assert!(detail.minted.contains_key(&AuthorityLifetimeKind::Standing));
+        orch.db
+            .local
+            .execute(
+                "UPDATE permission_requests SET tool_input = ?1 WHERE id = 'perm-request-1'",
+                [serde_json::to_string(&detail).unwrap()],
+            )
+            .await
+            .unwrap();
+        // The issue resolves between the card and the answer.
+        orch.db
+            .local
+            .execute(
+                "UPDATE issues SET status = 'closed', progress = 'closed', closed_at = 2, \
+                 completed_at = 2 WHERE id = 'issue-1'",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut responses = orch.permission_responses.subscribe();
+        resolve_permission_request(
+            &orch,
+            "perm-request-1",
+            PermissionAnswer::from_operator(PermissionDecision::Allow, desktop_approval())
+                .with_lifetime(Some(AuthorityLifetimeKind::Standing)),
+        )
+        .await
+        .unwrap();
+        let minted = orch
+            .db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM authority_grants".to_string(),
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        let fresh = crate::authorization::holder::holder_facts_for_run(&orch, "run-1")
+            .await
+            .unwrap();
+        assert!(
+            fresh.issue.as_ref().is_some_and(|issue| issue.resolved),
+            "the fixture must leave the issue resolved through the answer: {fresh:?}"
+        );
+        assert_eq!(minted, 0, "a drifted answer mints nothing");
+        let (id, response) = responses.try_recv().expect("the answer is broadcast");
+        assert_eq!(id, "perm-request-1");
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            response[HOLDER_DRIFT_KEY],
+            crate::authorization::authority_prompt::HOLDER_DRIFT_REFUSAL
+        );
+        assert!(
+            response.get(GRANT_ERROR_KEY).is_none(),
+            "drift is a re-ask, not a failed approval"
+        );
+    }
+
+    /// A pending bucket card for run-1 whose standing answer would bind its
+    /// open issue, with that issue then closed before any answer.
+    async fn seed_drifted_bucket_card(orch: &Orchestrator) {
+        use cairn_common::authorization::{
+            AuthorityAudience, AuthorityPrincipal, AuthorityRequest,
+        };
+        use cairn_common::bucket_place::{BucketAct, BucketPlace};
+        seed_allow_all_permission(orch).await;
+        let facts = crate::authorization::holder::holder_facts_for_run(orch, "run-1")
+            .await
+            .unwrap();
+        let place = BucketPlace::new("project-1", "t-owner", "b", vec!["runs".into()]).unwrap();
+        let request =
+            AuthorityRequest::bucket(&place, BucketAct::Read, facts, "read runs".into()).unwrap();
+        let detail = crate::authorization::authority_prompt::AuthorityPromptDetail::new(
+            "read",
+            &request,
+            cairn_common::authorization::AuthorityReason::BucketAccess,
+            AuthorityPrincipal::default(),
+            AuthorityAudience::workspace(crate::authorization::WORKSPACE_ID),
+            McpCallbackRequest::default(),
+        );
+        assert!(detail.minted.contains_key(&AuthorityLifetimeKind::Standing));
+        orch.db
+            .local
+            .execute(
+                "UPDATE permission_requests SET tool_input = ?1 WHERE id = 'perm-request-1'",
+                [serde_json::to_string(&detail).unwrap()],
+            )
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "UPDATE issues SET status = 'closed', progress = 'closed', closed_at = 2, \
+                 completed_at = 2 WHERE id = 'issue-1'",
+                (),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn minted_grants(orch: &Orchestrator) -> i64 {
+        orch.db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM authority_grants".to_string(),
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The run is durably suspended on a card whose holder drifted before the
+    /// operator verified: nothing is approved, and a fresh pending card for
+    /// the same tool call replaces it, frozen from the run's current facts.
+    #[tokio::test]
+    async fn a_suspended_card_whose_holder_drifted_is_replaced_by_a_fresh_card() {
+        let orch = test_orchestrator().await;
+        seed_drifted_bucket_card(&orch).await;
+        let refused = match permission_verification_facts(
+            &orch,
+            "perm-request-1",
+            false,
+            AuthorityLifetimeKind::Standing,
+        )
+        .await
+        {
+            Ok(_) => panic!("a drifted card must not be verified"),
+            Err(refused) => refused,
+        };
+        assert!(refused.contains("replaced by request"), "{refused}");
+        assert_eq!(perm_status(&orch).await.as_deref(), Some("withdrawn"));
+        assert_eq!(minted_grants(&orch).await, 0);
+        let (id, tool_use_id, tool_input) = orch
+            .db
+            .local
+            .query_one(
+                "SELECT id, tool_use_id, tool_input FROM permission_requests \
+                 WHERE run_id = 'run-1' AND status = 'pending'"
+                    .to_string(),
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .expect("a fresh pending card");
+        assert_ne!(id, "perm-request-1");
+        assert_eq!(tool_use_id, "tool-1", "it answers the same suspended call");
+        assert!(refused.contains(&id), "{refused}");
+        let card =
+            crate::authorization::authority_prompt::parse_authority_detail(&tool_input).unwrap();
+        // The issue resolved and the run acts for no thread, so a standing
+        // approval has no holder left to bind; a run-bound one does.
+        assert!(!card.minted.contains_key(&AuthorityLifetimeKind::Standing));
+        assert!(card.minted.contains_key(&AuthorityLifetimeKind::Turn));
+        assert!(has_pending_permission_request(&orch.db.local, "run-1")
+            .await
+            .unwrap());
+    }
+
+    /// Start a live inline wait on run-1's drifted bucket card, the way
+    /// raise_authority raises one, and return its handle and request id.
+    async fn live_wait_on_drifted_card(
+        orch: &Orchestrator,
+    ) -> (tokio::task::JoinHandle<&'static str>, String) {
+        seed_drifted_bucket_card(orch).await;
+        // A live inline wait on the same card, raised the way raise_authority
+        // raises one.
+        let card: serde_json::Value = serde_json::from_str(
+            &get_permission_request_record(&orch.db.local, "perm-request-1")
+                .await
+                .unwrap()
+                .tool_input,
+        )
+        .unwrap();
+        orch.db
+            .local
+            .execute(
+                "UPDATE permission_requests SET status = 'denied' WHERE id = 'perm-request-1'",
+                (),
+            )
+            .await
+            .unwrap();
+        let waiter = {
+            let orch = orch.clone();
+            cairn_common::task::spawn(async move {
+                await_permission_for_test(&orch, "run-1", "tool-live", "read", &card).await
+            })
+        };
+        let live = loop {
+            let pending = orch
+                .db
+                .local
+                .query_opt_text(
+                    "SELECT id FROM permission_requests WHERE tool_use_id = 'tool-live' \
+                     AND status = 'pending'",
+                    (),
+                )
+                .await
+                .unwrap();
+            if let Some(id) = pending {
+                break id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        (waiter, live)
+    }
+
+    async fn pending_for_live_call(orch: &Orchestrator) -> Vec<String> {
+        orch.db
+            .local
+            .query_all(
+                "SELECT id FROM permission_requests WHERE tool_use_id = 'tool-live' \
+                 AND status = 'pending'"
+                    .to_string(),
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn deny() -> PermissionAnswer {
+        PermissionAnswer::from_operator(PermissionDecision::Deny, desktop_approval())
+    }
+
+    /// An inline waiter is still holding the card when its holder drifts at
+    /// verification: the replacement is filed whoever waits, the waiter
+    /// follows to it and keeps waiting, and the replacement's answer reaches
+    /// it. (A waiter whose budget expired first is the suspended case above:
+    /// the same replacement, answered through the durable resume.)
+    #[tokio::test]
+    async fn an_inline_waiter_follows_a_drifted_card_to_its_replacement() {
+        let orch = test_orchestrator().await;
+        let (waiter, live) = live_wait_on_drifted_card(&orch).await;
+        let refused = match permission_verification_facts(
+            &orch,
+            &live,
+            false,
+            AuthorityLifetimeKind::Standing,
+        )
+        .await
+        {
+            Ok(_) => panic!("a drifted card must not be verified"),
+            Err(refused) => refused,
+        };
+        assert!(refused.contains("replaced by request"), "{refused}");
+        let pending = pending_for_live_call(&orch).await;
+        assert_eq!(pending.len(), 1, "one card owns the call: {pending:?}");
+        assert_ne!(pending[0], live);
+        assert!(refused.contains(&pending[0]), "{refused}");
+        // The waiter followed the notice and is still waiting.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !waiter.is_finished(),
+            "the waiter keeps waiting on the replacement"
+        );
+        resolve_permission_request(&orch, &pending[0], deny())
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("the replacement's answer reaches the waiter")
+            .unwrap();
+        assert_eq!(outcome, "decided");
+        assert_eq!(minted_grants(&orch).await, 0);
+    }
+
+    /// The replacement is answered while the waiter still listens for the
+    /// superseded id and no notice ever reaches it: the answer is handed to
+    /// the waiter through its call's registration, exactly as the resolver
+    /// finalized it.
+    #[tokio::test]
+    async fn an_answer_to_the_replacement_reaches_the_waiter_without_any_notice() {
+        let orch = test_orchestrator().await;
+        seed_drifted_bucket_card(&orch).await;
+        let card: serde_json::Value = serde_json::from_str(
+            &get_permission_request_record(&orch.db.local, "perm-request-1")
+                .await
+                .unwrap()
+                .tool_input,
+        )
+        .unwrap();
+        orch.db
+            .local
+            .execute(
+                "UPDATE permission_requests SET status = 'denied' WHERE id = 'perm-request-1'",
+                (),
+            )
+            .await
+            .unwrap();
+        let waiter = {
+            let orch = orch.clone();
+            cairn_common::task::spawn(async move {
+                match await_permission_decision(
+                    &orch,
+                    "run-1",
+                    "tool-live",
+                    "read",
+                    &card,
+                    Handoff::Unwatched,
+                )
+                .await
+                {
+                    PermissionWait::Decided(response) => Some(response),
+                    _ => None,
+                }
+            })
+        };
+        let live = loop {
+            if let Some(id) = pending_for_live_call(&orch).await.into_iter().next() {
+                break id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        let record = get_permission_request_record(&orch.db.local, &live)
+            .await
+            .unwrap();
+        let replacement = supersede_drifted_card(&orch, &orch.db.local, &record)
+            .await
+            .unwrap()
+            .expect("the card was pending");
+        resolve_permission_request(&orch, &replacement, deny())
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("the answer reaches the waiter without a notice")
+            .unwrap()
+            .expect("the waiter is decided");
+        let stored = get_permission_request_record(&orch.db.local, &replacement)
+            .await
+            .unwrap();
+        assert_eq!(stored.status, "denied");
+        assert_eq!(Some(response), stored.response, "the denial as recorded");
+        assert!(orch.permission_waiters.is_empty());
+    }
+
+    /// Delivery and the waiter's departure are one handoff: whichever wins,
+    /// the answer has exactly one owner. A delivery that succeeds is in the
+    /// waiter's hands when it relinquishes; one that fails tells the resolver
+    /// to resume the run itself.
+    #[test]
+    fn delivery_and_relinquishing_hand_the_answer_to_exactly_one_owner() {
+        let waiters = std::sync::Arc::new(PermissionWaiters::default());
+        for _ in 0..500 {
+            let key = call_waiter_key("run-1", "tool-1").unwrap();
+            let mut wait = waiters.register(key.clone());
+            let resolver = {
+                let waiters = waiters.clone();
+                std::thread::spawn(move || waiters.deliver(&key, String::from("answer").into()))
+            };
+            let taken = wait.relinquish().is_some();
+            let delivered = resolver.join().unwrap();
+            assert_eq!(delivered, taken, "delivered: {delivered}, taken: {taken}");
+            drop(wait);
+            assert!(waiters.is_empty());
+        }
+        assert_eq!(call_waiter_key("run-1", ""), None);
+    }
+
     #[tokio::test]
     async fn unknown_stored_channel_winner_fails_closed() {
         let orch = test_orchestrator().await;

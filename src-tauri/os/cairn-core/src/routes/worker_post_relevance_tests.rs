@@ -490,6 +490,7 @@ pub async fn client_request(
                 request_uri: None,
                 node_uri: None,
                 rationale: None,
+                delegated_from: Vec::new(),
             },
         )
         .await

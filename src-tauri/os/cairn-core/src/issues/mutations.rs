@@ -913,7 +913,8 @@ async fn update_issue_row(
                 None => Vec::new(),
             };
 
-            if parent.is_some() {
+            let reparenting = parent.is_some();
+            if reparenting {
                 // A reparent moves a child between threads' focus counts, which
                 // may free a held start.
                 crate::execution::gates::sweep::notify_gate_evidence_changed();
@@ -974,6 +975,17 @@ async fn update_issue_row(
                         }
                     }
                 }
+            }
+            // A grant a thread delegated holds only while the thread parents
+            // the issue; a move away ends it for the issue and its subtree.
+            if reparenting {
+                crate::authorization::buckets::lapse_reparented_conn(
+                    conn,
+                    &project_id,
+                    &issue_id,
+                    chrono::Utc::now().timestamp(),
+                )
+                .await?;
             }
 
             crate::issues::crud::load_conn(conn, &issue_id)

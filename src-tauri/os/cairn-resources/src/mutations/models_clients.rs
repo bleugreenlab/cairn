@@ -291,6 +291,7 @@ fn provenance(_request: &McpCallbackRequest) -> AuthorityProvenance {
         request_uri: None,
         node_uri: None,
         rationale: None,
+        delegated_from: Vec::new(),
     }
 }
 

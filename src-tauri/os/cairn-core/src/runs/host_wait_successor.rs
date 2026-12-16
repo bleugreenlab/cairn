@@ -664,6 +664,7 @@ pub(crate) async fn continue_into_host_wait_successor(
         job_id,
         successor_turn_id,
         &end_reason,
+        None,
     ) {
         Ok(settled) => settled,
         Err(error) => {
@@ -766,6 +767,7 @@ pub(crate) async fn settle_failed_host_wait_driver(
         job_id,
         turn_id,
         &kind.end_reason().to_string(),
+        None,
     ) {
         Ok(true) => {
             let change = crate::notify::turn_db_change_for_id(db, turn_id, "update").await;
@@ -779,13 +781,50 @@ pub(crate) async fn settle_failed_host_wait_driver(
     }
 }
 
+/// Settle a successor that recovered permission answers share as failed, and
+/// record `reason` on every one of those answers, in one transaction: either
+/// the successor is cancelled and each answer says why, or nothing is written
+/// and the group stays where boot recovery selects it. Notifies only after the
+/// commit. Reports whether it settled.
+pub(crate) async fn settle_failed_permission_group(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    turn_id: &str,
+    request_ids: &[String],
+    reason: &str,
+) -> Result<bool, String> {
+    let settled = settle_undriven_successor_locked(
+        orch,
+        db,
+        job_id,
+        turn_id,
+        &HostWaitKind::Permission.end_reason().to_string(),
+        Some((request_ids, reason)),
+    )?;
+    if settled {
+        let change = crate::notify::turn_db_change_for_id(db, turn_id, "update").await;
+        let _ = orch.services.emitter.emit("db-change", change);
+        for id in request_ids {
+            let change = crate::notify::permission_request_db_change_for_id(db, id, "update").await;
+            let _ = orch.services.emitter.emit("db-change", change);
+        }
+    }
+    Ok(settled)
+}
+
+/// `refusals` stamps permission answers with a resume error in the same
+/// transaction that cancels the successor, and only when it does.
 fn settle_undriven_successor_locked(
     orch: &Orchestrator,
     owning_db: &LocalDb,
     job_id: &str,
     turn_id: &str,
     end_reason: &str,
+    refusals: Option<(&[String], &str)>,
 ) -> Result<bool, String> {
+    let refusals: Option<(Vec<String>, String)> =
+        refusals.map(|(ids, reason)| (ids.to_vec(), reason.to_string()));
     let launch_lock = orch.job_launch_lock(job_id);
     let _launch_guard = launch_lock
         .lock()
@@ -816,6 +855,7 @@ fn settle_undriven_successor_locked(
         let settled = owning_db
             .write(move |conn| {
                 let (reason, turn_id) = (reason.clone(), settled_turn.clone());
+                let refusals = refusals.clone();
                 Box::pin(async move {
                     let settled = conn
                         .execute(
@@ -825,6 +865,15 @@ fn settle_undriven_successor_locked(
                         )
                         .await?;
                     if settled > 0 {
+                        if let Some((ids, refusal)) = refusals.as_ref() {
+                            for id in ids {
+                                conn.execute(
+                                    "UPDATE permission_requests SET resume_error = ?2 WHERE id = ?1",
+                                    params![id.as_str(), refusal.as_str()],
+                                )
+                                .await?;
+                            }
+                        }
                         cancelled_turn_written(conn, &turn_id).await?;
                         let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                             conn,

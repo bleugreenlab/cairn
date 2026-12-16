@@ -355,6 +355,7 @@ async fn refuse_held(orch: &Orchestrator, act: &GrantAct, run_id: &str) -> Resul
                 project_id: act.project_id.clone(),
                 run_id: run_id.to_string(),
                 thread_id: None,
+                issue: None,
             })
         })
     };
@@ -520,11 +521,13 @@ pub(crate) fn rows_for(
                     request_uri: Some(request_uri.to_string()),
                     node_uri: Some(act.asker_node.clone()),
                     rationale: None,
+                    delegated_from: Vec::new(),
                 },
                 created_at: now,
                 expires_at: None,
                 consumed_at: None,
                 revoked_at: None,
+                lapsed_at: None,
             };
             (grant, reach.widening.clone())
         })

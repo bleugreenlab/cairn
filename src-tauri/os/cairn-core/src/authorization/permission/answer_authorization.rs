@@ -29,7 +29,7 @@ pub(super) async fn authorize(
                 },
                 AuthorityAction::Write,
             ),
-            mutation: "update".to_string(),
+            mutation: Some("update".to_string()),
             summary: format!(
                 "Refused {:?} of permission {} by {}: {reason}",
                 answer.decision,

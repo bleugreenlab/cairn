@@ -64,6 +64,9 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
     "automations",
     "batches",
     "browser",
+    // A thread's buckets (`/buckets/<name>`); reserved before the resource
+    // exists so no child thread takes the name first.
+    "buckets",
     "calls",
     "changed",
     "chat",

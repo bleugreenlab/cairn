@@ -820,7 +820,7 @@ impl OrchestratorBuilder {
             project_overlays: Arc::new(crate::git::overlay::ProjectOverlayRegistry::default()),
             park_slots: Arc::new(crate::orchestrator::lifecycle::ParkSlots::default()),
             turn_end_tails: Arc::default(),
-            batch_permission_waiters: Arc::default(),
+            permission_waiters: Arc::default(),
             steerable_calls: Arc::default(),
             resolution_responses: Arc::default(),
             approval_keys: Arc::default(),
@@ -1578,8 +1578,7 @@ pub struct Orchestrator {
     pub(crate) park_slots: Arc<crate::orchestrator::lifecycle::ParkSlots>,
     /// The per-job lanes that run turn-end tails off the provider readers.
     pub(crate) turn_end_tails: Arc<crate::orchestrator::lifecycle::TurnEndTails>,
-    pub(crate) batch_permission_waiters:
-        Arc<crate::authorization::permission::BatchPermissionWaiters>,
+    pub(crate) permission_waiters: Arc<crate::authorization::permission::PermissionWaiters>,
     /// The `run` calls still waiting on their batches that an escalated
     /// message may answer early. Shared across clones behind the `Arc`.
     pub(crate) steerable_calls: Arc<crate::runs::batches::open_calls::SteerableCalls>,

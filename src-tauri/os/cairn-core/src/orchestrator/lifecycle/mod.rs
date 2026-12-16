@@ -124,16 +124,16 @@ pub use stop::{
     RUNNER_SHUTDOWN_EXIT_REASON, SUSPEND_HANDOFF_GRACE,
 };
 pub use unanswered_calls::settle_late_set_aside;
+pub(crate) use unanswered_calls::{
+    call_order, lost_calls_note, open_call_names, set_aside_calls_open_at_turn_end,
+    settle_calls_cut_off_by_process_end, settle_unanswered_calls, InterruptCause,
+    HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ENDED_REASON,
+    USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
+};
 #[cfg(test)]
 pub(crate) use unanswered_calls::{
     lost_call_answer, pending_tool_result_ids, process_end_opening, CallEffect, LedgerRow, Loss,
     LostCallAnswer, RECORDED_CALLS_SQL,
-};
-pub(crate) use unanswered_calls::{
-    lost_calls_note, open_call_names, set_aside_calls_open_at_turn_end,
-    settle_calls_cut_off_by_process_end, settle_unanswered_calls, InterruptCause,
-    HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ENDED_REASON,
-    USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
 };
 #[cfg(test)]
 pub(crate) use unowned_running::UNOWNED_OWED_SECS;

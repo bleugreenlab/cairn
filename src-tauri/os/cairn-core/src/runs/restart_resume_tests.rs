@@ -4037,9 +4037,13 @@ async fn seed_answered_batch_permission(
     tool_use_id: &str,
     answer: &AnsweredBeforeRestart,
     note: &str,
+    card: Card,
 ) -> String {
     let turn = format!("turn-{job}");
     seed_pending_batch_permission(db, job, &turn, tool_use_id).await;
+    if let Card::Authority = card {
+        authority_card_instead(db, job).await;
+    }
     let (status, response) = match answer {
         AnsweredBeforeRestart::Denied => (
             "denied",
@@ -4105,6 +4109,53 @@ async fn seed_answered_batch_permission(
     }
     successor
 }
+/// Which kind of card the call was suspended on.
+#[derive(Clone, Copy)]
+enum Card {
+    /// A fenced run batch, handed over from the outer batch wait.
+    Batch,
+    /// An authority card raised by the call itself, with no outer wait.
+    Authority,
+}
+/// Turn the seeded batch card into an authority card for the same call: the
+/// call's own gate raised it, so no outer batch wait handed it over.
+async fn authority_card_instead(db: &LocalDb, job: &str) {
+    use cairn_common::authorization::{
+        AuthorityAction, AuthorityAudience, AuthorityMutation, AuthorityPlace, AuthorityReason,
+        AuthorityRequest, AuthorityScope, ToolKind,
+    };
+    let detail = crate::authorization::authority_prompt::AuthorityPromptDetail::new(
+        "write",
+        &AuthorityRequest::new(
+            AuthorityScope::new(
+                AuthorityPlace::Tool {
+                    workspace_id: "default".to_string(),
+                    kind: ToolKind::McpServer,
+                    canonical_name: "linear".to_string(),
+                },
+                AuthorityAction::Write,
+            ),
+            AuthorityMutation::Create,
+            "install workspace MCP server 'linear'".to_string(),
+        ),
+        AuthorityReason::WorkspaceToolCapability,
+        Default::default(),
+        AuthorityAudience::workspace("default"),
+        Default::default(),
+    );
+    db.execute(
+        "UPDATE permission_requests SET tool_name = 'write', tool_input = ?2 WHERE id = 'perm-' || ?1",
+        params![job, serde_json::to_string(&detail).unwrap()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "DELETE FROM agent_waits WHERE id = 'outer-' || ?1",
+        params![job],
+    )
+    .await
+    .unwrap();
+}
 /// `state/start_reason/predecessor` of one turn.
 async fn turn_shape(db: &LocalDb, turn: &str) -> String {
     text(
@@ -4145,10 +4196,18 @@ async fn assert_answered_permission_recovers_once(
     name: &str,
     answer: AnsweredBeforeRestart,
 ) -> (serde_json::Value, String) {
+    assert_answered_card_recovers_once(name, answer, Card::Batch).await
+}
+async fn assert_answered_card_recovers_once(
+    name: &str,
+    answer: AnsweredBeforeRestart,
+    card: Card,
+) -> (serde_json::Value, String) {
     const NOTE: &str = "write it under $TMPDIR instead";
     let (orch, db, prompts, _backend) = host_with(name, true).await;
     seed_node_job(&db, "ja", 1, "active").await;
-    let successor = seed_answered_batch_permission(&db, "ja", "toolu-guarded", &answer, NOTE).await;
+    let successor =
+        seed_answered_batch_permission(&db, "ja", "toolu-guarded", &answer, NOTE, card).await;
     assert_eq!(
         turn_shape(&db, &successor).await,
         "pending/permission_response/turn-ja"
@@ -4261,6 +4320,352 @@ async fn an_approval_with_no_recorded_outcome_is_reported_unknown_and_not_replay
     let body = result["toolResult"].to_string();
     assert!(body.contains("outcome is unknown"), "{body}");
     assert!(body.contains("did not rerun"), "{body}");
+}
+/// An authority card answered after its waiter relinquished, with the host
+/// lost before the park let the answer's continuation start: boot keeps the
+/// answer's successor and delivers the denial into it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authority_denial_recorded_before_a_restart_is_delivered_once() {
+    let (result, _) = assert_answered_card_recovers_once(
+        "restart-authority-denial",
+        AnsweredBeforeRestart::Denied,
+        Card::Authority,
+    )
+    .await;
+    assert_eq!(result["isError"], true, "{result}");
+    let body = result["toolResult"].to_string();
+    assert!(body.contains("Denied by the operator"), "{body}");
+    assert!(
+        body.contains("install workspace MCP server 'linear'"),
+        "{body}"
+    );
+    assert!(body.contains("write it under $TMPDIR instead"), "{body}");
+}
+/// The same window for an approval: its row is the provisional allow, and a
+/// grant may or may not have been minted, so recovery neither treats it as
+/// authority nor replays the act. It reports the outcome unknown, and a retry
+/// is gated again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authority_approval_recorded_before_a_restart_is_reported_unknown_and_not_replayed() {
+    let (result, _) = assert_answered_card_recovers_once(
+        "restart-authority-unknown",
+        AnsweredBeforeRestart::ApprovedOutcomeUnknown,
+        Card::Authority,
+    )
+    .await;
+    assert_eq!(result["isError"], true, "{result}");
+    let body = result["toolResult"].to_string();
+    assert!(body.contains("outcome is unknown"), "{body}");
+    assert!(body.contains("did not rerun"), "{body}");
+    assert!(body.contains("authority check again"), "{body}");
+}
+/// The same turn answered an earlier authority card inline, whose call has its
+/// result and whose answer minted no successor, before a later call parked
+/// and its denial minted one. Boot recovers only the card whose answer owns
+/// that successor: the earlier call's result never drives it, and the parked
+/// call receives its denial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_answer_on_the_same_turn_does_not_drive_a_later_calls_successor() {
+    const INLINE: &str = "the inline call's own result";
+    let (orch, db, prompts, _backend) = host_with("restart-authority-inline-sibling", true).await;
+    seed_node_job(&db, "ja", 1, "active").await;
+    let successor = seed_answered_batch_permission(
+        &db,
+        "ja",
+        "toolu-guarded",
+        &AnsweredBeforeRestart::Denied,
+        "write it under $TMPDIR instead",
+        Card::Authority,
+    )
+    .await;
+    // The earlier card: answered while the turn was open, so its answer
+    // minted nothing, and its call already has its result.
+    db.execute(
+        "INSERT INTO permission_requests(id,run_id,job_id,tool_use_id,tool_name,tool_input,status,response,created_at,responded_at,turn_id,uri_segment)
+         SELECT 'perm-inline', run_id, job_id, 'toolu-inline', tool_name, tool_input, 'allowed',
+                '{\"behavior\":\"allow\"}', 1, 50, turn_id, 'perm-0'
+         FROM permission_requests WHERE id = 'perm-ja'",
+        (),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
+         VALUES('e-inline','r-ja','s-ja','turn-ja',4,4,'tool_result',?1,NULL,4)",
+        params![serde_json::json!({
+            "eventType": "tool_result",
+            "sessionId": "s-ja",
+            "isError": false,
+            "toolUseId": "toolu-inline",
+            "toolResult": INLINE,
+        })
+        .to_string()],
+    )
+    .await
+    .unwrap();
+
+    reconcile(&orch).await;
+    crate::runs::durable_suspend::reconcile(&orch).await;
+    orch.mark_startup_recovery_ready();
+    resume(&orch).await;
+    await_prompts(&prompts, 1).await;
+    await_permission_successor_start(&db, &successor).await;
+    let results = results_for(&db, "toolu-guarded").await;
+    assert_eq!(results.len(), 1, "the parked call is answered: {results:?}");
+    let body = results[0]["toolResult"].to_string();
+    assert!(body.contains("Denied by the operator"), "{body}");
+    assert_eq!(
+        results_for(&db, "toolu-inline").await.len(),
+        1,
+        "the inline call keeps its one result"
+    );
+    let prompt = prompts.lock().unwrap()[0].clone();
+    assert!(
+        !prompt.contains(INLINE),
+        "the inline call's result does not drive the successor: {prompt}"
+    );
+}
+/// Two calls of one turn parked on authority cards, and the later call was
+/// answered first; the earlier call's answer joined the same successor. Boot
+/// stores both results before starting that successor once, and hands them
+/// over in the order the turn issued the calls, not the order they were
+/// answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_calls_sharing_a_successor_are_both_answered_before_it_starts_once() {
+    let (orch, db, prompts, _backend) = host_with("restart-authority-two-calls", true).await;
+    let successor = seed_two_calls_sharing_a_successor(&db).await;
+
+    reconcile(&orch).await;
+    crate::runs::durable_suspend::reconcile(&orch).await;
+    orch.mark_startup_recovery_ready();
+    resume(&orch).await;
+    assert_two_calls_answered_once(&db, &prompts, &successor).await;
+}
+/// Recovery's second result write fails once and then succeeds: the retry
+/// within the pass stores it, and the shared successor starts once with both
+/// results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_write_that_fails_once_is_retried_within_the_pass() {
+    let (orch, db, prompts, _backend) = host_with("restart-authority-transient-write", true).await;
+    let successor = seed_two_calls_sharing_a_successor(&db).await;
+    fail_guarded_result_writes(&db).await;
+
+    reconcile(&orch).await;
+    crate::runs::durable_suspend::reconcile(&orch).await;
+    orch.mark_startup_recovery_ready();
+    // The fault clears while the first retry waits out its 250 ms backoff.
+    let clearing = {
+        let db = db.clone();
+        cairn_common::task::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            db.execute("DROP TRIGGER fail_guarded_result", ())
+                .await
+                .unwrap();
+        })
+    };
+    let started = std::time::Instant::now();
+    resume(&orch).await;
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(250),
+        "recovery waited out a backoff, so a write failed and was retried"
+    );
+    clearing.await.unwrap();
+    assert_two_calls_answered_once(&db, &prompts, &successor).await;
+}
+/// Recovery's second result write keeps failing: the group is settled as
+/// failed once, with the reason on both answers, and nothing launches. The
+/// first result stays as written and the stored approval is not replayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persistent_result_write_failure_settles_the_group_visibly() {
+    let (orch, db, prompts, _backend) = host_with("restart-authority-failed-write", true).await;
+    let successor = seed_two_calls_sharing_a_successor(&db).await;
+    fail_guarded_result_writes(&db).await;
+
+    reconcile(&orch).await;
+    crate::runs::durable_suspend::reconcile(&orch).await;
+    orch.mark_startup_recovery_ready();
+    resume(&orch).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(results_for(&db, "toolu-first").await.len(), 1);
+    assert_eq!(results_for(&db, "toolu-guarded").await.len(), 0);
+    assert!(
+        !turn_shape(&db, &successor).await.starts_with("pending/"),
+        "the shared successor is settled, not left pending"
+    );
+    assert!(prompts.lock().unwrap().is_empty(), "nothing launched");
+    assert_eq!(launched_runs(&db, "ja").await, 0);
+    for id in ["perm-first", "perm-ja"] {
+        let error = text(
+            &db,
+            "SELECT COALESCE(resume_error, '-') FROM permission_requests WHERE id = ?1",
+            id,
+        )
+        .await
+        .unwrap();
+        assert!(
+            error.contains("could not record the call's result")
+                && error.contains("Nothing was rerun"),
+            "{id} records why: {error}"
+        );
+    }
+}
+/// The result write keeps failing, and so does recording the reason on one of
+/// the group's answers: the settlement rolls back whole, so the successor is
+/// still pending, neither answer carries a reason, and the next boot selects
+/// the group again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settlement_that_cannot_commit_leaves_the_group_for_the_next_boot() {
+    let (orch, db, prompts, _backend) = host_with("restart-authority-failed-settle", true).await;
+    let successor = seed_two_calls_sharing_a_successor(&db).await;
+    fail_guarded_result_writes(&db).await;
+    db.execute(
+        "CREATE TRIGGER fail_first_refusal BEFORE UPDATE OF resume_error ON permission_requests
+         WHEN NEW.id = 'perm-first'
+         BEGIN SELECT RAISE(ABORT, 'injected refusal write failure'); END",
+        (),
+    )
+    .await
+    .unwrap();
+
+    reconcile(&orch).await;
+    crate::runs::durable_suspend::reconcile(&orch).await;
+    orch.mark_startup_recovery_ready();
+    resume(&orch).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        turn_shape(&db, &successor).await,
+        "pending/permission_response/turn-ja",
+        "the cancel rolled back with the refusal"
+    );
+    for id in ["perm-first", "perm-ja"] {
+        assert_eq!(
+            text(
+                &db,
+                "SELECT COALESCE(resume_error, '-') FROM permission_requests WHERE id = ?1",
+                id
+            )
+            .await
+            .as_deref(),
+            Some("-"),
+            "{id} carries no half-written reason"
+        );
+    }
+    assert!(prompts.lock().unwrap().is_empty(), "nothing launched");
+
+    // With both faults gone, the next pass finds the group and completes it.
+    db.execute("DROP TRIGGER fail_first_refusal", ())
+        .await
+        .unwrap();
+    db.execute("DROP TRIGGER fail_guarded_result", ())
+        .await
+        .unwrap();
+    crate::authorization::permission::recover_permission_answers(&orch, orch.boot_at)
+        .await
+        .unwrap();
+    assert_two_calls_answered_once(&db, &prompts, &successor).await;
+}
+async fn fail_guarded_result_writes(db: &LocalDb) {
+    db.execute(
+        "CREATE TRIGGER fail_guarded_result BEFORE INSERT ON events
+         WHEN NEW.event_type = 'tool_result'
+           AND json_extract(NEW.data, '$.toolUseId') = 'toolu-guarded'
+         BEGIN SELECT RAISE(ABORT, 'injected result write failure'); END",
+        (),
+    )
+    .await
+    .unwrap();
+}
+/// The earlier call's card and the later call's card share one successor:
+/// the later call (`toolu-guarded`) was answered first, and the earlier
+/// call's answer (`toolu-first`) joined that successor. Returns it.
+async fn seed_two_calls_sharing_a_successor(db: &LocalDb) -> String {
+    seed_node_job(db, "ja", 1, "active").await;
+    let successor = seed_answered_batch_permission(
+        db,
+        "ja",
+        "toolu-guarded",
+        &AnsweredBeforeRestart::Denied,
+        "the later call's note",
+        Card::Authority,
+    )
+    .await;
+    // The earlier call, issued before the guarded one and answered after it.
+    seed_calls(
+        db,
+        "ja",
+        "turn-ja",
+        0,
+        serde_json::json!([{"id": "toolu-first", "name": "mcp__cairn__write", "input": {}}]),
+    )
+    .await;
+    db.execute(
+        "INSERT INTO permission_requests(id,run_id,job_id,tool_use_id,tool_name,tool_input,status,created_at,turn_id,uri_segment)
+         SELECT 'perm-first', run_id, job_id, 'toolu-first', tool_name, tool_input, 'pending', 1, turn_id, 'perm-0'
+         FROM permission_requests WHERE id = 'perm-ja'",
+        (),
+    )
+    .await
+    .unwrap();
+    let joined = crate::authorization::permission::record_permission_response(
+        db,
+        "perm-first",
+        "denied",
+        &serde_json::json!({
+            "behavior": "deny",
+            "message": "the earlier call's note",
+            "deniedBy": "the operator"
+        })
+        .to_string(),
+        200,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        joined.successor_turn_id(),
+        Some(successor.as_str()),
+        "the second answer joins the first one's successor"
+    );
+    successor
+}
+/// Both calls have one result each, and their shared successor started once
+/// with the earlier call's denial ahead of the later call's.
+async fn assert_two_calls_answered_once(
+    db: &LocalDb,
+    prompts: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    successor: &str,
+) {
+    await_prompts(prompts, 1).await;
+    await_permission_successor_start(db, successor).await;
+    for call in ["toolu-first", "toolu-guarded"] {
+        assert_eq!(
+            results_for(db, call).await.len(),
+            1,
+            "{call} has its one result"
+        );
+    }
+    assert_eq!(
+        turns_after_predecessor(db, "ja").await,
+        vec![successor.to_string()]
+    );
+    assert_eq!(
+        launched_runs(db, "ja").await,
+        1,
+        "the successor starts once"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        prompts.lock().unwrap().len(),
+        1,
+        "nothing left for a later boundary"
+    );
+    let prompt = prompts.lock().unwrap()[0].clone();
+    let earlier = prompt
+        .find("the earlier call's note")
+        .expect("the earlier call's denial reaches the successor");
+    let later = prompt
+        .find("the later call's note")
+        .expect("the later call's denial reaches the successor");
+    assert!(earlier < later, "call order, not answer order: {prompt}");
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_archived_result_stored_before_a_restart_is_not_answered_again() {

@@ -23,7 +23,10 @@ use cairn_common::identity::{AppearanceSnapshot, PrincipalPosition, PrincipalRef
 
 const GRANT_COLUMNS: &str = "id,scope_json,constraints_json,principal_json,audience_json,\
      lifetime_kind,lifetime_anchor,provenance_json,created_at,expires_at,consumed_at,revoked_at,\
-     actor_principal_json,appearance_snapshot_json";
+     actor_principal_json,appearance_snapshot_json,lapsed_at";
+
+/// A grant that can still authorize something.
+const LIVE_GRANT: &str = "revoked_at IS NULL AND consumed_at IS NULL AND lapsed_at IS NULL";
 
 fn decode<T: serde::de::DeserializeOwned>(what: &str, json: &str) -> DbResult<T> {
     serde_json::from_str(json)
@@ -130,6 +133,7 @@ fn grant_from_row(row: &crate::turso::Row) -> DbResult<AuthorityGrant> {
         expires_at: row.opt_i64(9)?,
         consumed_at: row.opt_i64(10)?,
         revoked_at: row.opt_i64(11)?,
+        lapsed_at: row.opt_i64(14)?,
     })
 }
 
@@ -185,12 +189,22 @@ pub(super) async fn insert_grant_conn(
     let lifetime_anchor = grant.lifetime.anchor().map(str::to_string);
     let created_at = grant.created_at;
     let expires_at = grant.expires_at;
+    // Indexed so an issue's resolution and a thread's closure can find the
+    // grants they end.
+    let holder = grant.constraints.holder();
+    let holder_key = holder.map(|holder| holder.key());
+    let issuer_thread_id = match holder {
+        Some(cairn_common::standing_grant::GrantHolder::Issue { under_thread, .. }) => {
+            under_thread.clone()
+        }
+        _ => None,
+    };
     conn.execute(
         "INSERT INTO authority_grants (id,scope_key,place_kind,action,scope_json,\
          constraints_json,principal_json,audience_json,workspace_id,lifetime_kind,\
          lifetime_anchor,provenance_json,created_at,expires_at,actor_principal_json,\
-         appearance_snapshot_json,consumed_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+         appearance_snapshot_json,consumed_at,holder_key,issuer_thread_id,lapsed_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         params![
             id,
             scope_key,
@@ -208,7 +222,10 @@ pub(super) async fn insert_grant_conn(
             expires_at,
             actor_principal_json,
             appearance_snapshot_json,
-            grant.consumed_at
+            grant.consumed_at,
+            holder_key,
+            issuer_thread_id,
+            grant.lapsed_at
         ],
     )
     .await?;
@@ -219,17 +236,418 @@ pub(super) async fn insert_grant_conn(
 pub(super) async fn revoke_grant_conn(
     conn: &super::TrackedConnection,
     id: &str,
-    revoked_by: &str,
+    revoked_by: Option<&str>,
     now: i64,
 ) -> DbResult<bool> {
     let changed = conn
         .execute(
-            "UPDATE authority_grants SET revoked_at=?2, revoked_by=?3 \
+            "UPDATE authority_grants SET revoked_at=?2, revoked_by=?3, \
+             ended_reason=COALESCE(ended_reason,'revoked') \
              WHERE id=?1 AND revoked_at IS NULL",
             params![id, now, revoked_by],
         )
         .await?;
+    if changed > 0 {
+        cascade_conn(conn, vec![id.to_string()], now).await?;
+    }
     Ok(changed > 0)
+}
+
+/// [`candidate_grants`] for every key in `scope_keys` (a bucket place and
+/// the places above it, from `AuthorityScope::candidate_keys`).
+pub async fn candidate_grants_for_keys(
+    db: &LocalDb,
+    workspace_id: &str,
+    scope_keys: &[String],
+) -> DbResult<Vec<AuthorityGrant>> {
+    let mut grants = Vec::new();
+    for key in scope_keys {
+        grants.extend(candidate_grants(db, workspace_id, key).await?);
+    }
+    grants.sort_by_key(|grant| grant.created_at);
+    Ok(grants)
+}
+
+// ============================================================================
+// Grant endings
+// ============================================================================
+
+/// Why a grant ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantEndReason {
+    /// Someone took it back.
+    Revoked,
+    /// Its issue holder resolved.
+    IssueResolved,
+    /// The thread that delegated it closed.
+    ThreadClosed,
+    /// A grant it derived from ended.
+    SourceRevoked,
+    /// Its issue moved away from the thread that delegated it.
+    Reparented,
+}
+
+impl GrantEndReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GrantEndReason::Revoked => "revoked",
+            GrantEndReason::IssueResolved => "issue_resolved",
+            GrantEndReason::ThreadClosed => "thread_closed",
+            GrantEndReason::SourceRevoked => "source_revoked",
+            GrantEndReason::Reparented => "reparented",
+        }
+    }
+
+    /// The journal outcome of an ending for this reason.
+    pub fn outcome(self) -> &'static str {
+        match self {
+            GrantEndReason::Revoked => "grant_revoked",
+            _ => "grant_lapsed",
+        }
+    }
+}
+
+/// Why a grant ends, and who ended it when a person or agent did. A system
+/// ending (a resolution, a closure, a cascade) names no one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantEnding {
+    pub reason: GrantEndReason,
+    pub by: Option<(PrincipalRef, AppearanceSnapshot)>,
+}
+
+impl GrantEnding {
+    pub fn system(reason: GrantEndReason) -> Self {
+        Self { reason, by: None }
+    }
+}
+
+/// Which live grants an ending applies to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantSelector {
+    Ids(Vec<String>),
+    /// Every live grant held by this holder key (`project:{p}/issue:{id}`).
+    HolderKey(String),
+    /// Every live grant this thread delegated.
+    IssuerThread(String),
+}
+
+/// A live grant with the delegation columns stored beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveGrantRow {
+    pub grant: AuthorityGrant,
+    pub holder_key: Option<String>,
+    pub issuer_thread_id: Option<String>,
+}
+
+/// The live grants `selector` names, in the caller's transaction.
+pub async fn live_grants_conn(
+    conn: &super::TrackedConnection,
+    selector: &GrantSelector,
+) -> DbResult<Vec<LiveGrantRow>> {
+    let (filter, values): (String, Vec<String>) = match selector {
+        GrantSelector::Ids(ids) if ids.is_empty() => return Ok(Vec::new()),
+        GrantSelector::Ids(ids) => (
+            format!("id IN ({})", vec!["?"; ids.len()].join(",")),
+            ids.clone(),
+        ),
+        GrantSelector::HolderKey(key) => ("holder_key=?".to_string(), vec![key.clone()]),
+        GrantSelector::IssuerThread(thread) => {
+            ("issuer_thread_id=?".to_string(), vec![thread.clone()])
+        }
+    };
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT {GRANT_COLUMNS},holder_key,issuer_thread_id FROM authority_grants \
+                 WHERE {filter} AND {LIVE_GRANT} ORDER BY created_at ASC"
+            ),
+            values
+                .into_iter()
+                .map(crate::turso::Value::Text)
+                .collect::<Vec<_>>(),
+        )
+        .await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        out.push(LiveGrantRow {
+            grant: grant_from_row(&row)?,
+            holder_key: row.opt_text(15)?,
+            issuer_thread_id: row.opt_text(16)?,
+        });
+    }
+    Ok(out)
+}
+
+/// [`live_grants_conn`] in its own read.
+pub async fn live_grants(db: &LocalDb, selector: GrantSelector) -> DbResult<Vec<LiveGrantRow>> {
+    db.read(move |conn| {
+        let selector = selector.clone();
+        Box::pin(async move { live_grants_conn(conn, &selector).await })
+    })
+    .await
+}
+
+/// End every live grant `selector` names, in the caller's transaction, and
+/// every live grant derived from one of them (`source_revoked`). Each ending
+/// is journaled, with who ended it when someone did. Returns the ids ended,
+/// derived ones included.
+pub async fn end_grants_conn(
+    conn: &super::TrackedConnection,
+    selector: &GrantSelector,
+    ending: &GrantEnding,
+    now: i64,
+) -> DbResult<Vec<String>> {
+    let rows = live_grants_conn(conn, selector).await?;
+    let mut ended = Vec::new();
+    for row in rows {
+        if end_one_conn(conn, &row.grant, ending, now).await? {
+            ended.push(row.grant.id);
+        }
+    }
+    let derived = cascade_conn(conn, ended.clone(), now).await?;
+    ended.extend(derived);
+    Ok(ended)
+}
+
+/// [`end_grants_conn`] in its own write.
+pub async fn end_grants(
+    db: &LocalDb,
+    selector: GrantSelector,
+    ending: GrantEnding,
+    now: i64,
+) -> DbResult<Vec<String>> {
+    db.write(move |conn| {
+        let selector = selector.clone();
+        let ending = ending.clone();
+        Box::pin(async move { end_grants_conn(conn, &selector, &ending, now).await })
+    })
+    .await
+}
+
+async fn end_one_conn(
+    conn: &super::TrackedConnection,
+    grant: &AuthorityGrant,
+    ending: &GrantEnding,
+    now: i64,
+) -> DbResult<bool> {
+    let (by_principal, by_appearance) = encode_attribution(
+        ending.by.as_ref().map(|(principal, _)| principal),
+        ending.by.as_ref().map(|(_, appearance)| appearance),
+    )?;
+    let column = match ending.reason {
+        GrantEndReason::Revoked => "revoked_at",
+        _ => "lapsed_at",
+    };
+    let changed = conn
+        .execute(
+            &format!(
+                "UPDATE authority_grants SET {column}=?2, ended_reason=?3, \
+                 ended_by_principal_json=?4, ended_by_appearance_json=?5 \
+                 WHERE id=?1 AND {LIVE_GRANT}"
+            ),
+            params![
+                grant.id.as_str(),
+                now,
+                ending.reason.as_str(),
+                by_principal,
+                by_appearance
+            ],
+        )
+        .await?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let (decision_actor, appearance_snapshot) = match &ending.by {
+        Some((principal, appearance)) => (Some(principal.clone()), Some(appearance.clone())),
+        None => (None, None),
+    };
+    let event = NewAuthorizationEvent {
+        scope: grant.scope.clone(),
+        mutation: None,
+        summary: format!("grant {} ended: {}", grant.id, ending.reason.as_str()),
+        outcome: ending.reason.outcome().to_string(),
+        reason: ending.reason.as_str().to_string(),
+        principal: AuthorityPrincipal {
+            actor: decision_actor.clone(),
+            ..Default::default()
+        },
+        audience: grant.audience.clone(),
+        run_id: None,
+        request_uri: None,
+        grant_id: Some(grant.id.clone()),
+        decision_actor,
+        appearance_snapshot,
+        request_acceptance: None,
+        slot_use: None,
+        decided_at: now,
+    };
+    insert_event_conn(conn, &uuid::Uuid::new_v4().to_string(), &event).await?;
+    Ok(true)
+}
+
+/// End every live delegated grant derived from one of `sources`, and every
+/// grant derived from those, so authority never outlives what it came from.
+async fn cascade_conn(
+    conn: &super::TrackedConnection,
+    sources: Vec<String>,
+    now: i64,
+) -> DbResult<Vec<String>> {
+    let mut queue = sources;
+    let mut ended = Vec::new();
+    let ending = GrantEnding::system(GrantEndReason::SourceRevoked);
+    while let Some(source) = queue.pop() {
+        // `delegated_from` lives in the provenance JSON; the LIKE narrows and
+        // the decoded provenance confirms.
+        let mut rows = conn
+            .query(
+                &format!(
+                    "SELECT {GRANT_COLUMNS} FROM authority_grants \
+                     WHERE issuer_thread_id IS NOT NULL AND {LIVE_GRANT} \
+                     AND provenance_json LIKE ?1"
+                ),
+                params![format!("%\"{source}\"%")],
+            )
+            .await?;
+        let mut derived = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let grant = grant_from_row(&row)?;
+            if grant.provenance.delegated_from.contains(&source) {
+                derived.push(grant);
+            }
+        }
+        drop(rows);
+        for grant in derived {
+            if end_one_conn(conn, &grant, &ending, now).await? {
+                queue.push(grant.id.clone());
+                ended.push(grant.id);
+            }
+        }
+    }
+    Ok(ended)
+}
+
+/// One delegation, recorded in one transaction.
+#[derive(Debug, Clone)]
+pub struct Delegation {
+    /// The holder key the grants are held under (`project:{p}/issue:{id}`).
+    pub holder_key: String,
+    /// The thread delegating.
+    pub issuer_thread_id: String,
+    /// The place delegated; the thread's earlier delegation to this holder
+    /// here is replaced.
+    pub place: cairn_common::authorization::AuthorityPlace,
+    /// The standing grants that formed the thread's access, each of which must
+    /// still be live when the delegation commits.
+    pub sources: Vec<String>,
+    pub grants: Vec<AuthorityGrant>,
+    pub events: Vec<NewAuthorizationEvent>,
+    /// How the replaced grants end.
+    pub replaced_by: GrantEnding,
+}
+
+/// Record a delegation: confirm and claim its sources, end the thread's
+/// earlier delegation to the holder at the place, insert the grants and
+/// journal them, all in one transaction. Returns the ids replaced.
+///
+/// Each source row is written (a no-op assignment), not only read, so a
+/// concurrent revocation of it conflicts with this transaction instead of
+/// committing beside it and cascading over a set that does not yet hold the
+/// new grants. The replaced set is selected here too, and
+/// `idx_authority_grants_one_live_delegation` refuses a second live
+/// delegation that a concurrent transaction inserted at the same key.
+pub async fn delegate_grants(
+    db: &LocalDb,
+    delegation: Delegation,
+    now: i64,
+) -> DbResult<Vec<String>> {
+    db.write(move |conn| {
+        let delegation = delegation.clone();
+        Box::pin(async move {
+            for source in &delegation.sources {
+                let claimed = conn
+                    .execute(
+                        &format!(
+                            "UPDATE authority_grants SET revoked_by = revoked_by \
+                             WHERE id = ?1 AND {LIVE_GRANT}"
+                        ),
+                        params![source.as_str()],
+                    )
+                    .await?;
+                if claimed == 0 {
+                    return Err(DbError::internal(format!(
+                        "the grant {source} this delegation derives from is no longer live"
+                    )));
+                }
+            }
+            let replaced: Vec<String> = live_grants_conn(
+                conn,
+                &GrantSelector::HolderKey(delegation.holder_key.clone()),
+            )
+            .await?
+            .into_iter()
+            .filter(|row| {
+                row.issuer_thread_id.as_deref() == Some(delegation.issuer_thread_id.as_str())
+                    && row.grant.scope.place == delegation.place
+            })
+            .map(|row| row.grant.id)
+            .collect();
+            let ended = end_grants_conn(
+                conn,
+                &GrantSelector::Ids(replaced),
+                &delegation.replaced_by,
+                now,
+            )
+            .await?;
+            for grant in &delegation.grants {
+                insert_grant_conn(conn, grant).await?;
+            }
+            for event in &delegation.events {
+                insert_event_conn(conn, &uuid::Uuid::new_v4().to_string(), event).await?;
+            }
+            Ok(ended)
+        })
+    })
+    .await
+}
+
+/// Whether every grant `grant` was delegated from is still live, so a
+/// delegated grant never outlives its source, whatever order a revocation and
+/// the delegation committed in.
+pub async fn sources_live(db: &LocalDb, grant: &AuthorityGrant, now: i64) -> DbResult<bool> {
+    for source in &grant.provenance.delegated_from {
+        match get_grant(db, source).await? {
+            Some(source) if !source.is_spent(now) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// The reason and attribution recorded when a grant ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantEndRecord {
+    pub reason: Option<String>,
+    pub by: Option<PrincipalRef>,
+    pub issuer_thread_id: Option<String>,
+}
+
+/// How a grant ended, if it did, and the thread that delegated it.
+pub async fn grant_end_record(db: &LocalDb, id: &str) -> DbResult<Option<GrantEndRecord>> {
+    db.query_opt(
+        "SELECT ended_reason, ended_by_principal_json, ended_by_appearance_json, issuer_thread_id \
+         FROM authority_grants WHERE id=?1"
+            .to_string(),
+        (id.to_string(),),
+        |row| {
+            let (by, _) = decode_attribution(row.opt_text(1)?, row.opt_text(2)?)?;
+            Ok(GrantEndRecord {
+                reason: row.opt_text(0)?,
+                by,
+                issuer_thread_id: row.opt_text(3)?,
+            })
+        },
+    )
+    .await
 }
 
 /// Every grant that could possibly authorize this scope in this workspace.
@@ -399,16 +817,7 @@ pub async fn revoke_grant(
     db.write(move |conn| {
         let id = id.clone();
         let revoked_by = revoked_by.clone();
-        Box::pin(async move {
-            let changed = conn
-                .execute(
-                    "UPDATE authority_grants SET revoked_at=?2, revoked_by=?3 \
-                     WHERE id=?1 AND revoked_at IS NULL",
-                    params![id, now, revoked_by],
-                )
-                .await?;
-            Ok(changed > 0)
-        })
+        Box::pin(async move { revoke_grant_conn(conn, &id, revoked_by.as_deref(), now).await })
     })
     .await
 }
@@ -425,7 +834,8 @@ pub async fn revoke_grant(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAuthorizationEvent {
     pub scope: AuthorityScope,
-    pub mutation: String,
+    /// `create`, `update` or `delete`; none for a read or a grant's ending.
+    pub mutation: Option<String>,
     pub summary: String,
     /// `allowed_by_grant` | `approval_required` | `forbidden` | `direct`.
     /// `direct` is journaled only for an act carried by an instrument (a page
@@ -455,7 +865,7 @@ pub struct NewAuthorizationEvent {
 pub struct AuthorizationEventRecord {
     pub id: String,
     pub scope: AuthorityScope,
-    pub mutation: String,
+    pub mutation: Option<String>,
     pub summary: String,
     pub outcome: String,
     pub reason: String,
@@ -481,7 +891,7 @@ fn event_from_row(row: &crate::turso::Row) -> DbResult<AuthorizationEventRecord>
     Ok(AuthorizationEventRecord {
         id: row.text(0)?,
         scope: decode::<AuthorityScope>("scope", &row.text(1)?)?,
-        mutation: row.text(2)?,
+        mutation: row.opt_text(2)?,
         summary: row.text(3)?,
         outcome: row.text(4)?,
         reason: row.text(5)?,
@@ -588,7 +998,7 @@ pub(super) async fn append_request_acceptance_conn(
             },
             AuthorityAction::Run,
         ),
-        mutation: "update".into(),
+        mutation: Some("update".into()),
         summary,
         outcome: "request_accepted".into(),
         reason: acceptance_reason(acceptance).into(),
@@ -610,10 +1020,15 @@ async fn insert_event_conn(
     id: &str,
     event: &NewAuthorizationEvent,
 ) -> DbResult<String> {
-    if event.outcome == "allowed_by_grant" && event.grant_id.is_none() {
-        return Err(DbError::internal(
-            "an allowed_by_grant authorization event must cite its grant",
-        ));
+    if matches!(
+        event.outcome.as_str(),
+        "allowed_by_grant" | "grant_delegated" | "grant_revoked" | "grant_lapsed"
+    ) && event.grant_id.is_none()
+    {
+        return Err(DbError::internal(format!(
+            "a {} authorization event must cite its grant",
+            event.outcome
+        )));
     }
     if let Some(record) = &event.slot_use {
         if !matches!(
@@ -726,9 +1141,9 @@ pub struct ReachGrantRow {
 fn reach_row(row: &crate::turso::Row) -> DbResult<ReachGrantRow> {
     Ok(ReachGrantRow {
         grant: grant_from_row(row)?,
-        label: row.text(14)?,
-        holder_key: row.text(15)?,
-        widening: decode("widening", &row.text(16)?)?,
+        label: row.text(15)?,
+        holder_key: row.text(16)?,
+        widening: decode("widening", &row.text(17)?)?,
     })
 }
 
@@ -858,7 +1273,7 @@ pub async fn revoke_label(
             let rows = live_label_conn(conn, &workspace_id, &holder_key, &label).await?;
             let mut revoked = Vec::new();
             for row in rows {
-                if revoke_grant_conn(conn, &row.grant.id, &revoked_by, now).await? {
+                if revoke_grant_conn(conn, &row.grant.id, Some(&revoked_by), now).await? {
                     revoked.push(row.grant.id);
                 }
             }
@@ -1070,6 +1485,7 @@ mod tests {
             expires_at: None,
             consumed_at: None,
             revoked_at: None,
+            lapsed_at: None,
         }
     }
 
@@ -1465,7 +1881,7 @@ mod tests {
         let db = db().await;
         let base = NewAuthorizationEvent {
             scope: tool_scope("linear"),
-            mutation: "update".to_string(),
+            mutation: Some("update".to_string()),
             summary: "reconfigure workspace MCP server 'linear'".to_string(),
             outcome: "allowed_by_grant".to_string(),
             reason: "workspace_tool_capability".to_string(),
@@ -1538,7 +1954,7 @@ mod tests {
         let event =
             |scope: AuthorityScope, outcome: &str, record: SlotUseRecord| NewAuthorizationEvent {
                 scope,
-                mutation: "update".to_string(),
+                mutation: Some("update".to_string()),
                 summary: "use secret slot s3.cairn (storage_backend archive_drain)".to_string(),
                 outcome: outcome.to_string(),
                 reason: "secret_slot_use".to_string(),
@@ -1618,7 +2034,7 @@ mod tests {
             &db,
             NewAuthorizationEvent {
                 scope: tool_scope("linear"),
-                mutation: "create".to_string(),
+                mutation: Some("create".to_string()),
                 summary: "install linear".to_string(),
                 outcome: "approval_required".to_string(),
                 reason: "workspace_tool_capability".to_string(),
@@ -1671,7 +2087,7 @@ mod tests {
             &db,
             NewAuthorizationEvent {
                 scope: tool_scope("linear"),
-                mutation: "create".to_string(),
+                mutation: Some("create".to_string()),
                 summary: "install workspace MCP server 'linear'".to_string(),
                 outcome: "approval_required".to_string(),
                 reason: "workspace_tool_capability".to_string(),
@@ -1721,5 +2137,151 @@ mod tests {
             result.is_err(),
             "an unanchored session grant must be refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod bucket_authority_migration_tests {
+    use super::*;
+    use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+
+    /// The journal rebuild keeps every row's id and rowid, so listings that
+    /// break `decided_at` ties by rowid read in the same order, and keeps its
+    /// indexes, its append-only triggers and the request attempts' reference.
+    #[tokio::test]
+    async fn the_journal_rebuild_preserves_rows_order_indexes_and_immutability() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open(temp.path().join("rebuild.db")).await.unwrap();
+        let migration = *TURSO_MIGRATIONS
+            .iter()
+            .find(|m| m.name() == "bucket_authority")
+            .expect("the bucket_authority migration");
+        let prior = TURSO_MIGRATIONS
+            .iter()
+            .filter(|m| m.version() < migration.version())
+            .copied()
+            .collect::<Vec<_>>();
+        MigrationRunner::new(prior).run(&db).await.unwrap();
+        // Inserted out of `decided_at` order, with ties, so rowid decides.
+        let seeded = [
+            ("e-c", 30, "g-1"),
+            ("e-a", 10, "g-1"),
+            ("e-d", 10, "g-1"),
+            ("e-b", 20, "g-2"),
+            ("e-e", 30, "g-1"),
+        ];
+        db.exclusive(move |c| {
+            Box::pin(async move {
+                for (id, at, grant) in seeded {
+                    c.execute(
+                        "INSERT INTO authorization_events(id,scope_key,place_kind,action,scope_json,\
+                         mutation,summary,outcome,reason,principal_json,audience_json,workspace_id,\
+                         grant_id,decided_at,slot_use_json) VALUES(?1,'k','resource','write',\
+                         '{\"place\":{\"place\":\"project\",\"project_id\":\"p\"},\"action\":\"write\"}','update','s','allowed_by_grant',\
+                         'r','{}','{\"workspace_id\":\"default\",\"project_id\":null,\"executor_id\":null,\"device_id\":null}',\
+                         'default',?3,?2,NULL)",
+                        params![id, at, grant],
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        type Snapshot = (Vec<(i64, String)>, Vec<String>, Vec<String>, Vec<String>);
+        async fn snapshot(db: &LocalDb) -> Snapshot {
+            let rows = db
+                .query_all(
+                    "SELECT rowid, id FROM authorization_events ORDER BY rowid".to_string(),
+                    (),
+                    |r| Ok((r.i64(0)?, r.text(1)?)),
+                )
+                .await
+                .unwrap();
+            let mut names = Vec::new();
+            for sql in [
+                "SELECT id FROM authorization_events WHERE workspace_id='default' \
+                 ORDER BY decided_at DESC, rowid DESC",
+                "SELECT id FROM authorization_events WHERE grant_id='g-1' \
+                 ORDER BY decided_at ASC, rowid ASC",
+                "SELECT name FROM sqlite_master WHERE type IN ('index','trigger') \
+                 AND tbl_name='authorization_events' AND sql IS NOT NULL ORDER BY name",
+            ] {
+                names.push(
+                    db.query_all(sql.to_string(), (), |r| r.text(0))
+                        .await
+                        .unwrap(),
+                );
+            }
+            let indexes = names.pop().unwrap();
+            let citing = names.pop().unwrap();
+            let listing = names.pop().unwrap();
+            (rows, listing, citing, indexes)
+        }
+        let before = snapshot(&db).await;
+        MigrationRunner::new(vec![migration])
+            .run(&db)
+            .await
+            .unwrap();
+        let after = snapshot(&db).await;
+        assert_eq!(before, after);
+        assert_eq!(after.1, vec!["e-e", "e-c", "e-b", "e-d", "e-a"]);
+        assert!(after
+            .3
+            .contains(&"authorization_events_no_update".to_string()));
+        assert!(after
+            .3
+            .contains(&"authorization_events_no_delete".to_string()));
+        for sql in [
+            "UPDATE authorization_events SET summary='mutated'",
+            "DELETE FROM authorization_events",
+        ] {
+            assert!(
+                db.write(|c| Box::pin(async move {
+                    c.execute(sql, ()).await?;
+                    Ok(())
+                }))
+                .await
+                .is_err(),
+                "{sql}"
+            );
+        }
+        // Request attempts still reference the journal by id.
+        let references = db
+            .query_all(
+                "SELECT \"table\" FROM pragma_foreign_key_list('request_attempts')".to_string(),
+                (),
+                |r| r.text(0),
+            )
+            .await
+            .unwrap();
+        assert!(references
+            .iter()
+            .any(|table| table == "authorization_events"));
+        // A read journals no mutation, and a grant's ending is an outcome.
+        let ending = NewAuthorizationEvent {
+            scope: serde_json::from_str(
+                r#"{"place":{"place":"project","project_id":"p"},"action":"read"}"#,
+            )
+            .unwrap(),
+            mutation: None,
+            summary: "grant g-1 ended: issue_resolved".into(),
+            outcome: "grant_lapsed".into(),
+            reason: "issue_resolved".into(),
+            principal: AuthorityPrincipal::default(),
+            audience: AuthorityAudience::workspace("default"),
+            run_id: None,
+            request_uri: None,
+            grant_id: Some("g-1".into()),
+            decision_actor: None,
+            appearance_snapshot: None,
+            request_acceptance: None,
+            slot_use: None,
+            decided_at: 40,
+        };
+        append_event(&db, ending).await.unwrap();
+        let journaled = events_citing_grant(&db, "g-1").await.unwrap();
+        assert_eq!(journaled.last().unwrap().mutation, None);
     }
 }

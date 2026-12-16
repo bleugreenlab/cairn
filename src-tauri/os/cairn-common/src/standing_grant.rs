@@ -137,6 +137,20 @@ pub enum GrantHolder {
         project_id: String,
         thread_id: String,
     },
+    /// Every run of one issue, across its re-runs and fresh nodes, while the
+    /// issue is unresolved. Each act is still the acting run's own.
+    ///
+    /// `under_thread` is set when a thread delegated the grant out of its own
+    /// authority: the issue is then inside the holder only while that thread
+    /// is its nearest thread ancestor and is active, so moving the issue away
+    /// or closing the thread ends the grant at its next check. An operator's
+    /// standing approval sets none.
+    Issue {
+        project_id: String,
+        issue_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        under_thread: Option<String>,
+    },
 }
 
 impl GrantHolder {
@@ -149,6 +163,11 @@ impl GrantHolder {
                 project_id,
                 thread_id,
             } => format!("project:{project_id}/thread:{thread_id}"),
+            Self::Issue {
+                project_id,
+                issue_id,
+                ..
+            } => issue_holder_key(project_id, issue_id),
         }
     }
 
@@ -156,7 +175,8 @@ impl GrantHolder {
         match self {
             Self::Project { project_id }
             | Self::Run { project_id, .. }
-            | Self::Thread { project_id, .. } => project_id,
+            | Self::Thread { project_id, .. }
+            | Self::Issue { project_id, .. } => project_id,
         }
     }
 
@@ -171,8 +191,51 @@ impl GrantHolder {
                 project_id,
                 thread_id,
             } => facts.project_id == *project_id && facts.thread_id.as_ref() == Some(thread_id),
+            Self::Issue {
+                project_id,
+                issue_id,
+                under_thread,
+            } => {
+                let Some(issue) = facts.issue.as_ref() else {
+                    return false;
+                };
+                facts.project_id == *project_id
+                    && issue.issue_id == *issue_id
+                    && !issue.resolved
+                    && under_thread.as_ref().is_none_or(|granter| {
+                        issue
+                            .parent_thread
+                            .as_ref()
+                            .is_some_and(|parent| parent.thread_id == *granter && parent.active)
+                    })
+            }
         }
     }
+}
+
+/// The holder key of an issue: `project:{p}/issue:{id}`.
+pub fn issue_holder_key(project_id: &str, issue_id: &str) -> String {
+    format!("project:{project_id}/issue:{issue_id}")
+}
+
+/// The issue a run belongs to, read from storage when the run asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HolderIssue {
+    pub issue_id: String,
+    /// Whether the issue is resolved (merged, closed or done).
+    pub resolved: bool,
+    /// The issue's nearest thread ancestor, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread: Option<ParentThread>,
+}
+
+/// An issue's nearest thread ancestor and whether that thread is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParentThread {
+    pub thread_id: String,
+    pub active: bool,
 }
 
 /// Who a citing run is, read from its own job.
@@ -184,6 +247,9 @@ pub struct HolderFacts {
     /// The thread the run acts for, when it acts for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    /// The issue the run belongs to, when it belongs to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<HolderIssue>,
 }
 
 /// The machine a reach lives on, by the identities the runner's registry
@@ -472,6 +538,7 @@ mod tests {
             project_id: "sgpd".into(),
             run_id: "run-1".into(),
             thread_id: None,
+            issue: None,
         };
         assert!(GrantHolder::Project {
             project_id: "sgpd".into()
@@ -489,6 +556,59 @@ mod tests {
         assert!(!once.covers(&HolderFacts {
             run_id: "run-2".into(),
             ..facts
+        }));
+    }
+
+    #[test]
+    fn an_issue_holder_covers_its_open_issue_under_its_granting_thread() {
+        let run = |run_id: &str, issue: Option<HolderIssue>| HolderFacts {
+            project_id: "cairn".into(),
+            run_id: run_id.into(),
+            thread_id: None,
+            issue,
+        };
+        let open = |parent: Option<(&str, bool)>| HolderIssue {
+            issue_id: "issue-9612".into(),
+            resolved: false,
+            parent_thread: parent.map(|(thread_id, active)| ParentThread {
+                thread_id: thread_id.into(),
+                active,
+            }),
+        };
+        let operator = GrantHolder::Issue {
+            project_id: "cairn".into(),
+            issue_id: "issue-9612".into(),
+            under_thread: None,
+        };
+        let delegated = GrantHolder::Issue {
+            project_id: "cairn".into(),
+            issue_id: "issue-9612".into(),
+            under_thread: Some("storage".into()),
+        };
+        assert_eq!(operator.key(), "project:cairn/issue:issue-9612");
+        // Any run of the issue: a re-run and a fresh node alike.
+        for run_id in ["run-1", "run-2"] {
+            assert!(operator.covers(&run(run_id, Some(open(None)))));
+            assert!(delegated.covers(&run(run_id, Some(open(Some(("storage", true)))))));
+        }
+        // Not another issue, nor a run with no issue.
+        let mut other = open(None);
+        other.issue_id = "issue-1".into();
+        assert!(!operator.covers(&run("run-1", Some(other))));
+        assert!(!operator.covers(&run("run-1", None)));
+        // Not once resolved.
+        let mut resolved = open(Some(("storage", true)));
+        resolved.resolved = true;
+        assert!(!operator.covers(&run("run-1", Some(resolved.clone()))));
+        assert!(!delegated.covers(&run("run-1", Some(resolved))));
+        // A delegated grant: not once the issue moved or the thread closed.
+        assert!(!delegated.covers(&run("run-1", Some(open(Some(("ui", true)))))));
+        assert!(!delegated.covers(&run("run-1", Some(open(Some(("storage", false)))))));
+        assert!(!delegated.covers(&run("run-1", Some(open(None)))));
+        // Not in another project.
+        assert!(!operator.covers(&HolderFacts {
+            project_id: "sgpd".into(),
+            ..run("run-1", Some(open(None)))
         }));
     }
 

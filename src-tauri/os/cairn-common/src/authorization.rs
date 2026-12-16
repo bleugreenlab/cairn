@@ -151,7 +151,12 @@ pub enum AuthorityPlace {
     /// A concrete host path. Reserved for a future fence migration; the fence
     /// owns containment today. Not wired in v1.
     HostPath { canonical_path: String },
-    /// A canonical `cairn://` resource. Not wired in v1.
+    /// A canonical `cairn://` resource.
+    ///
+    /// A bucket place's URI is [`crate::bucket_place::BucketPlace`]'s id-keyed
+    /// authority key, and a grant there covers every place beneath it by whole
+    /// path segment ([`AuthorityScope::covers`]). Every other resource URI
+    /// matches exactly.
     Resource { canonical_uri: String },
     /// The runner's execution queue, spanning its projects. `Write` moves,
     /// parks or unparks an execution in the asking thread's slice.
@@ -324,6 +329,49 @@ impl AuthorityScope {
             ),
         };
         format!("{place}:{}", self.action.as_str())
+    }
+
+    /// The bucket place this scope names, if it names one.
+    pub fn bucket_place(&self) -> Option<crate::bucket_place::BucketPlace> {
+        match &self.place {
+            AuthorityPlace::Resource { canonical_uri } => {
+                crate::bucket_place::BucketPlace::parse_canonical(canonical_uri)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a grant at this scope covers a request at `request`.
+    ///
+    /// Equality, or, for two bucket places at the same action, segment
+    /// containment: a grant on a folder covers every path beneath it and no
+    /// lookalike sibling. This is the only place containment is decided.
+    pub fn covers(&self, request: &AuthorityScope) -> bool {
+        if self == request {
+            return true;
+        }
+        if self.action != request.action {
+            return false;
+        }
+        match (self.bucket_place(), request.bucket_place()) {
+            (Some(granted), Some(asked)) => granted.contains(&asked),
+            _ => false,
+        }
+    }
+
+    /// The storage keys a grant covering this scope can sit under: for a
+    /// bucket place, the shorthand of the place and of every place above it
+    /// at the same action; otherwise this scope's own shorthand.
+    /// [`Self::covers`] confirms each candidate.
+    pub fn candidate_keys(&self) -> Vec<String> {
+        match self.bucket_place() {
+            Some(place) => place
+                .ancestors()
+                .into_iter()
+                .map(|ancestor| ancestor.scope(self.action).shorthand())
+                .collect(),
+            None => vec![self.shorthand()],
+        }
     }
 
     /// Stable discriminant for the place, stored alongside the scope so a query
@@ -1001,7 +1049,11 @@ impl SlotUseRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityRequest {
     pub scope: AuthorityScope,
-    pub mutation: AuthorityMutation,
+    /// The transition a write performs. A read states none, and a request that
+    /// states none never matches a grant narrowed by
+    /// [`AuthorityConstraint::MutationModes`].
+    #[serde(default)]
+    pub mutation: Option<AuthorityMutation>,
     pub summary: String,
     #[serde(default)]
     pub facts: AuthorityFacts,
@@ -1038,10 +1090,77 @@ impl AuthorityRequest {
     pub fn new(scope: AuthorityScope, mutation: AuthorityMutation, summary: String) -> Self {
         Self {
             scope,
-            mutation,
+            mutation: Some(mutation),
             summary,
             facts: AuthorityFacts::default(),
         }
+    }
+
+    /// A request that changes nothing at its place, so states no mutation.
+    pub fn read(scope: AuthorityScope, summary: String) -> Self {
+        Self {
+            scope,
+            mutation: None,
+            summary,
+            facts: AuthorityFacts::default(),
+        }
+    }
+
+    /// The one way to build a request at a bucket place: the act, the
+    /// asking run's holder facts, and the act's identity for a `Once` card.
+    ///
+    /// The caller states `Create` or `Update` from the bucket index (whether
+    /// the path holds an object); the index's uniqueness is the backstop.
+    /// Refuses a run in another project: cross-project bucket access waits on
+    /// cairn/9186.
+    pub fn bucket(
+        place: &crate::bucket_place::BucketPlace,
+        act: crate::bucket_place::BucketAct,
+        holder: crate::standing_grant::HolderFacts,
+        summary: String,
+    ) -> Result<Self, String> {
+        if holder.project_id != place.project_id {
+            return Err(
+                "a bucket is reachable only from its own project; cross-project access waits on cairn/9186"
+                    .to_string(),
+            );
+        }
+        let digest = ActDigest::of("bucket", |encoder| {
+            encoder.field("place", &place.to_canonical_uri());
+            encoder.field("act", act.as_str());
+        });
+        Ok(Self {
+            scope: place.scope(act.action()),
+            mutation: act.mutation(),
+            summary,
+            facts: AuthorityFacts::default(),
+        }
+        .with_holder(holder)
+        .with_act(digest))
+    }
+
+    /// The bucket place this request names, if it names one.
+    pub fn bucket_place(&self) -> Option<crate::bucket_place::BucketPlace> {
+        self.scope.bucket_place()
+    }
+
+    /// Whether the asking run acts for the thread that owns the bucket place
+    /// this request names. The owner holds read and write on its buckets
+    /// with no grant; ownership is by thread id, so a rename changes nothing.
+    pub fn owned_by_holder(&self) -> bool {
+        match (self.bucket_place(), self.facts.holder.as_ref()) {
+            (Some(place), Some(facts)) => {
+                facts.project_id == place.project_id
+                    && facts.thread_id.as_deref() == Some(place.thread_id.as_str())
+            }
+            _ => false,
+        }
+    }
+
+    /// The mutation as the journal records it: `create`, `update`, `delete`,
+    /// or none for a read.
+    pub fn mutation_str(&self) -> Option<&'static str> {
+        self.mutation.map(AuthorityMutation::as_str)
     }
 
     /// Attach the resultant MCP configuration identity.
@@ -1097,11 +1216,15 @@ impl AuthorityRequest {
     /// authorized by its exact act (`Once`) or by a standing grant bound to a
     /// holder: the project or the thread it was accepted from. A standing
     /// lease grant that names no holder authorizes nothing.
+    ///
+    /// A bucket place is held the same way: a grant there that names neither
+    /// its one act nor a holder (an issue, a thread, or one run) says nothing
+    /// about whose runs may read or write it, so it covers nothing.
     pub fn requires_holder_binding(&self) -> bool {
         matches!(
             (&self.scope.place, self.scope.action),
             (AuthorityPlace::Executor { .. }, AuthorityAction::Lease)
-        )
+        ) || self.bucket_place().is_some()
     }
 
     /// Attach who the asking run is, read from its own job: the holder a
@@ -1242,7 +1365,11 @@ impl AuthorityConstraint {
                 AuthorityPlace::WorkspaceSettings { section, .. } => sections.contains(section),
                 _ => true,
             },
-            AuthorityConstraint::MutationModes { modes } => modes.contains(&request.mutation),
+            // Never vacuous: a request that states no mutation (a read) is
+            // not one of the modes, so an append grant never covers it.
+            AuthorityConstraint::MutationModes { modes } => request
+                .mutation
+                .is_some_and(|mutation| modes.contains(&mutation)),
             AuthorityConstraint::McpConfig { fingerprint } => {
                 if !request.requires_mcp_config_binding() {
                     return true;
@@ -1392,9 +1519,12 @@ impl AuthorityConstraintSet {
                 "a reach is granted only by the operator accepting a grant request".to_string(),
             );
         }
-        let mut constraints = vec![AuthorityConstraint::MutationModes {
-            modes: vec![request.mutation],
-        }];
+        let mut constraints = Vec::new();
+        if let Some(mutation) = request.mutation {
+            constraints.push(AuthorityConstraint::MutationModes {
+                modes: vec![mutation],
+            });
+        }
         if request.requires_mcp_config_binding() {
             let fingerprint = request.facts.mcp_config.clone().ok_or_else(|| {
                 "this MCP approval does not name the configuration it would authorize".to_string()
@@ -1413,7 +1543,55 @@ impl AuthorityConstraintSet {
             })?;
             constraints.push(AuthorityConstraint::ExactAct { digest });
         }
-        if request.requires_holder_binding() {
+        if let Some(place) = request.bucket_place() {
+            let facts = request.facts.holder.as_ref().ok_or_else(|| {
+                "this bucket approval does not name the holder it would authorize".to_string()
+            })?;
+            if facts.project_id != place.project_id {
+                return Err(
+                    "a bucket is reachable only from its own project; cross-project access waits on cairn/9186"
+                        .to_string(),
+                );
+            }
+            match lifetime {
+                // The exact act above binds a Once approval.
+                AuthorityLifetimeKind::Once => {}
+                // Run-anchored: the grant's principal is the run, and the
+                // holder says so to the bucket floor.
+                AuthorityLifetimeKind::Turn | AuthorityLifetimeKind::Session => {
+                    constraints.push(AuthorityConstraint::Holder {
+                        holder: crate::standing_grant::GrantHolder::Run {
+                            project_id: facts.project_id.clone(),
+                            run_id: facts.run_id.clone(),
+                        },
+                    });
+                }
+                // Standing binds the asker's issue while it is open, else
+                // its thread; never the whole project.
+                AuthorityLifetimeKind::Standing => {
+                    let holder = match (&facts.issue, &facts.thread_id) {
+                        (Some(issue), _) if !issue.resolved => {
+                            crate::standing_grant::GrantHolder::Issue {
+                                project_id: facts.project_id.clone(),
+                                issue_id: issue.issue_id.clone(),
+                                under_thread: None,
+                            }
+                        }
+                        (_, Some(thread_id)) => crate::standing_grant::GrantHolder::Thread {
+                            project_id: facts.project_id.clone(),
+                            thread_id: thread_id.clone(),
+                        },
+                        _ => {
+                            return Err(
+                                "a standing bucket grant holds an open issue or a thread, and the asking run acts for neither"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    constraints.push(AuthorityConstraint::Holder { holder });
+                }
+            }
+        } else if request.requires_holder_binding() {
             match lifetime {
                 AuthorityLifetimeKind::Once => {}
                 AuthorityLifetimeKind::Standing => {
@@ -1543,6 +1721,22 @@ impl AuthorityConstraintSet {
             && !self.constraints.iter().any(AuthorityConstraint::is_holder)
         {
             return false;
+        }
+        // And for a bucket: the asking run, the grant's holder and the place
+        // are all in one project, whatever minted the grant. Cross-project
+        // access waits on cairn/9186.
+        if let Some(place) = request.bucket_place() {
+            let asker_in_project = request
+                .facts
+                .holder
+                .as_ref()
+                .is_some_and(|facts| facts.project_id == place.project_id);
+            let holder_in_project = self
+                .holder()
+                .is_none_or(|holder| holder.project_id() == place.project_id);
+            if !asker_in_project || !holder_in_project {
+                return false;
+            }
         }
         // And for a reach: a grant that names no holder or no widening says
         // nothing about whose run may hold the reach or what it opens, so it
@@ -1707,7 +1901,7 @@ impl AuthorityLifetime {
 /// The lifetime an operator picked, before the anchor is resolved from context.
 /// This is what crosses the API/UI boundary; the service turns it into an
 /// anchored [`AuthorityLifetime`], so a caller can never choose its own anchor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorityLifetimeKind {
     Once,
@@ -1717,6 +1911,13 @@ pub enum AuthorityLifetimeKind {
 }
 
 impl AuthorityLifetimeKind {
+    pub const ALL: [AuthorityLifetimeKind; 4] = [
+        AuthorityLifetimeKind::Once,
+        AuthorityLifetimeKind::Turn,
+        AuthorityLifetimeKind::Session,
+        AuthorityLifetimeKind::Standing,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             AuthorityLifetimeKind::Once => "once",
@@ -1758,6 +1959,11 @@ pub struct AuthorityProvenance {
     /// The issue or node the approval happened under.
     pub node_uri: Option<String>,
     pub rationale: Option<String>,
+    /// For a grant a thread delegated: the standing grants that formed the
+    /// thread's own access to the place, so revoking one of them ends this
+    /// grant too. Empty when the thread delegated as the place's owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_from: Vec<String>,
 }
 
 // ============================================================================
@@ -1778,6 +1984,11 @@ pub struct AuthorityGrant {
     pub expires_at: Option<i64>,
     pub consumed_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// When the grant ended because what it depended on ended: its issue
+    /// resolved, its delegating thread closed, its issue moved away from that
+    /// thread, or a grant it derived from was revoked.
+    #[serde(default)]
+    pub lapsed_at: Option<i64>,
 }
 
 /// The live context an authorization happens in: which audience the request
@@ -1812,6 +2023,7 @@ pub enum GrantMismatch {
     Revoked,
     Consumed,
     AnchorNotCurrent,
+    Lapsed,
 }
 
 impl GrantMismatch {
@@ -1825,6 +2037,7 @@ impl GrantMismatch {
             GrantMismatch::Revoked => "revoked",
             GrantMismatch::Consumed => "consumed",
             GrantMismatch::AnchorNotCurrent => "anchor_not_current",
+            GrantMismatch::Lapsed => "lapsed",
         }
     }
 }
@@ -1841,7 +2054,7 @@ impl AuthorityGrant {
         context: &AuthorityContext,
         now: i64,
     ) -> Result<(), GrantMismatch> {
-        if self.scope != request.scope {
+        if !self.scope.covers(&request.scope) {
             return Err(GrantMismatch::Scope);
         }
         if context.audience.as_ref() != Some(&self.audience) {
@@ -1872,6 +2085,9 @@ impl AuthorityGrant {
         }
         if self.consumed_at.is_some() {
             return Err(GrantMismatch::Consumed);
+        }
+        if self.lapsed_at.is_some() {
+            return Err(GrantMismatch::Lapsed);
         }
         if self.expires_at.is_some_and(|expiry| expiry <= now) {
             return Err(GrantMismatch::Expired);
@@ -1953,6 +2169,7 @@ impl AuthorityGrant {
     pub fn is_spent(&self, now: i64) -> bool {
         self.revoked_at.is_some()
             || self.consumed_at.is_some()
+            || self.lapsed_at.is_some()
             || self.expires_at.is_some_and(|expiry| expiry <= now)
     }
 
@@ -1962,6 +2179,8 @@ impl AuthorityGrant {
             "revoked"
         } else if self.consumed_at.is_some() {
             "consumed"
+        } else if self.lapsed_at.is_some() {
+            "lapsed"
         } else if self.expires_at.is_some_and(|expiry| expiry <= now) {
             "expired"
         } else {
@@ -2032,6 +2251,10 @@ pub enum AuthorityReason {
     /// operator's supply minted, bound to that consumer, audience and
     /// generation, allows it.
     SecretSlotUse,
+    /// Reading or writing a thread's bucket from outside the owning thread.
+    /// A grant the owner delegated to its child issue, or one the operator
+    /// approved, allows it.
+    BucketAccess,
     /// Within the actor's established authority; no blast radius expansion.
     WithinExistingAuthority,
     /// Structurally invalid or an invariant violation. Approval cannot legalize
@@ -2057,6 +2280,7 @@ impl AuthorityReason {
             AuthorityReason::MachineServiceSelection => "machine_service_selection",
             AuthorityReason::ExecutorLease => "executor_lease",
             AuthorityReason::SecretSlotUse => "secret_slot_use",
+            AuthorityReason::BucketAccess => "bucket_access",
             AuthorityReason::WithinExistingAuthority => "within_existing_authority",
             AuthorityReason::StructurallyInvalid => "structurally_invalid",
         }
@@ -2227,6 +2451,7 @@ mod tests {
             expires_at: None,
             consumed_at: None,
             revoked_at: None,
+            lapsed_at: None,
         }
     }
 
@@ -2568,6 +2793,7 @@ mod exact_act_tests {
             expires_at: None,
             consumed_at: None,
             revoked_at: None,
+            lapsed_at: None,
         }
     }
 
@@ -3272,6 +3498,7 @@ mod slot_binding_tests {
             expires_at: None,
             consumed_at: None,
             revoked_at: None,
+            lapsed_at: None,
         };
         let context = AuthorityContext {
             audience: Some(AuthorityAudience::workspace("default")),
@@ -3334,6 +3561,7 @@ mod reach_constraint_tests {
                 project_id: project.into(),
                 run_id: run.into(),
                 thread_id: None,
+                issue: None,
             },
             widening.into(),
         )
@@ -3479,6 +3707,7 @@ mod lease_tests {
             project_id: "omlx".into(),
             run_id: run.into(),
             thread_id: thread.map(str::to_string),
+            issue: None,
         })
     }
 
@@ -3581,5 +3810,210 @@ mod lease_tests {
         )
         .unwrap();
         assert!(!standing.covers(&selection));
+    }
+}
+
+#[cfg(test)]
+mod bucket_tests {
+    use super::*;
+    use crate::bucket_place::{BucketAct, BucketPlace};
+    use crate::standing_grant::{GrantHolder, HolderFacts, HolderIssue, ParentThread};
+
+    fn place(path: &[&str]) -> BucketPlace {
+        BucketPlace::new(
+            "p",
+            "t-owner",
+            "b",
+            path.iter().map(|s| s.to_string()).collect(),
+        )
+        .unwrap()
+    }
+
+    fn node(issue_open: bool, thread: Option<&str>) -> HolderFacts {
+        HolderFacts {
+            project_id: "p".into(),
+            run_id: "r-1".into(),
+            thread_id: thread.map(str::to_string),
+            issue: Some(HolderIssue {
+                issue_id: "i-1".into(),
+                resolved: !issue_open,
+                parent_thread: Some(ParentThread {
+                    thread_id: "t-owner".into(),
+                    active: true,
+                }),
+            }),
+        }
+    }
+
+    fn ask(at: &BucketPlace, act: BucketAct) -> AuthorityRequest {
+        AuthorityRequest::bucket(at, act, node(true, None), String::new()).unwrap()
+    }
+
+    fn grant(scope: AuthorityScope, constraints: Vec<AuthorityConstraint>) -> AuthorityGrant {
+        AuthorityGrant {
+            id: "g".into(),
+            scope,
+            principal: AuthorityPrincipal::default(),
+            audience: AuthorityAudience::workspace("default"),
+            lifetime: AuthorityLifetime::Standing,
+            constraints: AuthorityConstraintSet::new(constraints),
+            provenance: AuthorityProvenance::default(),
+            created_at: 1,
+            expires_at: None,
+            consumed_at: None,
+            revoked_at: None,
+            lapsed_at: None,
+        }
+    }
+
+    fn issue_holder(project: &str) -> AuthorityConstraint {
+        AuthorityConstraint::Holder {
+            holder: GrantHolder::Issue {
+                project_id: project.into(),
+                issue_id: "i-1".into(),
+                under_thread: Some("t-owner".into()),
+            },
+        }
+    }
+
+    fn context() -> AuthorityContext {
+        AuthorityContext {
+            audience: Some(AuthorityAudience::workspace("default")),
+            run_id: Some("r-1".into()),
+            ..Default::default()
+        }
+    }
+
+    /// A resource place is wired: a bucket grant is matched by segment
+    /// containment at its own action, and every other URI exactly.
+    #[test]
+    fn a_folder_grant_covers_beneath_it_by_whole_segment() {
+        let data = grant(
+            place(&["data"]).scope(AuthorityAction::Read),
+            vec![issue_holder("p")],
+        );
+        let covers = |path: &[&str], act| data.matches(&ask(&place(path), act), &context(), 2);
+        assert!(covers(&["data"], BucketAct::Read));
+        assert!(covers(&["data", "x", "y"], BucketAct::Read));
+        assert!(!covers(&["database"], BucketAct::Read));
+        assert!(!covers(&["dat"], BucketAct::Read));
+        assert!(!covers(&[], BucketAct::Read));
+        assert!(!covers(&["data", "x"], BucketAct::Create));
+        let root = grant(
+            place(&[]).scope(AuthorityAction::Read),
+            vec![issue_holder("p")],
+        );
+        assert!(root.matches(&ask(&place(&["a"]), BucketAct::Read), &context(), 2));
+        assert_eq!(
+            place(&["a", "b"])
+                .scope(AuthorityAction::Read)
+                .candidate_keys()
+                .len(),
+            3
+        );
+        // Any other resource stays exact.
+        let other = AuthorityScope::new(
+            AuthorityPlace::Resource {
+                canonical_uri: "cairn://p/cairn/db/issues".into(),
+            },
+            AuthorityAction::Write,
+        );
+        let child = AuthorityScope::new(
+            AuthorityPlace::Resource {
+                canonical_uri: "cairn://p/cairn/db/issues/1".into(),
+            },
+            AuthorityAction::Write,
+        );
+        assert!(!other.covers(&child));
+        assert_eq!(other.candidate_keys(), vec![other.shorthand()]);
+    }
+
+    #[test]
+    fn append_covers_create_only_and_never_a_request_stating_no_mutation() {
+        let append = grant(
+            place(&[]).scope(AuthorityAction::Write),
+            vec![
+                issue_holder("p"),
+                AuthorityConstraint::MutationModes {
+                    modes: vec![AuthorityMutation::Create],
+                },
+            ],
+        );
+        let at = place(&["f"]);
+        assert!(append.matches(&ask(&at, BucketAct::Create), &context(), 2));
+        assert!(!append.matches(&ask(&at, BucketAct::Update), &context(), 2));
+        assert!(!append.matches(&ask(&at, BucketAct::Delete), &context(), 2));
+        let unstated = AuthorityRequest::read(at.scope(AuthorityAction::Write), String::new())
+            .with_holder(node(true, None));
+        assert!(!append.matches(&unstated, &context(), 2));
+    }
+
+    #[test]
+    fn a_bucket_grant_binds_a_holder_in_the_places_project() {
+        let at = place(&["f"]);
+        // A standing grant that names no holder covers no bucket act.
+        let unbound = grant(at.scope(AuthorityAction::Read), vec![]);
+        assert!(!unbound.matches(&ask(&at, BucketAct::Read), &context(), 2));
+        // A holder in another project covers nothing here.
+        let foreign = grant(at.scope(AuthorityAction::Read), vec![issue_holder("q")]);
+        assert!(!foreign.matches(&ask(&at, BucketAct::Read), &context(), 2));
+        // An asker from another project is not covered either.
+        let mut elsewhere = node(true, None);
+        elsewhere.project_id = "q".into();
+        let request = AuthorityRequest::read(at.scope(AuthorityAction::Read), String::new())
+            .with_holder(elsewhere);
+        let held = grant(at.scope(AuthorityAction::Read), vec![issue_holder("p")]);
+        assert!(!held.matches(&request, &context(), 2));
+        // A lapsed grant covers nothing.
+        let mut lapsed = held.clone();
+        lapsed.lapsed_at = Some(1);
+        assert_eq!(
+            lapsed.check(&ask(&at, BucketAct::Read), &context(), 2),
+            Err(GrantMismatch::Lapsed)
+        );
+        assert_eq!(lapsed.status(2), "lapsed");
+    }
+
+    #[test]
+    fn an_approval_binds_the_asking_issue_or_thread_and_never_the_project() {
+        let at = place(&["f"]);
+        let holder_of = |facts: HolderFacts, lifetime| {
+            let request =
+                AuthorityRequest::bucket(&at, BucketAct::Read, facts, String::new()).unwrap();
+            let act = request.bind_act();
+            AuthorityConstraintSet::for_approval(&request, act.as_ref(), lifetime)
+                .map(|set| set.holder().cloned())
+        };
+        assert!(matches!(
+            holder_of(node(true, None), AuthorityLifetimeKind::Standing),
+            Ok(Some(GrantHolder::Issue {
+                under_thread: None,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            holder_of(node(false, Some("t-ui")), AuthorityLifetimeKind::Standing),
+            Ok(Some(GrantHolder::Thread { .. }))
+        ));
+        assert!(holder_of(node(false, None), AuthorityLifetimeKind::Standing).is_err());
+        for lifetime in [AuthorityLifetimeKind::Turn, AuthorityLifetimeKind::Session] {
+            assert!(matches!(
+                holder_of(node(true, None), lifetime),
+                Ok(Some(GrantHolder::Run { .. }))
+            ));
+        }
+        // Once binds the act; a read states no mutation to narrow.
+        let request = ask(&at, BucketAct::Read);
+        let once = AuthorityConstraintSet::for_approval(
+            &request,
+            request.bind_act().as_ref(),
+            AuthorityLifetimeKind::Once,
+        )
+        .unwrap();
+        assert!(once.binds_exact_act());
+        assert!(!once
+            .constraints
+            .iter()
+            .any(|c| matches!(c, AuthorityConstraint::MutationModes { .. })));
     }
 }

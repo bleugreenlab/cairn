@@ -542,6 +542,7 @@ fn reserved_thread_segments_cover_every_sub_path() {
         "images", // the thread's attachment scope (parse.rs)
         "attachments",
         "question", // a node keyword's singular, never a child
+        "buckets",  // a thread's buckets, kept before their resource parses
     ];
     let sample_firsts: Vec<String> = crate::samples::every_resource_variant()
         .into_iter()

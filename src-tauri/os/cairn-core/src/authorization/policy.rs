@@ -182,6 +182,26 @@ pub fn classify(scope: &AuthorityScope, owned_by_actor: bool) -> AuthorityPolicy
             AuthorityPolicy::RequiresApproval(AuthorityReason::ExecutorLease)
         }
 
+        // ── Buckets ──────────────────────────────────────────────────
+        // The owning thread reads and writes its own buckets as ordinary
+        // work. Anyone else, a child issue included, needs a grant: one the
+        // owner delegated or one the operator approved. No other action has
+        // a meaning at a bucket place.
+        (AuthorityPlace::Resource { canonical_uri }, action)
+            if cairn_common::bucket_place::BucketPlace::parse_canonical(canonical_uri)
+                .is_some() =>
+        {
+            match action {
+                AuthorityAction::Read | AuthorityAction::Write if owned_by_actor => {
+                    AuthorityPolicy::Direct
+                }
+                AuthorityAction::Read | AuthorityAction::Write => {
+                    AuthorityPolicy::RequiresApproval(AuthorityReason::BucketAccess)
+                }
+                _ => AuthorityPolicy::Forbidden(AuthorityReason::StructurallyInvalid),
+            }
+        }
+
         // ── Stored content ───────────────────────────────────────────
         // Removing a stored object deletes its bytes for every reader, which
         // no one can undo, and decides over whatever private matter it shows.
@@ -331,6 +351,32 @@ mod tests {
             AuthorityAction::Write,
         );
         assert_eq!(classify(&other, false), AuthorityPolicy::Direct);
+    }
+
+    /// A bucket place is classified, so it is wired: its owner works
+    /// directly, anyone else needs a grant, and no other action means
+    /// anything there.
+    #[test]
+    fn a_bucket_place_is_direct_for_its_owner_and_a_boundary_for_everyone_else() {
+        let place =
+            cairn_common::bucket_place::BucketPlace::new("p", "t", "b", vec!["x".into()]).unwrap();
+        for action in [AuthorityAction::Read, AuthorityAction::Write] {
+            assert_eq!(
+                classify(&place.scope(action), true),
+                AuthorityPolicy::Direct
+            );
+            assert_eq!(
+                classify(&place.scope(action), false),
+                AuthorityPolicy::RequiresApproval(AuthorityReason::BucketAccess)
+            );
+        }
+        for action in [AuthorityAction::Run, AuthorityAction::Lease] {
+            assert_eq!(
+                classify(&place.scope(action), true),
+                AuthorityPolicy::Forbidden(AuthorityReason::StructurallyInvalid)
+            );
+        }
+        assert_eq!(AuthorityReason::BucketAccess.as_str(), "bucket_access");
     }
 
     #[test]

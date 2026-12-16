@@ -575,7 +575,7 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
     assert!(item.body.contains("read your node's PR artifact"));
     assert!(offer.contains("not available here:"));
     assert_eq!(permission_rows(&orch).await, 0);
-    assert!(orch.batch_permission_waiters.is_empty());
+    assert!(orch.permission_waiters.is_empty());
     assert!(!orch.park_slots.armed(RUN));
 }
 

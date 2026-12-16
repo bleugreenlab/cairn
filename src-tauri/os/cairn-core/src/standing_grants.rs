@@ -19,7 +19,6 @@ use cairn_db::storage::authority::{self as store, GrantUse, ReachGrantRow};
 
 use crate::operator_requests::grant::live_executor;
 use crate::orchestrator::Orchestrator;
-use crate::storage::RowExt;
 
 /// The most labels one run may cite.
 pub const MAX_CITED: usize = 8;
@@ -45,22 +44,6 @@ pub struct Cited {
     pub widening: GrantWidening,
 }
 
-/// The project a run belongs to, from its own row.
-async fn run_project(orch: &Orchestrator, run_id: &str) -> Result<String, String> {
-    let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    db.query_opt(
-        "SELECT project_id FROM runs WHERE id = ?1",
-        (run_id.to_string(),),
-        |row| row.opt_text(0),
-    )
-    .await
-    .map_err(|error| error.to_string())?
-    .flatten()
-    .ok_or_else(|| "this run belongs to no project, so it holds no grant".to_string())
-}
-
 fn holds(row: &ReachGrantRow, facts: &HolderFacts) -> bool {
     row.grant
         .constraints
@@ -73,12 +56,8 @@ pub async fn cite(orch: &Orchestrator, run_id: &str, labels: &[String]) -> Resul
     if labels.len() > MAX_CITED {
         return Err(format!("a run cites at most {MAX_CITED} grants"));
     }
-    let project_id = run_project(orch, run_id).await?;
-    let facts = HolderFacts {
-        project_id: project_id.clone(),
-        run_id: run_id.to_string(),
-        thread_id: None,
-    };
+    let facts = crate::authorization::holder::holder_facts_for_run(orch, run_id).await?;
+    let project_id = facts.project_id.clone();
     let all = store::reach_grants_for_project(
         &orch.db.local,
         crate::authorization::WORKSPACE_ID,
@@ -317,6 +296,7 @@ pub fn summarize(orch: &Orchestrator, rows: &[ReachGrantRow]) -> Vec<HeldLabel> 
                 cairn_common::standing_grant::GrantHolder::Project { .. } => "project",
                 cairn_common::standing_grant::GrantHolder::Run { .. } => "run",
                 cairn_common::standing_grant::GrantHolder::Thread { .. } => "thread",
+                cairn_common::standing_grant::GrantHolder::Issue { .. } => "issue",
             })
             .unwrap_or("project");
         let project_id = row.grant.audience.project_id.clone().unwrap_or_default();
@@ -350,12 +330,8 @@ pub fn summarize(orch: &Orchestrator, rows: &[ReachGrantRow]) -> Vec<HeldLabel> 
 
 /// The labels a run's project (or the run itself) holds now.
 pub async fn held_by_run(orch: &Orchestrator, run_id: &str) -> Result<Vec<HeldLabel>, String> {
-    let project_id = run_project(orch, run_id).await?;
-    let facts = HolderFacts {
-        project_id: project_id.clone(),
-        run_id: run_id.to_string(),
-        thread_id: None,
-    };
+    let facts = crate::authorization::holder::holder_facts_for_run(orch, run_id).await?;
+    let project_id = facts.project_id.clone();
     let rows: Vec<ReachGrantRow> = store::reach_grants_for_project(
         &orch.db.local,
         crate::authorization::WORKSPACE_ID,

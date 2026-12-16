@@ -28,9 +28,11 @@
 //! the project namespace); it no longer stands in for authority.
 
 pub mod authority_prompt;
+pub mod buckets;
 pub mod containment_grants;
 pub mod fence;
 pub mod handoff;
+pub mod holder;
 pub mod normalize;
 pub mod permission;
 pub mod policy;
@@ -254,7 +256,7 @@ pub async fn client_grant(
     if matches!(scope.place, AuthorityPlace::SecretSlot { .. }) {
         return Ok(AuthorityDecision::Forbidden(AuthorityReason::SecretSlotUse));
     }
-    let request = AuthorityRequest::new(scope.clone(), AuthorityMutation::Update, String::new());
+    let request = AuthorityRequest::read(scope.clone(), String::new());
     let at = now();
     let candidates =
         store::candidate_grants(&actor.db, &actor.audience.workspace_id, &scope.shorthand())
@@ -348,7 +350,7 @@ pub(crate) async fn journal_slot(
     };
     let event = NewAuthorizationEvent {
         scope: request.scope.clone(),
-        mutation: request.mutation.as_str().to_string(),
+        mutation: request.mutation_str().map(str::to_string),
         summary: request.summary.clone(),
         outcome: decision.as_str().to_string(),
         reason: reason.as_str().to_string(),
@@ -422,7 +424,7 @@ pub async fn journal_served_api_decision(
     };
     let event = NewAuthorizationEvent {
         scope: scope.clone(),
-        mutation: AuthorityMutation::Update.as_str().to_string(),
+        mutation: None,
         summary: summary.to_string(),
         outcome: decision.as_str().to_string(),
         reason: reason.as_str().to_string(),
@@ -502,7 +504,7 @@ pub async fn journal_dev_instance_launch(
             },
             AuthorityAction::Write,
         ),
-        mutation: AuthorityMutation::Create.as_str().to_string(),
+        mutation: Some(AuthorityMutation::Create.as_str().to_string()),
         summary: format!("dev-instance launch admitted by {admitted_by}"),
         outcome: AuthorityDecision::Direct.as_str().to_string(),
         reason: AuthorityReason::WithinExistingAuthority
@@ -542,7 +544,7 @@ pub async fn journal_operator_act(
         .unwrap_or(AuthorityReason::WithinExistingAuthority);
     let event = NewAuthorizationEvent {
         scope: request.scope.clone(),
-        mutation: request.mutation.as_str().to_string(),
+        mutation: request.mutation_str().map(str::to_string),
         summary: request.summary.clone(),
         outcome: AuthorityDecision::Direct.as_str().to_string(),
         reason: reason.as_str().to_string(),
@@ -584,7 +586,7 @@ pub async fn journal_project_library_act(
             },
             AuthorityAction::Write,
         ),
-        mutation: mutation.as_str().to_string(),
+        mutation: Some(mutation.as_str().to_string()),
         summary: summary.clone(),
         outcome: AuthorityDecision::Direct.as_str().to_string(),
         reason: AuthorityReason::ProjectLibraryTrust.as_str().to_string(),
@@ -650,7 +652,7 @@ pub async fn journal_instrumented_write(
                 },
                 AuthorityAction::Write,
             ),
-            mutation: write.mutation.as_str().to_string(),
+            mutation: Some(write.mutation.as_str().to_string()),
             summary: write.summary.clone(),
             outcome: AuthorityDecision::Direct.as_str().to_string(),
             reason: AuthorityReason::WithinExistingAuthority
@@ -793,7 +795,7 @@ async fn adjudicate(
 ) -> Result<AuthorityDecision, String> {
     // Structural invariants first: a Forbidden classification is not something a
     // grant can override, so it must be settled before any grant is read.
-    match policy::classify(&request.scope, false) {
+    match policy::classify(&request.scope, request.owned_by_holder()) {
         AuthorityPolicy::Forbidden(reason) => Ok(AuthorityDecision::Forbidden(reason)),
         // Ordinary work: no grant lookup, no journal entry. Keeping this path
         // free of authorization bookkeeping is what stops the model from
@@ -807,16 +809,25 @@ async fn adjudicate(
         }
         AuthorityPolicy::RequiresApproval(reason) => {
             let at = now();
-            let candidates = store::candidate_grants(
+            let candidates = store::candidate_grants_for_keys(
                 &actor.db,
                 &actor.audience.workspace_id,
-                &request.scope.shorthand(),
+                &request.scope.candidate_keys(),
             )
             .await
             .map_err(|e| format!("could not read authority grants: {e}"))?;
 
             for grant in candidates {
                 if !grant.matches(request, &actor.context, at) {
+                    continue;
+                }
+                // A delegated grant answers only while every grant it was
+                // delegated from is live.
+                if !grant.provenance.delegated_from.is_empty()
+                    && !store::sources_live(&actor.db, &grant, at)
+                        .await
+                        .map_err(|e| format!("could not read authority grants: {e}"))?
+                {
                     continue;
                 }
                 if consume && matches!(grant.lifetime, AuthorityLifetime::Once { .. }) {
@@ -873,7 +884,7 @@ async fn journal(
     };
     let event = NewAuthorizationEvent {
         scope: request.scope.clone(),
-        mutation: request.mutation.as_str().to_string(),
+        mutation: request.mutation_str().map(str::to_string),
         summary: request.summary.clone(),
         outcome: decision.as_str().to_string(),
         reason: reason.as_str().to_string(),
@@ -1011,6 +1022,7 @@ fn build_grant(issue: GrantIssue) -> Result<AuthorityGrant, String> {
         expires_at: issue.expires_at,
         consumed_at: None,
         revoked_at: None,
+        lapsed_at: None,
     })
 }
 
@@ -1216,7 +1228,7 @@ mod tests {
         let mut legacy = issue(&request, AuthorityLifetimeKind::Once);
         legacy.constraints =
             AuthorityConstraintSet::new(vec![AuthorityConstraint::MutationModes {
-                modes: vec![request.mutation],
+                modes: request.mutation.into_iter().collect(),
             }]);
         issue_grant(&actor.db, legacy).await.unwrap();
         assert_eq!(

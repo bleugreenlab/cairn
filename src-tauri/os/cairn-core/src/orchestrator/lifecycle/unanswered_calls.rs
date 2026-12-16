@@ -526,6 +526,12 @@ pub(crate) const RECORDED_CALLS_SQL: &str = "SELECT data, created_at
        AND +event_type IN ('assistant', 'tool_result')
      ORDER BY sequence ASC, rowid ASC";
 
+/// A turn's call ids in the order its transcript issued them.
+pub(crate) async fn call_order(db: &LocalDb, run_id: &str, turn_id: &str) -> DbResult<Vec<String>> {
+    let (calls, _) = recorded_calls(db, run_id, turn_id).await?;
+    Ok(calls.into_iter().map(|call| call.tool.id).collect())
+}
+
 /// A turn's calls in transcript order, and the ids its own events answered.
 async fn recorded_calls(
     db: &LocalDb,

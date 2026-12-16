@@ -198,16 +198,58 @@ macro_rules! batch_fence_permission_sql {
     };
 }
 
+/// Whether `pr` is an authority card whose answer continues its caller: every
+/// authority card but an independent queue-move ask.
+#[macro_export]
+macro_rules! resuming_authority_permission_sql {
+    () => {
+        "(CASE WHEN json_valid(pr.tool_input) THEN
+          json_extract(pr.tool_input, '$.kind') IS 'authority_request' AND
+          json_type(pr.tool_input, '$.queue_move_ask') IS NOT 'true' ELSE 0 END)"
+    };
+}
+
+/// An answered permission and its unstarted response turn, before the
+/// permission's kind is narrowed. Aliases: `pr` for the permission and `t` for
+/// the response turn.
+#[macro_export]
+macro_rules! answered_permission_successor_sql {
+    () => {
+        "t.start_reason = 'permission_response' AND pr.job_id = t.job_id
+             AND pr.turn_id IN (t.predecessor_id, t.id)
+             AND pr.status IN ('allowed', 'denied') AND pr.resume_error IS NULL AND "
+    };
+}
+
 /// An answered batch permission still owns its unstarted response turn.
 /// Aliases: `pr` for the permission and `t` for the response turn.
 #[macro_export]
 macro_rules! batch_permission_owns_successor_sql {
     () => {
         concat!(
-            "t.start_reason = 'permission_response' AND pr.job_id = t.job_id
-             AND pr.turn_id IN (t.predecessor_id, t.id)
-             AND pr.status IN ('allowed', 'denied') AND pr.resume_error IS NULL AND ",
+            $crate::answered_permission_successor_sql!(),
             $crate::batch_fence_permission_sql!()
+        )
+    };
+}
+
+/// An answered batch or authority permission still owns its unstarted
+/// response turn: boot keeps that turn for the answer's recovery rather than
+/// sweeping it as orphaned, and answers the call through it. An authority
+/// card owns only the turn its own answer minted or joined
+/// (`successor_turn_id`), never one a later call of the same turn minted
+/// after this card was answered inline.
+/// Aliases: `pr` for the permission and `t` for the response turn.
+#[macro_export]
+macro_rules! permission_owns_successor_sql {
+    () => {
+        concat!(
+            $crate::answered_permission_successor_sql!(),
+            "(",
+            $crate::batch_fence_permission_sql!(),
+            " OR (",
+            $crate::resuming_authority_permission_sql!(),
+            " AND pr.successor_turn_id = t.id))"
         )
     };
 }

@@ -875,6 +875,17 @@ pub async fn update_by(
                     closed_children.push((before, after));
                 }
             }
+            // A closed thread's delegations end with it, its closed children's
+            // too; reopening revives none of them.
+            if closing {
+                crate::authorization::buckets::lapse_for_closed_thread_conn(conn, &id, now).await?;
+                for (child, _) in &closed_children {
+                    crate::authorization::buckets::lapse_for_closed_thread_conn(
+                        conn, &child.id, now,
+                    )
+                    .await?;
+                }
+            }
             let mut renamed_children = Vec::with_capacity(renamed_child_rows.len());
             for before in renamed_child_rows {
                 let after = get_conn(conn, &before.id)

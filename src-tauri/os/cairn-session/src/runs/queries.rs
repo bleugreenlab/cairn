@@ -2502,7 +2502,7 @@ async fn reconcile_stale_runs_db(
                        )
                        AND NOT EXISTS (
                            SELECT 1 FROM permission_requests pr
-                           WHERE ", cairn_db::batch_permission_owns_successor_sql!(), "
+                           WHERE ", cairn_db::permission_owns_successor_sql!(), "
                        )"),
                     params![boot_at],
                 )

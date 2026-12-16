@@ -2482,7 +2482,7 @@ async fn supply_conn(
         super::authority::revoke_grant_conn(
             conn,
             &previous.grant_id,
-            "secret_slot supply",
+            Some("secret_slot supply"),
             a.accepted_at,
         )
         .await?;
@@ -5929,7 +5929,7 @@ mod tests {
                 },
                 AuthorityAction::Run,
             ),
-            mutation: "update".into(),
+            mutation: Some("update".into()),
             summary: "forged".into(),
             outcome: "request_accepted".into(),
             reason: "forged".into(),

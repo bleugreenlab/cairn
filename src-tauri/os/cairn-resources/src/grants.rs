@@ -163,6 +163,17 @@ fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> 
                 cairn_common::standing_grant::GrantHolder::Thread { thread_id, .. } => {
                     format!("held by thread {thread_id} and its tasks")
                 }
+                cairn_common::standing_grant::GrantHolder::Issue {
+                    issue_id,
+                    under_thread,
+                    ..
+                } => match under_thread {
+                    Some(thread_id) => format!(
+                        "held by the runs of issue {issue_id} until it resolves, while thread {} parents it",
+                        names.get(thread_id).unwrap_or(thread_id)
+                    ),
+                    None => format!("held by the runs of issue {issue_id} until it resolves"),
+                },
             },
             // The digest, never the widening: it names accounts and hosts.
             cairn_common::authorization::AuthorityConstraint::Widening { fingerprint } => {
@@ -884,6 +895,7 @@ mod tests {
             expires_at: None,
             consumed_at: None,
             revoked_at: None,
+            lapsed_at: None,
         }
     }
 

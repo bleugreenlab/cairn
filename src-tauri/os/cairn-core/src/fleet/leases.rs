@@ -340,6 +340,7 @@ pub fn lease_request(
         project_id: asker.project_id.clone(),
         run_id: run_id.to_string(),
         thread_id: asker.thread_id.clone(),
+        issue: None,
     })
 }
 

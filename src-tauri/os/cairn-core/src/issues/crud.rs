@@ -1300,6 +1300,12 @@ pub(crate) async fn resolve_recording(
             // commit on, until a pass leaves nothing pending.
             crate::execution::resolution_cleanups::record_issue(conn, &id, resolution).await?;
             crate::threads::db_grants::lapse_for_issue(conn, &id, now).await?;
+            if let Some(project_id) = project_id.as_deref() {
+                crate::authorization::buckets::lapse_for_resolved_issue_conn(
+                    conn, project_id, &id, now,
+                )
+                .await?;
+            }
             super::endorsement::release_for_issue(conn, &id, resolution.status(), now, &device_id)
                 .await?;
             let reason = SessionCloseReason::from(resolution);

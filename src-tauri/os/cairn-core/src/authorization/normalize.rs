@@ -439,8 +439,8 @@ mod tests {
             new.scope.shorthand(),
             "workspace/default/settings/accounts:write"
         );
-        assert_eq!(new.mutation, AuthorityMutation::Create);
-        assert_eq!(again.mutation, AuthorityMutation::Update);
+        assert_eq!(new.mutation, Some(AuthorityMutation::Create));
+        assert_eq!(again.mutation, Some(AuthorityMutation::Update));
         assert!(again.summary.contains("acc_1"), "{}", again.summary);
     }
 

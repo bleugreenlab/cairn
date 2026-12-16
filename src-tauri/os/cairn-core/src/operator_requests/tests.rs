@@ -7000,6 +7000,7 @@ mod secret_slot_supply {
             expires_at: None,
             consumed_at: None,
             revoked_at: None,
+            lapsed_at: None,
         };
         assert!(
             cairn_db::storage::authority::insert_grant(&orch.db.local, &grant)

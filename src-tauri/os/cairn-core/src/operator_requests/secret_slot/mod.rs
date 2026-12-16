@@ -878,11 +878,13 @@ pub async fn supply(
             request_uri: Some(request.uri.clone()),
             node_uri: None,
             rationale: None,
+            delegated_from: Vec::new(),
         },
         created_at: at,
         expires_at: None,
         consumed_at: None,
         revoked_at: None,
+        lapsed_at: None,
     };
     let mut ids = request.member_request_ids.clone();
     ids.sort();

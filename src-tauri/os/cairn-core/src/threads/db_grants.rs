@@ -18,12 +18,16 @@ pub struct DbGrant {
     pub granted_at: i64,
 }
 
-const LIVE: &str = "SELECT g.id, g.thread_id, g.issue_id, p.key, i.number,
+const LIVE: &str = concat!(
+    "SELECT g.id, g.thread_id, g.issue_id, p.key, i.number,
     g.tables_json, g.granted_by, g.granted_at
     FROM thread_db_grants g JOIN issues i ON i.id = g.issue_id
     JOIN projects p ON p.id = g.project_id
     WHERE g.revoked_at IS NULL AND g.lapsed_at IS NULL
-      AND i.status NOT IN ('merged', 'closed', 'done')";
+      AND i.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ")"
+);
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<DbGrant> {
     Ok(DbGrant {
@@ -117,8 +121,12 @@ pub async fn grant(
     let tables = normalize_tables(tables)?;
     let mut rows = conn
         .query(
-            "SELECT t.project_id FROM threads t JOIN issues i ON i.project_id = t.project_id
-         WHERE t.id = ?1 AND i.id = ?2 AND i.status NOT IN ('merged','closed','done')",
+            concat!(
+                "SELECT t.project_id FROM threads t JOIN issues i ON i.project_id = t.project_id
+         WHERE t.id = ?1 AND i.id = ?2 AND i.status NOT IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ")"
+            ),
             params![thread_id, issue_id],
         )
         .await?;

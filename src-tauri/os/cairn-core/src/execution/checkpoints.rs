@@ -694,7 +694,7 @@ async fn journal_refusal(
             },
             AuthorityAction::Write,
         ),
-        mutation: "update".to_string(),
+        mutation: Some("update".to_string()),
         summary: format!(
             "Refused confirming the gated artifact of job {job_id} by {who}: {}",
             refusal.reason

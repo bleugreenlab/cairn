@@ -292,6 +292,7 @@ mod tests {
             expires_at: None,
             consumed_at: None,
             revoked_at: None,
+            lapsed_at: None,
         }
     }
 

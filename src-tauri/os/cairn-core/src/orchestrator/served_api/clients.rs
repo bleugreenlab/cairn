@@ -278,6 +278,7 @@ pub async fn mint_as_operator(
             request_uri: None,
             node_uri: None,
             rationale: Some(format!("minted by {operator} at {OPERATOR_CLIENT_SURFACE}")),
+            delegated_from: Vec::new(),
         },
     )
     .await?;
@@ -551,6 +552,7 @@ pub async fn set_correspondence_as_operator(
                 rationale: Some(format!(
                     "granted by {operator} at {OPERATOR_CLIENT_SURFACE}"
                 )),
+                delegated_from: Vec::new(),
             },
         )
         .await
@@ -848,6 +850,7 @@ mod tests {
                 request_uri: None,
                 node_uri: None,
                 rationale: None,
+                delegated_from: Vec::new(),
             },
         )
         .await
@@ -883,6 +886,7 @@ mod tests {
             request_uri: None,
             node_uri: None,
             rationale: None,
+            delegated_from: Vec::new(),
         }
     }
 
