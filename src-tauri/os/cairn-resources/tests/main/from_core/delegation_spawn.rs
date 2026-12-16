@@ -648,13 +648,17 @@ mod restart_park {
             "the park is reported"
         );
 
-        // The delivery is recorded once the report is seen, and nothing more
-        // reaches the parent.
+        // The delivery is recorded once the detached launch persists the
+        // answer; the next pass then records the park's report as told.
+        await_park_delivery(&orch).await;
         pass(1_030).await;
+        assert_eq!(count(&orch, told).await, 1, "the delivery is told");
+
+        // A repeat pass tells nobody again and reaches the parent no more.
         pass(1_060).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(count(&orch, told).await, 1);
-        assert_eq!(successor_count(&orch).await, 1, "told exactly once");
+        assert_eq!(count(&orch, told).await, 1, "told exactly once");
+        assert_eq!(successor_count(&orch).await, 1, "one answer");
     }
 
     /// cairn/9139: a delivery path claimed the park's report and its process
