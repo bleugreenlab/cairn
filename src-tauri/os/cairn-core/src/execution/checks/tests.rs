@@ -11956,3 +11956,33 @@ fn retained_recording_requires_known_immutable_governing_revision() {
     stored["governing_revision"] = serde_json::to_value(ConfigRevision::InTreeCheckout).unwrap();
     assert!(serde_json::from_value::<CheckAdoptionRecordingPlan>(stored).is_err());
 }
+
+/// A run Cairn cancelled keeps its typed cause on the reply, so the main
+/// cadence decides from the cause, never the sentence, whether it was Cairn's
+/// own act.
+#[test]
+fn a_cancelled_run_carries_its_cause_to_the_reply() {
+    use crate::fleet::CancelCause;
+    let reply = super::manual::manual_configured_check_result(
+        "rust-tests",
+        "cairn",
+        "commit".into(),
+        "tree".into(),
+        "inputs".into(),
+        Some("bun run test:rust"),
+        super::record_cancelled_check("job", "rust-tests", CancelCause::OperatorRetracted),
+    );
+    assert_eq!(
+        reply
+            .no_verdict
+            .as_ref()
+            .map(|no_verdict| no_verdict.kind.as_str()),
+        Some(CheckFailureKind::Cancelled.as_str())
+    );
+    assert_eq!(reply.cancelled, Some(CancelCause::OperatorRetracted));
+    assert!(reply.observation_id.is_none());
+    assert!(CancelCause::OperatorRetracted.is_intentional());
+    assert!(CancelCause::Superseded.is_intentional());
+    assert!(!CancelCause::RunnerStopping.is_intentional());
+    assert!(!CancelCause::Unrecorded.is_intentional());
+}

@@ -853,6 +853,25 @@ impl CancelCause {
         }
     }
 
+    /// Whether Cairn ended the work on purpose, for a reason that says nothing
+    /// about the work, its tree or its machine: an operator's act, a job or
+    /// issue ending, or a newer request taking its place. The runner's stop is
+    /// not one (it is a restart, with its own accounting), nor is a
+    /// preemption (a machine's memory need), nor a cancellation with no cause
+    /// on record, which may be a machine's.
+    pub(crate) fn is_intentional(&self) -> bool {
+        match self {
+            Self::JobStopped
+            | Self::IssueMerged
+            | Self::IssueClosed
+            | Self::IssueDone
+            | Self::OperatorCompact
+            | Self::OperatorRetracted
+            | Self::Superseded => true,
+            Self::RunnerStopping | Self::Preempted(_) | Self::Unrecorded => false,
+        }
+    }
+
     /// Whether a job-wide cancel for this cause ends the job's work submitted
     /// at `priority`.
     ///

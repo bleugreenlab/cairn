@@ -15,6 +15,7 @@ pub(super) async fn capture(
     if matches!(
         verdict,
         CadenceVerdict::Cancelled { .. }
+            | CadenceVerdict::Withdrawn { .. }
             | CadenceVerdict::AwaitingAdoption { .. }
             | CadenceVerdict::ConfigurationWarning { .. }
     ) {

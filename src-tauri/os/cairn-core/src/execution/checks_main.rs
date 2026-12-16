@@ -446,6 +446,8 @@ enum Observed {
     Row { moved: bool },
     /// An attempt without a verdict, by identity: see [`observe`].
     Unobserved { identity: String, reminds: bool },
+    /// An attempt Cairn cancelled on purpose: see [`CadenceVerdict::Withdrawn`].
+    Withdrawn,
 }
 
 /// What the announce step makes of an attempt's report: whether it is news to
@@ -702,10 +704,13 @@ impl CadenceSlots {
     /// quiet, however long after its predecessor it ran. A non-verdict is news
     /// when it is not the one standing, and becomes the one standing; while it
     /// stands unchanged it is news again only once per [`SILENCE_BOUND_MS`],
-    /// and only if it reminds.
+    /// and only if it reminds. A withdrawal is never news and leaves whatever
+    /// stands untouched: it neither ends a standing non-verdict nor replaces
+    /// it, so the same non-verdict after it is still the one standing.
     fn wake(&mut self, project_id: &str, lane: &CadenceLane, observed: Observed, now: i64) -> Wake {
         let key = (project_id.to_string(), lane.key());
         match observed {
+            Observed::Withdrawn => Wake::Quiet,
             Observed::Row { moved } => {
                 let ended = self.standing.remove(&key).is_some();
                 if ended || moved {
@@ -3293,6 +3298,13 @@ async fn attempt_lane(
     if let Some(warning) = cadence_configuration_warning(result.no_verdict.as_ref()) {
         return attempt(warning, false);
     }
+    if let Some(withdrawn) = cadence_withdrawal(
+        result.no_verdict.as_ref(),
+        result.cancelled.as_ref(),
+        result.observation_id.is_some(),
+    ) {
+        return attempt(withdrawn, false);
+    }
     // A run without a verdict can still have recorded its row, and recording a
     // main row enqueued an `observation:` incident source in the same
     // transaction. The death keeps that row, so the report files and
@@ -3467,11 +3479,16 @@ async fn try_report_lane(
         }
         _ => Bracket::default(),
     };
-    let rearmed = orch
-        .main_cadence
-        .lock()
-        .unwrap()
-        .take_interruption(project_id, lane);
+    // A withdrawal is not the pass a re-arm owes: the restart's citation stays
+    // held for the next report that judges something, and counts nowhere yet.
+    let rearmed = match verdict {
+        CadenceVerdict::Withdrawn { .. } => None,
+        _ => orch
+            .main_cadence
+            .lock()
+            .unwrap()
+            .take_interruption(project_id, lane),
+    };
     if let (
         CadenceVerdict::Cancelled {
             stopped_at_unix_ms, ..
@@ -3582,7 +3599,9 @@ async fn try_report_lane(
             lane.check,
             lane.platform
         ),
-        CadenceVerdict::Cancelled { .. } | CadenceVerdict::AwaitingAdoption { .. } => {
+        CadenceVerdict::Cancelled { .. }
+        | CadenceVerdict::Withdrawn { .. }
+        | CadenceVerdict::AwaitingAdoption { .. } => {
             log::info!("{content}")
         }
         CadenceVerdict::ConfigurationWarning { .. } => log::warn!("{content}"),
@@ -3623,6 +3642,8 @@ async fn try_report_lane(
             .is_armed(project_id, &lane.notify, &lane.key());
     let message = match (filing_news, batched, escalated) {
         (true, _, _) => Some(content.clone()),
+        // A withdrawal judged nothing, so it is never news of its own.
+        (false, _, _) if matches!(verdict, CadenceVerdict::Withdrawn { .. }) => None,
         (false, true, _) => None,
         (false, false, true) => match (&verdict, wake) {
             (CadenceVerdict::Cancelled { .. }, _) => None,
@@ -3642,11 +3663,18 @@ async fn try_report_lane(
         Some(message) => try_deliver(orch, db, project_id, &lane.notify, message).await,
         None if batched => Ok(()),
         None => {
-            log::info!(
-                "main cadence {} on {}: identical to its predecessor, so recorded and not posted",
-                lane.check,
-                lane.platform
-            );
+            match &verdict {
+                CadenceVerdict::Withdrawn { cause } => log::info!(
+                    "main cadence {} on {}: cancelled ({cause}); not posted",
+                    lane.check,
+                    lane.platform
+                ),
+                _ => log::info!(
+                    "main cadence {} on {}: identical to its predecessor, so recorded and not posted",
+                    lane.check,
+                    lane.platform
+                ),
+            }
             Ok(())
         }
     };
@@ -3976,6 +4004,7 @@ fn observe(
                 reminds: false,
             }
         }
+        CadenceVerdict::Withdrawn { .. } => return Observed::Withdrawn,
     };
     let identity = match hold_debts(cause) {
         Some((reason, debts)) => format!("hold\n{class}\n{reason}\n{debts}"),
@@ -4565,6 +4594,7 @@ fn unobserved_line(report: &CadenceReport<'_>, wake: Wake) -> String {
         CadenceVerdict::Cancelled {
             stopped_at_unix_ms, ..
         } => format!("cancelled by restart at {}", stamp(*stopped_at_unix_ms)),
+        CadenceVerdict::Withdrawn { cause } => format!("cancelled — {}", first_line(cause)),
         CadenceVerdict::ConfigurationWarning { .. }
         | CadenceVerdict::AwaitingAdoption { .. }
         | CadenceVerdict::Complete(_) => outcome_summary(report.kind, report.verdict),
@@ -4858,6 +4888,24 @@ fn cadence_configuration_warning(
     })
 }
 
+/// A lane Cairn cancelled on purpose before it recorded anything: an
+/// operator's cancel, a job or issue ending, a newer pass taking its place
+/// ([`crate::fleet::CancelCause::is_intentional`]). Decided from the typed
+/// cause, never the sentence. A cancel with no recorded cause, or the
+/// runner's own stop, is not one: those stay deaths for
+/// [`cancelled_by_restart`] to judge.
+fn cadence_withdrawal(
+    no_verdict: Option<&crate::execution::checks::ManualCheckNoVerdict>,
+    cancelled: Option<&crate::fleet::CancelCause>,
+    recorded: bool,
+) -> Option<CadenceVerdict> {
+    let cause = cancelled.filter(|cause| cause.is_intentional())?;
+    let cancelled_kind = no_verdict?.kind == CheckFailureKind::Cancelled.as_str();
+    (cancelled_kind && !recorded).then(|| CadenceVerdict::Withdrawn {
+        cause: cause.sentence(),
+    })
+}
+
 /// What a lane's attempt amounts to.
 #[derive(Clone, Debug)]
 pub(crate) enum CadenceVerdict {
@@ -4890,6 +4938,12 @@ pub(crate) enum CadenceVerdict {
         cause: String,
         stopped_at_unix_ms: i64,
     },
+    /// Cairn cancelled the lane on purpose before it produced a result (an
+    /// operator's cancel, a newer pass taking its place): see
+    /// [`cadence_withdrawal`]. Neither the tree nor a machine was judged and
+    /// no row was recorded, so the lane stays unobserved for the next pass to
+    /// cover; it files nothing and wakes no one.
+    Withdrawn { cause: String },
 }
 
 impl CadenceVerdict {
@@ -4900,6 +4954,7 @@ impl CadenceVerdict {
                 row.as_ref()
             }
             CadenceVerdict::Cancelled { .. }
+            | CadenceVerdict::Withdrawn { .. }
             | CadenceVerdict::AwaitingAdoption { .. }
             | CadenceVerdict::ConfigurationWarning { .. } => None,
         }
@@ -5080,7 +5135,9 @@ fn credential_fetch_cause(row: &CadenceRow) -> Option<String> {
 /// announcing one as a death sent readers looking for a machine fault that was
 /// a deploy. A result with a row is the tree's answer, stop or no stop.
 /// `checks::StopEnding` states the same rule for turn-end waves and check
-/// requests, over the lane outcome rather than the cadence verdict.
+/// requests, over the lane outcome rather than the cadence verdict. A lane
+/// Cairn cancelled on purpose reaches here as `Withdrawn` and passes through,
+/// so an operator's cancel during a stop never reads as the restart's.
 fn cancelled_by_restart(verdict: CadenceVerdict, stopping_since: Option<u64>) -> CadenceVerdict {
     let Some(stopped_at) = stopping_since else {
         return verdict;
@@ -7222,6 +7279,7 @@ fn outcome_summary(kind: LaneVerdict, verdict: &CadenceVerdict) -> String {
         CadenceVerdict::Death { .. } => "did not complete (death)".to_string(),
         CadenceVerdict::ConfigurationWarning { cause } => cause.clone(),
         CadenceVerdict::Cancelled { .. } => "cancelled by restart".to_string(),
+        CadenceVerdict::Withdrawn { cause } => format!("cancelled: {cause}"),
         CadenceVerdict::AwaitingAdoption { machine, request_id, stopped_at_unix_ms } => format!(
             "the runner stopped at {} while this lane ran on {machine} (request {request_id}); awaiting adoption",
             stamp(*stopped_at_unix_ms)
@@ -8510,6 +8568,7 @@ enum Unobserved {
     Death,
     NoVerdict,
     Restart { stopped_at_unix_ms: i64 },
+    Withdrawn,
 }
 
 fn render_incomplete(
@@ -8536,6 +8595,13 @@ fn render_incomplete(
             ));
             out.push_str("- Cause class: **cancelled by restart** — Cairn's own runner stopped mid-pass. Nothing died and nothing failed: neither the tree nor a machine was judged, and no row was recorded.\n");
             out.push_str("- Re-arm: at boot the runner arms this lane again for whatever main is then, and that pass's report cites this one.\n");
+        }
+        Unobserved::Withdrawn => {
+            out.push_str(&format!(
+                "⏸️ **MAIN CADENCE PASS CANCELLED · {} · {}{tip}** — Cairn cancelled this lane on purpose before it produced a verdict. Main stays unobserved for {} on {} until the next pass completes.\n\n",
+                report.check, report.platform, report.check, report.platform
+            ));
+            out.push_str("- Cause class: **cancelled** — neither the tree nor a machine was judged, and no row was recorded.\n");
         }
         Unobserved::Death | Unobserved::NoVerdict => {
             out.push_str(&format!(
@@ -8683,6 +8749,13 @@ pub(crate) fn render_report(report: &CadenceReport<'_>) -> String {
                 stopped_at_unix_ms: *stopped_at_unix_ms,
             },
         ),
+        CadenceVerdict::Withdrawn { cause } => render_incomplete(
+            &mut out,
+            report,
+            None,
+            &truncate(cause, MAX_CAUSE_CHARS),
+            Unobserved::Withdrawn,
+        ),
     }
     if let Some(interruption) = report.rearmed {
         out.push_str(&format!(
@@ -8703,6 +8776,7 @@ fn render_still_held(report: &CadenceReport<'_>, since_ms: i64) -> String {
         CadenceVerdict::Death { cause, .. } => ("death", cause),
         CadenceVerdict::Complete(_)
         | CadenceVerdict::Cancelled { .. }
+        | CadenceVerdict::Withdrawn { .. }
         | CadenceVerdict::AwaitingAdoption { .. }
         | CadenceVerdict::ConfigurationWarning { .. } => return render_report(report),
     };
@@ -10473,6 +10547,336 @@ mod tests {
                 CadenceVerdict::Complete(_)
             ),
             "a row is the tree's answer, stop or no stop"
+        );
+    }
+
+    /// An operator's cancel or a newer pass superseding the lane is Cairn's own
+    /// act and judges nothing; the runner's stop, and a cancel with no cause on
+    /// record, stay deaths for the restart rule to judge.
+    #[test]
+    fn an_intentional_cancel_is_withdrawn_never_a_death_or_a_restart() {
+        use crate::execution::checks::ManualCheckNoVerdict;
+        use crate::fleet::CancelCause;
+        let no_verdict = |kind: &str| ManualCheckNoVerdict {
+            kind: kind.into(),
+            after_failures: None,
+            cause: "Cairn cancelled this check".into(),
+        };
+        let cancelled = no_verdict(CheckFailureKind::Cancelled.as_str());
+        for cause in [CancelCause::OperatorRetracted, CancelCause::Superseded] {
+            match cadence_withdrawal(Some(&cancelled), Some(&cause), false) {
+                Some(CadenceVerdict::Withdrawn { cause: sentence }) => {
+                    assert_eq!(sentence, cause.sentence())
+                }
+                other => panic!("{cause:?} is a withdrawal, got {other:?}"),
+            }
+            assert!(
+                cadence_withdrawal(Some(&cancelled), Some(&cause), true).is_none(),
+                "a recorded row is the tree's answer"
+            );
+            for kind in [
+                "infrastructure",
+                "capacity",
+                "runner_error",
+                "not_placeable",
+                "timed_out",
+                NO_VERDICT_SUPPRESSED,
+            ] {
+                assert!(
+                    cadence_withdrawal(Some(&no_verdict(kind)), Some(&cause), false).is_none(),
+                    "{kind} is not a cancellation"
+                );
+            }
+            assert!(cadence_withdrawal(None, Some(&cause), false).is_none());
+        }
+        for cause in [CancelCause::RunnerStopping, CancelCause::Unrecorded] {
+            assert!(
+                cadence_withdrawal(Some(&cancelled), Some(&cause), false).is_none(),
+                "{cause:?} may be the restart's or a machine's"
+            );
+        }
+        assert!(cadence_withdrawal(Some(&cancelled), None, false).is_none());
+
+        let withdrawn = CadenceVerdict::Withdrawn {
+            cause: CancelCause::OperatorRetracted.sentence(),
+        };
+        for stopping in [None, Some(1)] {
+            assert!(
+                matches!(
+                    cancelled_by_restart(withdrawn.clone(), stopping),
+                    CadenceVerdict::Withdrawn { .. }
+                ),
+                "an operator's cancel during a stop never reads as the restart's"
+            );
+        }
+    }
+
+    /// A withdrawal neither ends the non-verdict standing on its lane nor
+    /// replaces it, so the same death after it is still the one standing.
+    #[test]
+    fn a_withdrawal_leaves_the_standing_non_verdict_as_it_was() {
+        let lane = linux_lane();
+        let mut slots = CadenceSlots::default();
+        let death = || Observed::Unobserved {
+            identity: "death\ncommit\ninfrastructure: lost".into(),
+            reminds: true,
+        };
+        assert_eq!(slots.wake("p", &lane, death(), HOUR), Wake::Announce);
+        assert_eq!(
+            slots.wake("p", &lane, Observed::Withdrawn, HOUR + 1),
+            Wake::Quiet
+        );
+        assert_eq!(slots.wake("p", &lane, death(), HOUR + 2), Wake::Quiet);
+        let mut fresh = CadenceSlots::default();
+        assert_eq!(
+            fresh.wake("p", &lane, Observed::Withdrawn, HOUR),
+            Wake::Quiet
+        );
+        assert!(fresh.standing.is_empty(), "a withdrawal never stands");
+    }
+
+    /// An orchestrator over a cadence database whose `testing` thread the
+    /// lanes notify.
+    async fn reporting_orch(root: &tempfile::TempDir) -> (Arc<LocalDb>, Orchestrator) {
+        let db = Arc::new(cadence_db(root).await);
+        let search = Arc::new(
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
+        );
+        let orch = Orchestrator::builder(
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            root.path().to_path_buf(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
+               VALUES('testing','p','testing','active','none',1,1);
+             INSERT INTO jobs(id,thread_id,project_id,node_name,uri_segment,status,created_at,updated_at)
+               VALUES('thread-job','testing','p','thread','thread','idle',1,1);",
+        )
+        .await
+        .unwrap();
+        (db, orch)
+    }
+
+    async fn count_rows(db: &LocalDb, sql: &str) -> i64 {
+        db.query_all(sql, (), |row| row.i64(0)).await.unwrap()[0]
+    }
+
+    /// A withdrawn boot re-arm is not the pass the re-arm owes: its batched
+    /// row is quiet, and the restart citation stays held for the next report.
+    #[tokio::test]
+    async fn a_withdrawn_rearm_keeps_its_restart_citation_and_tells_no_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, orch) = reporting_orch(&root).await;
+        let lane = linux_lane();
+        let interruption = Interruption {
+            check: lane.check.clone(),
+            platform: lane.platform.clone(),
+            commit: "cancelled-commit".into(),
+            stopped_at_unix_ms: HOUR,
+            executor_id: None,
+            cancelled_by: None,
+        };
+        {
+            let mut slots = orch.main_cadence.lock().unwrap();
+            slots.interrupted("p", interruption.clone());
+            slots.bouts.armed("p", "testing", lane.key(), "commit");
+        }
+        try_report_lane(
+            &orch,
+            &db,
+            "p",
+            "cairn",
+            None,
+            &lane,
+            Some("commit"),
+            CadenceVerdict::Withdrawn {
+                cause: crate::fleet::CancelCause::OperatorRetracted.sentence(),
+            },
+            &Attempted::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            count_rows(
+                &db,
+                "SELECT COUNT(*) FROM messages WHERE sender_name='main cadence'"
+            )
+            .await,
+            0
+        );
+        let mut slots = orch.main_cadence.lock().unwrap();
+        slots.bouts.released("p", &lane.key());
+        let tellings = slots.bouts.due("p", false, now_ms());
+        assert_eq!(tellings.len(), 1, "the withdrawal is recorded in its bout");
+        assert!(!tellings[0].wakes, "{}", tellings[0].content);
+        assert!(
+            !tellings[0].content.contains("re-armed at boot"),
+            "{}",
+            tellings[0].content
+        );
+        assert_eq!(
+            slots.take_interruption("p", &lane),
+            Some(interruption),
+            "the next report cites the restart"
+        );
+    }
+
+    /// The other side of the boundary: a restart's cancel still records its
+    /// interruption, and row-less infrastructure, capacity and suppressed
+    /// deaths still capture an incident source and file.
+    #[tokio::test]
+    async fn restart_cancels_and_genuine_deaths_still_report_as_before() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, orch) = reporting_orch(&root).await;
+        let lane = linux_lane();
+        let report = |verdict: CadenceVerdict, attempted: Attempted| {
+            let (orch, db, lane) = (orch.clone(), db.clone(), lane.clone());
+            async move {
+                try_report_lane(
+                    &orch,
+                    &db,
+                    "p",
+                    "cairn",
+                    None,
+                    &lane,
+                    Some("commit"),
+                    verdict,
+                    &attempted,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        report(
+            cancelled_by_restart(
+                CadenceVerdict::Death {
+                    row: None,
+                    cause: "cancelled: Cairn's runner is stopping".into(),
+                },
+                Some(HOUR as u64),
+            ),
+            Attempted::default(),
+        )
+        .await;
+        assert_eq!(
+            count_rows(&db, "SELECT COUNT(*) FROM main_cadence_interruptions").await,
+            1
+        );
+        assert_eq!(
+            count_rows(&db, "SELECT COUNT(*) FROM main_incident_sources").await,
+            0
+        );
+        for (index, (cause, suppressed)) in [
+            ("infrastructure: the executor link dropped", false),
+            ("capacity: no machine has room", false),
+            (
+                "suppressed: after 3 consecutive infrastructure failures",
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            report(
+                CadenceVerdict::Death {
+                    row: None,
+                    cause: cause.into(),
+                },
+                Attempted {
+                    suppressed,
+                    ..Attempted::default()
+                },
+            )
+            .await;
+            assert_eq!(
+                count_rows(
+                    &db,
+                    "SELECT COUNT(*) FROM main_incident_sources WHERE cause_class='death'"
+                )
+                .await,
+                index as i64 + 1,
+                "{cause} captures its source"
+            );
+            assert!(
+                count_rows(&db, "SELECT COUNT(*) FROM main_incidents").await > 0,
+                "{cause} files"
+            );
+        }
+    }
+
+    /// An operator's cancel outside any shutdown files no incident source,
+    /// posts nothing, counts toward no restart streak, and leaves the lane
+    /// unobserved on the overview.
+    #[tokio::test]
+    async fn an_operator_cancel_files_nothing_and_wakes_no_one() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(cadence_db(&root).await);
+        let search = Arc::new(
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
+        );
+        let orch = Orchestrator::builder(
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            root.path().to_path_buf(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
+               VALUES('testing','p','testing','active','none',1,1);
+             INSERT INTO jobs(id,thread_id,project_id,node_name,uri_segment,status,created_at,updated_at)
+               VALUES('thread-job','testing','p','thread','thread','idle',1,1);",
+        )
+        .await
+        .unwrap();
+        assert!(orch.fleet.runner_stopping_since().is_none());
+        let lane = linux_lane();
+        let verdict = cancelled_by_restart(
+            CadenceVerdict::Withdrawn {
+                cause: crate::fleet::CancelCause::OperatorRetracted.sentence(),
+            },
+            orch.fleet.runner_stopping_since(),
+        );
+        try_report_lane(
+            &orch,
+            &db,
+            "p",
+            "cairn",
+            None,
+            &lane,
+            Some("commit"),
+            verdict,
+            &Attempted::default(),
+        )
+        .await
+        .unwrap();
+
+        let count = |sql: &'static str| {
+            let db = db.clone();
+            async move { db.query_all(sql, (), |row| row.i64(0)).await.unwrap()[0] }
+        };
+        assert_eq!(count("SELECT COUNT(*) FROM main_incident_sources").await, 0);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM messages WHERE sender_name='main cadence'").await,
+            0
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM main_cadence_interruptions").await,
+            0
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM issues").await, 0);
+        let slots = orch.main_cadence.lock().unwrap();
+        assert!(slots.restart_streak("p", &lane).is_none());
+        assert!(slots.standing.is_empty());
+        let outcomes = slots.outcomes("p");
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].row.is_none(), "no row was recorded");
+        assert_eq!(
+            outcomes[0].summary,
+            "cancelled: the operator cancelled this request"
         );
     }
 

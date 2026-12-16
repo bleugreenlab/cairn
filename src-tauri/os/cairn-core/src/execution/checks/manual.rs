@@ -1192,6 +1192,9 @@ pub struct ManualConfiguredCheckResult {
     /// next boot to re-drive instead of settling it.
     #[serde(skip)]
     pub(crate) stop_ending: super::StopEnding,
+    /// Why Cairn cancelled this run, when it did and recorded why.
+    #[serde(skip)]
+    pub(crate) cancelled: Option<crate::fleet::CancelCause>,
     pub output_tail: String,
     /// The machine whose run is the recorded verdict: this run's, or for a
     /// reused verdict the source observation's. A mis-placed lane is visible
@@ -1308,6 +1311,7 @@ pub(super) fn manual_configured_check_result(
         .and_then(ParsedCheckResult::fast_tier_label);
     let not_recorded = outcome.not_recorded.clone();
     let stop_ending = super::StopEnding::of(&outcome);
+    let cancelled = outcome.cancelled.clone();
     let disposition = if outcome.cached { "cached" } else { "fresh" }.to_string();
     let (observation_id, observation_ref, ran_at, environment_fingerprint, reusable) =
         match outcome.recorded {
@@ -1345,6 +1349,7 @@ pub(super) fn manual_configured_check_result(
         left_running: outcome.left_running,
         consumer_guard: outcome.consumer_guard,
         stop_ending,
+        cancelled,
         output_tail: outcome.output_tail,
         executor: None,
         verdict_platform: None,

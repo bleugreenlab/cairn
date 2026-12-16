@@ -12053,6 +12053,11 @@ pub struct LearnedResourceEstimate {
 /// to escalate a run batch no machine will take. Both are runner state derived
 /// from room every executor already announces; no frame or field changes.
 ///
+/// cairn/9608 does not move the number. The runner adds
+/// `CancelCause::is_intentional`, a runner-side reading of a cancel cause it
+/// recorded itself, so the main cadence can tell an operator's cancel from a
+/// lane's death. No frame, field or variant changes, and no executor reads it.
+///
 /// Resident stop replies still use the existing State and Process failure
 /// variants. An older peer can read both; death certification now determines
 /// when the executor may answer, independently of exit-event publication.

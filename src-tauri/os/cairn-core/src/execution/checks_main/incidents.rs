@@ -669,6 +669,7 @@ pub(super) async fn record(
     if matches!(
         report.verdict,
         CadenceVerdict::Cancelled { .. }
+            | CadenceVerdict::Withdrawn { .. }
             | CadenceVerdict::AwaitingAdoption { .. }
             | CadenceVerdict::ConfigurationWarning { .. }
     ) {
