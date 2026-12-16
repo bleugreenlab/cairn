@@ -573,6 +573,263 @@ async fn a_head_branch_moved_after_acceptance_pushes_nothing_and_reopens_the_car
         .unwrap());
 }
 
+/// Someone outside Cairn (the PR's author, a maintainer) pushes one commit
+/// writing `file` to the PR's head branch on origin; returns that commit.
+fn push_to_pr_branch(steward: &Steward, file: &str, contents: &str) -> String {
+    let clone = steward
+        .root
+        .path()
+        .join(format!("author-{}", uuid::Uuid::new_v4()));
+    git(
+        steward.root.path(),
+        &[
+            "clone",
+            "-q",
+            "--branch",
+            HEAD_REF,
+            steward.origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(clone.join(file), contents).unwrap();
+    git(&clone, &["add", file]);
+    git(
+        &clone,
+        &[
+            "-c",
+            "user.name=PR Author",
+            "-c",
+            "user.email=author@example.com",
+            "commit",
+            "-q",
+            "-m",
+            &format!("author writes {file}"),
+        ],
+    );
+    git(
+        &clone,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("HEAD:refs/heads/{HEAD_REF}"),
+        ],
+    );
+    git_stdout(&clone, &["rev-parse", "HEAD"])
+}
+
+/// The round's builder asks for `merge-origin` on its own branch.
+async fn merge_origin(steward: &Steward) -> Result<String, String> {
+    let contribution =
+        crate::execution::contribution_branch::job_contribution(&steward.orch.db.local, "job")
+            .await
+            .unwrap()
+            .expect("the round's job stewards the PR");
+    crate::orchestrator::base_advance::merge_pr_head_into_round(
+        &steward.orch,
+        "project",
+        "job",
+        BRANCH,
+        &contribution,
+    )
+    .await
+}
+
+fn origin_head(steward: &Steward) -> String {
+    git_stdout(
+        &steward.origin,
+        &["rev-parse", &format!("refs/heads/{HEAD_REF}")],
+    )
+}
+
+/// Neither the PR's branch name nor its observation outlives a merge.
+fn assert_no_foreign_ref(steward: &Steward) {
+    let backing = git_stdout(&steward.checkout, &["for-each-ref", "--format=%(refname)"]);
+    assert!(!backing.contains("contribution-observed"), "{backing}");
+    assert!(!backing.contains(HEAD_REF), "{backing}");
+}
+
+/// The PR's author pushes to its head branch while the round holds it. The
+/// round's `update` is refused naming `merge-origin`; the merge is one
+/// two-parent commit in the store with nothing pushed; the merged head needs a
+/// fresh review; and once approved, `update` fast-forwards origin from exactly
+/// the author's tip to the merge.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_pr_head_moved_during_the_round_is_merged_in_and_update_then_fast_forwards() {
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let round = commit_round(&steward);
+    verdict(&steward, &round, true).await;
+    let theirs = push_to_pr_branch(&steward, "suggestion.rs", "pub fn suggested() {}\n");
+
+    let refused = file_update(&steward).await.unwrap_err();
+    assert!(
+        refused.contains("does not descend from origin's tip")
+            && refused.contains(crate::execution::contribution_branch::MERGE_ORIGIN_CALL),
+        "{refused}"
+    );
+
+    let merged = merge_origin(&steward).await.unwrap();
+    let head = crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).unwrap();
+    let parents = git_stdout(
+        &steward.checkout,
+        &["rev-list", "--parents", "-n", "1", &head],
+    );
+    assert_eq!(
+        parents.split_whitespace().skip(1).collect::<Vec<_>>(),
+        [round.as_str(), theirs.as_str()],
+        "the round's tip first, origin's second"
+    );
+    assert_eq!(origin_head(&steward), theirs, "nothing was pushed");
+    assert_no_foreign_ref(&steward);
+    assert!(merged.contains(&reviewer_node(&steward).await), "{merged}");
+
+    let stale = file_update(&steward).await.unwrap_err();
+    assert!(stale.contains("not head"), "{stale}");
+
+    verdict(&steward, &head, true).await;
+    let filed = file_update(&steward).await.unwrap();
+    refresh_facts(&steward.orch, &filed.id).await.unwrap();
+    let card = get(&steward.orch, &filed.id).await.unwrap().unwrap();
+    assert_eq!(review_of(&card).1, None);
+    let accepted = accept_as(&steward.orch, &card, device_owner(now_ms()))
+        .await
+        .unwrap();
+    let act = accepted.attempts[0]
+        .acceptance
+        .upstream_contribution
+        .clone()
+        .unwrap();
+    assert_eq!(act.expected_old, theirs);
+    assert_eq!(act.new_head.as_deref(), Some(head.as_str()));
+    assert_eq!(act.refspec, Some(format!("{head}:refs/heads/{HEAD_REF}")));
+    dispatch_accepted(&steward.orch, &accepted.attempts[0].authorization_event_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        origin_head(&steward),
+        head,
+        "origin fast-forwarded to the merge"
+    );
+}
+
+/// The author's push and the round change the same lines: the merge is
+/// refused naming the path, and nothing moves anywhere.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_conflicting_pr_head_move_is_refused_naming_paths_and_moves_nothing() {
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let round = commit_round(&steward);
+    let theirs = push_to_pr_branch(&steward, "prefill.rs", "pub fn prefill_by_author() {}\n");
+
+    let refused = merge_origin(&steward).await.unwrap_err();
+    assert!(
+        refused.contains("`prefill.rs`") && refused.contains("nothing was written"),
+        "{refused}"
+    );
+    assert_eq!(
+        crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).as_deref(),
+        Some(round.as_str())
+    );
+    assert_eq!(origin_head(&steward), theirs);
+    assert_no_foreign_ref(&steward);
+}
+
+/// With no outside push there is nothing to merge and nothing moves; and the
+/// store-only move is a compare-and-swap, so a bookmark that moved after it
+/// was read is refused rather than overwritten.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn merge_origin_on_a_round_that_already_contains_the_pr_head_merges_nothing() {
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let round = commit_round(&steward);
+
+    // Origin repointed at another fork with a same-named branch is not the
+    // adopted PR's head repository: nothing is fetched from it.
+    let url = git_stdout(&steward.checkout, &["remote", "get-url", "origin"]);
+    git(
+        &steward.checkout,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/someone-else/omlx.git",
+        ],
+    );
+    let refused = merge_origin(&steward).await.unwrap_err();
+    assert!(
+        refused.contains("someone-else/omlx") && refused.contains("nothing was fetched"),
+        "{refused}"
+    );
+    assert_no_foreign_ref(&steward);
+    git(&steward.checkout, &["remote", "set-url", "origin", &url]);
+
+    let answer = merge_origin(&steward).await.unwrap();
+    assert!(answer.contains("nothing to merge"), "{answer}");
+    assert_eq!(
+        crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).as_deref(),
+        Some(round.as_str())
+    );
+    assert_no_foreign_ref(&steward);
+
+    let (jj, store, tip) = (
+        steward.jj.clone(),
+        steward.store.clone(),
+        steward.tip.clone(),
+    );
+    let stale = round.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        // Read at the adopted tip, but the bookmark has since moved to the
+        // round's commit.
+        crate::jj::advance_local_bookmark(&jj, &store, BRANCH, &tip, &stale, &[])
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(refused.contains("moved after it was judged"), "{refused}");
+    assert_eq!(
+        crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).as_deref(),
+        Some(round.as_str())
+    );
+}
+
+/// The round's bookmark moves between the merge's plan and its install: the
+/// compare-and-swap refuses, so the later commit stays and nothing is pushed.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_round_that_moves_between_plan_and_install_is_not_overwritten() {
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let round = commit_round(&steward);
+    let theirs = push_to_pr_branch(&steward, "suggestion.rs", "pub fn suggested() {}\n");
+    let (jj, workspace) = (steward.jj.clone(), steward.root.path().join("round"));
+    *crate::orchestrator::base_advance::BEFORE_ROUND_INSTALL
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        std::fs::write(workspace.join("late.rs"), "pub fn late() {}\n").unwrap();
+        crate::jj::seal(&jj, &workspace, "write late.rs", None).unwrap();
+    }));
+
+    let refused = merge_origin(&steward).await.unwrap_err();
+    assert!(refused.contains("moved after it was judged"), "{refused}");
+    let late = crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).unwrap();
+    assert_ne!(late, round, "the hook moved the round");
+    assert_eq!(
+        git_stdout(&steward.checkout, &["rev-parse", &format!("{late}^")]),
+        round,
+        "the later commit stands, not the merge"
+    );
+    assert_eq!(origin_head(&steward), theirs, "nothing was pushed");
+    assert_no_foreign_ref(&steward);
+}
+
 /// An adoption whose verification fails leaves no observation behind: the
 /// observed fork tip is not the one the operator accepted, so verification
 /// refuses it and deletes `refs/cairn/contribution-observed/<id>`, and no

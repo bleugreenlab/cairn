@@ -275,7 +275,7 @@ async fn render_node_rebase(
         "{notices}{}{}{}{}{}",
         recovery_fence_section(orch, &db, &rows, &branch).await,
         catch_up_section(orch, &db, &rows, &view, &branch).await,
-        own_origin_section(orch, &rows, &branch).await,
+        own_origin_section(orch, &db, &rows, &branch).await,
         conflicted_name_section(&rows, &view, &branch).await,
         acceptance_debt(orch, &db, &rows, &view, &branch).await
     );
@@ -1133,10 +1133,32 @@ async fn catch_up_section(
 /// The page's section for a node whose OWN branch the store knows to be behind
 /// origin, or nothing. Most often the parent of an issue whose child's pull
 /// request was merged into the parent's branch in GitHub's UI.
-async fn own_origin_section(orch: &Orchestrator, rows: &NodeRebaseRows, branch: &str) -> String {
+async fn own_origin_section(
+    orch: &Orchestrator,
+    db: &cairn_core::internal::storage::LocalDb,
+    rows: &NodeRebaseRows,
+    branch: &str,
+) -> String {
     let (Some(project_id), Ok(store)) = (rows.project_id(), rows.store_path(orch).await) else {
         return String::new();
     };
+    // A stewarding round's own branch is never on origin: what it publishes to
+    // is its PR's head branch, and its merge-origin pushes nothing.
+    if let Ok(Some(contribution)) =
+        cairn_core::internal::execution::contribution_branch::job_contribution(db, &rows.job_id)
+            .await
+    {
+        return format!(
+            "# The PR's head branch\n\nThis round stewards {}. When someone pushes to origin's \
+             `{}` during the round, `update` is refused until the round contains it. This \
+             branch's owner merges it in with one two-parent merge in the store only, which \
+             rebases, drops and pushes nothing; `update` publishes it once the merged head is \
+             reviewed:\n\n```\n{}\n```\n\n",
+            contribution.display(),
+            contribution.head_ref,
+            cairn_core::internal::execution::contribution_branch::MERGE_ORIGIN_CALL
+        );
+    }
     let Some(drift) = cairn_core::internal::orchestrator::base_branch_sync::known_drift(
         orch, project_id, &store, branch,
     )

@@ -397,6 +397,59 @@ pub fn push_commit_expecting_unrecorded(
     )
 }
 
+/// Move the store-owned `branch` from exactly `expected` to `target` in the
+/// store alone: nothing is pushed, and no remote record is read or written.
+/// `target` must descend from `expected` and from every commit in `contains`.
+/// The move is one compare-and-swap through [`record_with_rollback`], so a
+/// bookmark that moved since it was read refuses it and a failure before the
+/// commit puts `refs/heads/<branch>` back.
+///
+/// The caller MUST hold the per-store lock.
+pub fn advance_local_bookmark(
+    jj: &JjEnv,
+    store: &Path,
+    branch: &str,
+    expected: &str,
+    target: &str,
+    contains: &[&str],
+) -> Result<(), String> {
+    let repo = backing_checkout(store)?;
+    for ancestor in std::iter::once(expected).chain(contains.iter().copied()) {
+        if ancestor != target && !git_is_ancestor(jj, &repo, ancestor, target) {
+            return Err(format!(
+                "{target} does not descend from {ancestor}, so `{branch}` was not moved to it"
+            ));
+        }
+    }
+    let head = format!("refs/heads/{branch}");
+    let prior = git_ref(jj, &repo, &head)?;
+    let outcome = super::export::with_checkout_head_preserved(jj, store, || {
+        record_with_rollback(
+            jj,
+            &repo,
+            store,
+            &[GitRefWrite {
+                name: head,
+                prior,
+                written: Some(target.to_string()),
+                by_transaction: true,
+            }],
+            StoreRecord::LocalMove {
+                branch,
+                expected,
+                target,
+            },
+            &format!("move {branch} to {target}"),
+        )
+    })
+    .map_err(|error| format!("move `{branch}` to {target}: {error}"))?;
+    if let RecordOutcome::CommittedUnverified { note } = outcome {
+        log::warn!("store bookmark `{branch}` moved to {target}, but unverified: {note}");
+    }
+    log::info!("store bookmark `{branch}` moved from {expected} to {target} in the store alone");
+    Ok(())
+}
+
 // ── Combining a divergence ──────────────────────────────────────────────────
 
 /// How the store's versions of a store-owned branch and origin's copy of it
@@ -405,7 +458,7 @@ pub fn push_commit_expecting_unrecorded(
 pub enum DivergenceMerge {
     /// Origin's copy already contains every version the store holds: taking it
     /// is a fast-forward, and there is nothing to merge.
-    OriginContainsStore,
+    OriginContainsStore { sides: Vec<String> },
     /// The store's `local` already contains origin's copy: publishing it is a
     /// fast-forward, and there is nothing to merge.
     StoreContainsOrigin { local: String },
@@ -443,12 +496,14 @@ pub enum DivergenceMerge {
 /// bookmark or jj operation moves.
 ///
 /// The caller holds the store lock, so the versions read here are the ones the
-/// push re-checks.
+/// push re-checks. `message` writes the merge commit's whole message from the
+/// store's side it merges.
 pub fn plan_divergence_merge(
     jj: &JjEnv,
     store: &Path,
     branch: &str,
     origin: &str,
+    message: impl FnOnce(&str) -> String,
 ) -> Result<DivergenceMerge, String> {
     let repo = backing_checkout(store)?;
     let sides = crate::local_bookmark_targets(store, branch)?;
@@ -468,7 +523,7 @@ pub fn plan_divergence_merge(
         ancestor == descendant || git_is_ancestor(jj, &repo, ancestor, descendant)
     };
     if sides.iter().all(|side| contains(side, origin)) {
-        return Ok(DivergenceMerge::OriginContainsStore);
+        return Ok(DivergenceMerge::OriginContainsStore { sides });
     }
     let mut candidates: Vec<&str> = sides.iter().map(String::as_str).collect();
     candidates.push(origin);
@@ -515,11 +570,7 @@ pub fn plan_divergence_merge(
             })
         }
     };
-    let message = format!(
-        "Merge origin's `{branch}` into the store's\n\nThe store's {store_side} and origin's \
-         {origin} each held commits the other lacked. This merge keeps both and rewrites \
-         neither."
-    );
+    let message = message(store_side);
     let commit = jj.command_output(
         cairn_platform::env::git()
             .args([
@@ -1407,6 +1458,14 @@ pub(crate) enum StoreRecord<'a> {
     /// git ref the record wrote, through [`crate::import_local_bookmark_ref`].
     /// No remote record is written: origin holds no such branch.
     LocalImport { branch: &'a str, target: &'a str },
+    /// An EXISTING settled local bookmark moved from `expected` to `target`,
+    /// exported to `refs/heads/<branch>` by the transaction, through
+    /// [`crate::move_local_bookmark`]. No remote record is written.
+    LocalMove {
+        branch: &'a str,
+        expected: &'a str,
+        target: &'a str,
+    },
 }
 
 /// The one way a record crosses git and the jj store; see [`RecordOutcome`].
@@ -1450,6 +1509,11 @@ pub(crate) fn record_with_rollback(
             StoreRecord::LocalImport { branch, target } => {
                 crate::import_local_bookmark_ref(store, branch, target, description)
             }
+            StoreRecord::LocalMove {
+                branch,
+                expected,
+                target,
+            } => crate::move_local_bookmark(store, branch, expected, target, description),
         },
     };
     let mut note = None;
@@ -1513,6 +1577,29 @@ pub(crate) fn record_with_rollback(
             };
             if let Some(note) = note {
                 return Ok(RecordOutcome::CommittedUnverified { note });
+            }
+            &[]
+        }
+        StoreRecord::LocalMove { branch, target, .. } => {
+            match crate::local_bookmark_targets(store, branch) {
+                Ok(local) if local.as_slice() == [target] => {}
+                Ok(local) => {
+                    return Ok(RecordOutcome::CommittedUnverified {
+                        note: format!(
+                            "`{branch}` was moved to {target}, but the store holds it at {}",
+                            if local.is_empty() {
+                                "<absent>".to_string()
+                            } else {
+                                local.join(" and ")
+                            }
+                        ),
+                    })
+                }
+                Err(read) => {
+                    return Ok(RecordOutcome::CommittedUnverified {
+                        note: format!("the committed move could not be read back: {read}"),
+                    })
+                }
             }
             &[]
         }
@@ -1587,6 +1674,20 @@ fn settled_record(store: &Path, record: StoreRecord<'_>) -> Result<Settled, Stri
             Ok(if local.as_slice() == [target] {
                 Settled::Targets
             } else if local.is_empty() {
+                Settled::Priors
+            } else {
+                Settled::Mixed(format!("`{branch}` at {}", local.join(" and ")))
+            })
+        }
+        StoreRecord::LocalMove {
+            branch,
+            expected,
+            target,
+        } => {
+            let local = crate::local_bookmark_targets(store, branch)?;
+            Ok(if local.as_slice() == [target] {
+                Settled::Targets
+            } else if local.as_slice() == [expected] {
                 Settled::Priors
             } else {
                 Settled::Mixed(format!("`{branch}` at {}", local.join(" and ")))

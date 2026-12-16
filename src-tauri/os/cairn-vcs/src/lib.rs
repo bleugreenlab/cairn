@@ -1040,6 +1040,76 @@ pub fn import_local_bookmark_ref(
     })
 }
 
+/// Move ONE settled local bookmark from exactly `expected` to `target`, a
+/// commit the backing repository holds that jj may never have seen (a merge
+/// written by `git commit-tree`), in one jj transaction that imports that
+/// commit, moves only that bookmark and exports only that branch. No remote
+/// record is read or written. A bookmark that is absent, conflicted or
+/// anywhere but `expected` refuses the whole transaction. The caller holds
+/// the store lock.
+pub fn move_local_bookmark(
+    repository_path: &Path,
+    branch: &str,
+    expected: &str,
+    target: &str,
+    description: &str,
+) -> Result<(), OriginRecordError> {
+    futures::executor::block_on(async {
+        let staged = async {
+            let repo = load_repo_at_head(repository_path)
+                .await
+                .map_err(|error| error.to_string())?;
+            let local = repo.view().get_local_bookmark(RefName::new(branch));
+            if local.as_normal().map(|id| id.hex()).as_deref() != Some(expected) {
+                return Err(format!(
+                    "`{branch}` moved after it was judged (expected {expected}, now {}); nothing \
+                     recorded",
+                    if local.is_present() {
+                        local
+                            .added_ids()
+                            .map(|id| id.hex())
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    } else {
+                        "<absent>".to_string()
+                    }
+                ));
+            }
+            let id = CommitId::try_from_hex(target)
+                .ok_or_else(|| format!("`{target}` is not a full commit id"))?;
+            jj_lib::git::get_git_backend(repo.store())
+                .map_err(|error| error.to_string())?
+                .import_head_commits([&id])
+                .map_err(|error| format!("import {target} into the store: {error}"))?;
+            let commit = repo
+                .store()
+                .get_commit(&id)
+                .map_err(|error| format!("read {target}: {error}"))?;
+            let mut tx = repo.start_transaction();
+            tx.repo_mut()
+                .add_heads(&[commit])
+                .await
+                .map_err(|error| format!("make {target} visible: {error}"))?;
+            tx.repo_mut()
+                .set_local_bookmark_target(RefName::new(branch), RefTarget::normal(id));
+            let stats = jj_lib::git::export_some_refs(tx.repo_mut(), |kind, symbol| {
+                matches!(kind, jj_lib::git::GitRefKind::Bookmark)
+                    && symbol.name == RefName::new(branch)
+            })
+            .map_err(|error| format!("export {branch}: {error}"))?;
+            if !stats.failed_bookmarks.is_empty() {
+                return Err(format!(
+                    "export refused {:?}; nothing recorded",
+                    stats.failed_bookmarks
+                ));
+            }
+            Ok::<_, String>(tx)
+        };
+        let tx = staged.await.map_err(OriginRecordError::BeforeCommit)?;
+        commit_origin_record(tx, description).await
+    })
+}
+
 /// Why [`record_origin_bookmarks`] did not report success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OriginRecordError {

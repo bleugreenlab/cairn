@@ -1555,8 +1555,12 @@ fn build_contribution_section(
             " End each round by filing `upstream_contribution` act `update`, which asks the \
              operator to fast-forward `{head_ref}` on origin to your branch's head: \
              write({{changes:[{{target:\"cairn://requests\",mode:\"append\",payload:{{kind:\"upstream_contribution\",act:\"update\",rationale:\"<what this round changed and why>\"}}}}]}}). \
-             Then end your turn. The issue stays open between rounds while upstream reviews {pr}.",
+             Then end your turn. The issue stays open between rounds while upstream reviews {pr}. \
+             If `update` is refused because someone pushed to `{head_ref}` during the round, \
+             merge it in with {call} (store-only, nothing is pushed), get the merged head \
+             reviewed, then file `update` again.",
             head_ref = target.head_ref,
+            call = crate::execution::contribution_branch::MERGE_ORIGIN_CALL,
         ));
     }
     section

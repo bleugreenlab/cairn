@@ -3872,13 +3872,19 @@ pub async fn merge_origin_into_branch(
         )
         .await?;
         let plan = crate::jj::in_place_blocking(|| {
-            crate::jj::plan_divergence_merge(&jj, &store, branch, &origin)
+            crate::jj::plan_divergence_merge(&jj, &store, branch, &origin, |store_side| {
+                format!(
+                    "Merge origin's `{branch}` into the store's\n\nThe store's {store_side} and \
+                     origin's {origin} each held commits the other lacked. This merge keeps both \
+                     and rewrites neither."
+                )
+            })
         });
         drop(guard);
         plan?
     };
     let (commit, store_side, sides) = match plan {
-        crate::jj::DivergenceMerge::OriginContainsStore => {
+        crate::jj::DivergenceMerge::OriginContainsStore { .. } => {
             drop(reservation);
             let taken =
                 crate::orchestrator::base_branch_sync::fast_forward_now(orch, project_id, branch)
@@ -3992,6 +3998,378 @@ pub async fn merge_origin_into_branch(
              the fast-forward."
         )),
     }
+}
+
+/// The stewarded form of [`merge_origin_into_branch`]: merge origin's copy of
+/// the upstream PR's head branch, which someone pushed to while this round
+/// held it, into the round's own `branch`, losing nothing and rewriting
+/// nothing, and push nothing.
+///
+/// Origin's copy of the round's own bookmark never exists, so what the round
+/// publishes to is the PR's `head_ref`. It is fetched into the contribution's
+/// observation ref (no `<head_ref>@origin`, no jj operation), merged with the
+/// round's tip as first parent and origin's as second, and the bookmark moves
+/// to the merge in the store alone, by compare-and-swap against the tip the
+/// plan read. Origin is written only by an operator-accepted `update`, which
+/// then fast-forwards from exactly the tip merged here.
+///
+/// Origin must still be the PR's head repository, as `adopt` and `update`
+/// require, so the branch fetched is the adopted PR's and no other fork's. The
+/// fetch lands in an observation ref private to this call, never the one an
+/// `adopt` of the next round may hold, and that private ref is deleted on
+/// every exit. The round must still stand both when the call starts and when
+/// the bookmark moves.
+pub async fn merge_pr_head_into_round(
+    orch: &Orchestrator,
+    project_id: &str,
+    job_id: &str,
+    branch: &str,
+    contribution: &crate::models::ContributionTarget,
+) -> Result<String, String> {
+    let db = owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let execution_id = crate::execution::contribution_branch::job_execution(&db, job_id)
+        .await?
+        .ok_or_else(|| format!("job {job_id} belongs to no execution; nothing was merged"))?;
+    round_stands(&db, contribution, &execution_id).await?;
+    let repo_path = load_project_repo_path(&orch.db, project_id)
+        .await?
+        .ok_or_else(|| "Cairn holds no repository path for this project".to_string())?;
+    let checkout = std::path::PathBuf::from(&repo_path);
+    let origin = tokio::task::spawn_blocking(move || {
+        crate::github::cli::OriginRepo::of_checkout(&checkout).map(|origin| origin.full_name())
+    })
+    .await
+    .map_err(|error| format!("the origin lookup worker did not finish: {error}"))??;
+    if !origin.eq_ignore_ascii_case(&contribution.head_repository) {
+        return Err(format!(
+            "origin is now {origin}, not {}, the head repository of {}; nothing was fetched or \
+             merged",
+            contribution.head_repository,
+            contribution.display()
+        ));
+    }
+    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    let observation = format!(
+        "{}-merge-{}",
+        contribution.contribution_id,
+        uuid::Uuid::new_v4().simple()
+    );
+    let (fetch_store, fetch_id, fetch_ref) = (
+        store.clone(),
+        observation.clone(),
+        contribution.head_ref.clone(),
+    );
+    let fetched =
+        crate::orchestrator::base_branch_sync::with_fetch_lock(orch, &store, || async move {
+            tokio::task::spawn_blocking(move || {
+                crate::jj::fetch_contribution_observation(&fetch_store, &fetch_id, &fetch_ref)
+            })
+            .await
+            .map_err(|error| format!("the fork fetch worker did not finish: {error}"))?
+        })
+        .await;
+    let answer = match fetched {
+        Err(error) => Err(format!("{error}; nothing was merged")),
+        Ok(None) => Err(format!(
+            "origin no longer has `{}`, so there is nothing to merge; nothing was written",
+            contribution.head_ref
+        )),
+        Ok(Some(tip)) => {
+            merge_observed_pr_head(
+                orch,
+                &db,
+                project_id,
+                &execution_id,
+                &store,
+                branch,
+                contribution,
+                &tip,
+            )
+            .await
+        }
+    };
+    let (cleanup_store, cleanup_id) = (store.clone(), observation);
+    match tokio::task::spawn_blocking(move || {
+        crate::jj::delete_contribution_observation(&cleanup_store, &cleanup_id)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::warn!(
+            "the observation of {} was not deleted: {error}",
+            contribution.display()
+        ),
+        Err(error) => log::warn!(
+            "the observation cleanup of {} did not finish: {error}",
+            contribution.display()
+        ),
+    }
+    answer
+}
+
+/// Refuse unless `execution_id` is the contribution's live round.
+async fn round_stands(
+    db: &LocalDb,
+    contribution: &crate::models::ContributionTarget,
+    execution_id: &str,
+) -> Result<(), String> {
+    use cairn_db::storage::upstream_contributions::{round_standing, RoundStanding};
+    let standing = round_standing(
+        db,
+        &contribution.contribution_id,
+        execution_id,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if matches!(standing, RoundStanding::Live) {
+        Ok(())
+    } else {
+        Err(format!(
+            "this round's execution {execution_id} no longer stewards {}, so nothing was merged \
+             or moved",
+            contribution.display()
+        ))
+    }
+}
+
+/// Run between a stewarded merge's plan and its install, so a test can move
+/// the round's bookmark in that window.
+#[cfg(test)]
+pub(crate) static BEFORE_ROUND_INSTALL: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_observed_pr_head(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    project_id: &str,
+    execution_id: &str,
+    store: &Path,
+    branch: &str,
+    contribution: &crate::models::ContributionTarget,
+    tip: &str,
+) -> Result<String, String> {
+    let head_ref = contribution.head_ref.as_str();
+    let origin_name = contribution.head_repository.as_str();
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let reservation = orch
+        .reserve_branches(
+            store,
+            &[branch],
+            "merge the stewarded PR's head",
+            crate::orchestrator::STORE_LOCK_TIMEOUT,
+        )
+        .await?;
+    let plan = {
+        let guard = orch
+            .acquire_jj_store_lock(
+                store,
+                crate::orchestrator::StoreLockClass::Foreground,
+                format!("plan the merge of origin's {head_ref} into {branch}"),
+            )
+            .await;
+        guard
+            .branch_write_permit(
+                db,
+                &reservation,
+                project_id,
+                branch,
+                crate::orchestrator::BatchAdmission::None,
+            )
+            .await?;
+        let fence_db = recovery_fence_db(orch, store).await;
+        crate::orchestrator::branch_recovery::refuse_if_fenced(
+            &fence_db,
+            store,
+            &[branch],
+            &format!("Merging origin's `{head_ref}`"),
+        )
+        .await?;
+        let plan = crate::jj::in_place_blocking(|| {
+            crate::jj::plan_divergence_merge(&jj, store, branch, tip, |round| {
+                format!(
+                    "Merge {origin_name}'s {head_ref} ({}) into this round\n\nThe round's {round} \
+                     and {origin_name}'s {head_ref} at {tip} each held commits the other lacked. \
+                     This merge keeps both and rewrites neither.",
+                    short(tip)
+                )
+            })
+        });
+        drop(guard);
+        plan?
+    };
+    let (expected, target, merged) = match plan {
+        crate::jj::DivergenceMerge::StoreContainsOrigin { local } => {
+            return Ok(format!(
+                "This round's `{}` already contains origin's `{head_ref}` at `{}`, so there is \
+                 nothing to merge; file `update` once its head is approved.",
+                short(&local),
+                short(tip)
+            ));
+        }
+        crate::jj::DivergenceMerge::OriginContainsStore { sides } => {
+            let [local] = sides.as_slice() else {
+                return Err(conflicted_round(branch, &sides));
+            };
+            (local.clone(), tip.to_string(), false)
+        }
+        crate::jj::DivergenceMerge::Conflicted {
+            store: round,
+            paths,
+            ..
+        } => {
+            return Err(format!(
+                "Merging origin's `{head_ref}` ({}) into this round's {} conflicts in {}, so \
+                 nothing was written, pushed or moved. Cairn writes only a clean merge, and a \
+                 merge made by hand in a checkout is published as one ordinary commit, which \
+                 still would not descend from origin's tip. Either change this round so it no \
+                 longer touches those paths differently from origin and run `merge-origin` \
+                 again, or end this round without filing `update`: the next round adopts \
+                 origin's new tip and redoes the work on it.",
+                short(tip),
+                short(&round),
+                paths
+                    .iter()
+                    .map(|path| format!("`{path}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        crate::jj::DivergenceMerge::Unmergeable { versions } => {
+            return Err(conflicted_round(branch, &versions));
+        }
+        crate::jj::DivergenceMerge::Merge {
+            commit,
+            store: round,
+            sides,
+            ..
+        } => {
+            if sides.as_slice() != [round.clone()] {
+                return Err(conflicted_round(branch, &sides));
+            }
+            (round, commit, true)
+        }
+    };
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_ROUND_INSTALL.lock().unwrap().take() {
+        hook();
+    }
+    {
+        let guard = orch
+            .acquire_jj_store_lock(
+                store,
+                crate::orchestrator::StoreLockClass::Foreground,
+                format!("move {branch} to origin's {head_ref}"),
+            )
+            .await;
+        guard
+            .branch_write_permit(
+                db,
+                &reservation,
+                project_id,
+                branch,
+                crate::orchestrator::BatchAdmission::None,
+            )
+            .await?;
+        // The round may have ended while the merge was planned; one that no
+        // longer stands moves nothing.
+        round_stands(db, contribution, execution_id).await?;
+        let (move_jj, move_store, move_branch, move_expected, move_target, move_tip) = (
+            jj.clone(),
+            store.to_path_buf(),
+            branch.to_string(),
+            expected.clone(),
+            target.clone(),
+            tip.to_string(),
+        );
+        let (guard, ()) = orch
+            .bracket_store_mutation(
+                guard,
+                Some(&reservation),
+                db.clone(),
+                project_id,
+                move || {
+                    crate::jj::advance_local_bookmark(
+                        &move_jj,
+                        &move_store,
+                        &move_branch,
+                        &move_expected,
+                        &move_target,
+                        &[&move_tip],
+                    )
+                },
+            )
+            .await
+            .map_err(|error| format!("{error}; nothing was moved or pushed"))?;
+        drop(guard);
+    }
+    drop(reservation);
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        refresh_residencies_for_branch(orch, db, project_id, branch, &target),
+    )
+    .await
+    .is_err()
+    {
+        log::warn!("refreshing `{branch}`'s checkouts to {target} did not finish in 30s");
+    }
+    if !merged {
+        return Ok(format!(
+            "Origin's `{head_ref}` `{}` already contained this round's `{}`, so the round now \
+             equals origin's tip and has nothing to push. Nothing was rebased, dropped or \
+             pushed.",
+            short(tip),
+            short(&expected)
+        ));
+    }
+    let reviewer = crate::execution::review_verdicts::round_reviewer(db, execution_id, branch)
+        .await
+        .ok()
+        .flatten();
+    let key = db
+        .query_opt_text(
+            "SELECT key FROM projects WHERE id = ?1",
+            (project_id.to_string(),),
+        )
+        .await
+        .ok()
+        .flatten();
+    let beyond = key
+        .map(|key| {
+            format!(
+                " (what the round adds beyond origin's tip is \
+                 cairn://p/{key}/vcs/diff?from={tip}&to={target})"
+            )
+        })
+        .unwrap_or_default();
+    let review = match reviewer {
+        Some(reviewer) => format!(
+            "message {reviewer} for a review of `{}`{beyond}",
+            short(&target)
+        ),
+        None => format!("have the round's review read `{}`{beyond}", short(&target)),
+    };
+    Ok(format!(
+        "Merged origin's `{head_ref}` `{}` into this round's `{}` as `{}` (first parent the \
+         round's, second origin's). Nothing was rebased, dropped or pushed; origin is unchanged \
+         and moves only when the operator accepts `update`. The head your review approved is no \
+         longer the head: {review}, then file `update`.",
+        short(tip),
+        short(&expected),
+        short(&target)
+    ))
+}
+
+fn conflicted_round(branch: &str, versions: &[String]) -> String {
+    format!(
+        "`{branch}` holds several versions in the store ({}), so no single merge into it is \
+         defined. Settle the store's conflicted name on this page first; nothing was written or \
+         moved.",
+        versions.join(", ")
+    )
 }
 
 /// Tell the owners of `branch` ([`branch_owners`]) something about it, once

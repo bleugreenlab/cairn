@@ -141,10 +141,12 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
         let (old, head, upstream) = (expected_old.clone(), new_head.clone(), upstream_tip.clone());
         let default = repo.upstream_default.clone();
         let key = repo.key.clone();
+        let head_ref = branch.clone();
         blocking("commit read", move || {
             read_round(
                 &checkout,
                 &key,
+                &head_ref,
                 &old,
                 &head,
                 upstream.as_deref(),
@@ -271,9 +273,11 @@ struct Round {
 /// Read the round from the checkout. Refuses a head that does not descend
 /// from origin's tip, and a provisional identifier the project's declared
 /// rules would have bound.
+#[allow(clippy::too_many_arguments)]
 fn read_round(
     checkout: &Path,
     project_key: &str,
+    head_ref: &str,
     old: &str,
     head: &str,
     upstream: Option<&str>,
@@ -283,11 +287,14 @@ fn read_round(
     let new_tree = git(checkout, &["rev-parse", &format!("{head}^{{tree}}")])?;
     if !is_ancestor(checkout, old, head) {
         return Err(format!(
-            "this round's head {} does not descend from origin's tip {}: Cairn pushes only a \
-             fast-forward, so this cannot be accepted. Merge origin's tip into the round's \
-             branch and file `update` again",
+            "this round's head {} does not descend from origin's tip {} (someone pushed to \
+             `{head_ref}` since the round adopted it): Cairn pushes only a fast-forward, so this \
+             cannot be accepted. Merge origin's tip into the round with\n\n{}\n\nwhich writes one \
+             two-parent merge in the store and pushes nothing. The merged head needs a fresh \
+             review before `update` is filed again.",
             short(head),
-            short(old)
+            short(old),
+            crate::execution::contribution_branch::MERGE_ORIGIN_CALL
         ));
     }
     let base = match upstream {

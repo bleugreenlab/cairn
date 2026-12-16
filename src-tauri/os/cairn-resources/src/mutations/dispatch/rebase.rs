@@ -130,7 +130,8 @@ fn parse_rebase_action(payload: &serde_json::Value) -> Result<RebaseAction<'_>, 
         if let Some(key) = present_key(payload, &REPLAY_AND_FAST_FORWARD_KEYS) {
             return Err(format!(
                 "payload.{key} does not apply to action:'merge-origin', which merges origin's \
-                 copy of this node's own branch into the store's and takes nothing else"
+                 copy of this node's own branch (or, for a stewarding round, of its PR's head \
+                 branch) into the store's and takes nothing else"
             ));
         }
         return Ok(RebaseAction::MergeOrigin);
@@ -1338,7 +1339,40 @@ async fn dispatch_action(
                     )
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-                    if dry_run {
+                    let contribution =
+                        cairn_core::internal::execution::contribution_branch::job_contribution(
+                            &db,
+                            &rows.job_id,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                    if let Some(contribution) = contribution {
+                        if dry_run {
+                            format!(
+                                "Would merge origin's `{}` (the stewarded PR's head) into this \
+                                 round's `{branch}` with one two-parent merge in the store; \
+                                 nothing is pushed",
+                                contribution.head_ref
+                            )
+                        } else {
+                            let project_id =
+                                cairn_core::internal::callback::run_context::project_id_by_key(
+                                    &orch.db.local,
+                                    project,
+                                )
+                                .await
+                                .map_err(|error| build_failure(index, item, error))?;
+                            cairn_core::internal::orchestrator::base_advance::merge_pr_head_into_round(
+                                orch,
+                                &project_id,
+                                &rows.job_id,
+                                &branch,
+                                &contribution,
+                            )
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?
+                        }
+                    } else if dry_run {
                         format!(
                             "Would merge origin's copy of `{branch}` into the store's with one \
                              two-parent merge, push it to origin as a fast-forward, and take it \
@@ -2286,7 +2320,7 @@ mod tests {
         );
         for (payload, expected) in [
             (serde_json::json!({"action": "undo"}), "payload.action must be 'replay', 'fast-forward-from-origin', 'merge-origin', 'repair', 'regenerate', 'rebuild', 'catch-up-mode', 'mark-reviewed' or 'dismiss-acceptance', got 'undo'"),
-            (serde_json::json!({"action": "merge-origin", "branch": "base"}), "payload.branch does not apply to action:'merge-origin', which merges origin's copy of this node's own branch into the store's and takes nothing else"),
+            (serde_json::json!({"action": "merge-origin", "branch": "base"}), "payload.branch does not apply to action:'merge-origin', which merges origin's copy of this node's own branch (or, for a stewarding round, of its PR's head branch) into the store's and takes nothing else"),
             (serde_json::json!({"action": "replay", "branch": "base"}), "payload.branch applies only to fast-forward-from-origin"),
             (serde_json::json!({"action": "replay", "resolution": "ours"}), "payload.resolution must be 'take-committed-tip' when provided"),
             (serde_json::json!({"action": "replay", "cancel_holding_batch": "yes"}), "payload.cancel_holding_batch is true or false"),

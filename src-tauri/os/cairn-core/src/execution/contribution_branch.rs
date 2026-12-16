@@ -26,6 +26,12 @@ use crate::storage::LocalDb;
 /// every refused replay of a contribution branch says.
 pub const AWAITING_ADOPTION: &str = "awaiting the operator's adopt acceptance";
 
+/// The one call that merges a stewarded PR's moved head into its round
+/// (`cairn:~/rebase` `merge-origin`), as the `update` refusal and the rebase
+/// page both print it.
+pub const MERGE_ORIGIN_CALL: &str =
+    "write({changes:[{target:\"cairn:~/rebase\",mode:\"patch\",payload:{action:\"merge-origin\"}}]})";
+
 /// The fork tip the operator's accepted `adopt` act fixed for one round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdoptedTip {
@@ -95,7 +101,7 @@ async fn job_upstream_use(db: &LocalDb, job_id: &str) -> Result<Option<UpstreamB
     .map_err(|error| format!("load the job's upstream use: {error}"))
 }
 
-async fn job_execution(db: &LocalDb, job_id: &str) -> Result<Option<String>, String> {
+pub(crate) async fn job_execution(db: &LocalDb, job_id: &str) -> Result<Option<String>, String> {
     Ok(db
         .query_opt_text(
             "SELECT COALESCE(execution_id, '') FROM jobs WHERE id = ?1",

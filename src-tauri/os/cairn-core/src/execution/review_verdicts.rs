@@ -282,13 +282,14 @@ fn no_verdict_recipe(head: &str) -> Gate {
     ))
 }
 
-async fn missing_verdict(
+/// The node of the round's review on `branch`, newest first, and whether it
+/// has reached its round limit; `None` before it has run.
+async fn round_review_conn(
     conn: &TrackedConnection,
     execution_id: &str,
     node: &crate::models::RecipeNode,
     branch: &str,
-    head: &str,
-) -> Result<Gate, DbError> {
+) -> Result<Option<(String, bool)>, DbError> {
     let mut rows = conn
         .query(
             "SELECT id, rounds_stopped_at IS NOT NULL FROM jobs
@@ -297,11 +298,56 @@ async fn missing_verdict(
             (execution_id, node.id.as_str(), branch),
         )
         .await?;
-    let next = if let Some(row) = rows.next().await? {
-        let reviewer_node = crate::jobs::queries::home_uri_for_job_conn(conn, &row.text(0)?)
-            .await?
-            .unwrap_or_else(|| node.name.clone());
-        next_round(&reviewer_node, row.i64(1)? != 0)
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let (job_id, stopped) = (row.text(0)?, row.i64(1)? != 0);
+    drop(rows);
+    let reviewer_node = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id)
+        .await?
+        .unwrap_or_else(|| node.name.clone());
+    Ok(Some((reviewer_node, stopped)))
+}
+
+/// The node whose verdict gates `branch`'s `update` in `execution_id`, once
+/// that review has run.
+pub async fn round_reviewer(
+    db: &LocalDb,
+    execution_id: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    let (execution_id, branch) = (execution_id.to_string(), branch.to_string());
+    db.read(|conn| {
+        let (execution_id, branch) = (execution_id.clone(), branch.clone());
+        Box::pin(async move {
+            let Some(snapshot) =
+                cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?
+            else {
+                return Ok(None);
+            };
+            let Some(node) = verdict_node_conn(conn, &snapshot).await? else {
+                return Ok(None);
+            };
+            Ok(round_review_conn(conn, &execution_id, node, &branch)
+                .await?
+                .map(|(reviewer, _)| reviewer))
+        })
+    })
+    .await
+    .map_err(|error| format!("The round's review could not be resolved: {error}"))
+}
+
+async fn missing_verdict(
+    conn: &TrackedConnection,
+    execution_id: &str,
+    node: &crate::models::RecipeNode,
+    branch: &str,
+    head: &str,
+) -> Result<Gate, DbError> {
+    let next = if let Some((reviewer_node, stopped)) =
+        round_review_conn(conn, execution_id, node, branch).await?
+    {
+        next_round(&reviewer_node, stopped)
     } else {
         format!(
             "Hand off to the recipe's {} node and wait for it to review this head, then file again.",
