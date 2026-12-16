@@ -331,6 +331,10 @@ const OPERATIONAL: &[&str] = &[
     "job_presence",
     "job_repls",
     "job_terminals",
+    // Agent-written JavaScript cell state, which can hold anything a cell
+    // computed; a preview's cells start with none.
+    "js_cell_state",
+    "js_cell_state_owners",
     "landing_allocations",
     "machine_service_launches",
     "main_cadence_backstop",

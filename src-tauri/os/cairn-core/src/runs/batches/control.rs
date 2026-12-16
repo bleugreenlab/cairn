@@ -48,7 +48,17 @@ pub enum NestedAnswer {
     InlineThenHandle,
     /// With the batch's handle as soon as the batch is prepared.
     HandleAtOnce,
+    /// Inline to a JavaScript cell's deadline, then with the batch's handle.
+    /// Whatever ends the call first (the window, the cell's cancellation or
+    /// its time running out), the batch is detached rather than cancelled or
+    /// capped, so admitted work reports its late outcome to the job
+    /// ([`crate::runs::inline_child`]).
+    InlineChild,
 }
+
+/// Why a JavaScript cell's child run answered with its handle.
+pub const INLINE_CHILD_DETACHED: &str =
+    "it runs inside a JavaScript cell's call, which cannot suspend for it";
 
 /// Why a nested run that outlived its window answered with its handle.
 pub const NESTED_IN_WRITE: &str =
@@ -184,6 +194,10 @@ pub struct BatchControl {
     /// call of its own: its call never parks, and one that answers with its
     /// handle at once goes to the background ([`NestedAnswer`]).
     pub nested: std::sync::OnceLock<NestedAnswer>,
+    /// Held for the batch's whole life when it is a JavaScript cell's child
+    /// call, so a crossing it raises after the cell has ended is still
+    /// withdrawn rather than parked on its caller's turn.
+    pub inline_child: std::sync::OnceLock<crate::runs::inline_child::InlineChildMark>,
     /// The call answered with the batch's handle, and the batch runs on.
     pub answered_detached: std::sync::atomic::AtomicBool,
     /// The `Adjusted:` lines the call's grammar wrote. An item that suspends
@@ -433,6 +447,7 @@ impl BatchControl {
             steered_by: std::sync::Mutex::new(None),
             steered: tokio::sync::Notify::new(),
             nested: std::sync::OnceLock::new(),
+            inline_child: std::sync::OnceLock::new(),
             answered_detached: std::sync::atomic::AtomicBool::new(false),
             call_notes: std::sync::OnceLock::new(),
             next_runner_hold: std::sync::Mutex::new(None),

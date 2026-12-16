@@ -1432,7 +1432,9 @@ pub async fn handle_read_file(orch: &Orchestrator, request: &McpCallbackRequest)
             .saturating_sub(framing);
             crate::handlers::read::view::render_segment_bounded(segment, meter, byte_ceiling).text
         }
-        Produced::Suspended(message) | Produced::Declined(message) => message,
+        Produced::Suspended(message)
+        | Produced::Declined(message)
+        | Produced::Effectful(message) => message,
     }
 }
 
@@ -1522,7 +1524,7 @@ pub(crate) async fn produce_file_segment_with(
             use cairn_core::internal::authorization::fence;
             match fence::resolve_run_fence(orch, request).await {
                 fence::RunFenceResolution::Resolved(run_id, fence_mode) => {
-                    if fence_ask == super::FenceAsk::Decline {
+                    if fence_ask != super::FenceAsk::Ask {
                         let grantee = cairn_core::internal::authorization::containment_grants::Grantee::for_call(
                             orch, &run_id, request,
                         )
@@ -2993,7 +2995,7 @@ mod tests {
         };
         match produce_file_segment(orch, &grep_request(worktree), &payload).await {
             Produced::Segment(seg) => seg,
-            Produced::Suspended(_) | Produced::Declined(_) => {
+            Produced::Suspended(_) | Produced::Declined(_) | Produced::Effectful(_) => {
                 panic!("unexpected fence suspension")
             }
         }

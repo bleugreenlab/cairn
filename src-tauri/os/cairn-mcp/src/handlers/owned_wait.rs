@@ -138,6 +138,87 @@ pub async fn handle_owned_wait(
     with_wait_adjustments(answer, &own)
 }
 
+/// What a `waitFor` a JavaScript cell made came to. None of them is a
+/// suspension: nothing is armed, so nothing resumes later.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InlineChildWait {
+    /// The condition fired inside the cell's time: the wait's own answer.
+    Fired(String),
+    /// Refused before anything was armed or watched.
+    Refused(String),
+    /// The cell's time ran out first; nothing was armed.
+    Expired(String),
+}
+
+/// Where an inline wait that cannot finish in its cell sends the agent.
+const INLINE_WAIT_ALTERNATIVE: &str = "Wait with a top-level `run` waitFor item instead, which suspends the turn until the condition fires.";
+
+/// Serve `wait` for a JavaScript cell's child call: the same normalization,
+/// condition and trigger as [`handle_owned_wait`]'s inline phase, held to the
+/// cell's deadline. It never arms an `agent_waits` row, never claims a tool
+/// use, and never registers as a steerable call: the cell's own call is the
+/// one its turn sees. A duration that cannot end inside the cell's time is
+/// refused before anything is watched.
+pub async fn handle_inline_child_wait(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    wait: &WaitFor,
+    inline: cairn_core::internal::runs::inline_child::InlineChild,
+) -> InlineChildWait {
+    let (served, note) = clamp_wait_duration(wait);
+    let mut own: Vec<_> = note.into_iter().collect();
+    let (ctx, db) =
+        match cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return InlineChildWait::Refused(error),
+        };
+    let created = chrono::Utc::now().timestamp_millis();
+    let (condition, deadline, adjustment) =
+        match normalize(orch, request, &db, &ctx.job_id, &served, created).await {
+            Ok(value) => value,
+            Err(error) => return InlineChildWait::Refused(error),
+        };
+    own.extend(adjustment);
+    let remaining = inline.remaining();
+    if let Some(deadline) = deadline {
+        let wanted = u64::try_from(deadline - created).unwrap_or_default();
+        if u128::from(wanted) > remaining.as_millis() {
+            return InlineChildWait::Refused(format!(
+                "A {wanted}ms wait cannot end inside this JavaScript cell, which has {}ms left. {INLINE_WAIT_ALTERNATIVE}",
+                remaining.as_millis()
+            ));
+        }
+    }
+    let label = condition.label();
+    let record = Record {
+        id: cairn_common::ids::mint_child(&ctx.run_id),
+        job_id: ctx.job_id,
+        session_id: durable_suspend::run_session(&db, &ctx.run_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        turn_id: orch
+            .process_state
+            .get_current_turn_id(&ctx.run_id)
+            .unwrap_or_default(),
+        run_id: ctx.run_id,
+        tool_use_id: String::new(),
+        condition,
+        deadline,
+        created,
+    };
+    match tokio::time::timeout_at(inline.deadline(), trigger(orch.clone(), db, record)).await {
+        Ok(Ok(result)) => InlineChildWait::Fired(with_wait_adjustments(result, &own)),
+        Ok(Err(error)) => InlineChildWait::Refused(error),
+        Err(_) => InlineChildWait::Expired(format!(
+            "The wait ({label}) had not fired when this JavaScript cell's time ran out. Nothing was armed, so nothing resumes it. {INLINE_WAIT_ALTERNATIVE}"
+        )),
+    }
+}
+
 /// `answer` carrying the adjustments made to its wait: an `adjusted` field on a
 /// JSON answer, `Adjusted:` lines after any other. A suspension hand-off is
 /// left whole, because the transcript recognises it only by its exact text;

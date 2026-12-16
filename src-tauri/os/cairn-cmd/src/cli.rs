@@ -386,7 +386,11 @@ pub(crate) async fn run_cli_read(
         print_unreachable_callback(&callback_url);
         return 1;
     }
-    cli_read(&build_cli_client(callback_url), ReadFileInput { paths }).await
+    cli_read(
+        &build_cli_client(callback_url),
+        ReadFileInput::for_paths(paths),
+    )
+    .await
 }
 
 async fn cli_read(client: &CairnMcpServer, input: ReadFileInput) -> i32 {
@@ -2091,9 +2095,7 @@ mod tests {
                 cwd: "/repo".into(),
             },
         );
-        let read = ReadFileInput {
-            paths: vec!["cairn:~/todos".into()],
-        };
+        let read = ReadFileInput::for_paths(vec!["cairn:~/todos".into()]);
         assert_eq!(cli_read(&client, read).await, 2);
         let change = parse_change_input(
             r#"{"changes":[{"target":"cairn:~/todos","mode":"append","payload":{"todos":[{"content":"x","status":"pending"}]}}]}"#,

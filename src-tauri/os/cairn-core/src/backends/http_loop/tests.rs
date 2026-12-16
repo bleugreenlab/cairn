@@ -3,7 +3,7 @@ use super::persist::{
 };
 use super::tools::{
     collapse_envelope_text, model_callback_request, prepare_tool_call, render_tool_result,
-    PreparedCall,
+    text_only_cell_result, PreparedCall,
 };
 use super::{HttpUsageExt, TurnToolCall, TurnUsage};
 use crate::agent_process::stream::{TokenCounts, TranscriptEvent};
@@ -59,6 +59,26 @@ fn collapse_envelope_text_extracts_run_text_and_drops_images() {
     };
     let json = serde_json::to_string(&envelope).unwrap();
     assert_eq!(collapse_envelope_text(json), "=== look ===\nAX tree");
+}
+
+#[test]
+fn native_cells_preserve_completion_status_when_projecting_text() {
+    for js_failed in [false, true] {
+        let cell = cairn_common::js_call::CellEnvelope {
+            text: "emitted text".into(),
+            images: vec![],
+            js_failed,
+        };
+        let raw = serde_json::to_string(&cell).unwrap();
+        assert_eq!(
+            text_only_cell_result(raw),
+            ("emitted text".into(), js_failed)
+        );
+    }
+    assert_eq!(
+        text_only_cell_result("refused".into()),
+        ("refused".into(), true)
+    );
 }
 
 #[test]
@@ -147,6 +167,8 @@ fn every_verb_the_loop_dispatches_is_stamped_model_facing() {
     let call = tool_call("read", "{}");
     for (verb, payload, tool) in [
         ("read", json!({"paths": ["file:a"]}), "read_batch"),
+        ("read", json!({"js": "return 1;"}), "read_batch"),
+        ("run", json!({"js": "return 1;"}), "run"),
         ("read", json!({"uri": "file:a"}), "read"),
         ("write", json!({"changes": []}), "write"),
         ("run", json!({"commands": [{"command": "true"}]}), "run"),
@@ -158,6 +180,20 @@ fn every_verb_the_loop_dispatches_is_stamped_model_facing() {
         assert_eq!(request.cwd, "/work");
         assert_eq!(request.tool_use_id.as_deref(), Some("call-1"));
     }
+}
+
+#[test]
+fn a_truncated_native_read_cell_is_not_repaired_and_run() {
+    let call = tool_call("read", r#"{"js": "return 1;""#);
+    assert!(matches!(
+        prepare_tool_call(&call, true),
+        PreparedCall::Reject(_)
+    ));
+    let call = tool_call("read", r#"{"js": "return 1;"}"#);
+    assert!(matches!(
+        prepare_tool_call(&call, false),
+        PreparedCall::Dispatch { .. }
+    ));
 }
 
 #[test]
@@ -402,6 +438,7 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
             reminders: vec![],
             refusal: None,
         },
+        false,
         "openrouter",
     )
     .unwrap();

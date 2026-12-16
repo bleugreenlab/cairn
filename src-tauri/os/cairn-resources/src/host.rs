@@ -287,6 +287,21 @@ impl ResourcePort for ResourcesHost {
         Box::pin(crate::open_thread_store(orch, project, home))
     }
 
+    fn read_typed_sql<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        request: &'a McpCallbackRequest,
+        read: &'a cairn_core::internal::resource_support::sql_values::TypedSqlRead,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            cairn_core::internal::resource_support::sql_values::TypedSqlRows,
+            cairn_core::internal::resource_support::sql_values::TypedSqlError,
+        >,
+    > {
+        Box::pin(crate::read_typed_sql(orch, request, read))
+    }
+
     fn configured_conversations<'a>(
         &'a self,
         orch: &'a Orchestrator,

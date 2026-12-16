@@ -246,6 +246,24 @@ pub fn tool_result_blocks(
         .collect()
 }
 
+pub fn js_cell_result(content: &str, reminders: &[String]) -> CallToolResult {
+    match serde_json::from_str::<cairn_common::js_call::CellEnvelope>(content) {
+        Ok(envelope) => {
+            let blocks = tool_result_blocks(envelope.text, envelope.images, reminders);
+            if envelope.js_failed {
+                CallToolResult::error(blocks)
+            } else {
+                CallToolResult::success(blocks)
+            }
+        }
+        Err(_) => CallToolResult::error(tool_result_blocks(
+            content.to_owned(),
+            Vec::new(),
+            reminders,
+        )),
+    }
+}
+
 pub fn assemble_reminders(content: String, reminders: &[String]) -> String {
     cairn_common::delivery::assemble_reminders(content, reminders)
 }
@@ -1570,6 +1588,19 @@ mod tests {
 
     fn image(data: &str) -> cairn_common::read::ImageBlock {
         cairn_common::read::ImageBlock::inline("image/png", data)
+    }
+
+    #[test]
+    fn a_failed_cell_delivers_its_emissions_in_order() {
+        let cell = cairn_common::js_call::CellEnvelope {
+            text: "before\nafter".into(),
+            images: vec![image("a").placed_at("before".len())],
+            js_failed: true,
+        };
+        let raw = serde_json::to_string(&cell).unwrap();
+        let result = js_cell_result(&raw, &[]);
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(shape(&result.content), ["T:before", "I:a", "T:after"]);
     }
 
     #[test]

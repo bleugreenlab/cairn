@@ -139,6 +139,17 @@ fn tools_are_advertised_in_this_protocols_own_wrapper() {
     );
     let tools = body["tools"].as_array().expect("tools is an array");
     assert_eq!(tools[1]["input_schema"]["required"][0], json!("changes"));
+    for tool in tools {
+        let schema = &tool["input_schema"];
+        assert_eq!(schema["type"], json!("object"));
+        for combinator in ["oneOf", "allOf", "anyOf"] {
+            assert!(
+                schema.get(combinator).is_none(),
+                "{} has unsupported root schema keyword {combinator}",
+                tool["name"],
+            );
+        }
+    }
 }
 
 #[test]

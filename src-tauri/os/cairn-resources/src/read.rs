@@ -666,6 +666,8 @@ fn slow_read_hint(
 
 use cairn_core::internal::resource_support::sql_policy;
 
+pub(crate) mod typed_sql;
+
 /// Why one SQL read produced no page.
 enum SqlReadFailure {
     /// The request was refused before it ran: a bad parameter, or a statement
@@ -1349,6 +1351,58 @@ pub async fn read_cairn_resource(
     }
 }
 
+/// The resource a read's query-free identity names, resolved against its
+/// requester.
+struct ReadTarget {
+    /// The canonical identity read.
+    identity: String,
+    /// The current address of a thread the identity named by a retired path.
+    migrated_annotation: Option<String>,
+    resource: CairnResource,
+}
+
+/// Resolve `identity` as every read of it is resolved: home- and
+/// project-relative forms against the requester, a migrated thread path to
+/// its thread, and a thread descendant to the node resource it is.
+async fn resolve_read_target(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    identity: &str,
+) -> Result<ReadTarget, String> {
+    let identity = resolve_home_relative_resource_uri(&orch.db, request, identity).await?;
+
+    let routed_for_alias = match identity
+        .strip_prefix("cairn://p/")
+        .and_then(|rest| rest.split('/').next())
+    {
+        Some(project) => orch.db.for_project(project).await,
+        None => orch.db.local.clone(),
+    };
+    let (identity, migrated_annotation) =
+        match super::threads::resolve_migrated_thread_uri(&routed_for_alias, &identity).await? {
+            Some((resolved, canonical)) => (resolved, Some(canonical)),
+            None => (identity, None),
+        };
+
+    let resource = cairn_uri::classify_uri(&identity).map_err(|refusal| {
+        cairn_mcp::handlers::resources::unparsed_uri_refusal(&identity, &refusal)
+    })?;
+
+    // A thread descendant IS a node-family resource. Normalizing here — before
+    // the affordance block is computed and before dispatch — is what makes every
+    // node renderer, contract entry, and affordance block apply to a thread
+    // unchanged, instead of the thread read path reimplementing each one and
+    // drifting from the write path's copy. This is the same call the write
+    // dispatcher makes, so the two can no longer disagree about what a thread
+    // sub-path means.
+    let resource = cairn_uri::delegate_thread_descendant(resource)?;
+    Ok(ReadTarget {
+        identity,
+        migrated_annotation,
+        resource,
+    })
+}
+
 /// Resolve a `cairn://` resource into a [`RenderedResource`]: separated content
 /// and affordance with natural-unit metadata. Owns all universal query handling;
 /// `offset`/`limit` are consumed here so the per-resource renderers only ever
@@ -1389,46 +1443,13 @@ pub async fn produce_cairn_resource(
         }
     };
 
-    let identity =
-        match resolve_home_relative_resource_uri(&orch.db, request, &split.identity).await {
-            Ok(identity) => identity,
-            Err(error) => return RenderedResource::failed(error, None),
-        };
-
-    let routed_for_alias = match identity
-        .strip_prefix("cairn://p/")
-        .and_then(|rest| rest.split('/').next())
-    {
-        Some(project) => orch.db.for_project(project).await,
-        None => orch.db.local.clone(),
-    };
-    let (identity, migrated_annotation) =
-        match super::threads::resolve_migrated_thread_uri(&routed_for_alias, &identity).await {
-            Ok(Some((resolved, canonical))) => (resolved, Some(canonical)),
-            Ok(None) => (identity, None),
-            Err(error) => return RenderedResource::failed(error, None),
-        };
-
-    let resource = match cairn_uri::classify_uri(&identity) {
-        Ok(r) => r,
-        Err(refusal) => {
-            return RenderedResource::failed(
-                cairn_mcp::handlers::resources::unparsed_uri_refusal(&identity, &refusal),
-                None,
-            )
-        }
-    };
-
-    // A thread descendant IS a node-family resource. Normalizing here — before
-    // the affordance block is computed and before dispatch — is what makes every
-    // node renderer, contract entry, and affordance block apply to a thread
-    // unchanged, instead of the thread read path reimplementing each one and
-    // drifting from the write path's copy. This is the same call the write
-    // dispatcher makes, so the two can no longer disagree about what a thread
-    // sub-path means.
-    let resource = match cairn_uri::delegate_thread_descendant(resource) {
-        Ok(resource) => resource,
-        Err(refusal) => return RenderedResource::failed(refusal, None),
+    let ReadTarget {
+        identity,
+        migrated_annotation,
+        resource,
+    } = match resolve_read_target(orch, request, &split.identity).await {
+        Ok(target) => target,
+        Err(error) => return RenderedResource::failed(error, None),
     };
 
     if matches!(
@@ -6546,7 +6567,7 @@ mod tests {
         assert!(garbled.failed, "{}", garbled.content);
     }
 
-    async fn db_projection_orch() -> (Orchestrator, tempfile::TempDir) {
+    pub(super) async fn db_projection_orch() -> (Orchestrator, tempfile::TempDir) {
         use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
         use cairn_core::internal::services::testing::TestServicesBuilder;

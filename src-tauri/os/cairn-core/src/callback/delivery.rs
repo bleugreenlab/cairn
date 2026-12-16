@@ -29,6 +29,10 @@ pub struct Delivery {
     /// Copied under the lock and never held across an await, a database
     /// call or formatting.
     snapshot: std::sync::Mutex<WriteSnapshot>,
+    /// The host serves this delivery as a call made from inside another
+    /// call's JavaScript cell ([`Delivery::inline_child`]). Only the host sets
+    /// it, when it builds the child's delivery; no payload reaches it.
+    inline_child: bool,
 }
 
 const DELIVERY_PREPARING: u8 = 0;
@@ -143,6 +147,26 @@ impl Delivery {
         let delivery = Self::default();
         let _ = delivery.started.set(std::time::Instant::now());
         std::sync::Arc::new(delivery)
+    }
+
+    /// The delivery of one call a JavaScript cell makes, answered to that cell
+    /// by `deadline`. The cell is the only party waiting on it: no provider
+    /// turn resumes with its result, so a wait beneath it is held inline up to
+    /// `deadline` and then withdrawn, never parked durably
+    /// ([`serving_inline_child`]).
+    pub fn inline_child(deadline: std::time::Instant) -> std::sync::Arc<Self> {
+        let delivery = Self {
+            inline_child: true,
+            ..Self::default()
+        };
+        let _ = delivery.started.set(std::time::Instant::now());
+        let _ = delivery.deadline.set(deadline);
+        std::sync::Arc::new(delivery)
+    }
+
+    /// Whether this is a JavaScript cell's child call ([`Delivery::inline_child`]).
+    pub fn is_inline_child(&self) -> bool {
+        self.inline_child
     }
 
     /// A delivery its transport started `ago`, so a test can reach a long
@@ -516,16 +540,35 @@ pub fn begin_delivery_effect() -> bool {
 /// own deadline for the current delivery could answer first. The wait keeps
 /// `ANSWER_RESERVE` before that deadline to park and reply, so a prompt is
 /// never left open behind a deadline answer that called the write unapplied.
-/// With no raced delivery, `budget` unchanged.
+/// With no raced delivery, `budget` unchanged. A JavaScript cell's child call
+/// neither parks nor replies over a transport: it waits for all of its room
+/// instead of `budget`, keeping only [`INLINE_CHILD_RESERVE`] to withdraw.
 pub fn inline_wait_budget(budget: std::time::Duration) -> std::time::Duration {
-    let Some(deadline) = current_delivery().and_then(|delivery| delivery.deadline.get().copied())
-    else {
+    let Some(delivery) = current_delivery() else {
         return budget;
     };
-    let room = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .saturating_sub(cairn_common::callback_contract::ANSWER_RESERVE);
-    budget.min(room)
+    let Some(deadline) = delivery.deadline.get().copied() else {
+        return budget;
+    };
+    let room = deadline.saturating_duration_since(std::time::Instant::now());
+    if delivery.inline_child {
+        room.saturating_sub(INLINE_CHILD_RESERVE)
+    } else {
+        budget.min(room.saturating_sub(cairn_common::callback_contract::ANSWER_RESERVE))
+    }
+}
+
+/// What a JavaScript cell's child call keeps before its deadline to withdraw
+/// an unanswered prompt (one row update) and report, so the withdrawal lands
+/// before the cell stops waiting.
+pub const INLINE_CHILD_RESERVE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the current task serves a JavaScript cell's child call
+/// ([`Delivery::inline_child`]). Such a call has no provider tool use of its
+/// own and no turn to resume into: a durable wait beneath it must refuse or
+/// withdraw rather than park.
+pub fn serving_inline_child() -> bool {
+    current_delivery().is_some_and(|delivery| delivery.inline_child)
 }
 
 /// Whether the current call was already answered without this task (its

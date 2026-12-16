@@ -4368,7 +4368,8 @@ impl TrackedConnection {
         }
         super::names_protected_table(sql).map(|table| {
             turso::Error::Error(format!(
-                "`{table}` is protected: it holds credential material no ad hoc read may reach"
+                "`{table}` is protected: {}; no ad hoc read may reach it",
+                super::protected_table_reason(table)
             ))
         })
     }

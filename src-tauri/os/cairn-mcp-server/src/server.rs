@@ -265,6 +265,8 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
     #[tool(
         description = r#"Read one or more files, directories, or Cairn resources in a single call. `paths` is an ordered, non-empty array of target URIs; results return in order, each under a `=== <uri> [suffix] ===` header.
 
+Instead of paths, pass `js` with an async JavaScript or TypeScript body. Use `await cairn.read(uri)`, `await cairn.readMany(uris)`, `await cairn.search(query, options?)`, or `await cairn.db(sql)` to work with results in-process. Only `text(value)`, `image(storedRef)`, and a non-undefined return value reach model context. Read cells cannot write, run, or wait; use run({js}) when the task needs those capabilities.
+
 Targets (mix freely within one call):
 - File: `file:` (worktree root), `file:src/lib.rs` (worktree-relative), `file:/abs/path` (absolute / global)
 - Resource: canonical `cairn://p/PROJECT[/NUMBER[/EXEC/NODE[/sub]]]` and the other `cairn://` families (posts, executors, models, inference, skills, help); `cairn:~/...` resolves against the run home. Source-control questions need no checkout: `cairn:@/vcs/diff`, `/vcs/ancestry` (fork point, ahead/behind, is X in main), `/vcs/log` and `/vcs/blame` answer from the store; they name revisions with `to=`/`from=` (`commit=` on diff, `rev=` on blame), each taking any ref `branch=` accepts. Services are project-declared supervised processes at `cairn://p/PROJECT/services/<name>` (with `/status` and `/log`): a `write` patch `{action:"start"|"stop"|"restart"}` controls one, and an append `{method, params}` calls it. Every resource read returns a short affordance block listing its filters, links, and actions (each with its mode, address and typed keys) and the address of its full contract; `?affordance=full` on a resource read returns that full block in place.
@@ -302,12 +304,24 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         standalone_cli: bool,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let thread_id = self.thread_id(&meta);
-        if input.paths.is_empty() {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "read requires a non-empty `paths` array (one or more target URIs).".to_string(),
-            )]));
+        let raw = serde_json::json!(&input);
+        match cairn_common::js_call::source(&raw) {
+            Ok(Some(_)) => tracing::info!("read called: JavaScript body"),
+            Ok(None) if input.paths.as_ref().is_some_and(|paths| !paths.is_empty()) => {
+                tracing::info!(
+                    "read called: {} paths",
+                    input.paths.as_ref().map_or(0, Vec::len)
+                );
+            }
+            Ok(None) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "read requires a non-empty `paths` array or `js`.",
+                )]));
+            }
+            Err(message) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+            }
         }
-        tracing::info!("read called: {} paths", input.paths.len());
 
         let outcome = self
             .read_batch(
@@ -326,6 +340,13 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         }
         if let Some(class) = outcome.refusal {
             return Ok(crate::output::refused_callback_result(outcome, class));
+        }
+
+        if input.js.is_some() {
+            return Ok(crate::output::js_cell_result(
+                &outcome.result,
+                &outcome.reminders,
+            ));
         }
 
         // The handler content is the bare envelope JSON — augmentation reminders
@@ -365,6 +386,8 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         // it as that target's inline error block (partial failure never aborts).
         let resolved: Vec<String> = input
             .paths
+            .as_deref()
+            .unwrap_or_default()
             .iter()
             .map(|path| {
                 if path.starts_with("http://") || path.starts_with("https://") {
@@ -378,7 +401,10 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
 
         // The MCP tool's result lands in the model's context; the CLI and the
         // shell print theirs for whoever ran them.
-        let mut payload = serde_json::json!({ "paths": resolved });
+        let mut payload = match &input.js {
+            Some(js) => serde_json::json!({ "js": js }),
+            None => serde_json::json!({ "paths": resolved }),
+        };
         let origin = if standalone_cli {
             "cli"
         } else {
@@ -407,9 +433,7 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
     /// carries only the first, so the shell takes the envelope directly rather
     /// than parsing the rendered markdown back apart.
     pub async fn read_envelope(&self, target: &str) -> Result<ReadBatchEnvelope, String> {
-        let input = ReadFileInput {
-            paths: vec![target.to_string()],
-        };
+        let input = ReadFileInput::for_paths(vec![target.to_string()]);
         let outcome = self.read_batch(&input, None, None, true).await;
         if !outcome.transport_ok {
             return Err(read_transport_error_text(&outcome, self.sink.describe()));
@@ -425,6 +449,8 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
     /// in order. Long-running terminals are managed by `write` on terminals.
     #[tool(
         description = r#"Execute an ordered batch of synchronous invocations, or suspend this turn on a sole `waitFor` item. Each item in `commands` is exactly one of: a shell `command`; a `target` skill-script URI (cairn://skills/<id>/scripts/<name>) with optional `payload.args`; a `target` external MCP tool (cairn://mcp/<server>/<tool>) with named arguments in `payload.args_json` (read cairn://mcp/<server> for each tool's arg shape); or inline `code` with a required `interpreter` (`typescript`/`javascript` via bun, `python` via uv, `matlab`). Inline code is the default way to run code that isn't a CLI invocation — the interpreter execs the source directly, so there is no shell and no quoting; keep it synchronous and run-to-completion, and put long-running or background processes in a terminal resource via `write`. Add `repl:<slug>` to an inline item to evaluate it in a stateful REPL session created at `cairn:~/repl/<slug>`. A batch may not mix tree-bound items (shell, inline code, skill scripts) with MCP or REPL items.
+
+Instead of commands or from, pass `js` with an async JavaScript or TypeScript body. The cell runs in-process; it has no shell, filesystem, or network globals. Use `cairn.write(changes, options?)`, `cairn.run(commands, options?)`, and `cairn.waitFor(condition)` for authorized child calls, and the same read bindings as read({js}). Put batch options on the child call. This is distinct from commands[].code, which still runs on an executor.
 
 Items run in PARALLEL by default; `sequential:true` runs in order (fail-fast unless `stop_on_error:false`). Output composes under `=== <header> ===` headers in input order. One call in, one final result out, in the same turn whenever it can be. A batch in which every item declares a `timeout` stays open for their parallel maximum or sequential sum (at least the 120-second synchronous window, at most the 6-hour batch ceiling). Only a batch that outlives its window suspends: one with an item that omits `timeout` after 120 seconds, or a declared one past its sum; it resumes with the finished result. A batch that outlives its window but whose call cannot suspend (a call nested in another tool's cell, or one whose wait could not be recorded in time) keeps running instead of being cancelled: the call answers with a `cairn:~/batches/<id>` handle, Cairn delivers the batch's result to this job as a notice when it settles (wait on it with `{waitFor:{kind:"batch",ref:<handle>}}`), and the batch must not be re-run. An item's `timeout` (ms) kills that item at the bound and reports whatever output it produced rather than terminating the call. For a tree-bound batch in which every item declares a timeout, those bounds also limit how long the batch waits for a busy machine (the parallel maximum or sequential sum, capped at the 6-hour batch ceiling) and tell a remote executor how long to hold its queue place; if any item omits one, the batch may wait up to that ceiling. An omitted timeout also lets a tree-bound item run to completion under the ceiling. A response item (`cairn://responses/...`) runs to its `timeout`, or without one to its definition's declared timeout, under the same ceiling, and its batch suspends past the window like a long shell batch. An MCP-tool item runs to its declared `timeout` under the same ceiling and suspends the same way. Without a `timeout` it is never cut short: it runs inline through the 120-second window, and if it is still running then, the call answers with its batch's `cairn:~/batches/<id>` handle (not an error) while the call keeps running up to the ceiling. Your turn continues, and the result arrives as a notice. Do not call the tool again, since that starts the same work twice; cancel it with `write {target:<handle>, mode:"patch", payload:{action:"cancel"}}`. `background:true` on an MCP-tool or response item answers with that handle at once, and `background:false` waits and suspends as a declared `timeout` does; one item that goes to the background takes its whole batch, whose other items report in the same notice. Stopping the run cancels an in-flight MCP request. A `cairn.run` of a response or MCP-tool item from @cairn/sdk inside a shell item has no call of its own to suspend on: one with a declared `timeout` ends at 120 seconds, and one that goes to the background answers with its handle there. REPL, decide (`cairn://models/decide`), and embed (`cairn://models/embed`) items execute on the host inside the 120-second window, and a longer `timeout` is cut to 120 seconds; a complete (`cairn://models/complete`) item runs like a response item.
 
@@ -478,6 +504,12 @@ A sole `{waitFor:...}` item suspends until the thing it names happens, and resum
         // its class, as `read` and `write` answer one: nothing ran.
         if let Some(class) = outcome.refusal {
             return Ok(crate::output::refused_callback_result(outcome, class));
+        }
+        if input.get("js").is_some() && outcome.transport_ok {
+            return Ok(crate::output::js_cell_result(
+                &outcome.result,
+                &outcome.reminders,
+            ));
         }
         // The run handler returns a RunBatchEnvelope (composed text + image
         // content blocks) like read_batch; parse it and lift each image into its
@@ -1273,7 +1305,7 @@ mod tests {
         let mcp = test_server();
         let result = mcp
             .read(
-                Parameters(ReadFileInput { paths: vec![] }),
+                Parameters(ReadFileInput::for_paths(vec![])),
                 rmcp::model::RequestMetaObject::default(),
             )
             .await
@@ -1307,9 +1339,9 @@ mod tests {
         );
         let result = mcp
             .read(
-                Parameters(ReadFileInput {
-                    paths: vec!["cairn:~/db/intent/1?format=json".to_string()],
-                }),
+                Parameters(ReadFileInput::for_paths(vec![
+                    "cairn:~/db/intent/1?format=json".to_string(),
+                ])),
                 rmcp::model::RequestMetaObject::default(),
             )
             .await
@@ -1343,9 +1375,7 @@ mod tests {
                 cwd: "/test/path".to_string(),
             },
         );
-        let input = || ReadFileInput {
-            paths: vec!["https://example.com/hiscores".to_string()],
-        };
+        let input = || ReadFileInput::for_paths(vec!["https://example.com/hiscores".to_string()]);
         mcp.read(
             Parameters(input()),
             rmcp::model::RequestMetaObject::default(),
@@ -1453,9 +1483,7 @@ mod tests {
     async fn a_lost_read_answer_is_an_error_never_a_successful_read() {
         use crate::output::CallbackFailureKind::Timeout;
         let mcp = server_over(RecordingSink::answering(lost_answer(Timeout, 195)));
-        let input = || ReadFileInput {
-            paths: vec!["cairn:~/tasks".to_string()],
-        };
+        let input = || ReadFileInput::for_paths(vec!["cairn:~/tasks".to_string()]);
         let result = mcp
             .read(
                 Parameters(input()),

@@ -1395,6 +1395,7 @@ dependencies = [
  "cairn-web",
  "chrono",
  "ctor",
+ "djs-embed",
  "futures-util",
  "globset",
  "grep-matcher",
@@ -2940,6 +2941,42 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.113",
+]
+
+[[package]]
+name = "djs-core"
+version = "0.0.0"
+source = "git+https://github.com/earendil-works/djs.git?rev=21eda41a0258f8a9501971e0ecf0936f5e5fecdc#21eda41a0258f8a9501971e0ecf0936f5e5fecdc"
+dependencies = [
+ "djs-libm",
+]
+
+[[package]]
+name = "djs-embed"
+version = "0.0.0"
+source = "git+https://github.com/earendil-works/djs.git?rev=21eda41a0258f8a9501971e0ecf0936f5e5fecdc#21eda41a0258f8a9501971e0ecf0936f5e5fecdc"
+dependencies = [
+ "djs-core",
+ "djs-prelude",
+]
+
+[[package]]
+name = "djs-libm"
+version = "0.0.0"
+source = "git+https://github.com/earendil-works/djs.git?rev=21eda41a0258f8a9501971e0ecf0936f5e5fecdc#21eda41a0258f8a9501971e0ecf0936f5e5fecdc"
+
+[[package]]
+name = "djs-lzrc"
+version = "0.0.0"
+source = "git+https://github.com/earendil-works/djs.git?rev=21eda41a0258f8a9501971e0ecf0936f5e5fecdc#21eda41a0258f8a9501971e0ecf0936f5e5fecdc"
+
+[[package]]
+name = "djs-prelude"
+version = "0.0.0"
+source = "git+https://github.com/earendil-works/djs.git?rev=21eda41a0258f8a9501971e0ecf0936f5e5fecdc#21eda41a0258f8a9501971e0ecf0936f5e5fecdc"
+dependencies = [
+ "djs-core",
+ "djs-lzrc",
 ]
 
 [[package]]

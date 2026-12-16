@@ -337,6 +337,7 @@ pub(super) fn store_tool_result(
     turn_id: Option<&str>,
     tool_call_id: &str,
     result: &DispatchOutput,
+    is_error: bool,
     backend_key: &str,
 ) -> Result<(), String> {
     insert_transcript_event(
@@ -356,7 +357,7 @@ pub(super) fn store_tool_result(
             tool_uses: None,
             tool_use_id: Some(tool_call_id.to_string()),
             tool_result: Some(render_tool_result(result.clone())),
-            is_error: false,
+            is_error,
             thinking_ms: None,
             queued_message_id: None,
             raw: Some(json!({"backend": backend_key, "reminders": result.reminders})),

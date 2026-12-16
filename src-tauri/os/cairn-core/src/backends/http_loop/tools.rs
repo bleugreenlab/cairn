@@ -48,8 +48,8 @@ fn truncated_args_message(verb: &str) -> DispatchOutput {
 /// length` and this is the last tool call (the only one that can be cut off). A
 /// side-effecting verb (`write`/`run`) is rejected whenever truncation is
 /// suspected — by the finish signal or by balancing having to close the JSON —
-/// so a partial mutation never reaches disk or the shell. `read` is
-/// non-destructive, so a recovered partial is allowed through.
+/// so a partial mutation never reaches disk or the shell. An ordinary read
+/// can use recovered targets, but a JavaScript body must be received whole.
 pub(super) fn prepare_tool_call(
     tool_call: &TurnToolCall,
     suspected_truncated: bool,
@@ -71,7 +71,7 @@ pub(super) fn prepare_tool_call(
             // Even cleanly-parsed JSON can be a cut-off payload when the
             // generation hit the output-token cap right after a complete
             // element. Don't risk a partial side effect on that signal.
-            if side_effecting && suspected_truncated {
+            if (side_effecting || value.get("js").is_some()) && suspected_truncated {
                 return PreparedCall::Reject(truncated_args_message(verb));
             }
             (value, repaired)
@@ -79,7 +79,7 @@ pub(super) fn prepare_tool_call(
         repair::ParsedArguments::Truncated { value } => {
             // Balancing synthesized the closers: the model never finished this
             // payload. Refuse to dispatch a side-effecting partial.
-            if side_effecting {
+            if side_effecting || value.get("js").is_some() {
                 return PreparedCall::Reject(truncated_args_message(verb));
             }
             (value, true)
@@ -116,7 +116,7 @@ pub(super) fn execute_tool_call(
     config: &SessionConfig,
     tool_call: &TurnToolCall,
     suspected_truncated: bool,
-) -> Result<DispatchOutput, String> {
+) -> Result<(DispatchOutput, bool), String> {
     let (tool_name, payload) = match prepare_tool_call(tool_call, suspected_truncated) {
         PreparedCall::Dispatch {
             verb,
@@ -135,7 +135,7 @@ pub(super) fn execute_tool_call(
         // side-effecting call become a tool-result error the model retries
         // against, the same graceful channel structural validation errors
         // already use. A malformed tool call must not reach RunStatus::Crashed.
-        PreparedCall::Reject(output) => return Ok(output),
+        PreparedCall::Reject(output) => return Ok((output, true)),
     };
     let request = model_callback_request(
         &config.working_dir,
@@ -149,6 +149,7 @@ pub(super) fn execute_tool_call(
     // the envelope to its text on this edge; image blocks cannot ride a
     // chat-completions tool result.
     let collapse_envelope = request.tool == "read_batch" || request.tool == "run";
+    let is_cell = collapse_envelope && request.payload.get("js").is_some();
     let observed =
         run_db_blocking(
             || async move { Ok(orch.callbacks().dispatch_tool(orch, &request).await) },
@@ -158,10 +159,17 @@ pub(super) fn execute_tool_call(
     // the text out of an envelope and drops the images. Nothing unsanitized is
     // reintroduced between here and the model.
     let mut output = observed.into_inner();
-    if collapse_envelope {
-        output.content = collapse_envelope_text(output.content);
-    }
-    Ok(output)
+    let is_error = if is_cell {
+        let (text, failed) = text_only_cell_result(output.content);
+        output.content = text;
+        failed
+    } else {
+        if collapse_envelope {
+            output.content = collapse_envelope_text(output.content);
+        }
+        false
+    };
+    Ok((output, is_error))
 }
 
 /// The callback request for one model-emitted tool call.
@@ -182,7 +190,8 @@ pub(super) fn model_callback_request(
         &mut payload,
         cairn_common::protocol::MODEL_FACING_ORIGIN,
     );
-    let tool = if verb == "read" && payload.get("paths").is_some() {
+    let tool = if verb == "read" && (payload.get("paths").is_some() || payload.get("js").is_some())
+    {
         "read_batch".to_string()
     } else {
         verb.to_string()
@@ -197,6 +206,14 @@ pub(super) fn model_callback_request(
         payload,
         tool_use_id: Some(tool_call.id.clone()),
         origin: None,
+    }
+}
+
+/// A refusal is already plain text, but is not a successful cell completion.
+pub(super) fn text_only_cell_result(content: String) -> (String, bool) {
+    match serde_json::from_str::<cairn_common::js_call::CellEnvelope>(&content) {
+        Ok(cell) => (cell.text, cell.js_failed),
+        Err(_) => (content, true),
     }
 }
 

@@ -7,6 +7,7 @@
 
 pub mod batch;
 pub mod file;
+pub mod program;
 mod summer2026;
 
 use cairn_common::read::ReadSegment;
@@ -16,6 +17,10 @@ pub use batch::{
 };
 pub use file::handle_read_file;
 pub(crate) use file::produce_file_segment_with;
+pub use program::{
+    compose_program_read, ProgramReadError, ProgramReadErrorCode, ProgramReadLimits,
+    ProgramReadRefusal, ProgramReadResult,
+};
 
 use cairn_core::internal::git::object_read;
 
@@ -42,6 +47,9 @@ pub(crate) enum Produced {
     /// Under [`FenceAsk::Decline`], a crossing only a prompt could allow. No
     /// permission was requested; the string says what would have been asked.
     Declined(String),
+    /// Under [`FenceAsk::DeclineEffects`], reading the target would start or
+    /// change something; the string says what. Nothing was produced.
+    Effectful(String),
 }
 
 /// Whether a read whose target crosses the logical fence may ask for permission.
@@ -54,6 +62,11 @@ pub(crate) enum FenceAsk {
     /// question its caller never asked, because the same item placed on a
     /// machine would meet its own containment instead.
     Decline,
+    /// [`Self::Decline`], and a target whose read would do more than read (an
+    /// MCP server connection, a browser session, a terminal's shared cursor)
+    /// is not produced: a program's read, which must not reach a process or
+    /// session its profile does not grant.
+    DeclineEffects,
 }
 
 /// The mcp read layer's implementation of the archived-file render seam. Only

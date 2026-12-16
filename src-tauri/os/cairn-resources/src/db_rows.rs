@@ -1431,7 +1431,8 @@ pub(crate) async fn produce(
     if let Some(table) = cairn_db::storage::names_protected_table(table) {
         return RenderedResource::failed(
             format!(
-                "`{table}` is protected: it holds credential material no resource read reaches"
+                "`{table}` is protected: {}; no generic resource read reaches it",
+                cairn_db::storage::protected_table_reason(table)
             ),
             affordance,
         );

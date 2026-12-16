@@ -355,6 +355,163 @@ pub fn handle_write<'a>(
     handle_write_with_expected_hashes(orch, request, &[])
 }
 
+/// Serve one `write` a JavaScript cell makes, answered to that cell by
+/// `deadline`.
+///
+/// `request` is the child the host derived from the cell's authenticated
+/// parent: a fresh callback id, no provider tool use, a payload the host
+/// checked carries no call metadata. It is served by the ordinary write, with
+/// its validation, permissions, fences, branch serialization and commit rules,
+/// under a delivery and replay identity of its own, so nothing it does is
+/// recorded against the outer call or a sibling child. An approval it needs
+/// is asked for this child alone and waited on inline until `deadline`, then
+/// withdrawn. What completes only by parking the run is refused before any
+/// effect ([`inline_child_refusal`]).
+///
+/// The write runs as its own task, which this future owns as a transport
+/// owns a top-level call's. Dropped before an effect began (the cell was
+/// cancelled, exited or ran out of time), the task is aborted and any approval
+/// it is waiting on is withdrawn. Dropped after, it is asked to stop at its
+/// next item boundary and left to finish; it then reports its outcome to its
+/// job in one late notice (`outcome::finish_late`), keyed by the child's own
+/// callback id.
+pub async fn handle_inline_child_write(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    deadline: std::time::Instant,
+) -> String {
+    use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
+    use cairn_core::internal::security::{Crossing, ObservedSafe};
+
+    struct Held {
+        abort: Option<tokio::task::AbortHandle>,
+        delivery: std::sync::Arc<Delivery>,
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            if let Some(abort) = self.abort.take() {
+                if self.delivery.on_unanswered_drop() == DropAction::Abort {
+                    abort.abort();
+                }
+            }
+        }
+    }
+
+    let delivery = Delivery::inline_child(deadline);
+    let task = {
+        let (orch, request, delivery) = (orch.clone(), request.clone(), delivery.clone());
+        cairn_common::task::spawn(async move {
+            let content = serve_delivery(
+                delivery.clone(),
+                // A fresh identity cell: the outer call's, if dispatch scoped
+                // one, would hand this child a sibling child's ledger identity.
+                replay::scope_delivery(async {
+                    if request.api_client().is_some() {
+                        serve_client_write(&orch, &request).await
+                    } else {
+                        handle_write(&orch, &request).await
+                    }
+                }),
+            )
+            .await;
+            let content = ObservedSafe::observe(content, Crossing::FinalResponse).into_inner();
+            if !delivery.claim_inline() {
+                outcome::finish_late(&orch, &request, &delivery, &content).await;
+            }
+            content
+        })
+    };
+    let mut held = Held {
+        abort: Some(task.abort_handle()),
+        delivery,
+    };
+    let answer = task.await;
+    held.abort = None;
+    answer.unwrap_or_else(|error| {
+        refused_raw_delivery(
+            &request.payload,
+            &format!("Unconfirmed: the write's task ended without answering ({error}). Whatever it did is in its outcome record; read cairn:~/writes before sending it again."),
+        )
+    })
+}
+
+/// What a JavaScript cell's child write is told in place of a suspension. Its
+/// permission waits withdraw rather than park, so this guards the one answer
+/// a child must never return.
+const INLINE_CHILD_SUSPENDED: &str = "Not applied: this change needs an approval that was not answered while the JavaScript cell could wait, so the request was withdrawn and nothing in this batch was applied. Make the change with a top-level write call, which waits for the answer.";
+
+/// The answer to a permission wait that suspended the run: the suspend
+/// `marker` for an ordinary call, a refusal of item `index` for a JavaScript
+/// cell's child.
+fn suspended_answer(
+    changes: &[cairn_core::internal::callback::types::ChangeItem],
+    index: usize,
+    marker: &str,
+) -> String {
+    if cairn_core::internal::callback::delivery::serving_inline_child() {
+        deny_change(changes, index, INLINE_CHILD_SUSPENDED.to_string())
+    } else {
+        marker.to_string()
+    }
+}
+
+/// Why a JavaScript cell's child write cannot run, if it cannot: the first
+/// item that completes only by parking its call (a waiting task, call,
+/// question or request append; a resume-gate artifact), or a preview or apply,
+/// whose round trip is addressed to a transcript event a child call does not
+/// have. Asked once targets are canonical and before anything applies or any
+/// approval is raised; each refusal names the top-level call that does it.
+async fn inline_child_refusal(
+    orch: &Orchestrator,
+    payload: &ChangePayload,
+) -> Option<(usize, String)> {
+    const TOP_LEVEL: &str =
+        "Nothing in this batch was applied. Make this change with a top-level write call instead.";
+    if let Some(index) = payload
+        .changes
+        .iter()
+        .position(|item| item.mode == ChangeMode::Apply)
+    {
+        return Some((
+            index,
+            format!("A preview's apply cannot run from JavaScript: it re-runs the top-level call that made the preview. {TOP_LEVEL}"),
+        ));
+    }
+    let previews = match payload.preview {
+        Some(preview) => preview,
+        None => payload
+            .changes
+            .iter()
+            .any(|item| item.mode == ChangeMode::Rename),
+    };
+    if previews {
+        return Some((
+            0,
+            "A preview cannot be made from JavaScript: its apply_uri names the calling transcript event, and a call made from a cell has none. Pass preview:false to apply directly (a rename previews unless told not to), or preview with a top-level write call. Nothing in this batch was applied.".to_string(),
+        ));
+    }
+    for (index, item) in payload.changes.iter().enumerate() {
+        if let Some(kind) = blocking_append_kind(item) {
+            if cairn_common::blocking_append::append_waits(kind, item.payload.as_ref()) {
+                return Some((
+                    index,
+                    format!("This append waits for its result, which can outlast the JavaScript cell that made it. {TOP_LEVEL} Or file it without waiting (background:true on a task or call, blocking:false on a question, wait:false on a request) and read its handle's result later."),
+                ));
+            }
+        }
+        if matches!(target_family(&item.target), Ok(TargetFamily::Resource))
+            && cairn_core::internal::execution::gates::resume_gate::writes_resume_gate(orch, item)
+                .await
+        {
+            return Some((
+                index,
+                format!("A resume-gate artifact write holds its call until the gate owner answers, which can outlast the JavaScript cell that made it. {TOP_LEVEL}"),
+            ));
+        }
+    }
+    None
+}
+
 fn handle_write_with_expected_hashes<'a>(
     orch: &'a Orchestrator,
     request: &'a McpCallbackRequest,
@@ -1407,6 +1564,11 @@ async fn handle_write_attempt(
     // a failure be reported in the shorthand the caller wrote. See
     // [`home_targets`].
     let home_targets = home_targets::resolve(orch, request, &mut payload.changes).await;
+    if cairn_core::internal::callback::delivery::serving_inline_child() {
+        if let Some((index, message)) = inline_child_refusal(orch, &payload).await {
+            return deny_change(&payload.changes, index, message);
+        }
+    }
 
     // An item refused at normalization still carries the keys that had no
     // meaning, so it is never planned: a planning error of its own would refuse
@@ -1764,9 +1926,12 @@ async fn handle_write_attempt(
                                     return deny_change(&payload.changes, index, msg);
                                 }
                                 fence::FenceDecision::Suspended => {
-                                    return "Change suspended pending logical fence approval; resume \
-                                    will continue once it is answered."
-                                    .to_string();
+                                    return suspended_answer(
+                                        &payload.changes,
+                                        index,
+                                        "Change suspended pending logical fence approval; resume \
+                                    will continue once it is answered.",
+                                    );
                                 }
                             }
                         }
@@ -1883,11 +2048,12 @@ async fn handle_write_attempt(
                     AuthorityGate::Deny(msg) => return deny(index, msg),
                     AuthorityGate::Unavailable(msg) => return deny(index, msg),
                     AuthorityGate::Suspended => {
-                        return if payload.atomic.unwrap_or(false) {
-                            "Change suspended pending authority approval because atomic:true requires the whole batch to wait; nothing applies until approval is answered.".to_string()
+                        let marker = if payload.atomic.unwrap_or(false) {
+                            "Change suspended pending authority approval because atomic:true requires the whole batch to wait; nothing applies until approval is answered."
                         } else {
-                            "Change suspended pending authority approval; resume will continue once it is answered.".to_string()
+                            "Change suspended pending authority approval; resume will continue once it is answered."
                         };
+                        return suspended_answer(&payload.changes, index, marker);
                     }
                 }
             }
@@ -1929,9 +2095,12 @@ async fn handle_write_attempt(
                     fence::FenceDecision::Deny(msg) => return deny(msg),
                     fence::FenceDecision::Unavailable(msg) => return deny(msg),
                     fence::FenceDecision::Suspended => {
-                        return "Change suspended pending logical namespace approval; resume \
-                            will continue once it is answered."
-                            .to_string();
+                        return suspended_answer(
+                            &payload.changes,
+                            index,
+                            "Change suspended pending logical namespace approval; resume \
+                            will continue once it is answered.",
+                        );
                     }
                 }
             }

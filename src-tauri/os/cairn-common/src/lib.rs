@@ -36,6 +36,7 @@ pub mod ids;
 pub mod imports;
 pub mod inference_start_events;
 pub mod install_staging;
+pub mod js_call;
 pub mod kernel_lock;
 #[cfg(unix)]
 pub mod lineage;

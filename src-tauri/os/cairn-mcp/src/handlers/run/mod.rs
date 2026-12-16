@@ -22,7 +22,7 @@ use cairn_core::internal::runs::batches::control::UNSTEERED_CAPPED_HOST_BATCH;
 use cairn_core::internal::runs::batches::control::UNSTEERED_FOR_NOTICE;
 use cairn_core::internal::runs::batches::control::{Background, BatchFacts, CALL_ABANDONED_REASON};
 use cairn_core::internal::runs::batches::control::{
-    NestedAnswer, FILED_WITHOUT_WAIT, NESTED_IN_WRITE,
+    NestedAnswer, FILED_WITHOUT_WAIT, INLINE_CHILD_DETACHED, NESTED_IN_WRITE,
 };
 use cairn_core::internal::runs::batches::open_calls::pending_steer_at_open;
 #[cfg(test)]
@@ -44,6 +44,7 @@ use cairn_core::internal::runs::batches::types::build_slot_command_parts;
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_core::internal::runs::batches::PersistedSettlement;
 use cairn_core::internal::runs::batches::{detached, BatchControl, PlacedOn};
+use cairn_core::internal::runs::inline_child::{InlineChild, InlineChildMark};
 use cairn_core::operator_requests::fenced_command::direct_run::NestedRun;
 mod capture;
 mod embed;
@@ -1683,6 +1684,183 @@ fn normalize_run_payload(
 struct NestedCall {
     answer: NestedAnswer,
     detached: std::sync::OnceLock<String>,
+    /// The JavaScript cell this call answers to, when it is one's child.
+    inline: Option<InlineChild>,
+    /// The child's mark, handed to its batch's control to hold for the
+    /// batch's whole life.
+    mark: std::sync::Mutex<Option<InlineChildMark>>,
+    /// The batch's handle, once its ledger has numbered it.
+    handle: std::sync::OnceLock<String>,
+}
+
+impl NestedCall {
+    fn new(answer: NestedAnswer) -> Self {
+        Self {
+            answer,
+            detached: std::sync::OnceLock::new(),
+            inline: None,
+            mark: std::sync::Mutex::new(None),
+            handle: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+/// A nested call's reply as the envelope it carries; plain text becomes one.
+fn reply_envelope(reply: String) -> cairn_common::read::RunBatchEnvelope {
+    serde_json::from_str(&reply).unwrap_or_else(|_| cairn_common::read::RunBatchEnvelope {
+        text: reply,
+        images: Vec::new(),
+        invalid_input: false,
+        data: None,
+        over_ceiling: None,
+        items: Vec::new(),
+        batch: None,
+        handle: None,
+    })
+}
+
+/// The `waitFor` a batch carries, or why the batch cannot carry it: a wait is
+/// host control flow and the only item of its batch.
+fn wait_item(payload: &RunPayload) -> Option<Result<&types::WaitFor, &'static str>> {
+    let item = payload
+        .commands
+        .iter()
+        .find(|item| item.wait_for.is_some())?;
+    if payload.commands.len() != 1 {
+        return Some(Err(
+            "A waitFor item must be the only item in its run batch (it suspends the caller).",
+        ));
+    }
+    if payload.branch.is_some() || payload.commit_msg.is_some() {
+        return Some(Err("A waitFor run cannot use branch or commit_msg; it is host control flow and does not execute in a worktree."));
+    }
+    if payload.sequential.is_some() || payload.stop_on_error.is_some() {
+        return Some(Err("A waitFor run cannot use sequential or stop_on_error; the batch contains exactly one control-flow item."));
+    }
+    if item.command.is_some()
+        || item.target.is_some()
+        || item.code.is_some()
+        || item.repl.is_some()
+        || item.payload.is_some()
+        || item.interpreter.is_some()
+        || item.timeout.is_some()
+        || item.background.is_some()
+    {
+        return Some(Err("A waitFor item cannot include command, target, code, repl, payload, interpreter, timeout, or background."));
+    }
+    item.wait_for.as_ref().map(Ok)
+}
+
+/// What a JavaScript cell's child `run` came to. None of them is a
+/// suspension: the cell reads a settled result, a handle, or why not.
+#[derive(Debug)]
+pub enum InlineChildRun {
+    /// The batch, or the wait, answered inside the cell's time.
+    Settled(cairn_common::read::RunBatchEnvelope),
+    /// The batch was admitted and runs on past the call: `handle` reads its
+    /// lifecycle, and its result reaches the job as a notice. Not a result.
+    Detached {
+        handle: String,
+        envelope: cairn_common::read::RunBatchEnvelope,
+    },
+    /// Refused before any effect, naming the top-level call that can do it.
+    Refused(String),
+    /// The cell's time ran out on a wait; nothing was armed.
+    Expired(String),
+}
+
+/// Why a run a JavaScript cell asked for cannot run inside the cell, before
+/// anything about it takes effect.
+fn inline_child_refusal(payload: &RunPayload) -> Option<&'static str> {
+    if payload.from.is_some() || !payload.patch.is_empty() {
+        return Some("Re-running a recorded batch (`from`) cannot be done inside a JavaScript cell. Call `run({from})` at top level.");
+    }
+    if crate::handlers::workflows::detect_workflow_target(&payload.commands).is_some() {
+        return Some("A workflow target starts a workflow node and suspends its caller until the workflow finishes, which a JavaScript cell cannot do. Call it as a top-level `run` item.");
+    }
+    None
+}
+
+/// Run `child`, a `run` call a JavaScript cell made, through the same
+/// normalisation, admission, fences, placement and publication as
+/// [`handle_run`], answering to `inline`'s deadline.
+///
+/// The caller has already authenticated `child` under the cell's parent call
+/// and minted its callback id; nothing in its payload selects this mode. The
+/// batch holds the child's mark for its whole life, so an approval it raises
+/// waits inline for this exact child's answer and is withdrawn rather than
+/// parked on the parent's turn. A `waitFor` item waits inline
+/// ([`crate::handlers::owned_wait::handle_inline_child_wait`]). Whatever ends
+/// the call first (the cell's deadline, its cancellation, the future being
+/// dropped), an admitted batch is detached rather than cancelled or capped,
+/// so its late outcome reaches the job.
+pub async fn handle_inline_child_run(
+    orch: &Orchestrator,
+    child: &McpCallbackRequest,
+    inline: InlineChild,
+) -> InlineChildRun {
+    let (payload, mut adjustments) = match normalize_run_payload(orch, &child.payload) {
+        Ok(normalized) => normalized,
+        Err(error) => return InlineChildRun::Refused(error),
+    };
+    let mut normalized = child.clone();
+    normalized.payload = payload;
+    let parsed: RunPayload = match super::parse_payload(&normalized) {
+        Ok(parsed) => parsed,
+        Err(error) => return InlineChildRun::Refused(error),
+    };
+    if let Some(refusal) = inline_child_refusal(&parsed) {
+        return InlineChildRun::Refused(refusal.into());
+    }
+    if let Some(wait) = wait_item(&parsed) {
+        let wait = match wait {
+            Ok(wait) => wait,
+            Err(refusal) => return InlineChildRun::Refused(refusal.into()),
+        };
+        use crate::handlers::owned_wait::{handle_inline_child_wait, InlineChildWait};
+        return match handle_inline_child_wait(orch, &normalized, wait, inline).await {
+            InlineChildWait::Fired(text) => InlineChildRun::Settled(reply_envelope(
+                run_reply_with_adjustments(run_envelope(text, Vec::new()), &adjustments),
+            )),
+            InlineChildWait::Refused(refusal) => InlineChildRun::Refused(refusal),
+            InlineChildWait::Expired(text) => InlineChildRun::Expired(text),
+        };
+    }
+    let mark = match inline.mark(child) {
+        Ok(mark) => mark,
+        Err(refusal) => return InlineChildRun::Refused(refusal),
+    };
+    let call = NestedCall {
+        inline: Some(inline),
+        mark: std::sync::Mutex::new(Some(mark)),
+        ..NestedCall::new(NestedAnswer::InlineChild)
+    };
+    let mut batch_handle = None;
+    let reply = handle_normalized_run(
+        orch,
+        &normalized,
+        &mut adjustments,
+        &mut batch_handle,
+        Some(&call),
+    )
+    .await;
+    let mut envelope = reply_envelope(run_reply_with_adjustments(reply, &adjustments));
+    envelope.handle = batch_handle;
+    let suspended = is_suspension_marker(&envelope.text);
+    match (call.detached.into_inner(), call.handle.into_inner()) {
+        (Some(handle), _) => InlineChildRun::Detached { handle, envelope },
+        // Nothing beneath an inline child parks, so a hand-off here means a
+        // path that should not exist; it is still never read as a result.
+        (None, Some(handle)) if suspended => InlineChildRun::Detached { handle, envelope },
+        (None, None) if suspended => InlineChildRun::Expired(
+            "The batch handed off without a handle this cell can read; its result was not returned here.".into(),
+        ),
+        // Refused before its ledger opened (the call was never admitted as a
+        // batch), or refused as invalid input while it was prepared.
+        (None, None) => InlineChildRun::Refused(envelope.text),
+        _ if envelope.invalid_input => InlineChildRun::Refused(envelope.text),
+        _ => InlineChildRun::Settled(envelope),
+    }
 }
 
 /// Run `request` (a `run` payload carried by another verb's call) through the
@@ -1695,10 +1873,7 @@ pub async fn handle_nested_run(
     request: &McpCallbackRequest,
     answer: NestedAnswer,
 ) -> NestedRun {
-    let call = NestedCall {
-        answer,
-        detached: std::sync::OnceLock::new(),
-    };
+    let call = NestedCall::new(answer);
     let reply = match normalize_run_payload(orch, &request.payload) {
         Ok((payload, mut adjustments)) => {
             let mut normalized = request.clone();
@@ -1711,19 +1886,8 @@ pub async fn handle_nested_run(
         }
         Err(error) => run_input_refusal(error),
     };
-    let envelope =
-        serde_json::from_str(&reply).unwrap_or_else(|_| cairn_common::read::RunBatchEnvelope {
-            text: reply,
-            images: Vec::new(),
-            invalid_input: false,
-            data: None,
-            over_ceiling: None,
-            items: Vec::new(),
-            batch: None,
-            handle: None,
-        });
     NestedRun {
-        envelope,
+        envelope: reply_envelope(reply),
         detached: call.detached.into_inner(),
     }
 }
@@ -1731,6 +1895,7 @@ pub async fn handle_nested_run(
 /// Why this batch's call cannot be suspended and resumed in place.
 fn unresumable_reason(control: &BatchControl) -> &'static str {
     match control.nested.get() {
+        Some(NestedAnswer::InlineChild) => INLINE_CHILD_DETACHED,
         Some(_) => NESTED_IN_WRITE,
         None => NO_RESUMABLE_CALL,
     }
@@ -2009,41 +2174,15 @@ async fn handle_normalized_run(
         }
     }
 
-    if let Some(item) = payload.commands.iter().find(|item| item.wait_for.is_some()) {
-        if payload.commands.len() != 1 {
-            return run_envelope(
-                "A waitFor item must be the only item in its run batch (it suspends the caller)."
-                    .to_string(),
-                Vec::new(),
-            );
-        }
-        if payload.branch.is_some() || payload.commit_msg.is_some() {
-            return run_envelope("A waitFor run cannot use branch or commit_msg; it is host control flow and does not execute in a worktree.".to_string(), Vec::new());
-        }
-        if payload.sequential.is_some() || payload.stop_on_error.is_some() {
-            return run_envelope("A waitFor run cannot use sequential or stop_on_error; the batch contains exactly one control-flow item.".to_string(), Vec::new());
-        }
-        if item.command.is_some()
-            || item.target.is_some()
-            || item.code.is_some()
-            || item.repl.is_some()
-            || item.payload.is_some()
-            || item.interpreter.is_some()
-            || item.timeout.is_some()
-            || item.background.is_some()
-        {
-            return run_envelope("A waitFor item cannot include command, target, code, repl, payload, interpreter, timeout, or background.".to_string(), Vec::new());
-        }
-        return run_envelope(
-            crate::handlers::owned_wait::handle_owned_wait(
-                orch,
-                request,
-                item.wait_for.as_ref().expect("checked waitFor"),
-                adjustments,
-            )
-            .await,
-            Vec::new(),
-        );
+    if let Some(wait) = wait_item(&payload) {
+        let text = match wait {
+            Ok(wait) => {
+                crate::handlers::owned_wait::handle_owned_wait(orch, request, wait, adjustments)
+                    .await
+            }
+            Err(refusal) => refusal.to_string(),
+        };
+        return run_envelope(text, Vec::new());
     }
 
     // A run item targeting a workflow URI is a DELEGATION, not a subprocess: it
@@ -2096,14 +2235,23 @@ async fn handle_normalized_run(
         }
         runs
     });
-    let deadlines = CallDeadlines::for_batch(
-        arrival,
-        request,
-        expanded.as_ref().unwrap_or(&request.payload),
-    );
-    if let Some(refusal) = reissue_refusal(orch, request).await {
-        answer_timeline::set_outcome(AnswerOutcome::Refused);
-        return run_envelope(refusal.to_string(), Vec::new());
+    let inline = nested.and_then(|nested| nested.inline);
+    let deadlines = match inline {
+        Some(inline) => CallDeadlines::inline_child(arrival, inline.deadline()),
+        None => CallDeadlines::for_batch(
+            arrival,
+            request,
+            expanded.as_ref().unwrap_or(&request.payload),
+        ),
+    };
+    // A reissue is a transport retrying a call whose answer was lost. A
+    // cell's child has no transport of its own to retry it, and a cell that
+    // runs the same batch twice means to.
+    if inline.is_none() {
+        if let Some(refusal) = reissue_refusal(orch, request).await {
+            answer_timeline::set_outcome(AnswerOutcome::Refused);
+            return run_envelope(refusal.to_string(), Vec::new());
+        }
     }
     // Everything from here touches the store, jj, git, the fleet, or the
     // network, so it runs on the batch's own task, through publication. The
@@ -2111,6 +2259,10 @@ async fn handle_normalized_run(
     let control = BatchControl::new(commit_present);
     if let Some(nested) = nested {
         let _ = control.nested.set(nested.answer);
+        let mark = nested.mark.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(mark) = mark {
+            let _ = control.inline_child.set(mark);
+        }
     }
     if !adjustments.is_empty() {
         let _ = control
@@ -2148,6 +2300,9 @@ async fn handle_normalized_run(
             ),
         )
         .await;
+    if let Some(nested) = nested {
+        let _ = nested.handle.set(control.handle());
+    }
     if control.ledger.number().is_some() {
         *line = Some(cairn_common::read::BatchHandle {
             uri: control.handle(),
@@ -2550,10 +2705,9 @@ async fn prepare_and_run_batch(
 
     let branch_target = if let Some(branch) = coordinate.branch.as_deref() {
         if commit_present {
-            return run_envelope(
+            return run_input_refusal(
                 "A branch-scoped run is verdict-only and cannot commit. Remove commit_msg and retry."
                     .to_string(),
-                Vec::new(),
             );
         }
         // One capture: a managed branch (own or another owner's) is prepared
@@ -4934,6 +5088,14 @@ fn answer_reserve() -> std::time::Duration {
         .unwrap_or(cairn_common::callback_contract::ANSWER_RESERVE)
 }
 
+/// How long before a JavaScript cell's deadline its child run stops waiting
+/// and detaches its batch, so the handle reaches the cell in time.
+const INLINE_CHILD_WORK_RESERVE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The room a JavaScript cell's child run keeps past the cell's deadline to
+/// write its detached row ([`CallDeadlines::inline_child`]).
+const INLINE_CHILD_RECORD_ROOM: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How long before its answer deadline a call that cannot park gives up on
 /// its batch's result and cancels it, so the cancellation still answers in
 /// time.
@@ -5011,6 +5173,24 @@ impl CallDeadlines {
             work: arrival + work_window,
             answer: arrival + bound,
         }
+    }
+
+    /// The deadlines of a JavaScript cell's child call. Its work window ends
+    /// [`INLINE_CHILD_WORK_RESERVE`] before the cell's deadline, when the call
+    /// detaches its batch. Its answer bound sits past the deadline on purpose:
+    /// the cell drops the call at its deadline, and the drop detaches the batch
+    /// on its own task, so no bound here may cancel admitted work to answer a
+    /// cell that has stopped listening.
+    fn inline_child(arrival: tokio::time::Instant, deadline: tokio::time::Instant) -> Self {
+        let to_deadline = deadline.saturating_duration_since(arrival);
+        let bound = to_deadline + INLINE_CHILD_RECORD_ROOM;
+        Self::new(
+            arrival,
+            bound,
+            INLINE_CHILD_RECORD_ROOM + INLINE_CHILD_WORK_RESERVE,
+            bound,
+            None,
+        )
     }
 
     /// Whether the call stays on its socket past grace, under a durable hold.
@@ -6267,6 +6447,11 @@ impl CallAnswer {
                 return self.detach(reason).await;
             }
         }
+        // A cell's child never parks and is never capped: its batch, host or
+        // routed, runs on detached and reports to the job.
+        if self.control.nested.get() == Some(&NestedAnswer::InlineChild) {
+            return self.detach(INLINE_CHILD_DETACHED).await;
+        }
         if !self.control.facts().may_park {
             return self
                 .cannot_park("its batch runs on the host and cannot suspend")
@@ -6642,10 +6827,15 @@ impl Drop for CallAnswer {
                     None => detach_dropped_call(orch, control, request, None, rx).await,
                 }
             });
-        } else if self.control.facts().host {
+        } else if self.control.facts().host
+            && self.control.nested.get() != Some(&NestedAnswer::InlineChild)
+        {
             self.control
                 .interrupt(Interruption::Cancelled(CALL_ABANDONED_REASON.into()));
         } else {
+            // A JavaScript cell that stopped (its deadline, a cancel, an
+            // exception) leaves its child's admitted work to finish: the
+            // batch, host items included, reports to the job.
             // Nobody is left to read the batch's answer on this call, so it
             // keeps running detached and its result reaches the job.
             cairn_common::task::spawn(detach_dropped_call(
@@ -9898,6 +10088,114 @@ pub(crate) mod host_batch_tests {
             "the turn never yielded"
         );
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "tests passed").await;
+    }
+    /// A JavaScript cell's child host batch with an item that may run long, as
+    /// its call answers it, and the child request that carries it.
+    fn inline_child_host_batch() -> (std::sync::Arc<BatchControl>, McpCallbackRequest) {
+        let control = BatchControl::new(false);
+        let _ = control.nested.set(NestedAnswer::InlineChild);
+        control.set_facts(BatchFacts {
+            store_lock: None,
+            host: true,
+            may_park: true,
+            verdict_only: false,
+            background: Background::Never,
+        });
+        let mut request = call_request(declared_payload());
+        request.tool_use_id = None;
+        (control, request)
+    }
+
+    /// A JavaScript cell's child batch is never parked, capped or cancelled to
+    /// answer the cell: at the cell's deadline its call answers with the
+    /// batch's handle, and the result reaches the job exactly once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_inline_childs_batch_answers_its_handle_at_the_cells_deadline() {
+        let orch = env().await;
+        let (control, request) = inline_child_host_batch();
+        let now = tokio::time::Instant::now();
+        let deadlines = CallDeadlines::inline_child(now, now + ms(1_300));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let text =
+            envelope_text(&answer_call(&orch, &request, deadlines, control.clone(), rx).await);
+        assert_eq!(
+            text,
+            detached::detach_answer_text(&control.handle(), INLINE_CHILD_DETACHED)
+        );
+        assert!(control.cancelled().is_none());
+        assert_eq!(count(&orch, "SELECT COUNT(*) FROM agent_waits").await, 0);
+        deliver_and_expect_one_notice(&orch, &control.request_id, tx, "tests passed").await;
+    }
+
+    /// When the cell drops its child's call first (a cancel, an exception),
+    /// the admitted batch, host items included, runs on and its late result
+    /// reaches the job exactly once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_inline_childs_batch_runs_on_and_reports_once() {
+        let orch = env().await;
+        let (control, request) = inline_child_host_batch();
+        let now = tokio::time::Instant::now();
+        let deadlines = CallDeadlines::inline_child(now, now + ms(60_000));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let call = cairn_common::task::spawn({
+            let (orch, request, control) = (orch.clone(), request.clone(), control.clone());
+            async move { answer_call(&orch, &request, deadlines, control, rx).await }
+        });
+        tokio::time::sleep(ms(200)).await;
+        call.abort();
+        let _ = call.await;
+        eventually(Duration::from_secs(5), || async {
+            (detached_state(&orch, &control.request_id).await.as_deref() == Some("running"))
+                .then_some(())
+        })
+        .await
+        .expect("the dropped child's batch runs on detached");
+        assert!(control.cancelled().is_none());
+        deliver_and_expect_one_notice(&orch, &control.request_id, tx, "late result").await;
+    }
+
+    /// What a JavaScript cell cannot do inline is refused before anything is
+    /// admitted or armed, naming the top-level call; a wait that fits the
+    /// cell's time answers inline and arms nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_inline_child_refuses_durable_work_and_waits_inline_without_arming() {
+        let orch = env().await;
+        let inline = InlineChild::new(tokio::time::Instant::now() + ms(3_000));
+        let child = |payload: serde_json::Value| {
+            let mut request = call_request(payload);
+            request.tool_use_id = None;
+            request.callback_id = Some(cairn_common::protocol::mint_callback_id());
+            request
+        };
+
+        let replay =
+            handle_inline_child_run(&orch, &child(json!({"from": "cairn:~/batches/1"})), inline)
+                .await;
+        assert!(
+            matches!(&replay, InlineChildRun::Refused(text) if text.contains("`run({from})` at top level")),
+            "{replay:?}"
+        );
+        let long_wait = handle_inline_child_run(
+            &orch,
+            &child(json!({"commands": [{"waitFor": {"duration": "10m"}}]})),
+            inline,
+        )
+        .await;
+        assert!(
+            matches!(&long_wait, InlineChildRun::Refused(text) if text.contains("top-level `run` waitFor")),
+            "{long_wait:?}"
+        );
+        let short_wait = handle_inline_child_run(
+            &orch,
+            &child(json!({"commands": [{"waitFor": {"duration": 50}}]})),
+            inline,
+        )
+        .await;
+        assert!(
+            matches!(&short_wait, InlineChildRun::Settled(envelope) if envelope.text.contains("elapsed")),
+            "{short_wait:?}"
+        );
+        assert_eq!(count(&orch, "SELECT COUNT(*) FROM agent_waits").await, 0);
     }
     /// A nested run filed without waiting answers with its handle once its
     /// batch is prepared, even when the batch's result is ready at the same

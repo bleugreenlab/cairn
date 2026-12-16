@@ -51,6 +51,7 @@ pub mod executor_leases;
 pub mod fork_ledger;
 pub mod history_pack;
 pub mod host_network;
+pub mod js_cell_state;
 pub mod mac_keys;
 pub mod merge_queue;
 pub mod message_replacements;
@@ -198,8 +199,8 @@ pub const TEST_PROJECT_SQL: &str =
     "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
    VALUES ('project', 'default', 'Project', 'project', '/tmp/project', 1, 1);";
 
-/// Tables whose rows hold credential material: no agent-facing read reaches
-/// them. Every ad hoc read refuses a statement naming one
+/// Tables whose rows must be read through an owning service, not by general
+/// agent-facing reads. Every ad hoc read refuses a statement naming one
 /// ([`LocalDb::read_ad_hoc`], the path `cairn://db?sql=`, wake conditions and
 /// search SQL take), and the `cairn://db/<table>` row engine refuses the table.
 /// Only their storage module reads them.
@@ -210,7 +211,19 @@ pub const PROTECTED_TABLES: &[&str] = &[
     "security_key_proofs",
     "security_key_effect_claims",
     "mac_key_forced_removals",
+    "js_cell_state_owners",
+    "js_cell_state",
 ];
+
+/// Explain a refusal consistently for SQL and direct row reads.
+pub fn protected_table_reason(table: &str) -> &'static str {
+    match table {
+        "js_cell_state" | "js_cell_state_owners" => {
+            "JavaScript cell state is available only through the owning cell's store and load bindings"
+        }
+        _ => "it holds credential material",
+    }
+}
 
 /// The protected table `sql` names, if any. A case-insensitive substring
 /// match over the whole text, literals and quoted identifiers included, so no

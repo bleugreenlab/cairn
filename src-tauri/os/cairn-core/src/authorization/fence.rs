@@ -632,22 +632,31 @@ pub(crate) async fn raise_fence_with_handoff(
     }
     let tool_input = crossing.stored_tool_input(&summary, &embedded);
 
-    match await_permission_decision(
+    // A crossing raised under a JavaScript cell's child call (a nested `run`
+    // batch's item, on whatever task adjudicates it) waits as that child does:
+    // inline to the cell's deadline, then withdrawn, never parked.
+    let wait = await_permission_decision(
         orch,
         run_id,
         &tool_use_id,
         crossing.verb,
         &tool_input,
         handoff,
-    )
-    .await
-    {
+    );
+    let inline = crate::runs::inline_child::marked_child(request).is_some()
+        || crate::callback::delivery::serving_inline_child();
+    match crate::runs::inline_child::serve_marked(request, wait).await {
         PermissionWait::Decided(response) => {
             if response_is_allow(&response) {
                 FenceDecision::Allow
             } else {
                 FenceDecision::Deny(permission::denial_text(&crossing.summary, &response))
             }
+        }
+        // Nothing resumes an inline child, so a suspension handed back to
+        // some other owner is still no answer for this crossing.
+        PermissionWait::Suspended if inline => {
+            FenceDecision::Unavailable(crate::runs::inline_child::NO_SUSPENSION_INLINE.into())
         }
         PermissionWait::Suspended => FenceDecision::Suspended,
         PermissionWait::Unavailable(error) => FenceDecision::Unavailable(error),

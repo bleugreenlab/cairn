@@ -243,6 +243,13 @@ pub(crate) async fn await_permission_decision(
         crate::project_services::note_refusal(orch, &service, tool_name, &refusal).await;
         return PermissionWait::Unavailable(refusal);
     }
+    // A JavaScript cell's child call is answered to its cell, never to a
+    // resumed turn, so its wait is withdrawn rather than parked; one with no
+    // room left files no card that nobody could answer in time.
+    let inline_child = crate::callback::delivery::serving_inline_child();
+    if inline_child && crate::callback::delivery::inline_wait_budget(handoff.budget()).is_zero() {
+        return PermissionWait::Withdrawn(WithdrawalCause::InlineDeadline);
+    }
     let services = &orch.services;
     // Intrinsic prefixing (CAIRN-2210): a team run's permission_request is FK'd to
     // a replica-resident run, so its id must carry the run's team prefix or the
@@ -457,10 +464,21 @@ pub(crate) async fn await_permission_decision(
             &request_id,
             tool_use_id,
             current_turn_id.as_deref(),
-            cause,
+            cause.into(),
         )
         .await;
     }
+    let mut cell_withdrawal = InlineChildWithdrawal {
+        armed: inline_child.then(|| {
+            (
+                orch.clone(),
+                run_id.to_string(),
+                request_id.clone(),
+                tool_use_id.to_string(),
+                current_turn_id.clone(),
+            )
+        }),
+    };
 
     // Mark process as awaiting host (NOT GC-safe while holding continuation)
     if let Some(ref turn_id) = current_turn_id {
@@ -514,7 +532,7 @@ pub(crate) async fn await_permission_decision(
     enum Woke {
         Answer(Result<InlinePermissionAnswer, &'static str>),
         Budget,
-        Closed(HandoffClosed),
+        Closed(WithdrawalCause),
     }
     // The request this wait answers. A drifted card is superseded by a fresh
     // card for the same call ([`REPLACED_BY_KEY`]); the wait follows it, so the
@@ -565,7 +583,7 @@ pub(crate) async fn await_permission_decision(
         tokio::select! {
             biased;
             answer = answer => Woke::Answer(answer),
-            cause = handoff.closed() => Woke::Closed(cause),
+            cause = handoff.closed() => Woke::Closed(cause.into()),
             _ = &mut budget => Woke::Budget,
         }
     };
@@ -587,11 +605,20 @@ pub(crate) async fn await_permission_decision(
     // handoff that closed in the same instant as the budget is not parked.
     let woke = match woke {
         Woke::Answer(Err(_)) | Woke::Budget => match handoff.observed() {
-            Some(cause) => Woke::Closed(cause),
+            Some(cause) => Woke::Closed(cause.into()),
             None => woke,
         },
         woke => woke,
     };
+    // Nor does a JavaScript cell's child call: its cell is the only party
+    // waiting, and a resumed turn would deliver the answer to the outer call.
+    let woke = match woke {
+        Woke::Answer(Err(_)) | Woke::Budget if inline_child => {
+            Woke::Closed(WithdrawalCause::InlineDeadline)
+        }
+        woke => woke,
+    };
+    cell_withdrawal.armed = None;
     // About to park: name the card that owns this call now, which a
     // supersession the wait never heard about may have moved.
     if matches!(woke, Woke::Answer(Err(_)) | Woke::Budget) {
@@ -699,6 +726,22 @@ pub async fn await_permission_for_test(
     tool_name: &str,
     tool_input: &serde_json::Value,
 ) -> &'static str {
+    match await_permission_answer_for_test(orch, run_id, tool_use_id, tool_name, tool_input).await {
+        Ok(_) => "decided",
+        Err(outcome) => outcome,
+    }
+}
+
+/// [`await_permission_for_test`] with the decided answer's response JSON, so a
+/// test can tell which answer reached which wait.
+#[cfg(feature = "test-utils")]
+pub async fn await_permission_answer_for_test(
+    orch: &Orchestrator,
+    run_id: &str,
+    tool_use_id: &str,
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+) -> Result<String, &'static str> {
     match await_permission_decision(
         orch,
         run_id,
@@ -709,10 +752,10 @@ pub async fn await_permission_for_test(
     )
     .await
     {
-        PermissionWait::Decided(_) => "decided",
-        PermissionWait::Suspended => "suspended",
-        PermissionWait::Unavailable(_) => "unavailable",
-        PermissionWait::Withdrawn(_) => "withdrawn",
+        PermissionWait::Decided(response) => Ok(response),
+        PermissionWait::Suspended => Err("suspended"),
+        PermissionWait::Unavailable(_) => Err("unavailable"),
+        PermissionWait::Withdrawn(_) => Err("withdrawn"),
     }
 }
 
@@ -990,6 +1033,37 @@ async fn notify_unperformed_answer(
     .map_err(|error| format!("queueing the notice failed: {error}"))
 }
 
+/// Withdraws a JavaScript cell's child permission request whose wait was
+/// dropped before it settled: the cell was cancelled or ran out of time. Left
+/// pending, the request would outlive the only party waiting on it, and a late
+/// answer would resume the run with the child's result as the outer call's.
+struct InlineChildWithdrawal {
+    armed: Option<(Orchestrator, String, String, String, Option<String>)>,
+}
+
+impl Drop for InlineChildWithdrawal {
+    fn drop(&mut self) {
+        let Some((orch, run_id, request_id, tool_use_id, turn_id)) = self.armed.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            log::warn!("permission {request_id} outlived its JavaScript cell with no runtime to withdraw it");
+            return;
+        };
+        cairn_common::task::spawn_on(&runtime, async move {
+            withdraw_inline_wait(
+                &orch,
+                &run_id,
+                &request_id,
+                &tool_use_id,
+                turn_id.as_deref(),
+                WithdrawalCause::InlineDeadline,
+            )
+            .await;
+        });
+    }
+}
+
 /// Withdraw the request an inline wait raised, and say so to its caller.
 async fn withdraw_inline_wait(
     orch: &Orchestrator,
@@ -997,7 +1071,7 @@ async fn withdraw_inline_wait(
     request_id: &str,
     tool_use_id: &str,
     predecessor_turn_id: Option<&str>,
-    cause: HandoffClosed,
+    cause: WithdrawalCause,
 ) -> PermissionWait {
     let outcome = withdraw_permission_request(
         orch,
@@ -1005,7 +1079,7 @@ async fn withdraw_inline_wait(
         request_id,
         tool_use_id,
         predecessor_turn_id,
-        cause.into(),
+        cause,
         HandBackPolicy::Resume,
     )
     .await;
@@ -1031,7 +1105,7 @@ async fn withdraw_inline_wait(
         }
     }
     match outcome {
-        Ok(Withdrawal::Withdrawn { .. }) => PermissionWait::Withdrawn(cause.into()),
+        Ok(Withdrawal::Withdrawn { .. }) => PermissionWait::Withdrawn(cause),
         // An answer landed in the same instant. Its own resume carries it, as
         // for any answer that arrives after its inline waiter has gone.
         Ok(Withdrawal::NotPending) => PermissionWait::Unavailable(format!(

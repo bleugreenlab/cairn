@@ -73,6 +73,10 @@ pub enum WithdrawalCause {
     Superseded,
     /// The asker took its own question back: it no longer applies.
     Retracted,
+    /// It was raised by a call made from inside a JavaScript cell, which
+    /// stopped waiting for it (it ended, or reached its deadline). The cell
+    /// answers that call itself; it never parks the run.
+    InlineDeadline,
 }
 
 impl From<HandoffClosed> for WithdrawalCause {
@@ -115,6 +119,9 @@ impl WithdrawalCause {
                 "what it asked about changed before it was answered, and a newer question replaced it"
             }
             Self::Retracted => "its asker withdrew it",
+            Self::InlineDeadline => {
+                "the JavaScript cell stopped waiting; the requested action did not run"
+            }
         }
     }
 }
@@ -145,6 +152,7 @@ mod withdrawal_cause_tests {
             ("provider_change", WithdrawalCause::ProviderChange),
             ("superseded", WithdrawalCause::Superseded),
             ("retracted", WithdrawalCause::Retracted),
+            ("inline_deadline", WithdrawalCause::InlineDeadline),
         ] {
             let row = format!(r#"{{"withdrawn":{{"cause":"{stored}"}}}}"#);
             assert_eq!(withdrawn_cause(Some(&row)), Some(cause));

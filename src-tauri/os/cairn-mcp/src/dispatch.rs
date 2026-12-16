@@ -14,6 +14,7 @@ use cairn_core::internal::security::{CheckedInvocation, Crossing, ObservedSafe};
 use cairn_platform::stack::off_frame;
 
 mod answer_deadline;
+mod js;
 pub use answer_deadline::{answer_deadline, race_answer, DeadlineAnswer, Raced};
 
 /// The least of a write's report kept beside its reminders: its failure line,
@@ -24,6 +25,11 @@ const WRITE_STRUCTURE_BYTES: usize = 2048;
 /// reminders: a read or run envelope's text and images, a write's report led
 /// by its failure line, anything else as it is.
 fn result_text(tool: &str, content: &str) -> (String, Vec<cairn_common::read::ImageBlock>) {
+    if matches!(tool, "run" | "read_batch") {
+        if let Ok(cell) = serde_json::from_str::<cairn_common::js_call::CellEnvelope>(content) {
+            return (cell.text, cell.images);
+        }
+    }
     match tool {
         "read_batch" => {
             if let Ok(envelope) =
@@ -89,7 +95,7 @@ async fn hold_to_limit(
     let room = limit.saturating_sub(framing).saturating_sub(images.len());
     inner.content = if cairn_core::internal::callback::types::is_change_tool_name(&request.tool) {
         crate::handlers::write::fit_report_to_delivery(orch, request, inner.content, room).await
-    } else if request.tool == "read_batch" {
+    } else if request.tool == "read_batch" && request.payload.get("js").is_none() {
         log::error!(
             "a composed read's final text was {bytes} bytes against its {limit}-byte limit"
         );
@@ -115,6 +121,13 @@ fn elide_result_text(tool: &str, content: String, budget: usize) -> String {
         let mut anchored = cairn_common::read::AnchoredText::new(text, images);
         anchored.elide_tail_biased(budget);
         anchored.into_parts()
+    }
+    if matches!(tool, "run" | "read_batch") {
+        if let Ok(mut cell) = serde_json::from_str::<cairn_common::js_call::CellEnvelope>(&content)
+        {
+            (cell.text, cell.images) = elide(cell.text, cell.images, budget);
+            return serde_json::to_string(&cell).unwrap_or(cell.text);
+        }
     }
     if tool == "run" {
         if let Ok(mut envelope) =
@@ -239,6 +252,87 @@ pub async fn dispatch_tool(
     ObservedSafe::observe(inner, Crossing::FinalResponse)
 }
 
+/// Admit a resolved request before any handler or delivery slot runs.
+async fn admit_resolved_invocation<'a>(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    request: &'a cairn_core::internal::callback::types::McpCallbackRequest,
+) -> Result<
+    CheckedInvocation<'a, cairn_core::internal::callback::types::McpCallbackRequest>,
+    DispatchOutput,
+> {
+    // Ownership fence (CAIRN-3287). Fenced AFTER pooled resolution so a pooled
+    // Codex call is judged on the run it actually belongs to, and BEFORE any
+    // handler runs so a refusal costs no side effects.
+    if let Some(refusal) = refuse_disowned_run(orch, request).await {
+        return Err(refusal);
+    }
+
+    // Canonical fence (CAIRN-4665). Every file write, artifact publication, PR
+    // open, check trigger, and terminal launch is a tool call, and every tool
+    // call passes through here — so this one check is the whole of "a superseded
+    // execution cannot produce effects".
+    //
+    // A SEPARATE refusal rather than another arm of `disowned_reason`: the
+    // run-ownership fence deliberately requires two independent signals to avoid
+    // false positives, whereas the durable lifecycle column IS the authority and
+    // one signal is correct.
+    if let Some(refusal) = refuse_superseded_execution(orch, request).await {
+        return Err(refusal);
+    }
+
+    // A project service's runs carry a fixed scope: its own home outside a
+    // call, the service-and-caller intersection inside one. Asked here, before
+    // any handler, for the same reason as the fences above.
+    if let Some(refusal) =
+        cairn_core::internal::project_services::authority::refuse(orch, request).await
+    {
+        return Err(DispatchOutput::refused(
+            refusal,
+            cairn_common::protocol::RefusalClass::OutOfScope,
+        ));
+    }
+
+    // An inference profile generation's agent is held to its own work by the
+    // same reasoning: judged on the pool-resolved run, from this host's own
+    // records of that run and its generation, before any handler.
+    if let Some(refusal) =
+        cairn_core::internal::orchestrator::inference_generate::scope::refuse(orch, request).await
+    {
+        return Err(DispatchOutput::refused(
+            refusal,
+            cairn_common::protocol::RefusalClass::OutOfScope,
+        ));
+    }
+
+    // Inbound crossing (CAIRN-3822). Placed after ownership fencing, which costs
+    // no side effects either, and before continuation restoration and every handler. Every authenticated dispatch
+    // entry reaches handlers through this one function, and the functions below
+    // it take only `CheckedInvocation`, so there is no second door.
+    let checked = match CheckedInvocation::from_model(request) {
+        Ok(checked) => checked,
+        Err(rejected) => {
+            return Err(DispatchOutput::refused(
+                rejected.refusal(),
+                cairn_common::protocol::RefusalClass::InvalidRequest,
+            ));
+        }
+    };
+
+    // A run-less write whose receipt could not fit its client is refused
+    // before any effect (no transcript could hold the rest).
+    let runless_limit = cairn_core::internal::backends::tool_result_delivery_bytes_for_run(
+        orch,
+        request.run_id.as_deref(),
+    );
+    if let Some(refusal) = crate::handlers::write::runless_preflight(request, runless_limit) {
+        return Err(DispatchOutput::refused(
+            refusal,
+            cairn_common::protocol::RefusalClass::InvalidRequest,
+        ));
+    }
+    Ok(checked)
+}
+
 /// [`dispatch_tool`] up to its final crossing: every fence, the handler, and
 /// the reminders, with a handler's result held to its client's limit.
 async fn serve_tool(
@@ -294,82 +388,39 @@ async fn serve_tool(
                 .serve(run_id, request.tool_use_id.as_deref())
         });
 
-    // Ownership fence (CAIRN-3287). Fenced AFTER pooled resolution so a pooled
-    // Codex call is judged on the run it actually belongs to, and BEFORE any
-    // handler runs so a refusal costs no side effects.
-    if let Some(refusal) = refuse_disowned_run(orch, request).await {
-        return ObservedSafe::observe(refusal, Crossing::FinalResponse);
-    }
-
-    // Canonical fence (CAIRN-4665). Every file write, artifact publication, PR
-    // open, check trigger, and terminal launch is a tool call, and every tool
-    // call passes through here — so this one check is the whole of "a superseded
-    // execution cannot produce effects".
-    //
-    // A SEPARATE refusal rather than another arm of `disowned_reason`: the
-    // run-ownership fence deliberately requires two independent signals to avoid
-    // false positives, whereas the durable lifecycle column IS the authority and
-    // one signal is correct.
-    if let Some(refusal) = refuse_superseded_execution(orch, request).await {
-        return ObservedSafe::observe(refusal, Crossing::FinalResponse);
-    }
-
-    // A project service's runs carry a fixed scope: its own home outside a
-    // call, the service-and-caller intersection inside one. Asked here, before
-    // any handler, for the same reason as the fences above.
-    if let Some(refusal) =
-        cairn_core::internal::project_services::authority::refuse(orch, request).await
-    {
-        return ObservedSafe::observe(
-            DispatchOutput::refused(refusal, cairn_common::protocol::RefusalClass::OutOfScope),
-            Crossing::FinalResponse,
-        );
-    }
-
-    // An inference profile generation's agent is held to its own work by the
-    // same reasoning: judged on the pool-resolved run, from this host's own
-    // records of that run and its generation, before any handler.
-    if let Some(refusal) =
-        cairn_core::internal::orchestrator::inference_generate::scope::refuse(orch, request).await
-    {
-        return ObservedSafe::observe(
-            DispatchOutput::refused(refusal, cairn_common::protocol::RefusalClass::OutOfScope),
-            Crossing::FinalResponse,
-        );
-    }
-
-    // Inbound crossing (CAIRN-3822). Placed after ownership fencing, which costs
-    // no side effects either, and before continuation restoration and every handler. Every authenticated dispatch
-    // entry reaches handlers through this one function, and the functions below
-    // it take only `CheckedInvocation`, so there is no second door.
-    let checked = match CheckedInvocation::from_model(request) {
+    let checked = match admit_resolved_invocation(orch, request).await {
         Ok(checked) => checked,
-        Err(rejected) => {
-            return ObservedSafe::observe(
-                DispatchOutput::refused(
-                    rejected.refusal(),
-                    cairn_common::protocol::RefusalClass::InvalidRequest,
-                ),
-                Crossing::FinalResponse,
-            )
-        }
+        Err(refusal) => return ObservedSafe::observe(refusal, Crossing::FinalResponse),
     };
 
-    // A run-less write whose receipt could not fit its client is refused
-    // before any effect (no transcript could hold the rest).
-    let runless_limit = cairn_core::internal::backends::tool_result_delivery_bytes_for_run(
-        orch,
-        request.run_id.as_deref(),
-    );
-    if let Some(refusal) = crate::handlers::write::runless_preflight(request, runless_limit) {
-        return ObservedSafe::observe(
-            DispatchOutput::refused(
-                refusal,
-                cairn_common::protocol::RefusalClass::InvalidRequest,
-            ),
-            Crossing::FinalResponse,
-        );
-    }
+    let js_profile = match request.tool.as_str() {
+        "read_batch" => Some(crate::js_cell::Profile::ReadOnly),
+        "run" => Some(crate::js_cell::Profile::Full),
+        _ => None,
+    };
+    let js = match js_profile {
+        Some(profile) => match cairn_common::js_call::source(&request.payload) {
+            Ok(source) => source.map(|source| (profile, source)),
+            Err(error) => {
+                return ObservedSafe::observe(
+                    DispatchOutput::refused(
+                        error.into(),
+                        cairn_common::protocol::RefusalClass::InvalidRequest,
+                    ),
+                    Crossing::FinalResponse,
+                );
+            }
+        },
+        None => None,
+    };
+    let execute = async {
+        match js {
+            Some((profile, source)) => {
+                off_frame(|| js::execute_js_cell(orch, &checked, profile, source)).await
+            }
+            None => execute_tool(orch, &checked).await,
+        }
+    };
 
     // Only a model-facing call is handed reminders, and only its final text is
     // held to a client's declared limit. A program's call under the same run
@@ -385,12 +436,12 @@ async fn serve_tool(
     });
     let (content, reminders) = match &final_delivery {
         Some(slot) => {
-            let content = slot.scope(execute_tool(orch, &checked)).await;
+            let content = slot.scope(execute).await;
             slot.claim(orch, final_structure_bytes(&request.tool, &content))
                 .await;
             (content, slot.take_reminders().await)
         }
-        None => (execute_tool(orch, &checked).await, Vec::new()),
+        None => (execute.await, Vec::new()),
     };
 
     // Final-response crossing. One construction point for every branch above, so
@@ -411,7 +462,7 @@ async fn serve_tool(
         Some(slot) => hold_to_limit(orch, request, slot.limit(), output).await,
         None => output,
     };
-    if request.tool == "read_batch" && request.is_model_facing() {
+    if js.is_none() && request.tool == "read_batch" && request.is_model_facing() {
         if let (Some(run_id), Some(tool_use_id), Ok(envelope)) = (
             request.run_id.as_deref(),
             request.tool_use_id.as_deref(),
@@ -1218,6 +1269,35 @@ mod tests {
     use cairn_core::internal::callback::reminders::testing::{
         orch_with_tracked_turn, terminal_read_request,
     };
+
+    #[test]
+    fn cell_delivery_elides_text_without_losing_images_or_failure_status() {
+        use cairn_common::{js_call::CellEnvelope, read::ImageBlock};
+
+        let body = format!("first\n{}\nlast", "middle\n".repeat(512));
+        let mut before = ImageBlock::inline("image/png", "first-image");
+        before.at = Some(0);
+        let mut after = ImageBlock::inline("image/png", "last-image");
+        after.at = Some(body.len());
+        let raw = serde_json::to_string(&CellEnvelope {
+            js_failed: true,
+            text: body,
+            images: vec![before, after],
+        })
+        .unwrap();
+
+        for tool in ["read_batch", "run"] {
+            let trimmed = elide_result_text(tool, raw.clone(), 256);
+            let cell: CellEnvelope = serde_json::from_str(&trimmed).unwrap();
+            assert!(cell.js_failed);
+            assert!(cell.text.len() <= 256);
+            assert!(cell.text.ends_with("last"));
+            assert_eq!(cell.images.len(), 2);
+            assert_eq!(cell.images[0].at, Some(0));
+            assert_eq!(cell.images[1].at, None);
+            assert_eq!(cell.images[1].data, "last-image");
+        }
+    }
 
     #[test]
     fn disowned_reason_fails_open_on_an_unreadable_status() {

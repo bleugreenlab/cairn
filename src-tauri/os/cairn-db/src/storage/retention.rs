@@ -341,6 +341,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // at 256 KiB of payload.
     evict("run_batch_payloads", Eviction::StaleBatchPayloads).budget(256),
     evict("search_results", Eviction::SearchReads).budget(64),
+    // JavaScript cell state (cairn/9635): at most 128 keys and 1 MiB per job
+    // or thread, kept 30 days past its last update and deleted with its owner
+    // by cascade; the guard is one small row per owner.
+    evict("js_cell_state", Eviction::IdleJsCellState).budget(256),
+    evict("js_cell_state_owners", Eviction::IdleJsCellState).budget(4),
     keep(
         "search_id_watermark",
         "one row: the highest search id ever reserved, so a kept search's address is never minted twice",
@@ -1153,6 +1158,9 @@ pub(crate) fn metric_history_cutoff_ms(now_s: i64) -> i64 {
 pub const OBJECT_GRANT_EVENT_AGE_S: i64 = 14 * DAY_S;
 /// A search read row is kept for 30 days of `created_at`.
 pub const SEARCH_READ_AGE_S: i64 = 30 * DAY_S;
+/// A JavaScript cell's state entry, and its owner's guard, are kept for 30
+/// days of `updated_at_ms`.
+pub const JS_CELL_STATE_AGE_S: i64 = 30 * DAY_S;
 /// A filing lookup row is kept for 180 days of `replied_at`.
 pub const FILING_LOOKUP_AGE_S: i64 = 180 * DAY_S;
 /// Egress audit rows are kept for 90 days.
@@ -1490,6 +1498,10 @@ pub enum Eviction {
     /// `search_reads` rows written more than [`SEARCH_READ_AGE_S`] ago, with
     /// their `search_results`.
     SearchReads,
+    /// `js_cell_state` entries and `js_cell_state_owners` guards not updated
+    /// for [`JS_CELL_STATE_AGE_S`]. The delete re-applies the age, so a store
+    /// that refreshed a selected row before the page's write keeps it.
+    IdleJsCellState,
     /// `issue_filing_lookups` rows replied more than [`FILING_LOOKUP_AGE_S`]
     /// ago; their candidates go with them by cascade.
     FilingLookups,
@@ -1550,7 +1562,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 28] = [
+    pub const ALL: [Eviction; 29] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1566,6 +1578,7 @@ impl Eviction {
         Eviction::OldMetricAlertEvents,
         Eviction::ObjectGrantEvents,
         Eviction::SearchReads,
+        Eviction::IdleJsCellState,
         Eviction::FilingLookups,
         Eviction::OutboundCalls,
         Eviction::StaleBatchPayloads,
@@ -1598,6 +1611,7 @@ impl Eviction {
             Eviction::OldMetricAlertEvents => "old_metric_alert_events",
             Eviction::ObjectGrantEvents => "object_grant_events",
             Eviction::SearchReads => "search_reads",
+            Eviction::IdleJsCellState => "idle_js_cell_state",
             Eviction::FilingLookups => "filing_lookups",
             Eviction::OutboundCalls => "outbound_calls",
             Eviction::StaleBatchPayloads => "stale_batch_payloads",
@@ -1636,6 +1650,7 @@ impl Eviction {
             Eviction::OldMetricAlertEvents => &["metric_alert_events"],
             Eviction::ObjectGrantEvents => &["object_grant_events"],
             Eviction::SearchReads => &["search_reads", "search_results"],
+            Eviction::IdleJsCellState => JS_CELL_STATE_TABLES,
             Eviction::FilingLookups => &["issue_filing_lookups"],
             Eviction::OutboundCalls => &["outbound_calls"],
             Eviction::StaleBatchPayloads => &["run_batch_payloads"],
@@ -1785,6 +1800,7 @@ impl Eviction {
             }
             Eviction::ObjectGrantEvents => select_old_object_grant_events(db, now).await?,
             Eviction::SearchReads => select_old_search_reads(db, now).await?,
+            Eviction::IdleJsCellState => select_idle_js_cell_state(db, now).await?,
             Eviction::FilingLookups => select_old_filing_lookups(db, now).await?,
             Eviction::OutboundCalls => select_old_millisecond_rows(
                 db,
@@ -2400,6 +2416,10 @@ async fn delete_page_rows(
     // transport as it settled or was delivered; releasing again here keeps
     // that true of a row that reached this page some other way.
     check_transports::release_owner_rows(conn, table, rowids).await?;
+    if JS_CELL_STATE_TABLES.contains(&table) {
+        delete_idle_js_cell_state(conn, table, rowids, now).await?;
+        return Ok(());
+    }
     let Some(parent) = unchecked_parent(table) else {
         delete_rowids(conn, table, rowids).await?;
         return Ok(());
@@ -2855,6 +2875,68 @@ async fn select_old_millisecond_rows(
         deletes: vec![(table, rowids)],
         ..Selection::default()
     })
+}
+
+/// The tables [`Eviction::IdleJsCellState`] deletes from, entries first.
+const JS_CELL_STATE_TABLES: &[&str] = &["js_cell_state", "js_cell_state_owners"];
+
+fn js_cell_state_cutoff_ms(now: i64) -> i64 {
+    (now - JS_CELL_STATE_AGE_S).saturating_mul(1_000)
+}
+
+/// Idle JavaScript cell state entries, oldest first, then idle owner guards in
+/// whatever room the page has left: at most [`PAGE_ROWS`] rows across both.
+async fn select_idle_js_cell_state(db: &LocalDb, now: i64) -> DbResult<Selection> {
+    let cutoff_ms = js_cell_state_cutoff_ms(now);
+    let entries = db
+        .query_all(
+            "SELECT rowid FROM js_cell_state WHERE updated_at_ms < ?1 \
+             ORDER BY updated_at_ms LIMIT ?2",
+            (cutoff_ms, PAGE_ROWS as i64),
+            |row| row.i64(0),
+        )
+        .await?;
+    let room = PAGE_ROWS - entries.len();
+    let owners = if room == 0 {
+        Vec::new()
+    } else {
+        db.query_all(
+            "SELECT rowid FROM js_cell_state_owners WHERE updated_at_ms < ?1 \
+             ORDER BY updated_at_ms LIMIT ?2",
+            (cutoff_ms, room as i64),
+            |row| row.i64(0),
+        )
+        .await?
+    };
+    let done = entries.len() < PAGE_ROWS && owners.len() < room;
+    let deletes = [("js_cell_state", entries), ("js_cell_state_owners", owners)]
+        .into_iter()
+        .filter(|(_, rowids)| !rowids.is_empty())
+        .collect();
+    Ok(Selection {
+        done,
+        deletes,
+        ..Selection::default()
+    })
+}
+
+/// Delete the selected rows still idle at the delete: a store that refreshed
+/// one after the page's read keeps it, and its write conflicts with this one
+/// rather than being lost to it.
+async fn delete_idle_js_cell_state(
+    conn: &TrackedConnection,
+    table: &str,
+    rowids: &[i64],
+    now: i64,
+) -> DbResult<u64> {
+    let sql = format!(
+        "DELETE FROM {table} WHERE rowid IN ({}) AND updated_at_ms < ?{}",
+        placeholders(rowids.len()),
+        rowids.len() + 1
+    );
+    let mut values: Vec<Value> = rowids.iter().copied().map(Value::Integer).collect();
+    values.push(Value::Integer(js_cell_state_cutoff_ms(now)));
+    Ok(conn.execute(&sql, values).await?)
 }
 
 /// Aged ad-hoc profiles, at most [`PAGE_ROWS`] rows across both tables.

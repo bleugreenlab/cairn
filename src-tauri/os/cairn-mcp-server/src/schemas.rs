@@ -111,18 +111,53 @@ impl schemars::JsonSchema for ChangeInput {
 /// `cairn:~/diff?view=patch&file=src/lib.rs`). There is no top-level offset/limit:
 /// they are meaningless across N targets, and query-string scoping is the one
 /// canonical per-target mechanism.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ReadFileInput {
     /// One or more targets to read, applied in order. Each is a canonical file
     /// URI (`file:...`, bare `file:` for the worktree root), a Cairn resource URI (`cairn://...`), or a
     /// web/PDF URL. Append `?key=value&...` to a URI for per-target scoping.
-    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    /// Instead of paths: an async JavaScript or TypeScript body with read-only Cairn bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ReadFileInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct PathsInput {
+            paths: Vec<String>,
+        }
+        let input = serde_json::Value::deserialize(deserializer)?;
+        match cairn_common::js_call::source(&input).map_err(serde::de::Error::custom)? {
+            Some(js) => Ok(Self {
+                paths: None,
+                js: Some(js.to_owned()),
+            }),
+            None => serde_json::from_value::<PathsInput>(input)
+                .map(|input| Self::for_paths(input.paths))
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+impl ReadFileInput {
+    pub fn for_paths(paths: Vec<String>) -> Self {
+        Self {
+            paths: Some(paths),
+            js: None,
+        }
+    }
 }
 
 /// Validate a normalized view without replacing the original wire input. A
 /// locally refused call has no host reply, so its notes belong on this error;
 /// a valid call keeps its raw keys for the host to normalize and report.
 pub fn validate_raw_run_input(raw: &serde_json::Value) -> Result<(), String> {
+    if cairn_common::js_call::source(raw)?.is_some() {
+        return Ok(());
+    }
     let (normalized, adjustments) = cairn_common::run_grammar::normalize_run_input(raw)?;
     let result = serde_json::from_value::<RunInput>(normalized)
         .map_err(|error| error.to_string())
@@ -307,6 +342,10 @@ impl schemars::JsonSchema for RawRunInput {
 /// Input for run tool: an ordered batch of invocations.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunInput {
+    /// Instead of commands or from: an async JavaScript or TypeScript body.
+    /// Apply command or replay options to a nested cairn.run call, not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js: Option<String>,
     /// Ordered list of invocations. Each item is exactly one of three shapes: a
     /// shell `command`, inline `code` (with an `interpreter`), or a `target`
     /// skill-script/MCP URI. Must contain at least one item. A batch may not mix
@@ -1007,6 +1046,38 @@ mod tests {
 
     /// `from` replaces `commands`: exactly one of the two, and `patch` and a
     /// call-level `timeout` only beside `from`.
+    #[test]
+    fn javascript_shapes_preserve_the_ordinary_forms() {
+        use serde_json::json;
+
+        let read = serde_json::from_value::<ReadFileInput>(json!({
+            "js": "return 1;",
+            "toolSummary": "Compute a value"
+        }))
+        .unwrap();
+        assert_eq!(read.js.as_deref(), Some("return 1;"));
+        assert!(read.paths.is_none());
+        assert!(serde_json::from_value::<ReadFileInput>(json!({
+            "js": "return 1;",
+            "paths": []
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<ReadFileInput>(json!({"js": " "})).is_err());
+        assert!(serde_json::from_value::<ReadFileInput>(json!({"paths": ["file:x"]})).is_ok());
+
+        assert!(validate_raw_run_input(&json!({"js": "return 1;"})).is_ok());
+        for key in ["from", "commands", "branch", "timeout", "commit_msg"] {
+            let mut payload = json!({"js": "return 1;"});
+            payload[key] = serde_json::Value::Null;
+            assert!(validate_raw_run_input(&payload).is_err(), "{key}");
+        }
+        assert!(validate_raw_run_input(&json!({"js": " "})).is_err());
+        assert!(validate_raw_run_input(&json!({
+            "commands": [{"code": "console.log(1)", "interpreter": "typescript"}]
+        }))
+        .is_ok());
+    }
+
     #[test]
     fn a_rerun_names_from_instead_of_commands() {
         let valid = |raw: serde_json::Value| validate_raw_run_input(&raw);

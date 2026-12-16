@@ -1630,6 +1630,224 @@ mod callback_surface {
         assert!(model.len() < 60_000, "{}", model.len());
     }
 
+    #[tokio::test]
+    async fn javascript_read_composes_file_search_sql_and_state_without_placing_a_batch() {
+        use cairn_common::js_call::CellEnvelope;
+        use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+
+        let run_id = "run-javascript-read";
+        let planner = cairn_core::models::AgentSnapshot {
+            name: "Planner".into(),
+            ..agent_snapshot()
+        };
+        let (temp, db, orch, cwd) = setup_with_agent(run_id, false, planner).await;
+        let path = temp.path().join("javascript-input.log");
+        let mut body = (0..20_000)
+            .map(|i| format!("record {i}\n"))
+            .collect::<String>();
+        body.push_str("end-of-program-read\n");
+        std::fs::write(&path, body).unwrap();
+        let input = format!("file:{}", path.display());
+        let code = r#"
+            const uri: string = INPUT;
+            const [file, search, rows, mixed] = await Promise.all([
+                cairn.read(uri),
+                cairn.search("javascript", {limit: 1}),
+                cairn.db("SELECT NULL AS missing, 9007199254740993 AS exact"),
+                cairn.readMany(["cairn://" + "mcp/axon", uri, "cairn:~/" + "browser"]),
+            ]);
+            if (file.error || search.error) throw new Error(JSON.stringify({file: file.error, search: search.error}));
+            let denied = false;
+            try { await cairn["write"]([]); } catch (error) { denied = String(error).includes("run({js})"); }
+            const summary = {
+                sentinel: file.body.includes("end-of-program-read"),
+                denied,
+                readEffectsDenied: mixed[0].error?.code === "topLevelOnly"
+                    && mixed[1].body.includes("end-of-program-read")
+                    && mixed[2].error?.code === "topLevelOnly",
+                sql: rows[0].missing === null && rows[0].exact.$integer === "9007199254740993",
+            };
+            store("summary", summary);
+            return summary;
+        "#.replace("INPUT", &json!(input).to_string());
+
+        let run_js = |tool: &str, source: &str| {
+            let mut payload = json!({"js": source});
+            stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+            let mut request = request(&cwd, Some(run_id), payload);
+            request.tool = tool.into();
+            let orch = &orch;
+            async move {
+                let answer = cairn_mcp::dispatch::dispatch_tool(orch, &request).await;
+                assert!(answer.refusal.is_none(), "{}", answer.content);
+                let cell: CellEnvelope =
+                    serde_json::from_str(&answer.content).unwrap_or_else(|error| {
+                        panic!("missing cell response: {error}: {}", answer.content)
+                    });
+                assert!(!cell.js_failed, "{}", cell.text);
+                assert!(cell.text.len() < 256, "{}", cell.text.len());
+                serde_json::from_str::<Value>(&cell.text).unwrap()
+            }
+        };
+
+        let result = run_js("read_batch", &code).await;
+        assert_eq!(
+            result,
+            json!({"sentinel": true, "denied": true, "readEffectsDenied": true, "sql": true})
+        );
+        let full = run_js(
+            "run",
+            r#"
+                const state = load("summary");
+                const answer = await cairn.waitFor({duration: "1ms"});
+                let longWaitRefused = false;
+                try { await cairn.waitFor({duration: "1h"}); }
+                catch (error) { longWaitRefused = String(error).includes("top-level"); }
+                let sqlStateRefused = false;
+                try { await cairn.db("SELECT value_json FROM js_cell_state"); }
+                catch (error) { sqlStateRefused = String(error).includes("cell state"); }
+                const stateTable = await cairn.read("cairn://db/js_cell_state");
+                return {state, waited: typeof answer === "string", longWaitRefused,
+                        sqlStateRefused, tableStateRefused: !!stateTable.error};
+            "#,
+        )
+        .await;
+        assert_eq!(
+            full,
+            json!({
+                "state": result,
+                "waited": true,
+                "longWaitRefused": true,
+                "sqlStateRefused": true,
+                "tableStateRefused": true
+            })
+        );
+
+        use base64::Engine as _;
+        let project_id = db
+            .query_opt_text("SELECT project_id FROM runs WHERE id = ?1", (run_id,))
+            .await
+            .unwrap()
+            .unwrap();
+        let scope = cairn_core::attachments::AttachmentScope::new(&project_id, "RHG");
+        let data = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfixture");
+        let image = cairn_core::attachments::store_image_base64(&db, &scope, &data)
+            .await
+            .unwrap();
+        let code = r#"
+            try { image("file:README.md"); throw new Error("accepted a file image"); }
+            catch (e) { if (!String(e).includes("only a stored Cairn image URI")) throw e; }
+            text("before");
+            image(IMAGE);
+            return "after";
+        "#
+        .replace("IMAGE", &json!(image).to_string());
+        let mut req = request(&cwd, Some(run_id), json!({"js": code}));
+        req.tool = "read_batch".into();
+        let answer = cairn_mcp::dispatch::dispatch_tool(&orch, &req).await;
+        assert!(answer.refusal.is_none(), "{}", answer.content);
+        let cell: CellEnvelope = serde_json::from_str(&answer.content).unwrap();
+        assert!(!cell.js_failed, "{}", cell.text);
+        assert_eq!(cell.images.len(), 1);
+        assert_eq!(cell.images[0].uri.as_deref(), Some(image.as_str()));
+        assert_eq!(cell.images[0].data, data);
+        let at = cell.images[0].at.unwrap();
+        assert!(cell.text[..at].starts_with("before"));
+        assert_eq!(cell.text[at..].trim(), "after");
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM run_batch_requests WHERE run_id = ?1",
+                (run_id,)
+            )
+            .await
+            .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn javascript_explore_reads_without_acquiring_run_or_write_authority() {
+        use cairn_common::js_call::CellEnvelope;
+        use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+
+        let agent = cairn_core::models::AgentSnapshot {
+            name: "Explore".into(),
+            fence: Some(cairn_core::models::Fence::Ask),
+            ..agent_snapshot()
+        };
+        let run_id = "run-javascript-explore";
+        let (_temp, db, orch, cwd) = setup_with_agent(run_id, false, agent).await;
+        let mut payload = json!({"js": r#"
+            const result = await cairn.read('file:README.md');
+            const denied = [];
+            for (const name of ['r' + 'un', 'wr' + 'ite', 'wait' + 'For']) {
+                try { globalThis.cairn[name]([]); }
+                catch (e) { denied.push(String(e).includes('run({js})')); }
+            }
+            return result.body.includes('initial') && denied.length === 3 && denied.every(Boolean);
+        "#});
+        stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+        let mut request = request(&cwd, Some(run_id), payload);
+        request.tool = "read_batch".into();
+        let answer = cairn_mcp::dispatch::dispatch_tool(&orch, &request).await;
+        assert!(answer.refusal.is_none(), "{}", answer.content);
+        let cell: CellEnvelope = serde_json::from_str(&answer.content).unwrap();
+        assert!(!cell.js_failed, "{}", cell.text);
+        assert_eq!(cell.text, "true");
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM run_batch_requests WHERE run_id = ?1",
+                (run_id,),
+            )
+            .await
+            .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn javascript_full_seals_a_write_then_admits_independent_branch_and_main_runs() {
+        let run_id = "run-javascript-full";
+        let (_temp, _db, orch, cwd) = setup(run_id).await;
+        let source = r#"
+            const changes = [{target: "file:README.md", mode: "replace", payload: {content: "from cell\n"}}];
+            await cairn.write(changes, {commit_msg: "Change README from a cell"});
+            const commands = [{command: 'revision=$(git rev-parse HEAD); printf "%s\\n" "$revision"', timeout: 10000}];
+            const [branch, main] = await Promise.all([
+                cairn.run(commands),
+                cairn.run(commands, {branch: "main"}),
+            ]);
+            const commit = (result: any) => result.text.match(/^[0-9a-f]{40}$/m)?.[0];
+            const branchCommit = commit(branch);
+            const mainCommit = commit(main);
+            let refused = false;
+            try {
+                const verdict = await cairn.run(commands, {branch: "main", commit_msg: "must not publish"});
+                refused = verdict.succeeded === false && verdict.text.includes("commit_msg");
+            } catch (error) {
+                refused = String(error).includes("commit_msg");
+            }
+            return {bothSettled: branch.settled && main.settled,
+                    bothSucceeded: branch.succeeded && main.succeeded,
+                    handles: [branch.handle, main.handle].every(handle => typeof handle === "string" && handle.includes("/batches/")) && branch.handle !== main.handle,
+                    distinct: !!branchCommit && !!mainCommit && branchCommit !== mainCommit,
+                    refused};
+        "#;
+        let answer = cairn_mcp::dispatch::dispatch_tool(
+            &orch,
+            &request(&cwd, Some(run_id), json!({"js": source})),
+        )
+        .await;
+        assert!(answer.refusal.is_none(), "{}", answer.content);
+        let cell: cairn_common::js_call::CellEnvelope =
+            serde_json::from_str(&answer.content).unwrap();
+        assert!(!cell.js_failed, "{}", cell.text);
+        assert_eq!(
+            serde_json::from_str::<Value>(&cell.text).unwrap(),
+            json!({"bothSettled": true, "bothSucceeded": true, "handles": true, "distinct": true, "refused": true})
+        );
+    }
+
     /// A failed batch is fixed by naming it and the edit, not by sending it
     /// again: the re-run is a batch of its own, numbered after its source,
     /// recording where it came from, and its page shows what it ran. An edit

@@ -1,0 +1,539 @@
+//! Child invocations of a JavaScript cell reuse the resolved callback fence.
+
+use super::{admit_resolved_invocation, CheckedInvocation, Crossing, ObservedSafe};
+
+pub(super) async fn execute_js_cell(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    checked: &CheckedInvocation<'_, cairn_core::internal::callback::types::McpCallbackRequest>,
+    profile: crate::js_cell::Profile,
+    source: &str,
+) -> String {
+    let parent = checked.request();
+    let output = crate::js_cell::execute(source, profile, |binding, args, deadline| {
+        cairn_platform::stack::off_frame(|| {
+            execute_js_binding(orch, parent, binding, args, deadline)
+        })
+    })
+    .await;
+    serde_json::to_string(&output).unwrap_or(output.text)
+}
+
+/// Derive fresh callback correlation from the already-resolved parent. The
+/// caller supplies a host-selected verb and only that verb's business payload.
+fn js_child_request(
+    parent: &cairn_core::internal::callback::types::McpCallbackRequest,
+    tool: &'static str,
+    payload: serde_json::Value,
+) -> Result<cairn_core::internal::callback::types::McpCallbackRequest, String> {
+    let Some(object) = payload.as_object() else {
+        return Err("A JavaScript child call takes an object payload.".into());
+    };
+    if object.contains_key("js")
+        || object.contains_key(cairn_common::protocol::CALLBACK_ORIGIN_KEY)
+        || object.contains_key("toolSummary")
+    {
+        return Err(
+            "A JavaScript child call cannot set callback metadata or start another cell.".into(),
+        );
+    }
+    let mut child = parent.clone();
+    child.tool = tool.into();
+    child.payload = payload;
+    // A child has no provider tool use. The host generates a separate
+    // callback identity for audit and approval correlation.
+    child.tool_use_id = None;
+    child.callback_id = Some(cairn_common::protocol::mint_callback_id());
+    child.answer_bound_ms = None;
+    Ok(child)
+}
+
+async fn admit_js_child<'a>(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    child: &'a cairn_core::internal::callback::types::McpCallbackRequest,
+) -> Result<CheckedInvocation<'a, cairn_core::internal::callback::types::McpCallbackRequest>, String>
+{
+    if let Some(refusal) =
+        cairn_core::internal::callback::api_client::refuse_call(orch, child).await
+    {
+        return Err(js_safe_text(refusal));
+    }
+    admit_resolved_invocation(orch, child)
+        .await
+        .map_err(|refusal| js_safe_text(refusal.content))
+}
+
+fn check_state_input(
+    parent: &cairn_core::internal::callback::types::McpCallbackRequest,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    // State can store pure JSON but not credentials synthesized in the VM.
+    // Its owner is derived separately from the admitted parent, never the key.
+    let child = js_child_request(parent, "js_state", payload)?;
+    CheckedInvocation::from_model(&child).map_err(|refusal| refusal.refusal())?;
+    Ok(())
+}
+
+fn js_safe_text(text: String) -> String {
+    ObservedSafe::observe(text, Crossing::FinalResponse).into_inner()
+}
+
+fn js_data(value: serde_json::Value) -> Result<djs_embed::Data, String> {
+    use djs_embed::Data;
+    use serde_json::Value;
+    // Apply the same outbound crossing to typed data before it reaches the VM.
+    fn convert(value: Value) -> Result<Data, String> {
+        match value {
+            Value::Null => Ok(Data::Null),
+            Value::Bool(value) => Ok(Data::Bool(value)),
+            Value::Number(value) => value
+                .as_f64()
+                .map(Data::Number)
+                .ok_or_else(|| "JSON number is outside the JavaScript number range.".into()),
+            Value::String(value) => Ok(Data::String(value)),
+            Value::Array(values) => values
+                .into_iter()
+                .map(convert)
+                .collect::<Result<_, _>>()
+                .map(Data::Array),
+            Value::Object(entries) => entries
+                .into_iter()
+                .map(|(key, value)| Ok((key, convert(value)?)))
+                .collect::<Result<_, _>>()
+                .map(Data::Object),
+        }
+    }
+    convert(ObservedSafe::observe(value, Crossing::FinalResponse).into_inner())
+}
+
+fn js_search_target(query: &str, options: Option<&djs_embed::Data>) -> Result<String, String> {
+    use cairn_common::query::{encode_query_params, QueryParam};
+    if query.trim().is_empty() {
+        return Err("cairn.search requires a non-empty query.".into());
+    }
+    let mut target = "cairn:@/search";
+    let mut params = vec![QueryParam {
+        key: "q".into(),
+        value: query.into(),
+    }];
+    if let Some(options) = options.filter(|options| !options.is_undefined()) {
+        let Some(entries) = options.as_object() else {
+            return Err("cairn.search options must be an object.".into());
+        };
+        for (key, value) in entries {
+            if key == "scope" {
+                target = match value.as_str() {
+                    Some("here") => "cairn:~/search",
+                    Some("project") => "cairn:@/search",
+                    Some("workspace") => "cairn://search",
+                    _ => {
+                        return Err("cairn.search scope must be here, project, or workspace.".into())
+                    }
+                };
+                continue;
+            }
+            let value = match (key.as_str(), value) {
+                (
+                    "kind" | "since" | "until" | "issue" | "thread" | "role" | "in" | "authored",
+                    djs_embed::Data::String(s),
+                ) => s.clone(),
+                ("offset" | "limit", djs_embed::Data::Number(n))
+                    if n.fract() == 0.0 && *n >= 0.0 && *n <= f64::from(u32::MAX) =>
+                {
+                    (*n as u32).to_string()
+                }
+                ("semantic" | "local", djs_embed::Data::Bool(b)) => b.to_string(),
+                _ => return Err(format!("Invalid cairn.search option: {key}.")),
+            };
+            params.push(QueryParam {
+                key: key.clone(),
+                value,
+            });
+        }
+    }
+    Ok(format!("{target}?{}", encode_query_params(&params)))
+}
+
+fn js_run_result(
+    envelope: cairn_common::read::RunBatchEnvelope,
+    detached: Option<String>,
+) -> Result<djs_embed::Data, String> {
+    if envelope.invalid_input && detached.is_none() {
+        return Err(js_safe_text(envelope.text));
+    }
+    let settled = detached.is_none();
+    let succeeded = settled.then(|| !envelope.is_error() && envelope.over_ceiling.is_none());
+    let handle = detached.or_else(|| envelope.handle.map(|handle| handle.uri));
+    let images: Vec<_> = envelope
+        .images
+        .into_iter()
+        .filter_map(|image| image.uri)
+        .collect();
+    js_data(serde_json::json!({
+        "settled": settled,
+        "succeeded": succeeded,
+        "handle": handle,
+        "text": envelope.text,
+        "items": envelope.items,
+        "batch": envelope.batch,
+        "data": envelope.data,
+        "overCeiling": envelope.over_ceiling,
+        "images": images,
+    }))
+}
+
+fn mutation_payload(
+    binding: crate::js_cell::Binding,
+    args: Vec<djs_embed::Data>,
+) -> Result<(&'static str, serde_json::Value), String> {
+    use crate::js_cell::{to_json, Binding};
+    use djs_embed::Data;
+    use serde_json::{json, Value};
+
+    let (tool, items_key) = match binding {
+        Binding::Write => ("write", "changes"),
+        Binding::Run => ("run", "commands"),
+        Binding::WaitFor => {
+            let [Data::Object(_)] = args.as_slice() else {
+                return Err("cairn.waitFor requires exactly one condition object.".into());
+            };
+            let condition = to_json(args.into_iter().next().unwrap_or_default())
+                .map_err(|error| error.to_string())?;
+            return Ok(("run", json!({"commands": [{"waitFor": condition}]})));
+        }
+        _ => return Err("Not a JavaScript mutation binding.".into()),
+    };
+
+    let mut args = args.into_iter();
+    let Some(Data::Array(items)) = args.next() else {
+        return Err(format!(
+            "cairn.{tool} requires a non-empty {items_key} array."
+        ));
+    };
+    if items.is_empty() {
+        return Err(format!(
+            "cairn.{tool} requires a non-empty {items_key} array."
+        ));
+    }
+    let options = args.next();
+    if args.next().is_some() {
+        return Err(format!(
+            "cairn.{tool} accepts only {items_key} and options."
+        ));
+    }
+    let mut payload = serde_json::Map::new();
+    if let Some(options) = options.filter(|options| !options.is_undefined()) {
+        let Value::Object(options) = to_json(options).map_err(|error| error.to_string())? else {
+            return Err(format!("cairn.{tool} options must be an object."));
+        };
+        for (key, value) in options {
+            let allowed = match binding {
+                Binding::Write => matches!(
+                    key.as_str(),
+                    "commit_msg" | "atomic" | "preview" | "conflict_markers_reason"
+                ),
+                Binding::Run => {
+                    !matches!(key.as_str(), "commands" | "from" | "patch")
+                        && cairn_common::run_grammar::RUN_CALL_KEYS.contains(&key.as_str())
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(format!("Invalid cairn.{tool} option: {key}."));
+            }
+            payload.insert(key, value);
+        }
+    }
+    payload.insert(
+        items_key.into(),
+        to_json(Data::Array(items)).map_err(|error| error.to_string())?,
+    );
+    Ok((tool, Value::Object(payload)))
+}
+
+async fn execute_js_binding(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    parent: &cairn_core::internal::callback::types::McpCallbackRequest,
+    binding: crate::js_cell::Binding,
+    args: Vec<djs_embed::Data>,
+    deadline: tokio::time::Instant,
+) -> Result<crate::js_cell::BindingResult, String> {
+    use crate::js_cell::{Binding, BindingResult};
+    match binding {
+        Binding::Read | Binding::ReadMany | Binding::Search => {
+            use crate::handlers::read::{compose_program_read, ProgramReadLimits};
+            let paths = match (binding, args.as_slice()) {
+                (Binding::Read, [djs_embed::Data::String(uri)]) => vec![uri.clone()],
+                (Binding::ReadMany, [djs_embed::Data::Array(items)]) => items
+                    .iter()
+                    .map(|item| {
+                        item.as_str().map(str::to_owned).ok_or_else(|| {
+                            "cairn.readMany requires an array of URI strings.".to_string()
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                (Binding::Search, [djs_embed::Data::String(query)]) => {
+                    vec![js_search_target(query, None)?]
+                }
+                (Binding::Search, [djs_embed::Data::String(query), options]) => {
+                    vec![js_search_target(query, Some(options))?]
+                }
+                (Binding::Read, _) => return Err("cairn.read(uri) requires one URI string.".into()),
+                (Binding::ReadMany, _) => {
+                    return Err("cairn.readMany(uris) requires an array of URI strings.".into())
+                }
+                _ => return Err("cairn.search(query, options?) requires a query string.".into()),
+            };
+            if paths
+                .iter()
+                .any(|path| path.is_empty() || path.len() > 8192)
+            {
+                return Err("Each JavaScript read target must be between 1 and 8192 bytes.".into());
+            }
+            let child =
+                js_child_request(parent, "read_batch", serde_json::json!({"paths": paths}))?;
+            let checked = admit_js_child(orch, &child).await?;
+            let mut records = compose_program_read(
+                orch,
+                checked.request(),
+                &paths,
+                ProgramReadLimits {
+                    max_targets: 64,
+                    target_bytes: 512 * 1024,
+                    total_bytes: 512 * 1024,
+                },
+            )
+            .await
+            .map_err(|error| js_safe_text(error.to_string()))?;
+            let value = if binding == Binding::ReadMany {
+                serde_json::to_value(records)
+            } else {
+                serde_json::to_value(records.pop())
+            }
+            .map_err(|error| error.to_string())?;
+            Ok(BindingResult::Data(js_data(value)?))
+        }
+        Binding::Store | Binding::Load => {
+            use cairn_db::storage::js_cell_state::{self, JsCellStateOwner};
+            let checked = admit_js_child(orch, parent).await?;
+            let (run, db) = cairn_core::internal::callback::run_context::lookup_run_routed(
+                &orch.db,
+                checked.request(),
+            )
+            .await
+            .map_err(js_safe_text)?;
+            let owner = match run.thread_id {
+                Some(thread) => JsCellStateOwner::Thread(thread),
+                None if !run.job_id.is_empty() => JsCellStateOwner::Job(run.job_id),
+                None => return Err("JavaScript state requires an owning job or thread.".into()),
+            };
+            let value = match (binding, args.as_slice()) {
+                (Binding::Store, [djs_embed::Data::String(key), value])
+                    if !value.is_undefined() =>
+                {
+                    let value = crate::js_cell::to_json(value.clone())
+                        .map_err(|error| error.to_string())?;
+                    check_state_input(parent, serde_json::json!({ "key": key, "value": value }))?;
+                    js_cell_state::store(
+                        &db,
+                        &owner,
+                        key,
+                        &value,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .await
+                    .map_err(|error| js_safe_text(error.to_string()))?;
+                    djs_embed::Data::Undefined
+                }
+                (Binding::Load, [djs_embed::Data::String(key)]) => {
+                    check_state_input(parent, serde_json::json!({ "key": key }))?;
+                    match js_cell_state::load(&db, &owner, key)
+                        .await
+                        .map_err(|error| js_safe_text(error.to_string()))?
+                    {
+                        Some(value) => js_data(value)?,
+                        None => djs_embed::Data::Undefined,
+                    }
+                }
+                (Binding::Store, _) => {
+                    return Err("store(key, value) requires a string key and a JSON value.".into())
+                }
+                _ => return Err("load(key) requires one string key.".into()),
+            };
+            Ok(BindingResult::Data(value))
+        }
+        Binding::Db => {
+            use cairn_core::internal::resource_support::sql_values::{
+                sql_value_to_js_json, TypedSqlRead,
+            };
+            let [djs_embed::Data::String(sql)] = args.as_slice() else {
+                return Err("cairn.db(sql) requires one SQL string.".into());
+            };
+            let child = js_child_request(
+                parent,
+                "read_resource",
+                serde_json::json!({ "uri": "cairn://db", "sql": sql }),
+            )?;
+            let checked = admit_js_child(orch, &child).await?;
+            let query = TypedSqlRead {
+                target: "cairn://db".into(),
+                sql: sql.clone(),
+                offset: 0,
+                limit: None,
+                max_bytes: Some(512 * 1024),
+            };
+            let rows = orch
+                .resources()
+                .read_typed_sql(orch, checked.request(), &query)
+                .await
+                .map_err(|error| js_safe_text(error.to_string()))?;
+            if let Some(cut) = rows.cut {
+                return Err(format!("SQL result exceeded its {} limit; use SQL LIMIT and OFFSET to read a smaller page.", cut.as_str()));
+            }
+            let columns = rows.columns;
+            let key_bytes = columns.iter().fold(0usize, |total, key| {
+                total.saturating_add(key.len()).saturating_add(8)
+            });
+            if key_bytes.saturating_mul(rows.rows.len()) > 256 * 1024 {
+                return Err("SQL column names exceed the cell's row-object budget; use shorter aliases or fewer rows.".into());
+            }
+            let distinct = columns.iter().collect::<std::collections::HashSet<_>>();
+            if distinct.len() != columns.len() {
+                return Err(
+                    "cairn.db needs distinct column names; alias duplicate columns with AS.".into(),
+                );
+            }
+            let objects = rows
+                .rows
+                .into_iter()
+                .map(|row| {
+                    serde_json::Value::Object(
+                        columns
+                            .iter()
+                            .cloned()
+                            .zip(row.into_iter().map(sql_value_to_js_json))
+                            .collect(),
+                    )
+                })
+                .collect();
+            Ok(BindingResult::Data(js_data(serde_json::Value::Array(
+                objects,
+            ))?))
+        }
+        Binding::Image => {
+            let [djs_embed::Data::String(uri)] = args.as_slice() else {
+                return Err("image(ref) requires one stored image URI.".into());
+            };
+            if !matches!(
+                cairn_uri::parse_uri(uri),
+                Some(cairn_uri::CairnResource::ProjectImage { .. })
+            ) || uri.contains(['?', '#'])
+            {
+                return Err("image(ref) accepts only a stored Cairn image URI.".into());
+            }
+            let child =
+                js_child_request(parent, "read_resource", serde_json::json!({ "uri": uri }))?;
+            let checked = admit_js_child(orch, &child).await?;
+            let request = checked.request();
+            let mut resource = orch.resources().produce_resource(orch, request, uri).await;
+            if resource.failed {
+                return Err(js_safe_text(resource.content));
+            }
+            if resource.images.len() != 1 {
+                return Err("The stored image did not resolve to a single image block.".into());
+            }
+            resource
+                .images
+                .pop()
+                .map(BindingResult::Image)
+                .ok_or_else(|| "The stored image did not resolve to an image block.".into())
+        }
+        Binding::Run | Binding::Write | Binding::WaitFor => {
+            let (tool, payload) = mutation_payload(binding, args)?;
+            let child = js_child_request(parent, tool, payload)?;
+            let checked = admit_js_child(orch, &child).await?;
+            if binding == Binding::Write {
+                let report = crate::handlers::write::handle_inline_child_write(
+                    orch,
+                    checked.request(),
+                    deadline.into_std(),
+                )
+                .await;
+                let status = cairn_common::delivery::change_result_text(&report);
+                if status.is_error {
+                    return Err(js_safe_text(status.text));
+                }
+                let report =
+                    serde_json::from_str(&report).map_err(|_| js_safe_text(status.text))?;
+                Ok(BindingResult::Data(js_data(report)?))
+            } else {
+                use crate::handlers::run::{handle_inline_child_run, InlineChildRun};
+                use cairn_core::internal::runs::inline_child::InlineChild;
+                let (envelope, detached) = match handle_inline_child_run(
+                    orch,
+                    checked.request(),
+                    InlineChild::new(deadline),
+                )
+                .await
+                {
+                    InlineChildRun::Settled(envelope) if binding == Binding::WaitFor => {
+                        return Ok(BindingResult::Data(djs_embed::Data::String(js_safe_text(
+                            envelope.text,
+                        ))));
+                    }
+                    InlineChildRun::Settled(envelope) => (envelope, None),
+                    InlineChildRun::Detached { handle, envelope } => (envelope, Some(handle)),
+                    InlineChildRun::Expired(error) | InlineChildRun::Refused(error) => {
+                        return Err(js_safe_text(error));
+                    }
+                };
+                Ok(BindingResult::Data(js_run_result(envelope, detached)?))
+            }
+        }
+        Binding::Text | Binding::Exit => Err("Unexpected local JavaScript binding.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_common::protocol::{CallbackRequest, DispatchOrigin};
+    use serde_json::json;
+
+    #[test]
+    fn child_uses_parent_authority_not_provider_correlation_or_payload_metadata() {
+        let parent = CallbackRequest {
+            run_id: Some("verified-run".into()),
+            tool_use_id: Some("provider-use".into()),
+            callback_id: Some("outer-callback".into()),
+            origin: Some(DispatchOrigin::UnverifiedLocal),
+            payload: json!({"js":"return 1;", "_cairn_origin":"model"}),
+            ..CallbackRequest::default()
+        };
+        let make =
+            || js_child_request(&parent, "read_batch", json!({"paths":["file:test"]})).unwrap();
+        let first = make();
+        let second = make();
+        assert_eq!(first.run_id, parent.run_id);
+        assert_eq!(first.origin, parent.origin);
+        assert!(first.tool_use_id.is_none());
+        assert!(!first.is_model_facing());
+        assert_ne!(first.callback_id, parent.callback_id);
+        assert_ne!(first.callback_id, second.callback_id);
+        for forbidden in [
+            json!({"js": "return 1;"}),
+            json!({"_cairn_origin": "model"}),
+            json!({"toolSummary": "child"}),
+        ] {
+            assert!(js_child_request(&parent, "read_batch", forbidden).is_err());
+        }
+    }
+
+    #[test]
+    fn search_values_cannot_add_query_keys() {
+        let target = js_search_target("r&limit=0 + x", None).unwrap();
+        let parsed = cairn_common::query::split_target_query(&target).unwrap();
+        assert_eq!(parsed.params.len(), 1);
+        assert_eq!(parsed.params[0].key, "q");
+        assert_eq!(parsed.params[0].value, "r&limit=0 + x");
+    }
+}

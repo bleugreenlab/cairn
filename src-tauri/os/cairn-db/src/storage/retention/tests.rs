@@ -1828,6 +1828,78 @@ async fn object_grant_events_go_after_fourteen_days_in_pages() {
     );
 }
 
+/// One state entry and guard for job `j` updated at `at` (unix seconds; the
+/// columns are milliseconds).
+async fn seed_js_cell_state(db: &LocalDb, at: i64) {
+    seed_owners(db).await;
+    db.execute_script(format!(
+        "INSERT INTO js_cell_state_owners (job_id, updated_at_ms) VALUES ('j', {at_ms});
+         INSERT INTO js_cell_state (job_id, key, bytes, updated_at_ms, value_json)
+             VALUES ('j', 'old', 4, {at_ms}, '1');",
+        at_ms = at * 1_000
+    ))
+    .await
+    .unwrap();
+}
+
+/// JavaScript cell state goes 30 days after its last update, guards with
+/// entries; a row inside the window stays.
+#[tokio::test]
+async fn js_cell_state_goes_thirty_days_after_its_last_update() {
+    let (_temp, db) = private_db().await;
+    seed_js_cell_state(&db, NOW - JS_CELL_STATE_AGE_S - 1).await;
+    let fresh_ms = (NOW - JS_CELL_STATE_AGE_S + 1) * 1_000;
+    db.execute(
+        "INSERT INTO js_cell_state (job_id, key, bytes, updated_at_ms, value_json)
+         VALUES ('j', 'fresh', 6, ?1, '1')",
+        (fresh_ms,),
+    )
+    .await
+    .unwrap();
+    let report = run(&db, UNBOUNDED, &[Eviction::IdleJsCellState]).await;
+    let rule = &report.rules[0];
+    assert!(rule.error.is_none(), "{report}");
+    assert_eq!(rule.rows, 2, "{report}");
+    assert_eq!(ids(&db, "SELECT key FROM js_cell_state").await, ["fresh"]);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM js_cell_state_owners").await,
+        0
+    );
+}
+
+/// A row refreshed between the page's read and its delete is kept: the
+/// delete re-applies the age.
+#[tokio::test]
+async fn js_cell_state_refreshed_after_selection_is_kept() {
+    let (_temp, db) = private_db().await;
+    seed_js_cell_state(&db, NOW - JS_CELL_STATE_AGE_S - 1).await;
+    let selection = select_idle_js_cell_state(&db, NOW).await.unwrap();
+    assert_eq!(selection.rows(), 2);
+    db.execute(
+        "UPDATE js_cell_state SET updated_at_ms = ?1",
+        (NOW * 1_000,),
+    )
+    .await
+    .unwrap();
+    let deletes = selection.deletes.clone();
+    db.write(move |conn| {
+        let deletes = deletes.clone();
+        Box::pin(async move {
+            for (table, rowids) in &deletes {
+                delete_page_rows(conn, table, rowids, NOW).await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(ids(&db, "SELECT key FROM js_cell_state").await, ["old"]);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM js_cell_state_owners").await,
+        0
+    );
+}
+
 /// `count` search read rows with `hits` = 1..=count, all written at `at`
 /// (unix seconds; the column is milliseconds).
 async fn insert_search_reads(db: &LocalDb, count: usize, at: i64) {
@@ -3264,6 +3336,7 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
         }
         Eviction::ObjectGrantEvents => insert_grant_events(db, "old", 1, NOW - 15 * DAY_S).await,
         Eviction::SearchReads => insert_search_reads(db, 1, days(31)).await,
+        Eviction::IdleJsCellState => seed_js_cell_state(db, days(31)).await,
         Eviction::FilingLookups => {
             seed_owners(db).await;
             db.execute(

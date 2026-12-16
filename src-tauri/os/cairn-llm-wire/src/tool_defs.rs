@@ -41,14 +41,17 @@ impl ToolDefinition {
 /// Cairn's three verbs, in the order every protocol advertises them. An agent
 /// run is nothing but `read`/`write`/`run` calls.
 pub fn cairn_tool_definitions() -> Vec<ToolDefinition> {
+    // Messages requires a plain object schema at the root. The host validates
+    // which argument forms are mutually exclusive.
     vec![
         ToolDefinition::new(
             "read",
-            "Read one or more file, Cairn resource, web, or PDF targets. Prefer paths[] for batch reads.",
+            "Read ordered paths, or pass js for an in-process async JavaScript or TypeScript body with read-only Cairn bindings.",
             json!({
                 "type": "object",
                 "properties": {
                     "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "js": { "type": "string", "minLength": 1 },
                     "path": { "type": "string" },
                     "offset": { "type": "integer" },
                     "limit": { "type": "integer" }
@@ -71,12 +74,13 @@ pub fn cairn_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             "run",
-            "Execute shell commands, inline code, or skill scripts.",
+            "Execute an ordered batch, replay a recorded batch with from, or pass js for a bounded in-process JavaScript or TypeScript body with Cairn tool bindings.",
             json!({
                 "type": "object",
-                "required": ["commands"],
                 "properties": {
                     "commands": { "type": "array", "items": { "type": "object" }, "minItems": 1 },
+                    "from": { "type": "string" },
+                    "js": { "type": "string", "minLength": 1 },
                     "commit_msg": { "type": "string" },
                     "sequential": { "type": "boolean" },
                     "stop_on_error": { "type": "boolean" }

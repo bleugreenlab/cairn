@@ -126,75 +126,34 @@ pub async fn compose_read(
     // Produce every segment first. A fence suspension aborts the whole batch
     // before affordance bookkeeping, so a permission re-dispatch still gets
     // the full reference blocks. A decline aborts it the same way.
-    let mut projections = Vec::with_capacity(paths.len());
-    for path in paths {
-        let projection = cairn_common::query::status_projection(path);
-        projections.push(match projection {
-            Ok(Some(identity)) => {
-                let routed = cairn_uri::legacy::translate(identity);
-                let target = routed.as_ref().map_or(identity, |r| r.uri.as_str());
-                match read_admission_refusal(orch, request, target).await {
-                    Some(refusal) => Err(refusal),
-                    None => Ok(Some(identity)),
-                }
-            }
-            other => other,
-        });
-    }
-    let identities: Vec<_> = projections
-        .iter()
-        .filter_map(|projection| projection.as_ref().ok().copied().flatten())
-        .collect();
-    const MAX_STATUS_INPUTS: usize = 128;
-    let mut statuses = if identities.len() > MAX_STATUS_INPUTS {
-        vec![
-            Err(format!(
-                "A read accepts at most {MAX_STATUS_INPUTS} status targets."
-            ));
-            identities.len()
-        ]
-    } else if identities.is_empty() {
-        Vec::new()
-    } else {
-        let started = std::time::Instant::now();
-        let statuses = orch
-            .resources()
-            .read_statuses(orch, request, &identities)
-            .await;
-        cairn_core::internal::callback::answer_timeline::record_phase(
-            "status_batch",
-            started.elapsed(),
-        );
-        statuses
-    }
-    .into_iter();
     let mut segments: Vec<ReadSegment> = Vec::with_capacity(paths.len());
-    for (path, projection) in paths.iter().zip(projections) {
-        // Each target's production time goes on the callback's answered log
-        // line, in input order, named by family.
-        let started = std::time::Instant::now();
-        let produced = match projection {
-            Ok(Some(_)) => Produced::Segment(status_segment(
-                path,
-                statuses.next().expect("one status result per status input"),
-            )),
-            Err(error) => Produced::Segment(error_segment(path, error)),
-            Ok(None) => produce_segment(orch, request, path, options.fence_ask).await,
-        };
-        cairn_core::internal::callback::answer_timeline::record_phase(
-            target_family(path),
-            started.elapsed(),
-        );
-        match produced {
-            Produced::Segment(segment) => segments.push(segment),
-            Produced::Suspended(message) => return Composed::Suspended(message),
-            Produced::Declined(reason) => {
-                return Composed::Declined {
-                    target: path.clone(),
-                    reason,
-                }
+    let mut aborted: Option<Composed> = None;
+    produce_targets(
+        orch,
+        request,
+        paths,
+        options.fence_ask,
+        |index, produced| match produced {
+            Produced::Segment(segment) => {
+                segments.push(segment);
+                Next::Continue
             }
-        }
+            Produced::Suspended(message) => {
+                aborted = Some(Composed::Suspended(message));
+                Next::Stop
+            }
+            Produced::Declined(reason) | Produced::Effectful(reason) => {
+                aborted = Some(Composed::Declined {
+                    target: paths[index].clone(),
+                    reason,
+                });
+                Next::Stop
+            }
+        },
+    )
+    .await;
+    if let Some(aborted) = aborted {
+        return aborted;
     }
 
     if let Some(run_id) = request.run_id.as_deref() {
@@ -362,6 +321,92 @@ pub async fn compose_read(
     Composed::Envelope(envelope)
 }
 
+/// Whether [`produce_targets`] goes on to the next target.
+pub(super) enum Next {
+    Continue,
+    Stop,
+}
+
+/// Produce `paths` in input order, handing each target's [`Produced`] with
+/// its index to `sink` as soon as it exists, so a caller can drop what it
+/// will not keep before the next target is produced. When `sink` answers
+/// [`Next::Stop`], no later target is produced: nothing after a pending
+/// permission, or past a caller's own limit, runs. Status projections are
+/// read together up front, as one store query, before any target.
+pub(super) async fn produce_targets(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    paths: &[String],
+    fence_ask: FenceAsk,
+    mut sink: impl FnMut(usize, Produced) -> Next,
+) {
+    let mut projections = Vec::with_capacity(paths.len());
+    for path in paths {
+        let projection = cairn_common::query::status_projection(path);
+        projections.push(match projection {
+            Ok(Some(identity)) => {
+                let routed = cairn_uri::legacy::translate(identity);
+                let target = routed.as_ref().map_or(identity, |r| r.uri.as_str());
+                match read_admission_refusal(orch, request, target).await {
+                    Some(refusal) => Err(refusal),
+                    None => Ok(Some(identity)),
+                }
+            }
+            other => other,
+        });
+    }
+    let identities: Vec<_> = projections
+        .iter()
+        .filter_map(|projection| projection.as_ref().ok().copied().flatten())
+        .collect();
+    const MAX_STATUS_INPUTS: usize = 128;
+    let mut statuses = if identities.len() > MAX_STATUS_INPUTS {
+        vec![
+            Err(format!(
+                "A read accepts at most {MAX_STATUS_INPUTS} status targets."
+            ));
+            identities.len()
+        ]
+    } else if identities.is_empty() {
+        Vec::new()
+    } else {
+        let started = std::time::Instant::now();
+        let statuses = orch
+            .resources()
+            .read_statuses(orch, request, &identities)
+            .await;
+        cairn_core::internal::callback::answer_timeline::record_phase(
+            "status_batch",
+            started.elapsed(),
+        );
+        statuses
+    }
+    .into_iter();
+    for (index, (path, projection)) in paths.iter().zip(projections).enumerate() {
+        // Each target's production time goes on the callback's answered log
+        // line, in input order, named by family.
+        let started = std::time::Instant::now();
+        let produced = match projection {
+            Ok(Some(_)) => Produced::Segment(status_segment(
+                path,
+                statuses.next().expect("one status result per status input"),
+            )),
+            Err(error) => Produced::Segment(error_segment(path, error)),
+            Ok(None) => {
+                cairn_platform::stack::off_frame(|| produce_segment(orch, request, path, fence_ask))
+                    .await
+            }
+        };
+        cairn_core::internal::callback::answer_timeline::record_phase(
+            target_family(path),
+            started.elapsed(),
+        );
+        if let Next::Stop = sink(index, produced) {
+            break;
+        }
+    }
+}
+
 /// The most times one read re-reads an uncounted page at a smaller `limit`.
 const UNCOUNTED_REREAD_PASSES: usize = 8;
 
@@ -508,6 +553,11 @@ async fn produce_translated_segment(
             Err(error) => return Produced::Segment(error_segment(target, error)),
         };
         let target = target.as_str();
+        if fence_ask == FenceAsk::DeclineEffects {
+            if let Some(effect) = program_read_effect(target) {
+                return Produced::Effectful(effect.to_string());
+            }
+        }
         let mut segment = produce_resource_segment(orch, request, target).await;
         if let Some(affordance) = segment.affordance.as_mut() {
             affordance.full_requested = full_affordance;
@@ -823,6 +873,49 @@ fn target_family(target: &str) -> &'static str {
         Kind::Db | Kind::DbTable | Kind::DbRow => "db",
         Kind::Mcp => "mcp",
         _ => "cairn",
+    }
+}
+
+/// Why a program may not read `target` itself, when reading it would do more
+/// than read: connecting to or starting an MCP server, creating or driving a
+/// browser session, or advancing a terminal's shared `new` cursor. Decided
+/// from the route alone, before anything is produced; the top-level `read`
+/// of the same target is unchanged.
+pub(super) fn program_read_effect(target: &str) -> Option<&'static str> {
+    use cairn_uri::ResourceKind as Kind;
+    let routed = cairn_uri::legacy::translate(target);
+    let target = routed.as_ref().map_or(target, |r| r.uri.as_str());
+    if !is_cairn_resource_target(target) {
+        return None;
+    }
+    let canonical = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
+    {
+        cairn_core::internal::resource_support::home::resolve_home_relative_against(
+            "cairn://p/family/1/1/node",
+            target,
+        )
+    } else {
+        Some(target.to_string())
+    };
+    let (resource, params) = canonical.as_deref().and_then(classify_resource)?;
+    match resource.kind() {
+        Kind::Mcp => Some("reading an MCP server connects to it and may start its process"),
+        Kind::ProjectBrowser
+        | Kind::ProjectBrowserNetworkRequest
+        | Kind::NodeBrowser
+        | Kind::NodeBrowserNetworkRequest
+        | Kind::TaskBrowser
+        | Kind::TaskBrowserNetworkRequest => {
+            Some("reading a browser opens or drives its live session")
+        }
+        Kind::ProjectTerminal | Kind::NodeTerminal | Kind::TaskTerminal
+            if params
+                .iter()
+                .any(|param| param.key == "new" && param.value != "false") =>
+        {
+            Some("`new` advances the terminal's shared read cursor")
+        }
+        _ => None,
     }
 }
 

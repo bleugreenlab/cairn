@@ -1300,3 +1300,228 @@ async fn late_fence_answer_resumes_for_every_decision_and_scope() {
         assert_late_answer_resumes(decision, scope).await;
     }
 }
+
+// ── A JavaScript cell's child calls (cairn/9635) ───────────────────────────────
+//
+// A call made from inside a `run({js})` cell is answered to the cell, never to
+// a resumed turn. Its prompt is its own, waited on inline until the cell's
+// deadline, and withdrawn (never parked) when the cell can wait no longer.
+
+/// The job-owned run the child calls run under, with no turn to rotate, and no
+/// pending request of its own.
+async fn inline_child_fixture() -> (
+    tempfile::TempDir,
+    Arc<LocalDb>,
+    cairn_core::internal::orchestrator::Orchestrator,
+) {
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    insert_fixture(
+        &db,
+        &Fixture {
+            job_owned: true,
+            job_has_current_turn: false,
+        },
+    )
+    .await;
+    db.execute("DELETE FROM permission_requests", ())
+        .await
+        .unwrap();
+    let (orch, _responses) = common::orchestrator_with_permission_responses(&temp, db.clone());
+    (temp, db, orch)
+}
+
+/// A child call's prompt wait, served as the cell serves it.
+fn spawn_inline_child(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    callback_id: &'static str,
+    deadline: std::time::Instant,
+) -> tokio::task::JoinHandle<Result<String, &'static str>> {
+    use cairn_core::internal::authorization::permission::await_permission_answer_for_test;
+    use cairn_core::internal::callback::delivery::{serve_delivery, Delivery};
+    let orch = orch.clone();
+    tokio::spawn(serve_delivery(
+        Delivery::inline_child(deadline),
+        async move {
+            await_permission_answer_for_test(
+                &orch,
+                "run-1",
+                callback_id,
+                "write",
+                &serde_json::json!({ "child": callback_id }),
+            )
+            .await
+        },
+    ))
+}
+
+async fn child_request(db: &LocalDb, callback_id: &str) -> Option<(String, String)> {
+    db.query_one(
+        "SELECT id, status FROM permission_requests WHERE tool_use_id = ?1",
+        params![callback_id],
+        |row| Ok((row.text(0)?, row.text(1)?)),
+    )
+    .await
+    .ok()
+}
+
+/// Polls until the child's request row exists and satisfies `settled`.
+async fn await_child_request(
+    db: &LocalDb,
+    callback_id: &str,
+    settled: impl Fn(&str) -> bool,
+) -> (String, String) {
+    for _ in 0..500 {
+        if let Some(found) = child_request(db, callback_id).await {
+            if settled(&found.1) {
+                return found;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the request of {callback_id} never settled: {:?}",
+        child_request(db, callback_id).await
+    );
+}
+
+/// Two children raise prompts at once. Each answer, given in the opposite
+/// order, reaches only its own child's wait; neither parks the run or answers
+/// the outer call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simultaneous_inline_child_prompts_each_take_their_own_answer() {
+    use cairn_core::internal::authorization::permission::{
+        resolve_permission_request, PermissionAnswer, PermissionDecision,
+    };
+    let (_temp, db, orch) = inline_child_fixture().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let allowed = spawn_inline_child(&orch, "cb-child-allowed", deadline);
+    let denied = spawn_inline_child(&orch, "cb-child-denied", deadline);
+    let (allowed_id, _) = await_child_request(&db, "cb-child-allowed", |s| s == "pending").await;
+    let (denied_id, _) = await_child_request(&db, "cb-child-denied", |s| s == "pending").await;
+    assert_ne!(allowed_id, denied_id, "each child files its own request");
+
+    resolve_permission_request(
+        &orch,
+        &denied_id,
+        PermissionAnswer::from_operator(PermissionDecision::Deny, operator_approval()),
+    )
+    .await
+    .expect("the deny resolves");
+    let denied = denied
+        .await
+        .unwrap()
+        .expect("the denied child is answered inline");
+    assert!(denied.contains("deny"), "{denied}");
+    assert!(
+        !allowed.is_finished(),
+        "the other child's answer is still its own to wait for"
+    );
+
+    resolve_permission_request(
+        &orch,
+        &allowed_id,
+        PermissionAnswer::from_operator(PermissionDecision::Allow, operator_approval()),
+    )
+    .await
+    .expect("the allow resolves");
+    let allowed = allowed
+        .await
+        .unwrap()
+        .expect("the allowed child is answered inline");
+    assert!(allowed.contains("allow"), "{allowed}");
+
+    assert_eq!(
+        child_request(&db, "cb-child-allowed").await.unwrap().1,
+        "allowed"
+    );
+    assert_eq!(
+        child_request(&db, "cb-child-denied").await.unwrap().1,
+        "denied"
+    );
+    assert_eq!(
+        db.query_one(
+            "SELECT COUNT(*) FROM events WHERE event_type = 'tool_result'",
+            (),
+            |row| row.i64(0)
+        )
+        .await
+        .unwrap(),
+        0,
+        "no answer was delivered as a tool result"
+    );
+}
+
+/// A child whose cell can wait no longer withdraws its prompt rather than
+/// parking the run, and a child with no room left files none at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_child_prompt_is_withdrawn_at_its_deadline_and_never_parks() {
+    use cairn_core::internal::authorization::permission::{withdrawn_cause, WithdrawalCause};
+    let (_temp, db, orch) = inline_child_fixture().await;
+
+    // One second is the withdrawal reserve; the prompt waits the rest.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1300);
+    let outcome = spawn_inline_child(&orch, "cb-child-late", deadline)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Err("withdrawn"));
+    let (id, status) = child_request(&db, "cb-child-late").await.unwrap();
+    assert_eq!(status, "withdrawn");
+    let response = db
+        .query_text(
+            "SELECT response FROM permission_requests WHERE id = ?1",
+            params![id.as_str()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        withdrawn_cause(response.as_deref()),
+        Some(WithdrawalCause::InlineDeadline)
+    );
+    assert_eq!(
+        db.query_text("SELECT status FROM runs WHERE id = 'run-1'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("live"),
+        "the run was not suspended"
+    );
+
+    let outcome = spawn_inline_child(&orch, "cb-child-spent", std::time::Instant::now())
+        .await
+        .unwrap();
+    assert_eq!(outcome, Err("withdrawn"));
+    assert!(
+        child_request(&db, "cb-child-spent").await.is_none(),
+        "no card is filed that nobody could answer in time"
+    );
+}
+
+/// A cell that stops waiting (cancelled, exited, out of fuel) drops its
+/// child's wait; the request is withdrawn rather than left for a late answer
+/// to resume the run with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_inline_child_wait_withdraws_its_prompt() {
+    use cairn_core::internal::authorization::permission::{withdrawn_cause, WithdrawalCause};
+    let (_temp, db, orch) = inline_child_fixture().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let child = spawn_inline_child(&orch, "cb-child-dropped", deadline);
+    await_child_request(&db, "cb-child-dropped", |s| s == "pending").await;
+
+    child.abort();
+    assert!(child.await.unwrap_err().is_cancelled());
+    let (id, _) = await_child_request(&db, "cb-child-dropped", |s| s != "pending").await;
+    let (status, response) = db
+        .query_one(
+            "SELECT status, response FROM permission_requests WHERE id = ?1",
+            params![id.as_str()],
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, "withdrawn");
+    assert_eq!(
+        withdrawn_cause(response.as_deref()),
+        Some(WithdrawalCause::InlineDeadline)
+    );
+}

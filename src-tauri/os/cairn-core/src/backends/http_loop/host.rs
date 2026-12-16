@@ -38,7 +38,7 @@ impl<A: WireAdapter> TurnEffects for CairnEffects<'_, A> {
         call: &TurnToolCall,
         truncated: bool,
     ) -> Result<ToolDispatch, String> {
-        let result = execute_tool_call(self.orch, &self.config, call, truncated)?;
+        let (result, is_error) = execute_tool_call(self.orch, &self.config, call, truncated)?;
         if let Some(kind) = self.orch.process_state.take_suspend(&self.config.run_id) {
             return Ok(ToolDispatch::Suspend(kind));
         }
@@ -50,6 +50,7 @@ impl<A: WireAdapter> TurnEffects for CairnEffects<'_, A> {
             self.turn_id.as_deref(),
             &call.id,
             &result,
+            is_error,
             &self.backend_key,
         )?;
         Ok(ToolDispatch::Result(render_tool_result(result)))
@@ -140,6 +141,7 @@ impl<A: WireAdapter> TurnEffects for CairnEffects<'_, A> {
                 reminders: Vec::new(),
                 refusal: None,
             },
+            true,
             &self.backend_key,
         )
     }

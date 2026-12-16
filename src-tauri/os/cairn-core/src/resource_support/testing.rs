@@ -153,6 +153,20 @@ impl ResourcePort for ResourceTripwire {
     ) -> BoxFuture<'a, Result<Option<Arc<LocalDb>>, String>> {
         tripped("open_thread_store")
     }
+    fn read_typed_sql<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a McpCallbackRequest,
+        _: &'a crate::resource_support::sql_values::TypedSqlRead,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            crate::resource_support::sql_values::TypedSqlRows,
+            crate::resource_support::sql_values::TypedSqlError,
+        >,
+    > {
+        tripped("read_typed_sql")
+    }
     fn configured_conversations<'a>(
         &'a self,
         _: &'a Orchestrator,

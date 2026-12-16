@@ -8,6 +8,7 @@ repository = "https://github.com/bleugreenlab/cairn"
 homepage = "https://cairn.computer"
 
 [dependencies]
+djs-embed = { git = "https://github.com/earendil-works/djs.git", rev = "21eda41a0258f8a9501971e0ecf0936f5e5fecdc" }
 cairn-pr = { path = "../cairn-pr" }
 cairn-core = { path = "../cairn-core", features = ["internal-api"] }
 futures-util = "0.3"

@@ -326,6 +326,12 @@ async fn resolve_write_call(orch: &Orchestrator, request: &McpCallbackRequest) -
             .filter(|id| cairn_uri::is_valid_write_id(id)),
         descriptor: expected.as_ref().and_then(descriptor_of),
     };
+    // A JavaScript cell's child call is no provider call. Matched against the
+    // transcript it could claim a top-level write with the same input; its
+    // host-minted callback id is its one identity.
+    if crate::callback::delivery::serving_inline_child() {
+        return Ok(fallback_call(run_id, input_digest, alias));
+    }
     let carried = request.tool_use_id.clone().map(|id| WriteCall {
         run_id: run_id.clone(),
         id,

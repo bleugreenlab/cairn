@@ -162,6 +162,14 @@ pub trait ResourcePort: Send + Sync {
         project: &'a str,
         home: &'a cairn_uri::ThreadHome,
     ) -> BoxFuture<'a, Result<Option<Arc<LocalDb>>, String>>;
+    /// A read-only SQL read as typed rows: the database a `?sql=` read of
+    /// `read.target` would query, under the same policy, bound and limits.
+    fn read_typed_sql<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        request: &'a McpCallbackRequest,
+        read: &'a super::sql_values::TypedSqlRead,
+    ) -> BoxFuture<'a, Result<super::sql_values::TypedSqlRows, super::sql_values::TypedSqlError>>;
 
     // ── channels ───────────────────────────────────────────
     fn configured_conversations<'a>(
