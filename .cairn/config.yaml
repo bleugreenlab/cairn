@@ -491,9 +491,10 @@ checks:
   # The benchmark fit and the neighbours loaders, offline: the additive fit's
   # recovery, shrinkage, anchor stability, license wall and determinism
   # (ladder.py), and every loader against its fixtures with the ship rules
-  # (ingest.py). The executor supplies uv, and package.json requires an exact
-  # uv-managed CPython release. Both pins are impact inputs; Bun is the host
-  # toolchain that launches the check.
+  # (ingest.py). The executor supplies uv, and scripts/check-benchmark-ladder.ts
+  # requires an exact uv-managed CPython release, downloaded into the executor
+  # tool cache. Both pins are impact inputs; Bun is the host toolchain that
+  # launches the check.
   # At review: the fit's numpy/pandas self-test takes about 2 s warm, and fewer
   # draws would weaken the test rather than speed it up.
   benchmark-ladder:
@@ -508,6 +509,7 @@ checks:
     impact:
     - bench/neighbours/**
     - src-tauri/os/cairn-models-types/data/identity/**
+    - scripts/check-benchmark-ladder.ts
     - scripts/lib/pinned-tools.ts
     - package.json
   migrations:
