@@ -34,10 +34,17 @@
 //! know nothing about what they back up; cairn-core schedules them and owns
 //! the sources.
 //!
+//! # Backends
+//!
+//! [`s3::S3Backend`] is the remote transport; [`file::FileBackend`] keeps
+//! objects in a local directory under the same key and integrity contract.
 //! [`testing`] (test builds and `test-utils`) holds an in-memory backend and a
 //! stateful S3 server that storage consumers' tests run against.
 pub mod backend;
 pub mod backup;
+#[cfg(test)]
+mod contract;
+pub mod file;
 pub mod keys;
 pub mod s3;
 pub mod signing;

@@ -25,6 +25,10 @@ use tokio::sync::Semaphore;
 pub struct S3Options {
     pub multipart_threshold: usize,
     pub part_size: usize,
+    /// The largest object a copy moves with one CopyObject (at most S3's
+    /// 5 GiB limit); a larger one copies as UploadPartCopy parts.
+    pub copy_threshold: u64,
+    /// Uploads and copies in flight at once.
     pub concurrent_uploads: usize,
     pub max_attempts: u32,
     pub retry_base: Duration,
@@ -40,6 +44,7 @@ impl Default for S3Options {
         Self {
             multipart_threshold: 64 * 1024 * 1024,
             part_size: 8 * 1024 * 1024,
+            copy_threshold: 5 * 1024 * 1024 * 1024,
             concurrent_uploads: 2,
             max_attempts: 4,
             retry_base: Duration::from_millis(100),
@@ -93,6 +98,8 @@ impl S3Backend {
             || options.part_size > 5usize * 1024 * 1024 * 1024
             || options.multipart_threshold == 0
             || options.multipart_threshold as u64 > 5 * 1024 * 1024 * 1024
+            || options.copy_threshold == 0
+            || options.copy_threshold > 5 * 1024 * 1024 * 1024
             || options.concurrent_uploads == 0
             || options.concurrent_uploads > 1024
             || options.request_timeout.is_zero()
@@ -146,6 +153,20 @@ impl S3Backend {
             signer,
             ..self.clone()
         }
+    }
+
+    /// The unsigned URL that addresses object `key` on this backend, path-style
+    /// or virtual-hosted as configured: what a presigned request for it names.
+    pub fn object_url(&self, key: &str) -> Result<Url, StorageError> {
+        if key.is_empty() {
+            return Err(StorageError::InvalidInput("object key"));
+        }
+        self.url(key, &[])
+    }
+
+    /// The region requests to this backend are signed for.
+    pub fn region(&self) -> &str {
+        &self.region
     }
 
     fn url(&self, key: &str, query: &[(&str, String)]) -> Result<Url, StorageError> {
@@ -260,7 +281,7 @@ impl S3Backend {
                     continue;
                 }
                 Err(_) if operation == StorageOperation::Put => {
-                    return Err(StorageError::AmbiguousOutcome)
+                    return Err(StorageError::AmbiguousOutcome);
                 }
                 Err(_) => return Err(StorageError::Offline),
             };
@@ -714,6 +735,14 @@ impl BlobBackend for S3Backend {
         self.optional(response, StorageOperation::Delete).await?;
         Ok(())
     }
+    async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {
+        let _permit = self
+            .uploads
+            .acquire()
+            .await
+            .map_err(|_| StorageError::Offline)?;
+        self.copy_object(src_key, dst_key).await
+    }
     async fn list_prefix(
         &self,
         prefix: &str,
@@ -752,5 +781,7 @@ impl BlobBackend for S3Backend {
     }
 }
 
+#[cfg(test)]
+mod copy_tests;
 #[cfg(test)]
 mod tests;

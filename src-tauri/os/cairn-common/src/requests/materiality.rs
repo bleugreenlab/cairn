@@ -136,11 +136,13 @@ pub enum FactField {
     ThreadAct,
     // grant
     GrantAct,
+    // create_bucket
+    BucketAct,
 }
 
 impl FactField {
     /// Every field, in declaration order.
-    pub const ALL: [FactField; 53] = [
+    pub const ALL: [FactField; 54] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -194,6 +196,7 @@ impl FactField {
         FactField::ContributionReview,
         FactField::ThreadAct,
         FactField::GrantAct,
+        FactField::BucketAct,
     ];
 
     /// The ruling. Exhaustive, so a new field has none until one is written.
@@ -208,7 +211,11 @@ impl FactField {
             // options, all from the requester.
             // A grant is its frozen act: label, holder, lifetime, machine,
             // every resolved reach and its widening, all resolved at filing.
-            FrozenAct | DrainTarget | SlotSuggestedImport | ThreadAct | GrantAct => Class::Frozen,
+            // A requested bucket is its frozen act: thread, name, quota,
+            // retention, sensitivity and the requester's attribution.
+            FrozenAct | DrainTarget | SlotSuggestedImport | ThreadAct | GrantAct | BucketAct => {
+                Class::Frozen
+            }
             // Which act on which PR and which ref on origin: fixed by the
             // filing job, never by facts.
             ContributionTarget => Class::Frozen,
@@ -311,6 +318,7 @@ impl FactField {
             ContributionReview => "the review approving the head",
             ThreadAct => "the requested thread",
             GrantAct => "the requested grant",
+            BucketAct => "the requested bucket",
         }
     }
 }
@@ -527,7 +535,26 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         RequestKind::CreateThread => thread_document(w, document, &current.document),
         RequestKind::SearchUpgrade => search_upgrade_document(w, document, &current.document),
         RequestKind::Grant => grant_document(w, document, &current.document),
+        RequestKind::CreateBucket => bucket_document(w, document, &current.document),
     }
+}
+
+/// A requested bucket's card is its frozen act, so any difference at all is
+/// an integrity failure.
+fn bucket_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
+    let (Ok(from), Ok(to)) = (
+        super::CreateBucketFacts::deserialize(shown),
+        super::CreateBucketFacts::deserialize(current),
+    ) else {
+        w.json(
+            FactField::UnknownField,
+            "document",
+            Some(shown),
+            Some(current),
+        );
+        return;
+    };
+    w.typed(FactField::BucketAct, "document.act", &from.act, &to.act);
 }
 
 /// A grant's card is its frozen act; the lines it prints derive from it.
@@ -1763,7 +1790,8 @@ mod tests {
             | ContributionNotice
             | ContributionReview
             | ThreadAct
-            | GrantAct => ordinal(field) < FactField::ALL.len(),
+            | GrantAct
+            | BucketAct => ordinal(field) < FactField::ALL.len(),
         }
     }
 

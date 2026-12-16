@@ -31,7 +31,7 @@ fn validate(bytes: &[u8]) -> Result<(), StorageError> {
             }
             Event::DocType(_) => return Err(StorageError::Protocol("XML document type")),
             Event::Text(t) if depth == 0 && !t.iter().all(u8::is_ascii_whitespace) => {
-                return Err(StorageError::Protocol("trailing XML data"))
+                return Err(StorageError::Protocol("trailing XML data"));
             }
             Event::Eof => break,
             _ => {}
@@ -93,6 +93,23 @@ pub(super) fn complete(bytes: &[u8]) -> Result<(), StorageError> {
         return Err(StorageError::Protocol("multipart completion error"));
     }
     parse::<Completed>(bytes, b"CompleteMultipartUploadResult").map(|_| ())
+}
+/// The ETag of a `<CopyObjectResult>` or `<CopyPartResult>` body. A copy can
+/// fail after S3 has answered 200, with an `<Error>` body in its place.
+pub(super) fn copied(bytes: &[u8], root: &[u8]) -> Result<String, StorageError> {
+    #[derive(Deserialize)]
+    struct Copied {
+        #[serde(rename = "ETag")]
+        etag: String,
+    }
+    if error_code(bytes).is_some() {
+        return Err(StorageError::Protocol("copy error"));
+    }
+    let etag = parse::<Copied>(bytes, root)?.etag;
+    if etag.is_empty() || etag.len() > 1024 || etag.chars().any(char::is_control) {
+        return Err(StorageError::Protocol("copy ETag"));
+    }
+    Ok(etag)
 }
 pub(super) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")

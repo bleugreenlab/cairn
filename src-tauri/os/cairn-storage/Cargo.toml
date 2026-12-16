@@ -15,7 +15,7 @@ reqwest = { version = "0.12", default-features = false, features = ["stream"] }
 url = "2"
 bytes = "1"
 futures-util = "0.3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util", "fs"] }
 sha2 = "0.10"
 hmac = "0.12"
 thiserror = "2"

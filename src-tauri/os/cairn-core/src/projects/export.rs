@@ -180,6 +180,7 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("preview_events", "the transition history of this runner's branch previews, which do not travel"),
     ("preview_captures", "this runner's record of which UI-tree hash its preview screenshots were taken at; the images travel as issue images"),
     ("run_queue", "runner-local membership and rank keys, not portable queue authority"),
+    ("bucket_uploads", "transient upload leases, this install's runtime state"),
     ("merge_queue_entries", "this runner's merge queue check-ins: each names an authorization and a frozen branch on this runner, and a destination's queue starts empty"),
     ("merge_queue_batches", "this runner's merge queue candidates, built on its own store and check requests"),
     ("merge_queue_batch_members", "membership of this runner's merge queue candidates, which do not travel"),

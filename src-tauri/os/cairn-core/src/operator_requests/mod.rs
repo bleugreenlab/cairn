@@ -7,6 +7,7 @@
 
 pub(crate) mod carry;
 pub(crate) mod chain;
+pub mod create_bucket;
 pub mod create_thread;
 pub(crate) mod delivery;
 pub mod fenced_command;
@@ -658,6 +659,9 @@ async fn file_inner(
     if input.kind == RequestKind::CreateThread {
         return Err("A thread is requested by appending {name, jurisdiction} to the threads collection it would live in (cairn://p/PROJECT/threads, or a parent thread's cairn:~/threads), which checks who may ask and files the request; it is not filed here.".into());
     }
+    if input.kind == RequestKind::CreateBucket {
+        return Err("A bucket is requested by the thread that will own it, through the bucket service (operator_requests::create_bucket::request_create today; the agent-facing buckets collection arrives with Slice 3 of tenet 1551), which checks that the caller acts for that thread and files the request; it is not filed here.".into());
+    }
     if input.kind.filed_by_cairn() {
         return Err(format!(
             "{} is filed by Cairn itself when a build needs it; it is not filed here.",
@@ -893,7 +897,7 @@ async fn file_inner(
                 json!({"act": act}),
             )
         }
-        RequestKind::CreateThread | RequestKind::SearchUpgrade => {
+        RequestKind::CreateThread | RequestKind::CreateBucket | RequestKind::SearchUpgrade => {
             unreachable!("refused at the top of file_inner")
         }
     };
@@ -1976,6 +1980,14 @@ async fn check_snapshot(
                     != request.target_identity
             {
                 return Err("The displayed act differs from the request's frozen act".into());
+            }
+        }
+        RequestKind::CreateBucket => {
+            if acceptance.target != request.target
+                || create_bucket::decode_act(acceptance.target.as_deref())?.address_key()
+                    != request.target_identity
+            {
+                return Err("The displayed bucket differs from the request's frozen act".into());
             }
         }
         RequestKind::SearchUpgrade => {

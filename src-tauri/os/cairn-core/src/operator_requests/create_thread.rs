@@ -162,7 +162,7 @@ pub async fn freeze(
     Ok(act)
 }
 
-async fn project_by_key(
+pub(super) async fn project_by_key(
     db: &crate::storage::LocalDb,
     key: &str,
 ) -> Result<(String, String), String> {
@@ -323,7 +323,7 @@ pub async fn file(
         created_at: 0,
         filer_appearance: None,
     };
-    let mut filed = store::file_thread_request(
+    let mut filed = store::file_address_request(
         &orch.db.local,
         &store::NormalizedRequest {
             workspace_id: crate::authorization::WORKSPACE_ID.into(),

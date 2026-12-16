@@ -214,6 +214,7 @@ address given.
 | Questions to the operator and answers | `.../NODE/questions/SEG` | Later: a `question` kind (about 2.4k rows). |
 | Thread eras and compaction overviews | `.../NODE/eras/SEQ` | Later: an `era` kind (about 3k rows). |
 | Threads | `cairn://p/P/THREAD`, `cairn://p/P/threads` | Later: a `thread` kind for name and jurisdiction, the text that finds an owner. |
+| Buckets | `cairn://db?sql=` | Later: a `bucket` kind for bucket names. |
 | Thread records in the application database | `cairn://db?sql=` | Never indexed separately. The file-backed thread databases are the source for thread-row search. The shared starter tables, object registry and `thread_obj_` runtime table family belong to the application database's coverage catalog. |
 | Operator run requests | `cairn://requests/ID` | Later: the report is JSON and needs a rendering. |
 | Permission asks and decisions | `.../NODE/permissions/SEG` | Later, with chat tool inputs: both are tool-input JSON. |
@@ -238,6 +239,7 @@ address given.
 | Metrics | `cairn://p/P/metrics/NAME` | Never: definitions, readings, alert transitions and issue criteria are structured data, queryable in `cairn://db`. |
 | Execution output | `.../terminal/SLUG/output`, `.../batches/REQUEST/items/N/output` | Never: bounded machine output, searchable by grep in the direct read. |
 | Service logs and workflow records | `cairn://p/P/services/S/log` | Never: machine log lines. |
+| Bucket objects, blobs and uploads | `cairn://db?sql=` | Never: path bindings by content hash, the install's blob inventory and upload leases are machine records with no text to find. |
 | PR title and body | the node's `create-pr` artifact | Never: the same text is indexed as the artifact. |
 | Task and launch prompts | the task's chat | Never: a full prompt per launch, the same text as the task chat's seed. |
 | Queued operator input | the transcript | Never: delivered into the transcript as user events. |

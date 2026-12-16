@@ -28,6 +28,7 @@ pub mod authorization;
 pub mod backup;
 pub mod browser_network;
 pub mod browsers;
+pub mod buckets;
 pub mod camps;
 pub mod channels;
 pub mod companion_projection;

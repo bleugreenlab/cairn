@@ -73,6 +73,10 @@ pub const LEGACY_TERMINAL_OUTPUT_DIR: &str = "terminal-output";
 /// bucket, and never the archive.
 pub const BLOB_CACHE_DIR: &str = "blob-cache";
 
+/// The local blob backend's `buckets/` namespace: the content-addressed bytes
+/// of thread-owned buckets, never the archive and never `blob-cache`.
+pub const BUCKET_BLOBS_DIR: &str = "bucket-blobs";
+
 /// What bounds an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeRule {
@@ -465,6 +469,15 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         Budget {
             enforcer: "TieredContentStore's LRU under storage.backend.localCacheMaxBytes \
                        (default 1 GiB, at most 1 TiB); disposable, refetched from the remote",
+        },
+    ),
+    dir(
+        BUCKET_BLOBS_DIR,
+        "cairn-core buckets",
+        "storage",
+        Lifecycle {
+            keyed_on: "the bucket bindings and unexpired upload leases that name a blob",
+            enforcer: "buckets::gc",
         },
     ),
     dir(

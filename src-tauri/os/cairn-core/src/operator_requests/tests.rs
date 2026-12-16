@@ -7904,6 +7904,97 @@ mod secret_slot_supply {
         assert_ne!(uses[0].record().operation_id, uses[1].record().operation_id);
     }
 
+    /// A bucket upload's presigned PUT names only its lease's staging key,
+    /// never a `blobs/sha256` key, and is one presign act naming the uploading
+    /// run as its recipient, beside the bucket's own `issued` grant row.
+    #[tokio::test]
+    async fn a_bucket_upload_presigns_only_its_staging_key_for_the_uploading_run() {
+        use cairn_common::authorization::AuthorityMutation;
+        let orch = installed().await;
+        let name = "s3.buckets";
+        supply_fields(
+            &orch,
+            name,
+            &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
+        )
+        .await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let urls = cairn_storage::s3::S3Backend::new(
+            url::Url::parse(AUDIENCE).unwrap(),
+            "cairn".into(),
+            "us-east-1".into(),
+            true,
+            checking(&binding),
+            cairn_storage::s3::S3Options::default(),
+        )
+        .unwrap();
+        assert!(orch
+            .db
+            .set_bucket_store(Arc::new(crate::buckets::BucketBlobStore::s3(
+                urls,
+                "tenant/buckets/",
+                binding
+            ))));
+        sql(
+            &orch,
+            "INSERT INTO buckets(id,project_id,thread_id,name,max_bytes,retention_policy_json,sensitivity,
+               created_by_principal_json,created_by_appearance_json,approved_request_id,created_at)
+             VALUES('bucket','project','thread','data',1000,'{\"supersededBlobRetentionDays\":1}','internal','{}','{}','request',1)",
+        )
+        .await;
+        let actor = crate::buckets::BucketActor::from_request(&orch, &callback("thread-run"))
+            .await
+            .unwrap();
+        let grant = orch
+            .buckets()
+            .unwrap()
+            .begin_upload(
+                &actor,
+                "bucket",
+                "a.bin",
+                AuthorityMutation::Create,
+                &"ab".repeat(32),
+                12,
+                None,
+            )
+            .await
+            .unwrap();
+        let crate::buckets::Transfer::Presigned { method, url } = &grant.transfer else {
+            panic!("expected a presigned PUT, got {:?}", grant.transfer);
+        };
+        assert_eq!(*method, "PUT");
+        let url = url.expose().unwrap();
+        assert_eq!(
+            url.path(),
+            format!("/cairn/tenant/buckets/staging/{}", grant.upload_id)
+        );
+        assert!(!url.path().contains("blobs/sha256"));
+        assert!(url.query_pairs().any(|(key, _)| key == "X-Amz-Signature"));
+
+        let uses = storage_uses(&orch, name).await;
+        let presign = uses.last().unwrap();
+        assert_eq!(presign.phase(), SlotUsePhase::Act);
+        assert_eq!(presign.record().purpose, StorageUsePurpose::Presign);
+        assert_eq!(
+            presign.record().recipient,
+            Some(PresignRecipient::Principal(actor.principal().clone()))
+        );
+        let issued = orch
+            .db
+            .local
+            .query_opt_text(
+                "SELECT scope_json FROM object_grant_events WHERE kind = 'issued' AND grant_id = ?1",
+                (grant.upload_id.clone(),),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let scope: serde_json::Value = serde_json::from_str(&issued).unwrap();
+        assert_eq!(scope["method"], "PUT");
+        assert_eq!(scope["path"], "a.bin");
+    }
+
     /// A slot never supplied, and one granted to an MCP server at this very
     /// origin, are both refused with the one sentence, before any unseal.
     #[tokio::test]
@@ -11159,6 +11250,9 @@ mod security_key_acceptance {
             }
             RequestKind::CreateThread => {
                 unreachable!("a requested thread is filed by its collection append")
+            }
+            RequestKind::CreateBucket => {
+                unreachable!("a requested bucket is filed by the bucket service")
             }
             RequestKind::SearchUpgrade => {
                 unreachable!("a search upgrade is filed by Cairn; its consumer's tests cover it")

@@ -160,6 +160,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         "a `thread` kind for name and jurisdiction",
         &["threads"],
     ),
+    later("Buckets", "a `bucket` kind for bucket names", &["buckets"]),
     later(
         "Operator run requests",
         "a rendering for the JSON report",
@@ -302,6 +303,11 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "workflow_progress",
             "workflow_run",
         ],
+    ),
+    never(
+        "Bucket objects, blobs and uploads",
+        Reason::Noise,
+        &["bucket_blobs", "bucket_objects", "bucket_uploads"],
     ),
     never("PR title and body", Reason::Derived, &["merge_requests"]),
     never(

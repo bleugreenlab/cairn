@@ -35,10 +35,14 @@ pub enum RequestKind {
     /// Filing freezes the whole resolution (executor, widening, observed
     /// account, lifetime); acceptance mints exactly those rows.
     Grant,
+    /// An agent asks for a durable bucket owned by its thread (tenet 1551).
+    /// Filing freezes the thread, name, quota, retention and sensitivity; the
+    /// bucket exists only once the operator accepts.
+    CreateBucket,
 }
 impl RequestKind {
     /// Every kind, in the order the affordance lists them.
-    pub const ALL: [RequestKind; 8] = [
+    pub const ALL: [RequestKind; 9] = [
         Self::Rebuild,
         Self::LiftDrain,
         Self::FencedCommand,
@@ -47,6 +51,7 @@ impl RequestKind {
         Self::CreateThread,
         Self::SearchUpgrade,
         Self::Grant,
+        Self::CreateBucket,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -59,6 +64,7 @@ impl RequestKind {
             Self::CreateThread => "create_thread",
             Self::SearchUpgrade => "search_upgrade",
             Self::Grant => "grant",
+            Self::CreateBucket => "create_bucket",
         }
     }
 
@@ -74,7 +80,9 @@ impl RequestKind {
     /// chained-acceptance check both read it here.
     pub const fn verification_floor(self) -> VerificationLevel {
         match self {
-            Self::CreateThread | Self::SearchUpgrade => VerificationLevel::OperatorCredential,
+            Self::CreateThread | Self::SearchUpgrade | Self::CreateBucket => {
+                VerificationLevel::OperatorCredential
+            }
             Self::Rebuild
             | Self::LiftDrain
             | Self::FencedCommand
@@ -591,6 +599,68 @@ pub struct CreateThreadOpening {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateThreadFacts {
     pub act: CreateThreadAct,
+}
+
+/// The bucket a `create_bucket` request asks for, frozen at filing and stored
+/// as the request's canonical target, so acceptance creates exactly what the
+/// card showed. The bucket is owned by `thread_id`, never by the thread's
+/// name; `thread_home` is the address the card displayed. The requester's
+/// principal and appearance are frozen with the act and become the bucket's
+/// creator attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateBucketAct {
+    pub project_id: String,
+    pub project_key: String,
+    pub thread_id: String,
+    pub thread_home: String,
+    pub name: crate::buckets::BucketName,
+    pub max_bytes: u64,
+    pub retention: crate::buckets::RetentionPolicy,
+    pub sensitivity: crate::buckets::Sensitivity,
+    pub lineage: Option<String>,
+    pub requester_principal: PrincipalRef,
+    pub requester_appearance: AppearanceSnapshot,
+}
+
+impl CreateBucketAct {
+    /// The key of the one live request a bucket name may have, by the owning
+    /// thread's stable id.
+    pub fn address_key(&self) -> String {
+        format!("bucket:{}:{}", self.thread_id, self.name.as_str())
+    }
+
+    /// The act's own invariants, which filing and acceptance both check.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_bytes == 0 || self.max_bytes > crate::buckets::MAX_BUCKET_BYTES {
+            return Err("a bucket's quota is more than 0 bytes and at most 1 TiB".into());
+        }
+        self.retention.validate()?;
+        if self
+            .lineage
+            .as_ref()
+            .is_some_and(|lineage| lineage.len() > crate::buckets::MAX_LINEAGE_BYTES)
+        {
+            return Err(format!(
+                "a lineage note is at most {} bytes",
+                crate::buckets::MAX_LINEAGE_BYTES
+            ));
+        }
+        if self.project_id.trim().is_empty()
+            || self.thread_id.trim().is_empty()
+            || self.thread_home.trim().is_empty()
+        {
+            return Err("a bucket act names its project and owning thread".into());
+        }
+        Ok(())
+    }
+}
+
+/// A `create_bucket` card: the frozen act and nothing that moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateBucketFacts {
+    pub act: CreateBucketAct,
 }
 
 /// The facts a `grant` card shows: the frozen act and the lines derived from

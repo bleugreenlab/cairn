@@ -68,6 +68,9 @@ fn candidate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<(), String
     if accepted.kind == RequestKind::CreateThread {
         return Err("a create_thread acceptance is dispatched or recovered by its own consumer, never carried".into());
     }
+    if accepted.kind == RequestKind::CreateBucket {
+        return Err("a create_bucket acceptance is dispatched or recovered by its own consumer, never carried".into());
+    }
     // An unclaimed acceptance is dispatched as it stands, and a claimed one
     // is settled by its own recovery, which never reruns the rebuild.
     if accepted.kind == RequestKind::SearchUpgrade {

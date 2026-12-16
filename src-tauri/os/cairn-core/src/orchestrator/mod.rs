@@ -1004,6 +1004,9 @@ impl OrchestratorBuilder {
         if let Err(error) = crate::operator_requests::create_thread::register(&orchestrator) {
             tracing::error!(%error, "create_thread consumer registration failed");
         }
+        if let Err(error) = crate::operator_requests::create_bucket::register(&orchestrator) {
+            tracing::error!(%error, "create_bucket consumer registration failed");
+        }
         // Register before the rebuilt notice so it can link the request it files.
         if let Err(error) = crate::operator_requests::search_upgrade::register(&orchestrator) {
             tracing::error!(%error, "search_upgrade consumer registration failed");
@@ -3054,6 +3057,7 @@ impl Orchestrator {
             tracing::error!(%error, "upstream_contribution consumer registration failed");
         }
         crate::operator_requests::create_thread::spawn_recovery(self.clone());
+        crate::operator_requests::create_bucket::spawn_recovery(self.clone());
         crate::operator_requests::search_upgrade::spawn_boot(self.clone());
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::rebuilds::consumer::install(self) {
@@ -3878,6 +3882,8 @@ impl Orchestrator {
                 );
             }
         }
+        // Bucket GC, on its own interval and off-switch.
+        crate::buckets::gc::spawn(self);
         // The retention evictor beside it, on its own shorter interval: its
         // passes are bounded, so a backlog clears over many short passes rather
         // than one long one. The first pass waits a full interval so it never

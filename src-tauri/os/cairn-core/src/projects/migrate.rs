@@ -193,6 +193,13 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("action_configs", "project_id = ?1"),
     spec("skill_configs", "project_id = ?1"),
     spec("threads", "project_id = ?1"),
+    // A bucket's keys, and its children's keys to it, are RESTRICT: the
+    // reverse walk deletes uploads and objects, then buckets, then threads.
+    // The install-scoped `bucket_blobs` is no project's and stays for bucket
+    // GC.
+    owned("buckets", &[direct("project_id = ?1"), owner(OwnerSet::Threads, "thread_id IN {ids}")]),
+    spec("bucket_objects", "bucket_id IN (SELECT id FROM buckets WHERE project_id = ?1 OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1))"),
+    spec("bucket_uploads", "bucket_id IN (SELECT id FROM buckets WHERE project_id = ?1 OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1))"),
     owned("thread_intent", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("thread_journal", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("thread_headlines", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
@@ -1435,6 +1442,61 @@ pub(super) mod tests {
         assert!(kept.is_empty(), "project deletion kept rows in {kept:?}");
         assert_eq!(count_rows(&db, "thread_intent").await, 0);
         assert_eq!(count_rows(&db, "thread_journal").await, 0);
+    }
+
+    /// A project's buckets, their bindings and their upload leases go with it,
+    /// children first since every bucket key is RESTRICT, and another
+    /// project's bucket stays. The install's blob inventory is no project's.
+    #[tokio::test]
+    async fn project_deletion_sweeps_buckets_and_keeps_the_blob_inventory() {
+        let db = migrated_test_db("project-delete-buckets.db").await;
+        seed_complete_project_graph(&db).await;
+        db.execute_batch(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('project-other', 'ws-delete', 'Other', 'OTHER', '/tmp/other', 1, 1);
+             INSERT INTO threads(id, project_id, name, created_at, updated_at)
+               VALUES ('thread-other', 'project-other', 'thread', 1, 1);
+             INSERT INTO buckets(id, project_id, thread_id, name, max_bytes, retention_policy_json,
+                 sensitivity, created_by_principal_json, created_by_appearance_json,
+                 approved_request_id, created_at)
+               VALUES ('bucket-delete', 'project-delete', 'thread-delete', 'data', 1024, '{}',
+                       'internal', '{}', '{}', 'request-1', 1),
+                      ('bucket-other', 'project-other', 'thread-other', 'data', 1024, '{}',
+                       'internal', '{}', '{}', 'request-2', 1);
+             INSERT INTO bucket_blobs(sha256, size_bytes, verified_at, state)
+               VALUES ('sha-shared', 3, 1, 'present');
+             INSERT INTO bucket_objects(id, bucket_id, path, kind, sha256, size_bytes,
+                 creator_principal_json, creator_appearance_json, created_at)
+               VALUES ('object-delete', 'bucket-delete', 'a.txt', 'binding', 'sha-shared', 3, '{}', '{}', 1),
+                      ('object-other', 'bucket-other', 'a.txt', 'binding', 'sha-shared', 3, '{}', '{}', 1);
+             INSERT INTO bucket_uploads(id, bucket_id, path, mutation, sha256, size_bytes,
+                 principal_json, created_at, expires_at, upload_mode, state)
+               VALUES ('upload-delete', 'bucket-delete', 'b.txt', 'create', 'sha-shared', 3, '{}',
+                       1, 2, 'staged', 'open');",
+        )
+        .await
+        .unwrap();
+
+        crate::projects::crud::delete_db(&db, "project-delete", "test-device")
+            .await
+            .unwrap();
+
+        let ids = |table: &'static str, key: &'static str| {
+            let db = &db;
+            async move {
+                db.query_all(
+                    format!("SELECT {key} FROM {table} ORDER BY {key}"),
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(ids("buckets", "id").await, ["bucket-other"]);
+        assert_eq!(ids("bucket_objects", "id").await, ["object-other"]);
+        assert!(ids("bucket_uploads", "id").await.is_empty());
+        assert_eq!(ids("bucket_blobs", "sha256").await, ["sha-shared"]);
     }
 
     /// Foreign keys into a table the sweep empties that would refuse the

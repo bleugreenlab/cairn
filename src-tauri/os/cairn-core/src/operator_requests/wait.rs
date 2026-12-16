@@ -210,6 +210,9 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                 RequestKind::SearchUpgrade => {
                     "waiting for the operator to accept the search index upgrade".into()
                 }
+                RequestKind::CreateBucket => {
+                    "the bucket does not exist yet, and waits for the operator to accept it".into()
+                }
                 RequestKind::Grant => {
                     "nothing is granted yet, and it waits for the operator to accept it; until then your runs cannot cite it".into()
                 }
@@ -682,6 +685,11 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
                     "Operator request {uri} was declined by the operator; no thread was created. Their reason: {reason}"
                 );
             }
+            if request.kind == RequestKind::CreateBucket {
+                return format!(
+                    "Operator request {uri} was declined by the operator; no bucket was created. Their reason: {reason}"
+                );
+            }
             return format!(
                 "Operator request {uri} was declined by the operator; nothing ran. Their reason: {reason}"
             );
@@ -724,6 +732,32 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
         };
         if request.state == RequestState::Open {
             text.push_str("\nThe request reopened: the thread is created only if the operator accepts it again.");
+        }
+        return text;
+    }
+    if request.kind == RequestKind::CreateBucket {
+        let name = evidence
+            .and_then(|evidence| evidence.pointer("/bucket/name"))
+            .and_then(Value::as_str);
+        let home = super::create_bucket::decode_act(request.target.as_deref())
+            .map(|act| act.thread_home)
+            .ok();
+        let error = report
+            .and_then(|report| report.pointer("/evidence/error").or(report.get("error")))
+            .and_then(Value::as_str);
+        let mut text = match (outcome, name, error) {
+            (RequestAttemptOutcome::Done, Some(name), _) => format!(
+                "Operator request {uri} is done: the operator accepted it, and the bucket {name}{} now exists.",
+                home.map(|home| format!(" of thread {home}")).unwrap_or_default()
+            ),
+            (_, _, Some(error)) => format!(
+                "Operator request {uri} {}; no bucket was created. Reason: {error}",
+                outcome_phrase(outcome)
+            ),
+            _ => format!("Operator request {uri} {}.", outcome_phrase(outcome)),
+        };
+        if request.state == RequestState::Open {
+            text.push_str("\nThe request reopened: the bucket is created only if the operator accepts it again.");
         }
         return text;
     }

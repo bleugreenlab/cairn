@@ -8,15 +8,15 @@
 //! and nothing is stored.
 //!
 //! [`MockS3`] speaks the subset [`S3Backend`] uses, path-style: HEAD and GET
-//! of an object (with ranges), PUT, multipart create, part, complete and
-//! abort, DELETE, ListObjectsV2 with continuation tokens and `LastModified`,
+//! of an object (with ranges), PUT, CopyObject, multipart create, part, part
+//! copy (with source ranges), complete and abort, DELETE, ListObjectsV2 with continuation tokens and `LastModified`,
 //! and HEAD of the bucket. Every request's SigV4 signature is recomputed from
 //! what arrived on the wire with the static test credentials, so drift between
 //! the signer and the request it signed fails the request. It records each
 //! request both as sent ([`MockS3::requests`]) and by operation and key
 //! ([`MockS3::operations`]), and takes faults: fail the Nth part upload, fail
-//! multipart completion, fail a PUT or GET whose key contains a substring, or
-//! corrupt a stored object.
+//! multipart completion, fail a PUT or GET whose key contains a substring,
+//! answer a CopyObject 200 with an `<Error>` body, or corrupt a stored object.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -73,6 +73,7 @@ pub struct MemoryBackend {
     pub heads: AtomicUsize,
     pub puts: AtomicUsize,
     pub deletes: AtomicUsize,
+    pub copies: AtomicUsize,
 }
 
 impl MemoryBackend {
@@ -159,9 +160,16 @@ impl BlobBackend for MemoryBackend {
         Ok(self.object(key))
     }
 
+    /// Verifies a content key at EOF, as S3's stream does. `get_bytes`
+    /// returns what is stored unverified, so a test can plant corruption for
+    /// its caller's own check.
     async fn get_stream(&self, key: &str) -> Result<Option<ByteStream>, StorageError> {
         Ok(self.get_bytes(key).await?.map(|bytes| {
-            Box::pin(futures_util::stream::once(async move { Ok(bytes) })) as ByteStream
+            let stream: ByteStream = Box::pin(futures_util::stream::once(async move { Ok(bytes) }));
+            match blob_hash(key) {
+                Some(hash) => crate::backend::verified_stream(stream, hash.to_owned()),
+                None => stream,
+            }
         }))
     }
 
@@ -229,6 +237,17 @@ impl BlobBackend for MemoryBackend {
         Ok(())
     }
 
+    /// Copies through the put path's store, so a content-key destination
+    /// whose bytes do not hash to it is refused.
+    async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {
+        self.copies.fetch_add(1, Ordering::SeqCst);
+        self.fault(StorageOperation::Put)?;
+        let Some(bytes) = self.object(src_key) else {
+            return Err(StorageError::not_found(StorageOperation::Head));
+        };
+        self.store(dst_key, bytes)
+    }
+
     async fn list_prefix(
         &self,
         prefix: &str,
@@ -284,8 +303,10 @@ pub enum Op {
     Head,
     Get,
     Put,
+    Copy,
     CreateMultipart,
     UploadPart,
+    UploadPartCopy,
     CompleteMultipart,
     AbortMultipart,
     Delete,
@@ -307,6 +328,9 @@ pub struct Faults {
     pub fail_put_containing: Option<String>,
     /// Fail any GET whose key contains this.
     pub fail_get_containing: Option<String>,
+    /// Answer every CopyObject 200 with an `<Error>` body, copying nothing,
+    /// as S3 can when a copy fails after its response has started.
+    pub copy_error_body: bool,
 }
 
 #[derive(Default)]
@@ -354,12 +378,14 @@ impl MockS3 {
         }
     }
 
-    /// Options with the multipart threshold and part size at their minimum,
-    /// so a few megabytes exercise multipart, and no retry delay.
+    /// Options with the multipart and copy thresholds and the part size at
+    /// 5 MiB, so a few megabytes exercise multipart upload and copy, and no
+    /// retry delay.
     pub fn small_part_options() -> S3Options {
         S3Options {
             multipart_threshold: 5 * 1024 * 1024,
             part_size: 5 * 1024 * 1024,
+            copy_threshold: 5 * 1024 * 1024,
             retry_base: Duration::ZERO,
             ..S3Options::default()
         }
@@ -468,14 +494,15 @@ impl MockS3 {
             .count()
     }
 
-    /// Keys written by a single PUT or a completed multipart upload, in order.
+    /// Keys written by a single PUT, a CopyObject or a completed multipart
+    /// upload, in order.
     pub fn written_keys(&self) -> Vec<String> {
         self.inner
             .lock()
             .unwrap()
             .requests
             .iter()
-            .filter(|(op, _)| matches!(op, Op::Put | Op::CompleteMultipart))
+            .filter(|(op, _)| matches!(op, Op::Put | Op::Copy | Op::CompleteMultipart))
             .map(|(_, key)| key.clone())
             .collect()
     }
@@ -529,6 +556,33 @@ fn etag(bytes: &[u8]) -> String {
     format!("\"{:x}\"", Sha256::digest(bytes))
 }
 
+/// The bytes a copy request names: its source object, sliced to its
+/// `x-amz-copy-source-range` when it has one.
+fn copy_source(inner: &Inner, headers: &HeaderMap) -> Result<Bytes, Box<Response>> {
+    let source = headers["x-amz-copy-source"].to_str().unwrap();
+    let key = percent_decode(
+        source
+            .strip_prefix(&format!("/{BUCKET}/"))
+            .expect("copy source in the test bucket"),
+    );
+    let Some(stored) = inner.objects.get(&key) else {
+        return Err(Box::new(error(StatusCode::NOT_FOUND, "NoSuchKey")));
+    };
+    let Some(range) = headers.get("x-amz-copy-source-range") else {
+        return Ok(stored.bytes.clone());
+    };
+    let range = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
+    let (start, end) = range.split_once('-').unwrap();
+    let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+    if start > end || end >= stored.bytes.len() {
+        return Err(Box::new(error(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "InvalidRange",
+        )));
+    }
+    Ok(stored.bytes.slice(start..=end))
+}
+
 async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, MAX_BODY).await.unwrap();
@@ -558,6 +612,7 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
     };
     let mut inner = state.lock().unwrap();
     let method = parts.method.clone();
+    let copy = parts.headers.contains_key("x-amz-copy-source");
     let op = match (&method, key.is_empty()) {
         (&Method::HEAD, true) => Op::HeadBucket,
         (&Method::GET, true) => Op::List,
@@ -565,7 +620,9 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
         (&Method::GET, false) => Op::Get,
         (&Method::POST, _) if query.contains_key("uploads") => Op::CreateMultipart,
         (&Method::POST, _) => Op::CompleteMultipart,
+        (&Method::PUT, _) if query.contains_key("partNumber") && copy => Op::UploadPartCopy,
         (&Method::PUT, _) if query.contains_key("partNumber") => Op::UploadPart,
+        (&Method::PUT, _) if copy => Op::Copy,
         (&Method::PUT, _) => Op::Put,
         (&Method::DELETE, _) if query.contains_key("uploadId") => Op::AbortMultipart,
         (&Method::DELETE, _) => Op::Delete,
@@ -645,6 +702,55 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
                 },
             );
             respond(StatusCode::OK, &[("etag", tag)], Body::empty())
+        }
+        Op::Copy => {
+            if inner.faults.copy_error_body {
+                return error(StatusCode::OK, "InternalError");
+            }
+            let bytes = match copy_source(&inner, &parts.headers) {
+                Ok(bytes) => bytes,
+                Err(response) => return *response,
+            };
+            let tag = etag(&bytes);
+            inner.objects.insert(
+                key,
+                Stored {
+                    bytes,
+                    last_modified: now,
+                },
+            );
+            respond(
+                StatusCode::OK,
+                &[],
+                format!(
+                    "<CopyObjectResult><LastModified>{}</LastModified><ETag>{}</ETag></CopyObjectResult>",
+                    now.to_rfc3339(),
+                    xml_escape(&tag)
+                ),
+            )
+        }
+        Op::UploadPartCopy => {
+            let bytes = match copy_source(&inner, &parts.headers) {
+                Ok(bytes) => bytes,
+                Err(response) => return *response,
+            };
+            let number: u32 = query["partNumber"].parse().unwrap();
+            let tag = etag(&bytes);
+            match inner.uploads.get_mut(&query["uploadId"]) {
+                Some((_, parts)) => {
+                    parts.insert(number, bytes);
+                    respond(
+                        StatusCode::OK,
+                        &[],
+                        format!(
+                            "<CopyPartResult><LastModified>{}</LastModified><ETag>{}</ETag></CopyPartResult>",
+                            now.to_rfc3339(),
+                            xml_escape(&tag)
+                        ),
+                    )
+                }
+                None => error(StatusCode::NOT_FOUND, "NoSuchUpload"),
+            }
         }
         Op::CreateMultipart => {
             if inner

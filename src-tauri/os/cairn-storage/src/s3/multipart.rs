@@ -145,14 +145,27 @@ impl S3Backend {
             self.checked(response, StorageOperation::Put).await?;
             return Ok(());
         }
+        let part_size = self.part_size(length)? as usize;
+        let (id, cleanup) = self.create(key).await?;
+        let result = self
+            .parts(key, &id, &mut input, prefix, part_size, length)
+            .await;
+        Self::finish(cleanup, result).await
+    }
+    /// The configured part size, raised so `length` fits in the part limit.
+    fn part_size(&self, length: Option<u64>) -> Result<u64, StorageError> {
         let part_size = length
-            .map(|n| n.div_ceil(MAX_PARTS as u64) as usize)
-            .unwrap_or(self.options.part_size)
-            .max(self.options.part_size);
-        if part_size as u64 > 5 * 1024 * 1024 * 1024 {
+            .map(|n| n.div_ceil(MAX_PARTS as u64))
+            .unwrap_or(0)
+            .max(self.options.part_size as u64);
+        if part_size > 5 * 1024 * 1024 * 1024 {
             return Err(StorageError::InvalidInput("part size"));
         }
-        // Create and complete are intentionally never replayed.
+        Ok(part_size)
+    }
+    /// Creates a multipart upload, never replayed: a lost response would
+    /// leave an upload no client cleanup can name.
+    async fn create(&self, key: &str) -> Result<(String, Cleanup), StorageError> {
         let response = self
             .request(
                 Method::POST,
@@ -168,14 +181,18 @@ impl S3Backend {
             .await
             .map_err(|_| StorageError::AmbiguousOutcome)?;
         let id = xml::upload_id(&bytes).map_err(|_| StorageError::AmbiguousOutcome)?;
-        let mut cleanup = Cleanup {
+        let cleanup = Cleanup {
             backend: self.clone(),
             key: key.into(),
             id: Some(id.clone()),
         };
-        let result = self
-            .parts(key, &id, &mut input, prefix, part_size, length)
-            .await;
+        Ok((id, cleanup))
+    }
+    /// Releases a completed upload from cleanup, or aborts a failed one.
+    async fn finish(
+        mut cleanup: Cleanup,
+        result: Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         match result {
             Ok(()) => {
                 cleanup.id = None;
@@ -235,6 +252,10 @@ impl S3Backend {
             etags.push(etag.to_owned());
         }
         input.validate(key, length)?;
+        self.complete(key, id, &etags).await
+    }
+    /// Completes an upload from its parts' ETags, never replayed.
+    async fn complete(&self, key: &str, id: &str, etags: &[String]) -> Result<(), StorageError> {
         let mut body = String::from("<CompleteMultipartUpload>");
         for (index, etag) in etags.iter().enumerate() {
             body.push_str(&format!(
@@ -262,5 +283,101 @@ impl S3Backend {
             return Err(StorageError::Protocol("multipart completion error"));
         }
         xml::complete(&bytes).map_err(|_| StorageError::AmbiguousOutcome)
+    }
+    /// A server-side copy within this bucket: one CopyObject up to
+    /// `copy_threshold`, UploadPartCopy parts above it. Both are idempotent
+    /// and replayed; the multipart create and complete are not. The bytes are
+    /// never read, so a content-key destination is not re-hashed.
+    pub(super) async fn copy_object(&self, src: &str, dst: &str) -> Result<(), StorageError> {
+        object_key(dst)?;
+        self.url(dst, &[])?;
+        let headers = self.copy_source(src)?;
+        let Some(meta) = self.head(src).await? else {
+            return Err(StorageError::not_found(StorageOperation::Head));
+        };
+        if meta.length > MAX_OBJECT {
+            return Err(StorageError::InvalidInput("object size"));
+        }
+        if meta.length <= self.options.copy_threshold {
+            return self.copy_whole(dst, headers).await;
+        }
+        let part_size = self.part_size(Some(meta.length))?;
+        let (id, cleanup) = self.create(dst).await?;
+        let result = self
+            .copy_parts(dst, &id, headers, meta.length, part_size)
+            .await;
+        Self::finish(cleanup, result).await
+    }
+    /// The `x-amz-copy-source` naming `src` in this bucket; a copy never
+    /// reaches another bucket.
+    pub(super) fn copy_source(&self, src: &str) -> Result<HeaderMap, StorageError> {
+        object_key(src)?;
+        let source =
+            crate::keys::encode_key(src).map_err(|_| StorageError::InvalidInput("object key"))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-copy-source",
+            format!("/{}/{source}", self.bucket)
+                .parse()
+                .map_err(|_| StorageError::InvalidInput("object key"))?,
+        );
+        Ok(headers)
+    }
+    /// One CopyObject. A source deleted since its HEAD answers 404
+    /// NoSuchKey, which `checked` reports as not-found.
+    pub(super) async fn copy_whole(
+        &self,
+        dst: &str,
+        source: HeaderMap,
+    ) -> Result<(), StorageError> {
+        let response = self
+            .request(Method::PUT, dst, &[], source, Bytes::new(), true)
+            .await?;
+        let bytes = self
+            .bounded(self.checked(response, StorageOperation::Put).await?)
+            .await?;
+        xml::copied(&bytes, b"CopyObjectResult").map(|_| ())
+    }
+    async fn copy_parts(
+        &self,
+        key: &str,
+        id: &str,
+        source: HeaderMap,
+        length: u64,
+        part_size: u64,
+    ) -> Result<(), StorageError> {
+        let mut etags = Vec::new();
+        let mut start = 0u64;
+        while start < length {
+            if etags.len() == MAX_PARTS {
+                return Err(StorageError::InvalidInput("multipart part count"));
+            }
+            let end = start.saturating_add(part_size).min(length) - 1;
+            let mut headers = source.clone();
+            headers.insert(
+                "x-amz-copy-source-range",
+                format!("bytes={start}-{end}")
+                    .parse()
+                    .map_err(|_| StorageError::InvalidInput("byte range"))?,
+            );
+            let number = (etags.len() + 1).to_string();
+            let response = self
+                .request(
+                    Method::PUT,
+                    key,
+                    &[("uploadId", id.into()), ("partNumber", number)],
+                    headers,
+                    Bytes::new(),
+                    true,
+                )
+                .await?;
+            let bytes = self
+                .bounded(self.checked(response, StorageOperation::Put).await?)
+                .await?;
+            // The part's ETag is in the body, not a header as for UploadPart.
+            etags.push(xml::copied(&bytes, b"CopyPartResult")?);
+            start = end + 1;
+        }
+        self.complete(key, id, &etags).await
     }
 }

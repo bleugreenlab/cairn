@@ -1386,21 +1386,29 @@ async fn operator_adopt_lineage(
     }
     Ok(())
 }
-/// Files a `create_thread` request, holding its thread address (the
-/// request's `target_identity`) for as long as it is open, accepted or
-/// acting. The same caller filing the same act again gets its request back,
-/// with no new contribution, card or wake; any other filing for an address
-/// already held is refused, naming the request that holds it. The partial
-/// unique index `request_one_active_thread_name` is the guarantee; the read
-/// here only chooses which answer to give.
-pub async fn file_thread_request(
+/// Files a request that holds an address (the request's `target_identity`)
+/// for as long as it is open, accepted or acting: a `create_thread` request
+/// holds its thread's address, a `create_bucket` request its bucket's name in
+/// the owning thread. The same caller filing the same act again gets its
+/// request back, with no new contribution, card or wake; any other filing for
+/// an address already held is refused, naming the request that holds it. The
+/// partial unique indexes `request_one_active_thread_name` and
+/// `request_one_active_bucket_name` are the guarantee; the read here only
+/// chooses which answer to give.
+pub async fn file_address_request(
     db: &LocalDb,
     input: &NormalizedRequest,
     now: i64,
 ) -> DbResult<FiledOperatorRequest> {
-    if input.kind != RequestKind::CreateThread {
-        return Err(error("only a create_thread request holds a thread address"));
-    }
+    let what = match input.kind {
+        RequestKind::CreateThread => "this thread",
+        RequestKind::CreateBucket => "a bucket of this name in this thread",
+        _ => {
+            return Err(error(
+                "only a create_thread or create_bucket request holds an address",
+            ))
+        }
+    };
     if !nonblank(&input.workspace_id)
         || !nonblank(&input.target_identity)
         || !nonblank(&input.contribution.origin_uri)
@@ -1418,7 +1426,7 @@ pub async fn file_thread_request(
     db.exclusive(move |conn| {
         let input = input_owned.clone();
         Box::pin(async move {
-            if let Some(holder) = thread_address_holder_conn(conn, &input).await? {
+            if let Some(holder) = address_holder_conn(conn, &input).await? {
                 let c = &input.contribution;
                 let same_caller = holder.requesters.iter().find(|asker| {
                     holder.target == input.target
@@ -1437,7 +1445,7 @@ pub async fn file_thread_request(
                     });
                 }
                 return Err(error(format!(
-                    "Request {} already asks the operator for this thread and is {}; a second request for the same thread is refused while it stands. Read it, or ask its requester.",
+                    "Request {} already asks the operator for {what} and is {}; a second request for the same address is refused while it stands. Read it, or ask its requester.",
                     holder.uri,
                     holder.state.as_str()
                 )));
@@ -1447,14 +1455,18 @@ pub async fn file_thread_request(
     })
     .await
 }
-async fn thread_address_holder_conn(
+async fn address_holder_conn(
     conn: &TrackedConnection,
     input: &NormalizedRequest,
 ) -> DbResult<Option<OperatorRequest>> {
     let holder = text(
         conn,
-        "SELECT id FROM requests WHERE workspace_id=?1 AND target_identity=?2 AND kind='create_thread' AND state IN ('open','accepted','acting') ORDER BY id LIMIT 1",
-        params![input.workspace_id.clone(), input.target_identity.clone()],
+        "SELECT id FROM requests WHERE workspace_id=?1 AND target_identity=?2 AND kind=?3 AND state IN ('open','accepted','acting') ORDER BY id LIMIT 1",
+        params![
+            input.workspace_id.clone(),
+            input.target_identity.clone(),
+            input.kind.as_str()
+        ],
     )
     .await?;
     match holder {
@@ -1984,6 +1996,24 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             {
                 return Err(error(
                     "create_thread acceptance requires its exact frozen act and thread address",
+                ));
+            }
+        }
+        RequestKind::CreateBucket => {
+            let target = a
+                .target
+                .as_deref()
+                .ok_or_else(|| error("a create_bucket acceptance names its frozen act"))?;
+            let act: CreateBucketAct = decode(target)?;
+            if encode(&act)? != target
+                || a.target_identity != act.address_key()
+                || act.validate().is_err()
+                || a.drain.is_some()
+                || a.candidate_commit.is_some()
+                || a.fenced_command.is_some()
+            {
+                return Err(error(
+                    "create_bucket acceptance requires its exact frozen act and bucket address",
                 ));
             }
         }
@@ -5505,7 +5535,7 @@ mod tests {
                 "file_conn",
                 "file_system_request",
                 "file_operator_adopt",
-                "file_thread_request",
+                "file_address_request",
             ]
         );
     }
@@ -7488,7 +7518,7 @@ mod tests {
         thread.target = Some("{\"act\":1}".into());
         thread.target_identity = "create_thread:p:-:latency".into();
         thread.coalescing_key = Some("create_thread:p:-:latency".into());
-        let filed = file_thread_request(&db, &thread, 6).await.unwrap();
+        let filed = file_address_request(&db, &thread, 6).await.unwrap();
         // Restore the historical schema so the real migration adds the column.
         db.execute(
             "ALTER TABLE wake_subscriptions DROP COLUMN request_settlement_key",
@@ -7512,7 +7542,7 @@ mod tests {
         );
         let mut other = thread.clone();
         other.contribution.origin_uri = "cairn://p/cairn/harness".into();
-        let refused = file_thread_request(&db, &other, 7)
+        let refused = file_address_request(&db, &other, 7)
             .await
             .unwrap_err()
             .to_string();

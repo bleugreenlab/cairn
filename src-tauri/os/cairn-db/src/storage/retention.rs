@@ -683,6 +683,28 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("thread_services", "threads"),
     owned("thread_db_grants", "threads").budget(16),
     owned("service_schedules", "projects"),
+    // Thread-owned durable buckets (tenet 1551): a few rows per bucket, kept
+    // until its thread deletes it and gone with the thread.
+    owned("buckets", "threads").budget(16),
+    // One attributed row per act on a bucket path, binding or tombstone. The
+    // history is kept by design; what bounds it is its bucket's lifetime, and
+    // so its owner thread's.
+    owned("bucket_objects", "buckets").budget(64),
+    // The install's content-addressed blob inventory (no project: blobs are
+    // shared by every bucket) and the upload leases that shield a blob from
+    // collection. Bucket GC owns both, beside the bytes in the blob backend.
+    owned_by(
+        "bucket_blobs",
+        "cairn-core buckets::gc",
+        "a blob no binding head or unexpired lease names is claimed, its bytes deleted, then its row",
+    )
+    .budget(16),
+    owned_by(
+        "bucket_uploads",
+        "cairn-core buckets::gc",
+        "leases past expires_at plus the collection grace",
+    )
+    .budget(16),
     owned("wake_conditions", "threads"),
     owned("wake_measures", "threads"),
     owned("wake_schedules", "threads"),

@@ -539,6 +539,17 @@ fn render_summary(
             .as_deref()
             .map(|target| format!("; search index: {}", single_line(target, usize::MAX)))
             .unwrap_or_default(),
+        RequestKind::CreateBucket => {
+            operator_requests::create_bucket::decode_act(request.target.as_deref())
+                .map(|act| {
+                    format!(
+                        "; bucket: {}/{}",
+                        single_line(&act.thread_home, usize::MAX),
+                        act.name.as_str()
+                    )
+                })
+                .unwrap_or_default()
+        }
         RequestKind::Grant => operator_requests::grant::decode_act(request.target.as_deref())
             .map(|act| {
                 format!(

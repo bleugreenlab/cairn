@@ -75,6 +75,9 @@ pub struct DbState {
     /// The private database's store when `storage.backend` is S3, for the
     /// pass that drains the file archive into it.
     remote_archive: Option<Arc<RemoteArchive>>,
+    /// The install's thread-bucket blob store ([`install_bucket_store`]),
+    /// unset when its storage settings could not be used.
+    bucket_store: std::sync::OnceLock<Arc<crate::buckets::BucketBlobStore>>,
 }
 
 use crate::archival::remote::RemoteArchive;
@@ -130,6 +133,20 @@ pub async fn install_private_archive(
         archive.attach_signer(signed);
     }
     Some(archive)
+}
+
+/// The install's thread-bucket blob store: a raw backend over the dedicated
+/// `buckets/` namespace (`<home>/bucket-blobs` locally, `<prefix>buckets/` in
+/// the S3 bucket), never the archive and never `blob-cache`. `None`, logged,
+/// when the storage settings cannot be used. Call once at boot, beside
+/// [`install_private_archive`].
+pub async fn install_bucket_store(
+    local: &Arc<LocalDb>,
+    config_dir: &Path,
+) -> Option<Arc<crate::buckets::BucketBlobStore>> {
+    crate::buckets::install_store(local, config_dir)
+        .await
+        .map(Arc::new)
 }
 
 /// [`install_private_archive`] with the settings already read and the S3
@@ -354,7 +371,26 @@ impl DbState {
             search_upgrade_phase: RwLock::new(None),
             navigation_health: Arc::new(Mutex::new(NavigationHealth::default())),
             remote_archive: None,
+            bucket_store: std::sync::OnceLock::new(),
         }
+    }
+
+    /// This state with the bucket store [`install_bucket_store`] returned.
+    pub fn with_bucket_store(self, store: Option<Arc<crate::buckets::BucketBlobStore>>) -> Self {
+        if let Some(store) = store {
+            let _ = self.bucket_store.set(store);
+        }
+        self
+    }
+
+    pub fn bucket_store(&self) -> Option<&Arc<crate::buckets::BucketBlobStore>> {
+        self.bucket_store.get()
+    }
+
+    /// Give a test orchestrator its bucket store. `false` when it has one.
+    #[cfg(test)]
+    pub(crate) fn set_bucket_store(&self, store: Arc<crate::buckets::BucketBlobStore>) -> bool {
+        self.bucket_store.set(store).is_ok()
     }
 
     /// This state with the remote archive [`install_private_archive`] returned.

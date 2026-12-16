@@ -26,6 +26,7 @@ pub const REGISTERED_KINDS: &[&str] = &[
     "create_thread",
     "search_upgrade",
     "grant",
+    "create_bucket",
 ];
 
 use cairn_common::identity::VerificationLevel;
@@ -87,6 +88,12 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         actor: super::grant::ACTOR,
         dependency: "the grant consumer, which every runner registers and which mints the labelled rows the request froze",
         verification_floor: RequestKind::Grant.verification_floor(),
+    },
+    KindDefinition {
+        name: "create_bucket",
+        actor: super::create_bucket::ACTOR,
+        dependency: "the create_bucket consumer, which every runner registers and which inserts the accepted bucket",
+        verification_floor: RequestKind::CreateBucket.verification_floor(),
     },
 ];
 

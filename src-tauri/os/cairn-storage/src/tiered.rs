@@ -371,6 +371,9 @@ mod tests {
             self.deletes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+        async fn copy(&self, _: &str, _: &str) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         async fn list_prefix(
             &self,
             _: &str,

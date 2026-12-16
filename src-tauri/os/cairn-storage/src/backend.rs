@@ -41,6 +41,27 @@ pub enum StorageError {
     #[error("{0}")]
     Signing(crate::signing::SignerError),
 }
+impl StorageError {
+    /// An absent object a call needed, such as a copy's source: the shape S3
+    /// itself answers, so every backend reports it alike.
+    pub fn not_found(operation: StorageOperation) -> Self {
+        Self::RemoteStatus {
+            operation,
+            status: 404,
+            code: Some(RemoteCode::NoSuchKey),
+        }
+    }
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::RemoteStatus {
+                status: 404,
+                code: Some(RemoteCode::NoSuchKey),
+                ..
+            }
+        )
+    }
+}
 /// Safe HTTP operation context; never contains a signed URL or object key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageOperation {
@@ -153,7 +174,14 @@ pub trait BlobBackend: Send + Sync {
         stream: ByteStream,
         length: Option<u64>,
     ) -> Result<(), StorageError>;
+    /// Deleting an absent key succeeds.
     async fn delete(&self, key: &str) -> Result<(), StorageError>;
+    /// Copies `src_key` to `dst_key` within this backend, overwriting
+    /// `dst_key`. An absent source is [`StorageError::not_found`] (test it with
+    /// [`StorageError::is_not_found`]). Not every backend re-hashes a
+    /// `blobs/sha256` destination (S3 copies server-side without reading the
+    /// bytes), so a caller copying into a content key verifies the source.
+    async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError>;
     async fn list_prefix(
         &self,
         prefix: &str,

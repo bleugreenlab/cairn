@@ -14,6 +14,7 @@ fn the_registry_is_well_formed() {
         crate::executor_paths::CACHE_HOME_DIR,
         crate::executor_paths::BUILD_ROOT_MARKER,
         crate::imports::IMPORTS_ROOT_DIR,
+        BUCKET_BLOBS_DIR,
     ] {
         assert!(classify(name, None).is_some(), "{name} is not registered");
     }
@@ -105,6 +106,7 @@ const PRODUCTION_HOME: &[&str] = &[
     "backups",
     "bin",
     "blob-cache",
+    "bucket-blobs",
     "build-slot-residency-routes.json",
     "build-slots",
     "cache-home",
