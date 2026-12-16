@@ -932,6 +932,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("attention_push_retirement_backfill", MARKER),
     keep("embedding_state", MARKER),
     keep("integrity_sweep_state", MARKER),
+    keep("main_cadence_backstop", MARKER),
     keep("trigger_accumulator_state", MARKER),
     keep("runtime_admission_cursors", MARKER),
     keep("runtime_admission_host_guard", MARKER),

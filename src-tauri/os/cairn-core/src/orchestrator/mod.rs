@@ -4246,6 +4246,16 @@ impl Orchestrator {
         });
     }
 
+    /// Whether the main cadence's two-hour independent backstop is scheduling:
+    /// its deadline is stored and its loop is live on a runner that is not
+    /// stopping. The merge queue's `MergeQueuePromotion::backstop_wired`
+    /// capability reads this, because the queue may promote and defer only
+    /// while a whole-suite pass armed on main itself still comes at least every
+    /// two hours (`checks_main::backstop`).
+    pub fn main_cadence_backstop_wired(&self) -> bool {
+        crate::execution::checks_main::backstop::wired(self)
+    }
+
     /// Settle the publications a restart interrupted, drive any still queued,
     /// and start the publication heartbeat. Both boot schedules call this
     /// outside any maintenance gate: the heartbeat is its only backstop.

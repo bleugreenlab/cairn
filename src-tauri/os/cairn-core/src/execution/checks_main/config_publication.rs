@@ -194,6 +194,7 @@ pub(super) async fn settle(
         commit: &target.code,
         governing_revision: &revision,
         trigger: super::Trigger::ConfigChanged,
+        independent: false,
     };
     settle_target(orch, db, &context, &target).await
 }
@@ -366,6 +367,7 @@ mod tests {
             commit: code,
             governing_revision: revision,
             trigger,
+            independent: false,
         };
         let lane = super::super::CadenceLane {
             check: check.into(),
@@ -391,6 +393,7 @@ mod tests {
             commit: code,
             governing_revision: revision,
             trigger: super::super::Trigger::ConfigChanged,
+            independent: false,
         }
     }
 
@@ -635,6 +638,282 @@ mod tests {
             panic!("restored effective inputs did not reuse the earlier answer");
         };
         assert_eq!(row.id, "prior-answer");
+    }
+
+    /// Workspace coverage under an independent pass is the ordinary lookup
+    /// narrowed to runs armed on main: a manual answer with the lane's key
+    /// covers an ordinary pass but sends an independent one to placement, and
+    /// a main run under the same key covers both.
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn an_independent_pass_reads_only_main_armed_workspace_coverage() {
+        use super::super::{
+            attempt_lane, resolve_lane_contract, CadenceLane, LaneAttempt, LaneVerdict, Trigger,
+        };
+        let mut fixture = crate::projects::default_branch::testing::fixture().await;
+        fixture.orch.jj_binary_path =
+            cairn_vcs::jj::testing::resolve_jj().expect("real jj is required for cadence ancestry");
+        let git = |args: &[&str]| {
+            let output = cairn_platform::env::git()
+                .args(args)
+                .current_dir(&fixture.repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["commit", "--allow-empty", "-q", "-m", "main"]);
+        let code = git(&["rev-parse", "HEAD"]);
+        let jj = crate::jj::environment(&fixture.orch.jj_binary_path, &fixture.orch.config_dir);
+        let repository =
+            crate::jj::coordinate_repository(&jj, &fixture.orch.config_dir, &fixture.repo).unwrap();
+        let orch = &fixture.orch;
+        let db = &orch.db.local;
+        let principal = PrincipalRef::Machine {
+            device_id: "backstop-test".into(),
+        };
+        // No machine knows this platform, so a miss ends in a prompt
+        // not-placeable outcome rather than waiting for capacity or running.
+        let platform = if std::env::consts::OS == "linux" {
+            "macos"
+        } else {
+            "linux"
+        };
+        let store = ProjectConfigStore::initialize(&orch.config_dir, "p", &principal).unwrap();
+        let seeded = store
+            .transaction(
+                store.snapshot().unwrap().sha(),
+                &principal,
+                "seed",
+                &[StoreEffect::Write {
+                    path: "config.yaml".into(),
+                    bytes: format!(
+                        "checks:\n  unit:\n    command: 'true'\n    executor: {{requiredToolchains: [bun]}}\n    verdictPlatforms: [{platform}]\n"
+                    )
+                    .into_bytes(),
+                }],
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE projects SET config_source='workspace' WHERE id='p'",
+            (),
+        )
+        .await
+        .unwrap();
+        let lane = CadenceLane {
+            check: "unit".into(),
+            platform: platform.into(),
+            notify: String::new(),
+            verdict: LaneVerdict::Exit,
+        };
+        let revision = workspace_revision(seeded.sha());
+        let ordinary = cadence_context(&fixture.repo, &repository, &code, &revision);
+        let independent = super::super::PassContext {
+            trigger: Trigger::ScheduledBackstop,
+            independent: true,
+            ..ordinary
+        };
+        let key = resolve_lane_contract(orch, db.clone(), &ordinary, &lane)
+            .await
+            .unwrap()
+            .context
+            .input_hash;
+        let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
+        let answer = |id: &'static str, cadence: &'static str| {
+            let (key, code, sha) = (key.clone(), code.clone(), seeded.sha().to_string());
+            async move {
+                db.execute(
+                    format!("INSERT INTO check_result_observations
+                     (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                      exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,
+                      job_id,cadence,output_tail,executor_id,verdict_platform,selection,deferred_count,
+                      config_source,config_project_id,config_store_sha)
+                     VALUES('{id}','p','{code}','tree','unit',?1,'environment',
+                      0,'passed',1,1,'parser',?2,1,1,'main:p','{cadence}','','executor',?3,'full',0,'workspace','p',?4)"),
+                    (key, schema, platform, sha),
+                ).await.unwrap();
+            }
+        };
+        async fn attempt_with(
+            orch: &Orchestrator,
+            db: &std::sync::Arc<LocalDb>,
+            lane: &CadenceLane,
+            context: super::super::PassContext<'_>,
+        ) -> LaneAttempt {
+            let contract = resolve_lane_contract(orch, db.clone(), &context, lane)
+                .await
+                .unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                attempt_lane(orch, db.clone(), &context, lane, Ok(contract)),
+            )
+            .await
+            .expect("a coverage miss must settle without capacity")
+        }
+        let attempt = |context| attempt_with(orch, db, &lane, context);
+        let covering = |attempt: LaneAttempt| match attempt {
+            LaneAttempt::Covered(row) => Some(row.id),
+            LaneAttempt::Deferred => panic!("no operator drain was configured"),
+            LaneAttempt::Verdict(verdict, attempted) => {
+                assert_eq!(attempted.inputs.as_deref(), Some(key.as_str()));
+                assert!(!verdict.is_complete() && verdict.row().is_none());
+                None
+            }
+        };
+
+        answer("manual-answer", "manual").await;
+        assert_eq!(
+            covering(attempt(ordinary).await).as_deref(),
+            Some("manual-answer")
+        );
+        assert_eq!(
+            covering(attempt(independent).await),
+            None,
+            "a manual answer is not a run armed on main"
+        );
+        answer("main-answer", "main").await;
+        assert_eq!(
+            covering(attempt(independent).await).as_deref(),
+            Some("main-answer"),
+            "a quiet tip main already observed is not run again"
+        );
+    }
+
+    /// A Workspace pass whose pending publication an existing answer settles
+    /// returns before offering a lane, unless it owes independent coverage:
+    /// then the settlement is still recorded and the lane is still evaluated,
+    /// reaching execution as the main cadence's own whole-suite fresh run.
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn publication_settlement_never_short_circuits_an_independent_pass() {
+        use super::super::{dispatch_tests, run_pass, LaneScope, Reason, Trigger};
+        let mut fixture = crate::projects::default_branch::testing::fixture().await;
+        fixture.orch.jj_binary_path =
+            cairn_vcs::jj::testing::resolve_jj().expect("real jj is required for cadence ancestry");
+        let git = |args: &[&str]| {
+            let output = cairn_platform::env::git()
+                .args(args)
+                .current_dir(&fixture.repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["commit", "--allow-empty", "-q", "-m", "main"]);
+        let code = git(&["rev-parse", "HEAD"]);
+        let jj = crate::jj::environment(&fixture.orch.jj_binary_path, &fixture.orch.config_dir);
+        crate::jj::coordinate_repository(&jj, &fixture.orch.config_dir, &fixture.repo).unwrap();
+        let orch = &fixture.orch;
+        let db = &orch.db.local;
+        let principal = PrincipalRef::Machine {
+            device_id: "backstop-settlement-test".into(),
+        };
+        // No machine knows this platform, so the lane is refused at placement.
+        let platform = if std::env::consts::OS == "linux" {
+            "macos"
+        } else {
+            "linux"
+        };
+        let store = ProjectConfigStore::initialize(&orch.config_dir, "p", &principal).unwrap();
+        let seeded = store
+            .transaction(
+                store.snapshot().unwrap().sha(),
+                &principal,
+                "seed",
+                &[StoreEffect::Write {
+                    path: "config.yaml".into(),
+                    bytes: format!(
+                        "checks:\n  unit:\n    command: 'true'\n    executor: {{requiredToolchains: [bun]}}\n    verdictPlatforms: [{platform}]\n    mainCadence:\n      platforms: [{platform}]\n      notify: testing\n"
+                    )
+                    .into_bytes(),
+                }],
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE projects SET config_source='workspace' WHERE id='p'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reconcile(orch, db, "p").await.unwrap().as_deref(),
+            Some(seeded.sha())
+        );
+        // A manual answer at this code under this configuration finishes the
+        // publication's intent, but is no run armed on main.
+        let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
+        db.execute(
+            format!("INSERT INTO check_result_observations
+             (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+              exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,
+              job_id,cadence,output_tail,executor_id,verdict_platform,selection,deferred_count,
+              config_source,config_project_id,config_store_sha)
+             VALUES('manual-answer','p','{code}','tree','unit','inputs','environment',
+              0,'passed',1,1,'parser',?1,1,1,'main:p','manual','','executor',?2,'full',0,'workspace','p',?3)"),
+            (schema, platform, seeded.sha()),
+        ).await.unwrap();
+        let repo_path = fixture.repo.to_str().unwrap();
+        let pending = || async {
+            db.query_opt_text(
+                "SELECT pending_sha FROM workspace_config_cadence WHERE project_id='p'",
+                (),
+            )
+            .await
+            .unwrap()
+        };
+
+        run_pass(
+            orch,
+            "p",
+            repo_path,
+            "main",
+            Trigger::Startup.into(),
+            &LaneScope::All,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pending().await,
+            None,
+            "the ordinary pass settled the intent"
+        );
+        assert!(
+            orch.main_cadence.lock().unwrap().in_flight("p").is_none(),
+            "a settled ordinary pass offers no lane"
+        );
+        assert_eq!(dispatch_tests::take(orch), Vec::new());
+
+        db.execute(
+            "UPDATE workspace_config_cadence SET pending_sha=?1 WHERE project_id='p'",
+            (seeded.sha(),),
+        )
+        .await
+        .unwrap();
+        let backstop = Reason::from(Trigger::ScheduledBackstop);
+        run_pass(orch, "p", repo_path, "main", backstop, &LaneScope::All)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending().await,
+            None,
+            "the publication bookkeeping still ran"
+        );
+        let mut dispatched = Vec::new();
+        for _ in 0..600 {
+            dispatched = dispatch_tests::take(orch);
+            if !dispatched.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(dispatched.len(), 1, "the independent pass offered the lane");
+        let dispatched = &dispatched[0];
+        assert_eq!(dispatched.consumer, "main_cadence");
+        assert_eq!(
+            dispatched.purpose,
+            crate::fleet::purpose::PurposeKey::main_cadence("p", "unit", platform).to_string()
+        );
+        assert!(dispatched.whole_suite && dispatched.retry);
     }
 
     #[tokio::test]
@@ -1086,6 +1365,7 @@ mod tests {
                     commit: code.as_str(),
                     governing_revision: &revision,
                     trigger,
+                    independent: false,
                 };
                 let lane = super::super::CadenceLane {
                     check: "unit".into(),
@@ -1174,6 +1454,7 @@ mod tests {
             commit: code.as_str(),
             governing_revision: &revision,
             trigger: Trigger::ConfigChanged,
+            independent: false,
         };
         let lane = super::super::CadenceLane {
             check: "unit".into(),
@@ -1272,7 +1553,7 @@ mod tests {
             "p",
             fixture.repo.to_str().unwrap(),
             "main",
-            super::super::Trigger::ConfigChanged,
+            super::super::Trigger::ConfigChanged.into(),
             &super::super::LaneScope::All,
         )
         .await

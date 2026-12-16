@@ -323,6 +323,7 @@ const OPERATIONAL: &[&str] = &[
     "job_terminals",
     "landing_allocations",
     "machine_service_launches",
+    "main_cadence_backstop",
     "main_cadence_interruptions",
     "main_cadence_restart_streaks",
     "main_incident_budget",

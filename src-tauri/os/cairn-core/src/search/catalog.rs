@@ -531,6 +531,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "job_repls",
             "jobs",
             "landing_allocations",
+            "main_cadence_backstop",
             "main_cadence_interruptions",
             "main_cadence_restart_streaks",
             "main_incident_budget",

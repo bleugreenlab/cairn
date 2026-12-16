@@ -334,14 +334,16 @@ pub(super) fn landed_revision(stored: &StoredRevision) -> Result<ConfigRevision,
 /// queue's filtered batch run already checked the landing it attests. Only an
 /// observed merge defers, and only on a receipt recorded under the governing
 /// revision the attempt runs under. Every other trigger (the heartbeat, a
-/// launch, a configuration change, a backstop) runs as if there were no
-/// receipt, and a merge without one (a direct or external push) runs at once.
+/// launch, a configuration change, the backstop) runs as if there were no
+/// receipt, as does a merge that absorbed the backstop, and a merge without
+/// one (a direct or external push) runs at once.
 pub(super) fn merge_deferred_by_receipt(
-    trigger: Trigger,
+    reason: Reason,
     receipt: Option<&LedgerEntry>,
     governing: &ConfigRevision,
 ) -> bool {
-    trigger == Trigger::Merge
+    reason.trigger == Trigger::Merge
+        && !reason.independent
         && receipt.is_some_and(|receipt| {
             landed_revision(&receipt.landed_revision).ok().as_ref() == Some(governing)
         })
@@ -472,6 +474,7 @@ pub(crate) async fn promote_landed_batch_observation(
         commit: &receipt.landed_oid,
         governing_revision: &governing_revision,
         trigger: Trigger::Merge,
+        independent: false,
     };
     let contract = resolve_lane_contract(orch, db.clone(), &context, &lane)
         .await

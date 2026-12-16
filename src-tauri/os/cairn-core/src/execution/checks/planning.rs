@@ -4479,6 +4479,13 @@ pub(super) fn review_tree_gate_result(outcomes: Vec<CheckOutcome>) -> ReviewTree
 }
 
 impl CheckContractSnapshot {
+    /// Whether the plan is the check's whole suite rather than a change's
+    /// related selection.
+    #[cfg(test)]
+    pub(crate) fn whole_suite_for_test(&self) -> bool {
+        self.related.is_none()
+    }
+
     pub(crate) fn cadence_inputs_reusable(&self) -> bool {
         self.context.cacheable
     }

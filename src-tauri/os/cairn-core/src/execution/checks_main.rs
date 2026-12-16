@@ -71,9 +71,12 @@
 //! comparison could not be read, keeps the row's measured verdict, and claims
 //! no movement and no merge list.
 
+pub(crate) mod backstop;
 mod bouts;
 pub mod config_publication;
 mod corroboration;
+#[cfg(test)]
+mod dispatch_tests;
 mod incident_sources;
 mod incidents;
 pub(crate) mod promotion;
@@ -173,6 +176,10 @@ fn now_ms() -> i64 {
 /// strongest reason any of the requests it absorbed carried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Trigger {
+    /// The persisted [`backstop::BACKSTOP_INTERVAL`] pass. The weakest reason,
+    /// so any ordinary trigger it is absorbed with keeps its own reporting;
+    /// what it owes travels separately as [`Reason::independent`].
+    ScheduledBackstop,
     /// The fixed-interval re-arm. Only this trigger tells a quiet lane or an
     /// overdue one into its bout.
     Heartbeat,
@@ -186,6 +193,39 @@ pub(crate) enum Trigger {
     Merge,
     /// A published Workspace preparation or checks change, even at unchanged code.
     ConfigChanged,
+}
+
+/// What an arm or a lane run owes: the strongest ordinary [`Trigger`] it
+/// absorbed, and whether any absorbed request was the backstop.
+///
+/// An independent pass reads coverage only from complete whole-suite runs
+/// armed on main itself ([`coverage_filter`]), never defers on a merge-queue
+/// receipt, and never reuses a configuration-only answer. The bit is kept apart
+/// from the trigger so that a merge or heartbeat coalesced with the backstop
+/// still reports as itself and still owes the backstop's coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reason {
+    pub(crate) trigger: Trigger,
+    pub(crate) independent: bool,
+}
+
+impl Reason {
+    /// The reason of one arm or run that absorbed both.
+    fn join(self, other: Reason) -> Reason {
+        Reason {
+            trigger: self.trigger.max(other.trigger),
+            independent: self.independent || other.independent,
+        }
+    }
+}
+
+impl From<Trigger> for Reason {
+    fn from(trigger: Trigger) -> Self {
+        Reason {
+            trigger,
+            independent: trigger == Trigger::ScheduledBackstop,
+        }
+    }
 }
 
 /// A lane within a project: its check and platform.
@@ -239,7 +279,11 @@ pub(crate) struct Tip {
 }
 
 impl Tip {
-    fn context(&self, trigger: Trigger) -> PassContext<'_> {
+    fn context(&self, reason: impl Into<Reason>) -> PassContext<'_> {
+        let Reason {
+            trigger,
+            independent,
+        } = reason.into();
         PassContext {
             project_id: &self.project_id,
             project_key: &self.project_key,
@@ -249,6 +293,7 @@ impl Tip {
             commit: &self.commit,
             governing_revision: &self.governing_revision,
             trigger,
+            independent,
         }
     }
 }
@@ -258,7 +303,7 @@ impl Tip {
 struct Arming {
     branch: String,
     armed_at_unix_ms: i64,
-    queued: Option<(Trigger, LaneScope)>,
+    queued: Option<(Reason, LaneScope)>,
 }
 
 /// One lane's run in flight, and at most one successor.
@@ -266,8 +311,10 @@ struct LaneRun {
     adopted: Option<AdoptedLane>,
     governing_revision: Option<ConfigRevision>,
     commit: String,
+    /// Whether the running evaluation owes independent coverage.
+    independent: bool,
     armed_at_unix_ms: i64,
-    queued: Option<(Trigger, Tip)>,
+    queued: Option<(Reason, Tip)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,6 +522,9 @@ pub(crate) struct CadenceSlots {
     /// Whether the startup default-advance catch-up has observed origin. Until
     /// it has, a pass must not fetch; see [`run_pass`].
     origin_observed: bool,
+    /// The backstop's scheduling loop, once its deadline is stored; see
+    /// [`backstop::wired`].
+    backstop: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl CadenceSlots {
@@ -516,6 +566,7 @@ impl CadenceSlots {
                     })
                     .map(|plan| plan.governing_revision),
                 commit: claim.commit_sha.clone(),
+                independent: false,
                 armed_at_unix_ms: claim.granted_at_ms,
                 queued: None,
             },
@@ -714,17 +765,18 @@ impl CadenceSlots {
         &mut self,
         project_id: &str,
         branch: &str,
-        trigger: Trigger,
+        reason: impl Into<Reason>,
         scope: LaneScope,
         now: i64,
     ) -> bool {
+        let reason = reason.into();
         match self.arming.get_mut(project_id) {
             Some(arming) => {
                 arming.queued = Some(match arming.queued.take() {
                     Some((queued, queued_scope)) => {
-                        (queued.max(trigger), queued_scope.union(scope))
+                        (queued.join(reason), queued_scope.union(scope))
                     }
-                    None => (trigger, scope),
+                    None => (reason, scope),
                 });
                 false
             }
@@ -744,7 +796,7 @@ impl CadenceSlots {
 
     /// An arm ended. Returns the queued successor's trigger and scope, keeping
     /// the slot held for it, or releases the slot when nothing queued.
-    fn finish(&mut self, project_id: &str, now: i64) -> Option<(Trigger, LaneScope)> {
+    fn finish(&mut self, project_id: &str, now: i64) -> Option<(Reason, LaneScope)> {
         let arming = self.arming.get_mut(project_id)?;
         match arming.queued.take() {
             Some(next) => {
@@ -763,31 +815,55 @@ impl CadenceSlots {
     /// successor, replacing an older queued tip. Another lane's run never
     /// enters into it. Either way the lane is armed into its thread's bout,
     /// which a busy lane's queued run keeps open.
-    fn offer(&mut self, lane: &CadenceLane, tip: &Tip, trigger: Trigger, now: i64) -> bool {
+    ///
+    /// A Workspace offer of the tip and revision the lane already holds adds
+    /// nothing, unless it owes independent coverage that no evaluation of that
+    /// tip owes yet: a queued one is upgraded in place, and a running ordinary
+    /// one gets an independent successor, since what an ordinary evaluation
+    /// finds covered is no proof of independent coverage.
+    fn offer(
+        &mut self,
+        lane: &CadenceLane,
+        tip: &Tip,
+        reason: impl Into<Reason>,
+        now: i64,
+    ) -> bool {
+        let reason = reason.into();
+        let key = (tip.project_id.clone(), lane.key());
         if matches!(
             tip.governing_revision,
             ConfigRevision::WorkspaceCommit { .. }
         ) {
-            if let Some(run) = self.lanes.get(&(tip.project_id.clone(), lane.key())) {
-                if run.queued.as_ref().is_some_and(|(_, queued)| queued == tip)
-                    || (run.queued.is_none()
-                        && run.commit == tip.commit
-                        && run.governing_revision.as_ref() == Some(&tip.governing_revision))
-                {
-                    return false;
+            if let Some(run) = self.lanes.get_mut(&key) {
+                match run.queued.as_mut() {
+                    Some((queued, queued_tip)) if queued_tip == tip => {
+                        // Two ordinary offers keep the queued reason; one
+                        // that owes independent coverage joins, so neither
+                        // the obligation nor the ordinary trigger is lost.
+                        if queued.independent || reason.independent {
+                            *queued = queued.join(reason);
+                        }
+                        return false;
+                    }
+                    None if run.commit == tip.commit
+                        && run.governing_revision.as_ref() == Some(&tip.governing_revision)
+                        && (run.independent || !reason.independent) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
                 }
             }
         }
         self.bouts
             .armed(&tip.project_id, &lane.notify, lane.key(), &tip.commit);
-        let key = (tip.project_id.clone(), lane.key());
         match self.lanes.get_mut(&key) {
             Some(run) => {
-                let trigger = run
+                let reason = run
                     .queued
                     .as_ref()
-                    .map_or(trigger, |(queued, _)| (*queued).max(trigger));
-                run.queued = Some((trigger, tip.clone()));
+                    .map_or(reason, |(queued, _)| queued.join(reason));
+                run.queued = Some((reason, tip.clone()));
                 false
             }
             None => {
@@ -797,6 +873,7 @@ impl CadenceSlots {
                         adopted: None,
                         governing_revision: Some(tip.governing_revision.clone()),
                         commit: tip.commit.clone(),
+                        independent: reason.independent,
                         armed_at_unix_ms: now,
                         queued: None,
                     },
@@ -822,16 +899,17 @@ impl CadenceSlots {
         project_id: &str,
         lane: &CadenceLane,
         now: i64,
-    ) -> Option<(Trigger, Tip)> {
+    ) -> Option<(Reason, Tip)> {
         let key = (project_id.to_string(), lane.key());
         let run = self.lanes.get_mut(&key)?;
         match run.queued.take() {
-            Some((trigger, tip)) => {
+            Some((reason, tip)) => {
                 run.adopted = None;
                 run.commit = tip.commit.clone();
                 run.governing_revision = Some(tip.governing_revision.clone());
+                run.independent = reason.independent;
                 run.armed_at_unix_ms = now;
-                Some((trigger, tip))
+                Some((reason, tip))
             }
             None => {
                 self.lanes.remove(&key);
@@ -1014,7 +1092,7 @@ pub(crate) fn spawn(
         project_id,
         repo_path,
         default_branch,
-        trigger,
+        trigger.into(),
         LaneScope::All,
     );
 }
@@ -1024,13 +1102,13 @@ fn arm(
     project_id: String,
     repo_path: String,
     default_branch: String,
-    trigger: Trigger,
+    reason: Reason,
     scope: LaneScope,
 ) {
     let start = orch.main_cadence.lock().unwrap().request(
         &project_id,
         &default_branch,
-        trigger,
+        reason,
         scope.clone(),
         now_ms(),
     );
@@ -1039,9 +1117,9 @@ fn arm(
     }
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
-        let (mut trigger, mut scope) = (trigger, scope);
+        let (mut reason, mut scope) = (reason, scope);
         loop {
-            let settle = if trigger == Trigger::Startup {
+            let settle = if reason.trigger == Trigger::Startup {
                 BOOT_SETTLE_WINDOW
             } else {
                 SETTLE_WINDOW
@@ -1061,7 +1139,7 @@ fn arm(
                         &project_id,
                         &repo_path,
                         &default_branch,
-                        trigger,
+                        reason,
                         &scope,
                     )
                     .await
@@ -1088,7 +1166,7 @@ fn arm(
                 .unwrap()
                 .finish(&project_id, now_ms());
             match next {
-                Some((next, next_scope)) => (trigger, scope) = (next, next_scope),
+                Some((next, next_scope)) => (reason, scope) = (next, next_scope),
                 None => break,
             }
         }
@@ -1098,10 +1176,10 @@ fn arm(
 }
 
 /// Run `lane` on `tip`, then on each successor queued for it while it ran.
-fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, trigger: Trigger) {
+fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, reason: Reason) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
-        let (mut tip, mut trigger) = (tip, trigger);
+        let (mut tip, mut reason) = (tip, reason);
         loop {
             // Supervised, so a panicking run still releases the lane's slot
             // and is announced rather than holding the lane forever.
@@ -1109,7 +1187,7 @@ fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, trigger: Trigger
                 let orch = orch.clone();
                 let tip = tip.clone();
                 let lane = lane.clone();
-                async move { run_lane(&orch, &tip, &lane, trigger).await }
+                async move { run_lane(&orch, &tip, &lane, reason).await }
             })
             .await;
             if let Err(join) = run {
@@ -1131,7 +1209,7 @@ fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, trigger: Trigger
                     .unwrap()
                     .lane_finished(&tip.project_id, &lane, now_ms());
             match next {
-                Some((next, next_tip)) => (trigger, tip) = (next, next_tip),
+                Some((next, next_tip)) => (reason, tip) = (next, next_tip),
                 None => break,
             }
         }
@@ -1141,7 +1219,18 @@ fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, trigger: Trigger
 
 /// Arm every local project's cadence: the launch-time repair edge, and each
 /// heartbeat tick.
-pub(crate) async fn spawn_all_current(orch: &Orchestrator, trigger: Trigger) {
+pub(crate) async fn spawn_all_current(orch: &Orchestrator, reason: impl Into<Reason>) {
+    if let Err(error) = arm_all_current(orch, reason.into()).await {
+        log::warn!("main cadence project scan failed: {error}");
+    }
+}
+
+/// [`spawn_all_current`], answering whether every database's projects were
+/// enumerated and handed to their arms. A Workspace project whose published
+/// configuration moved is armed as [`Trigger::ConfigChanged`], keeping what
+/// `reason` owes.
+async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), String> {
+    let mut failures = Vec::new();
     for db in orch.db.all_dbs().await {
         incident_sources::retry(orch, &db).await;
         retry_incident_intents(orch, &db).await;
@@ -1165,30 +1254,41 @@ pub(crate) async fn spawn_all_current(orch: &Orchestrator, trigger: Trigger) {
                         {
                             Ok(context) if context.is_workspace() => {
                                 match config_publication::reconcile(orch, &db, &project_id).await {
-                                    Ok(Some(_)) => Trigger::ConfigChanged,
-                                    Ok(None) => trigger,
+                                    Ok(Some(_)) => reason.join(Trigger::ConfigChanged.into()),
+                                    Ok(None) => reason,
                                     Err(error) => {
                                         log::error!("Workspace cadence reconciliation failed for {project_id}: {error}");
                                         // The normal pass strictly reloads selected HEAD and
                                         // announces failure. No cursor is consumed and no
                                         // last-good configuration becomes an execution source.
-                                        trigger
+                                        reason
                                     }
                                 }
                             }
-                            Ok(_) => trigger,
+                            Ok(_) => reason,
                             Err(error) => {
                                 log::error!(
                                     "Cadence config source unavailable for {project_id}: {error}"
                                 );
-                                trigger
+                                reason
                             }
                         };
-                    spawn(orch, project_id, repo_path, default_branch, selected);
+                    arm(
+                        orch,
+                        project_id,
+                        repo_path,
+                        default_branch,
+                        selected,
+                        LaneScope::All,
+                    );
                 }
             }
-            Err(error) => log::warn!("main cadence project scan failed: {error}"),
+            Err(error) => failures.push(error.to_string()),
         }
+    }
+    match failures.is_empty() {
+        true => Ok(()),
+        false => Err(failures.join("; ")),
     }
 }
 
@@ -1749,7 +1849,8 @@ async fn adopt_at_boot(orch: &Orchestrator) {
     });
 }
 
-/// The boot repair edge: arm every project at once and start the heartbeat.
+/// The boot repair edge: arm every project at once, then start the heartbeat
+/// and the persisted backstop ([`backstop::start`]).
 ///
 /// Runs as the runner comes up, not behind its gated maintenance. Behind it,
 /// the arm waited on the startup default-advance catch-up, which rebases every
@@ -1788,6 +1889,7 @@ pub(crate) async fn arm_at_boot(orch: &Orchestrator) {
     }
     spawn_all_current(orch, Trigger::Startup).await;
     spawn_heartbeat(orch);
+    backstop::start(orch).await;
 }
 
 /// The startup default-advance catch-up has observed origin and reconciled any
@@ -1889,6 +1991,7 @@ fn cadence_lanes(checks: &HashMap<String, CheckCommand>) -> Vec<CadenceLane> {
     lanes
 }
 
+#[derive(Clone, Copy)]
 struct PassContext<'a> {
     project_id: &'a str,
     project_key: &'a str,
@@ -1898,6 +2001,17 @@ struct PassContext<'a> {
     commit: &'a str,
     governing_revision: &'a ConfigRevision,
     trigger: Trigger,
+    /// See [`Reason::independent`].
+    independent: bool,
+}
+
+impl PassContext<'_> {
+    fn reason(&self) -> Reason {
+        Reason {
+            trigger: self.trigger,
+            independent: self.independent,
+        }
+    }
 }
 
 /// Why a pass failed, and how loudly the runner logs it.
@@ -1991,7 +2105,7 @@ async fn run_pass(
     project_id: &str,
     repo_path: &str,
     default_branch: &str,
-    trigger: Trigger,
+    reason: Reason,
     scope: &LaneScope,
 ) -> Result<(), PassFailure> {
     let source_db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
@@ -2142,7 +2256,9 @@ async fn run_pass(
         if matches!(scope, LaneScope::All) {
             let expected: Vec<_> = lanes.iter().map(|lane| lane.key()).collect();
             config_publication::prepare_lanes(&db, project_id, sha, &commit, &expected).await?;
-            if config_publication::settle(orch, &db, project_id).await? {
+            // Settled publication bookkeeping is no proof of independent
+            // coverage: an independent pass still evaluates every lane.
+            if config_publication::settle(orch, &db, project_id).await? && !reason.independent {
                 return Ok(());
             }
         }
@@ -2165,9 +2281,9 @@ async fn run_pass(
             .main_cadence
             .lock()
             .unwrap()
-            .offer(&lane, &tip, trigger, now);
+            .offer(&lane, &tip, reason, now);
         if start {
-            start_lane(orch, tip.clone(), lane, trigger);
+            start_lane(orch, tip.clone(), lane, reason);
         }
     }
     Ok(())
@@ -2318,7 +2434,7 @@ enum LaneAttempt {
     Verdict(CadenceVerdict, Attempted),
 }
 
-async fn run_lane(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, trigger: Trigger) {
+async fn run_lane(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, reason: Reason) {
     let db = match crate::execution::routing::owning_db_for_project(&orch.db, &tip.project_id).await
     {
         Ok(db) => db,
@@ -2332,7 +2448,7 @@ async fn run_lane(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, trigger: T
             return;
         }
     };
-    let context = &tip.context(trigger);
+    let context = &tip.context(reason);
     let contract = resolve_lane_contract(orch, db.clone(), context, lane).await;
     run_resolved_lane(orch, db, context, lane, contract).await;
 }
@@ -2604,7 +2720,7 @@ fn rearm_on_debt_settlement(orch: &Orchestrator, context: &PassContext<'_>, lane
             project_id,
             repo_path,
             default_branch,
-            Trigger::DebtSettled,
+            Trigger::DebtSettled.into(),
             scope,
         );
     });
@@ -2830,18 +2946,39 @@ async fn workspace_complete_row(
         context.project_id,
         context.project_key,
         lane,
-        RowFilter {
-            input_hash,
-            workspace_project: Some(context.project_id),
-            workspace_target: target_sha.map(|sha| (context.commit, sha)),
-            workspace_completion: matches!(evidence, WorkspaceEvidence::Completion),
-            main_chain: Some(&chain),
-            adopted_observations: Some(&adopted),
-            ..Default::default()
-        },
+        coverage_filter(
+            context,
+            RowFilter {
+                input_hash,
+                workspace_project: Some(context.project_id),
+                workspace_target: target_sha.map(|sha| (context.commit, sha)),
+                workspace_completion: matches!(evidence, WorkspaceEvidence::Completion),
+                main_chain: Some(&chain),
+                adopted_observations: Some(&adopted),
+                ..Default::default()
+            },
+        ),
         &|executor| orch.fleet.executor_name_for_text(executor),
     )
     .await
+}
+
+/// The coverage `context`'s pass accepts. An independent pass
+/// ([`Reason::independent`]) admits only complete whole-suite runs armed on
+/// main itself: no promotion, no manual, review or write row on main's chain,
+/// and no row a cadence waiter adopted from another producer's grant. Every
+/// other narrowing (input key, configuration, Workspace provenance) is the
+/// ordinary pass's.
+fn coverage_filter<'a>(context: &PassContext<'_>, filter: RowFilter<'a>) -> RowFilter<'a> {
+    if !context.independent {
+        return filter;
+    }
+    RowFilter {
+        include_promoted: false,
+        main_armed_only: true,
+        adopted_observations: None,
+        ..filter
+    }
 }
 
 /// Coverage follows effective inputs, not the store commit containing them.
@@ -2951,15 +3088,18 @@ async fn attempt_lane(
             context.project_id,
             context.project_key,
             lane,
-            RowFilter {
-                input_hash: Some(&contract.context.input_hash),
-                // Own-head observations still count, but a non-keyable lane
-                // cannot borrow main coverage from another commit.
-                commit: (!contract.cadence_inputs_reusable()).then_some(context.commit),
-                main_chain: Some(&chain),
-                adopted_observations: Some(&adopted),
-                ..Default::default()
-            },
+            coverage_filter(
+                context,
+                RowFilter {
+                    input_hash: Some(&contract.context.input_hash),
+                    // Own-head observations still count, but a non-keyable lane
+                    // cannot borrow main coverage from another commit.
+                    commit: (!contract.cadence_inputs_reusable()).then_some(context.commit),
+                    main_chain: Some(&chain),
+                    adopted_observations: Some(&adopted),
+                    ..Default::default()
+                },
+            ),
             &names,
         )
         .await
@@ -3002,8 +3142,9 @@ async fn attempt_lane(
     };
     // The merge queue's filtered batch run checked this landing: the merge's
     // whole-suite run waits for a later trigger. A receipt is never coverage,
-    // and an unreadable one runs the lane.
-    if !unknown_pin && context.trigger == Trigger::Merge {
+    // and an unreadable one runs the lane. An independent pass never defers,
+    // even when the merge it absorbed would have.
+    if !unknown_pin && context.trigger == Trigger::Merge && !context.independent {
         match cairn_db::storage::check_promotions::filtered_receipt_on(
             &db,
             context.project_id,
@@ -3015,7 +3156,7 @@ async fn attempt_lane(
         {
             Ok(receipt) => {
                 if promotion::merge_deferred_by_receipt(
-                    context.trigger,
+                    context.reason(),
                     receipt.as_ref(),
                     context.governing_revision,
                 ) {
@@ -3054,7 +3195,9 @@ async fn attempt_lane(
     let short = short_commit(context.commit);
     // Configuration publication may reuse an unchanged sealed projection; ordinary
     // detector passes still require a fresh answer. Never consult live source state.
-    let retry = !contract.cadence_inputs_reusable()
+    // An independent pass always runs fresh.
+    let retry = context.independent
+        || !contract.cadence_inputs_reusable()
         || !config_publication::config_only_reuse(
             orch,
             &db,
@@ -3064,36 +3207,39 @@ async fn attempt_lane(
         )
         .await
         .unwrap_or(false);
+    let producer = CheckRunProducer {
+        identity: crate::execution::checks::CheckProducer::new(
+            crate::execution::checks::CheckConsumer::MainCadence,
+            crate::fleet::purpose::PurposeKey::main_cadence(
+                context.project_id,
+                &lane.check,
+                &lane.platform,
+            )
+            .to_string(),
+        ),
+        tool_use_id: format!(
+            "{MAIN_CADENCE_STREAM_PREFIX}{}:{}:{}",
+            context.project_id, lane.check, lane.platform
+        ),
+        node_kind: format!("main-cadence {} @ {short}", lane.platform),
+        owner_job_id: None,
+        adopt: None,
+        seat: crate::fleet::seat::CheckSeat::Cadence {
+            purpose: crate::fleet::purpose::PurposeKey::main_cadence(
+                context.project_id,
+                &lane.check,
+                &lane.platform,
+            ),
+            standing_from_unix_ms,
+        },
+    };
+    #[cfg(test)]
+    dispatch_tests::record(orch, &contract, &producer, retry);
     let result = match execute_check_contract(
         orch,
         db.clone(),
         contract,
-        CheckRunProducer {
-            identity: crate::execution::checks::CheckProducer::new(
-                crate::execution::checks::CheckConsumer::MainCadence,
-                crate::fleet::purpose::PurposeKey::main_cadence(
-                    context.project_id,
-                    &lane.check,
-                    &lane.platform,
-                )
-                .to_string(),
-            ),
-            tool_use_id: format!(
-                "{MAIN_CADENCE_STREAM_PREFIX}{}:{}:{}",
-                context.project_id, lane.check, lane.platform
-            ),
-            node_kind: format!("main-cadence {} @ {short}", lane.platform),
-            owner_job_id: None,
-            adopt: None,
-            seat: crate::fleet::seat::CheckSeat::Cadence {
-                purpose: crate::fleet::purpose::PurposeKey::main_cadence(
-                    context.project_id,
-                    &lane.check,
-                    &lane.platform,
-                ),
-                standing_from_unix_ms,
-            },
-        },
+        producer,
         retry,
         Arc::new(|_| {}),
     )
@@ -5413,6 +5559,9 @@ struct RowFilter<'a> {
     /// reads only runs armed on main itself, for a backstop that must observe
     /// main rather than what the queue saw.
     include_promoted: bool,
+    /// Only rows the main cadence itself armed: with `include_promoted` off,
+    /// what an independent pass ([`coverage_filter`]) accepts.
+    main_armed_only: bool,
 }
 
 impl Default for RowFilter<'_> {
@@ -5430,6 +5579,7 @@ impl Default for RowFilter<'_> {
             adopted_observations: None,
             chain_only: false,
             include_promoted: true,
+            main_armed_only: false,
         }
     }
 }
@@ -5830,6 +5980,9 @@ impl CandidateRead {
         // carries the seal and the landed revision; never as itself.
         if !promoted {
             narrowing.push_str(&format!(" AND cadence != '{MERGE_QUEUE_CADENCE}'"));
+        }
+        if filter.main_armed_only && !promoted {
+            narrowing.push_str(" AND cadence = 'main'");
         }
         for (clause, value) in [
             (" AND id != ?", filter.excluding),
@@ -8874,7 +9027,7 @@ mod tests {
         );
         assert_eq!(
             slots.lane_finished("p", &lane, 4),
-            Some((Trigger::ConfigChanged, latest))
+            Some((Reason::from(Trigger::ConfigChanged), latest))
         );
         assert_eq!(slots.lane_finished("p", &lane, 5), None);
     }
@@ -8893,7 +9046,7 @@ mod tests {
         assert!(!slots.request("p", "main", Trigger::Heartbeat, all(), 5));
         assert_eq!(
             slots.finish("p", 6),
-            Some((Trigger::Merge, LaneScope::All)),
+            Some((Reason::from(Trigger::Merge), LaneScope::All)),
             "the strongest reason is kept"
         );
         assert_eq!(resolving(&slots, "p"), Some(("main".to_string(), 6)));
@@ -8934,7 +9087,7 @@ mod tests {
         // at once.
         assert_eq!(
             slots.lane_finished("p", &linux, 4),
-            Some((Trigger::Merge, tip("p", "t3")))
+            Some((Reason::from(Trigger::Merge), tip("p", "t3")))
         );
         assert_eq!(slots.lane_finished("p", &linux, 5), None);
         // The next merge, macOS still parked: idle Linux starts, macOS folds.
@@ -8969,7 +9122,7 @@ mod tests {
         // macOS owes exactly one successor, on the newest tip.
         assert_eq!(
             slots.lane_finished("p", &macos, 7),
-            Some((Trigger::Merge, tip("p", "t4")))
+            Some((Reason::from(Trigger::Merge), tip("p", "t4")))
         );
         assert_eq!(slots.lane_finished("p", &macos, 8), None);
         assert!(
@@ -8994,7 +9147,7 @@ mod tests {
         assert!(!slots.request("p", "main", Trigger::DebtSettled, only_macos.clone(), 2));
         assert_eq!(
             slots.finish("p", 3),
-            Some((Trigger::DebtSettled, only_macos.clone())),
+            Some((Reason::from(Trigger::DebtSettled), only_macos.clone())),
             "a queued lane re-arm stays that lane's"
         );
         assert!(!slots.request(
@@ -9008,14 +9161,17 @@ mod tests {
         assert_eq!(
             slots.finish("p", 6),
             Some((
-                Trigger::DebtSettled,
+                Reason::from(Trigger::DebtSettled),
                 LaneScope::Only(BTreeSet::from([linux.key(), macos.key()]))
             )),
             "two lanes' re-arms are one arm for both"
         );
         assert!(!slots.request("p", "main", Trigger::Merge, LaneScope::All, 7));
         assert!(!slots.request("p", "main", Trigger::DebtSettled, only_macos, 8));
-        assert_eq!(slots.finish("p", 9), Some((Trigger::Merge, LaneScope::All)));
+        assert_eq!(
+            slots.finish("p", 9),
+            Some((Reason::from(Trigger::Merge), LaneScope::All))
+        );
         assert_eq!(slots.finish("p", 10), None);
     }
 
@@ -9029,7 +9185,152 @@ mod tests {
         assert!(!slots.request("p", "main", Trigger::DebtSettled, LaneScope::All, 3));
         assert_eq!(
             slots.finish("p", 4),
-            Some((Trigger::DebtSettled, LaneScope::All))
+            Some((Reason::from(Trigger::DebtSettled), LaneScope::All))
+        );
+    }
+
+    /// The backstop's independent coverage survives coalescing with any
+    /// ordinary reason, in either arrival order and at both the arm and the
+    /// lane stage, and the coalesced pass still reports as the ordinary one.
+    #[test]
+    fn coalescing_keeps_the_backstop_owed_whatever_it_joins() {
+        let backstop = Reason::from(Trigger::ScheduledBackstop);
+        assert!(backstop.independent);
+        for ordinary in [Trigger::Merge, Trigger::Heartbeat, Trigger::ConfigChanged] {
+            let owed = Reason {
+                trigger: ordinary,
+                independent: true,
+            };
+            assert!(!Reason::from(ordinary).independent);
+            for (first, second) in [
+                (Reason::from(ordinary), backstop),
+                (backstop, Reason::from(ordinary)),
+            ] {
+                let mut slots = CadenceSlots::default();
+                assert!(slots.request("p", "main", Trigger::Startup, LaneScope::All, 1));
+                assert!(!slots.request("p", "main", first, LaneScope::All, 2));
+                assert!(!slots.request("p", "main", second, LaneScope::All, 3));
+                assert_eq!(
+                    slots.finish("p", 4),
+                    Some((owed, LaneScope::All)),
+                    "{ordinary:?}: arm"
+                );
+
+                let lane = linux_lane();
+                assert!(slots.offer(&lane, &tip("p", "t1"), Trigger::Startup, 1));
+                assert!(!slots.offer(&lane, &tip("p", "t2"), first, 2));
+                assert!(!slots.offer(&lane, &tip("p", "t3"), second, 3));
+                let successor = tip("p", "t3");
+                assert_eq!(
+                    slots.lane_finished("p", &lane, 4),
+                    Some((owed, successor.clone())),
+                    "{ordinary:?}: lane"
+                );
+                // The successor still reads only main's own runs.
+                let context = successor.context(owed);
+                assert_eq!(context.trigger, ordinary);
+                let filter = coverage_filter(&context, RowFilter::default());
+                assert!(!filter.include_promoted && filter.main_armed_only);
+            }
+        }
+        // A scan that finds a Workspace publication keeps what the backstop owes.
+        assert_eq!(
+            backstop.join(Trigger::ConfigChanged.into()),
+            Reason {
+                trigger: Trigger::ConfigChanged,
+                independent: true
+            }
+        );
+        // Ordinary precedence is unchanged, and owes nothing independent.
+        let mut slots = CadenceSlots::default();
+        assert!(slots.request("p", "main", Trigger::ScheduledBackstop, LaneScope::All, 1));
+        assert!(!slots.request("p", "main", Trigger::Heartbeat, LaneScope::All, 2));
+        assert!(!slots.request("p", "main", Trigger::Merge, LaneScope::All, 3));
+        assert_eq!(
+            slots.finish("p", 4),
+            Some((Reason::from(Trigger::Merge), LaneScope::All))
+        );
+        let merged = tip("p", "t");
+        let filter = coverage_filter(&merged.context(Trigger::Merge), RowFilter::default());
+        assert!(filter.include_promoted && !filter.main_armed_only);
+    }
+
+    /// A Workspace tip a lane already holds is not offered twice, unless the
+    /// offer owes independent coverage the held evaluation does not.
+    #[test]
+    fn a_workspace_tip_held_by_an_ordinary_evaluation_still_owes_the_backstop() {
+        let lane = linux_lane();
+        let workspace = |sha: &str| {
+            let mut held = tip("p", "code");
+            held.governing_revision = ConfigRevision::WorkspaceCommit {
+                project_id: "p".into(),
+                sha: sha.into(),
+            };
+            held
+        };
+        let held = workspace("config");
+        let backstop = Reason::from(Trigger::ScheduledBackstop);
+        let queued = |slots: &CadenceSlots| {
+            slots
+                .lanes
+                .get(&("p".to_string(), lane.key()))
+                .unwrap()
+                .queued
+                .clone()
+        };
+        let mut slots = CadenceSlots::default();
+        assert!(slots.offer(&lane, &held, Trigger::ConfigChanged, 1));
+        assert!(!slots.offer(&lane, &held, Trigger::Heartbeat, 2));
+        assert_eq!(queued(&slots), None, "an ordinary repeat adds nothing");
+        assert!(!slots.offer(&lane, &held, backstop, 3));
+        assert!(!slots.offer(&lane, &held, backstop, 4));
+        assert_eq!(
+            slots.lane_finished("p", &lane, 5),
+            Some((backstop, held.clone())),
+            "an ordinary evaluation is no proof of independent coverage"
+        );
+        assert!(!slots.offer(&lane, &held, backstop, 6));
+        assert_eq!(
+            slots.lane_finished("p", &lane, 7),
+            None,
+            "an independent evaluation of the tip already owns it"
+        );
+
+        // A heartbeat and the backstop on a queued tip, in either order: the
+        // successor reports as the heartbeat and owes independent coverage.
+        let owed = Reason {
+            trigger: Trigger::Heartbeat,
+            independent: true,
+        };
+        for (first, second) in [
+            (backstop, Reason::from(Trigger::Heartbeat)),
+            (Reason::from(Trigger::Heartbeat), backstop),
+        ] {
+            assert!(slots.offer(&lane, &workspace("running"), Trigger::Startup, 8));
+            assert!(!slots.offer(&lane, &held, first, 8));
+            assert!(!slots.offer(&lane, &held, second, 8));
+            assert_eq!(
+                slots.lane_finished("p", &lane, 8),
+                Some((owed, held.clone())),
+                "{first:?} then {second:?}"
+            );
+            assert_eq!(slots.lane_finished("p", &lane, 8), None);
+        }
+
+        let next = workspace("next");
+        assert!(slots.offer(&lane, &held, Trigger::Startup, 8));
+        assert!(!slots.offer(&lane, &next, Trigger::ConfigChanged, 9));
+        assert!(!slots.offer(&lane, &next, backstop, 10));
+        assert_eq!(
+            slots.lane_finished("p", &lane, 11),
+            Some((
+                Reason {
+                    trigger: Trigger::ConfigChanged,
+                    independent: true
+                },
+                next
+            )),
+            "a queued ordinary successor is upgraded in place"
         );
     }
 
@@ -9240,7 +9541,10 @@ mod tests {
             .expect("the lane's first report takes the citation");
         assert!(slots.take_interruption("p", &lane).is_none());
 
-        assert_eq!(slots.finish("p", 7), Some((Trigger::Merge, LaneScope::All)));
+        assert_eq!(
+            slots.finish("p", 7),
+            Some((Reason::from(Trigger::Merge), LaneScope::All))
+        );
         assert_eq!(slots.finish("p", 8), None);
         assert!(slots.in_flight("p").is_none());
     }
@@ -9290,7 +9594,7 @@ mod tests {
             render_adopted_lane(&flight.lanes[0]).unwrap();
             assert_eq!(
                 slots.lane_finished("p", &lane, 6 * HOUR),
-                Some((Trigger::Merge, tip("p", "newest-tip")))
+                Some((Reason::from(Trigger::Merge), tip("p", "newest-tip")))
             );
             assert!(slots.in_flight("p").unwrap().lanes[0].adopted.is_none());
             assert_eq!(slots.lane_finished("p", &lane, 7 * HOUR), None);
@@ -10018,7 +10322,7 @@ mod tests {
                 assert!(!slots.offer(&lane, &tip("p", "successor"), Trigger::Startup, 4 * HOUR));
                 assert_eq!(
                     slots.lane_finished("p", &lane, 5 * HOUR),
-                    Some((Trigger::Startup, tip("p", "successor")))
+                    Some((Reason::from(Trigger::Startup), tip("p", "successor")))
                 );
             } else {
                 assert!(slots.offer(&lane, &tip("p", "successor"), Trigger::Startup, 4 * HOUR));
@@ -10121,7 +10425,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .lane_finished("p", &lane, 5 * HOUR),
-            Some((Trigger::Startup, tip("p", "next")))
+            Some((Reason::from(Trigger::Startup), tip("p", "next")))
         );
         let interrupted = orch
             .main_cadence
@@ -12397,7 +12701,7 @@ mod tests {
         assert!(running.lanes[0].queued);
         assert_eq!(
             slots.lane_finished("p", &lane, 9 * HOUR),
-            Some((Trigger::Merge, tip("p", CURRENT)))
+            Some((Reason::from(Trigger::Merge), tip("p", CURRENT)))
         );
     }
 
@@ -12582,6 +12886,211 @@ mod tests {
             1,
             "missing capacity must file its lane incident"
         );
+    }
+
+    /// A green whole-suite row of `cadence` for the Windows `rust-tests`
+    /// lane, under the cadence test contract's key, observed on `commit`.
+    async fn keyed_row(db: &LocalDb, id: &str, commit: &str, cadence: &str, selection: &str) {
+        let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION;
+        db.execute_script(format!(
+            "INSERT INTO check_result_observations
+               (id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                environment_fingerprint, exit_code, verdict, complete, reusable,
+                parser_version, result_schema_version, ran_at, duration_ms, job_id,
+                cadence, output_tail, executor_id, verdict_platform, public_handle,
+                selection, deferred_count, verdict_environment_hash, config_source,
+                defined_by_commit_sha)
+             VALUES('{id}','p','{commit}','tree','rust-tests','inputs','env',0,'passed',1,1,
+                    1,{schema},10,5,'main:p','{cadence}','','win','windows','h-{id}',
+                    '{selection}',0,'venv','in_tree','{commit}');
+             INSERT INTO check_test_results (observation_id, test_id, status)
+               VALUES('{id}','a','passed');"
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// How a landing reached main, as the tests below seed it.
+    #[derive(Clone, Copy, Debug)]
+    enum Landing {
+        /// A merge-queue batch on another commit, promoted onto the tip.
+        Promoted,
+        /// A fast-forward: the batch row itself sits on main's chain.
+        PromotedFastForward,
+        /// A filtered batch run, recorded only as a receipt for the tip.
+        FilteredReceipt,
+        /// A run the main cadence armed on the tip.
+        MainRun,
+        /// Runs another producer recorded on the tip with the lane's key.
+        Review,
+        Manual,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Decision {
+        Covered(String),
+        Deferred,
+        Ran,
+    }
+
+    async fn seed(db: &LocalDb, landing: Landing) {
+        use cairn_db::storage::check_promotions::{
+            record, LedgerKind, LedgerWrite, StoredRevision,
+        };
+        let ledger = |source: &str| LedgerWrite {
+            project_id: "p".into(),
+            landed_commit_sha: "tip".into(),
+            check_name: "rust-tests".into(),
+            verdict_platform: "windows".into(),
+            source_observation_id: source.into(),
+            tree_hash: "tree".into(),
+            input_hash: "inputs".into(),
+            environment_fingerprint: "env".into(),
+            verdict_environment_hash: "venv".into(),
+            result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
+                as i64,
+            landed_revision: StoredRevision {
+                source: "in_tree".into(),
+                defined_by_commit_sha: Some("tip".into()),
+                config_project_id: None,
+                config_store_sha: None,
+            },
+            base_commit_sha: "base".into(),
+            publication_id: "pub".into(),
+            promoted_at: 20,
+        };
+        let queue = promotion::MERGE_QUEUE_CADENCE;
+        match landing {
+            Landing::Promoted | Landing::PromotedFastForward => {
+                let batch = match landing {
+                    Landing::Promoted => "batch",
+                    _ => "tip",
+                };
+                keyed_row(db, "mq", batch, queue, "full").await;
+                record(db, LedgerKind::Promotion, ledger("mq"))
+                    .await
+                    .unwrap();
+            }
+            Landing::FilteredReceipt => {
+                keyed_row(db, "scoped", "batch", queue, "filtered").await;
+                record(db, LedgerKind::FilteredReceipt, ledger("scoped"))
+                    .await
+                    .unwrap();
+            }
+            Landing::MainRun => keyed_row(db, "main-run", "tip", "main", "full").await,
+            Landing::Review => keyed_row(db, "review-run", "tip", "review", "full").await,
+            Landing::Manual => keyed_row(db, "manual-run", "tip", "manual", "full").await,
+        }
+    }
+
+    /// The production lane decision at `tip` for `reason`. No machine serves
+    /// the lane's platform, so a lane that runs reaches placement and is
+    /// refused there rather than executing.
+    async fn decide(
+        orch: &Orchestrator,
+        db: &Arc<LocalDb>,
+        root: &Path,
+        reason: Reason,
+    ) -> Decision {
+        let lane = CadenceLane {
+            platform: "windows".into(),
+            ..linux_lane()
+        };
+        let mut tip = tip("p", "tip");
+        tip.repository = root.join("absent-repo");
+        let context = tip.context(reason);
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(60),
+            attempt_lane(
+                orch,
+                db.clone(),
+                &context,
+                &lane,
+                Ok(CheckContractSnapshot::for_cadence_test(orch, "windows")),
+            ),
+        )
+        .await
+        .expect("a miss settles without capacity");
+        let dispatched = dispatch_tests::take(orch);
+        match attempt {
+            LaneAttempt::Covered(row) => {
+                assert_eq!(row.commit, "tip", "{reason:?}");
+                assert_eq!(dispatched, Vec::new(), "{reason:?}: covered");
+                Decision::Covered(row.id)
+            }
+            LaneAttempt::Deferred => {
+                assert_eq!(dispatched, Vec::new(), "{reason:?}: deferred");
+                Decision::Deferred
+            }
+            LaneAttempt::Verdict(verdict, attempted) => {
+                assert_eq!(attempted.inputs.as_deref(), Some("inputs"), "{reason:?}");
+                assert!(!verdict.is_complete() && verdict.row().is_none());
+                // The miss reached execution as the main cadence's own
+                // whole-suite, fresh run of the lane.
+                assert_eq!(
+                    dispatched,
+                    vec![dispatch_tests::Dispatched {
+                        consumer: "main_cadence",
+                        purpose: crate::fleet::purpose::PurposeKey::main_cadence(
+                            "p",
+                            &lane.check,
+                            &lane.platform
+                        )
+                        .to_string(),
+                        whole_suite: true,
+                        retry: reason.independent,
+                        inputs: "inputs".into(),
+                    }],
+                    "{reason:?}"
+                );
+                Decision::Ran
+            }
+        }
+    }
+
+    /// What a merge pass finds covered by a promotion, or defers on a
+    /// filtered receipt, the backstop runs, as does a merge pass that
+    /// absorbed the backstop; another producer's row with the lane's key
+    /// cannot stand in either. A run armed on main covers every pass, so a
+    /// quiet tip is never run again.
+    #[tokio::test]
+    async fn an_independent_pass_runs_what_only_the_queue_or_another_producer_vouched_for() {
+        use Decision::{Covered, Deferred, Ran};
+        let merge = Reason::from(Trigger::Merge);
+        let backstop = Reason::from(Trigger::ScheduledBackstop);
+        let absorbed = Reason {
+            trigger: Trigger::Merge,
+            independent: true,
+        };
+        let covered = |id: &str| Covered(id.to_string());
+        for (landing, ordinary) in [
+            (Landing::Promoted, covered("mq")),
+            (Landing::PromotedFastForward, covered("mq")),
+            (Landing::FilteredReceipt, Deferred),
+            (Landing::MainRun, covered("main-run")),
+            (Landing::Review, covered("review-run")),
+            (Landing::Manual, covered("manual-run")),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (orch, db) = notifying_orchestrator(&root).await;
+            seed(&db, landing).await;
+            let independent = match landing {
+                Landing::MainRun => covered("main-run"),
+                _ => Ran,
+            };
+            assert_eq!(
+                decide(&orch, &db, root.path(), merge).await,
+                ordinary,
+                "{landing:?}: merge"
+            );
+            for reason in [backstop, absorbed] {
+                assert_eq!(
+                    decide(&orch, &db, root.path(), reason).await,
+                    independent,
+                    "{landing:?}: {reason:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

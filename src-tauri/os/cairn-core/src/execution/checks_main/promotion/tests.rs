@@ -302,7 +302,7 @@ fn only_a_merge_with_a_receipt_under_its_revision_defers() {
         landed_revision: stored_revision(&governing).unwrap(),
     };
     assert!(merge_deferred_by_receipt(
-        Trigger::Merge,
+        Trigger::Merge.into(),
         Some(&receipt),
         &governing
     ));
@@ -311,18 +311,30 @@ fn only_a_merge_with_a_receipt_under_its_revision_defers() {
         Trigger::Startup,
         Trigger::ConfigChanged,
         Trigger::DebtSettled,
+        Trigger::ScheduledBackstop,
     ] {
         assert!(
-            !merge_deferred_by_receipt(trigger, Some(&receipt), &governing),
+            !merge_deferred_by_receipt(trigger.into(), Some(&receipt), &governing),
             "{trigger:?}"
         );
     }
     assert!(
-        !merge_deferred_by_receipt(Trigger::Merge, None, &governing),
+        !merge_deferred_by_receipt(
+            Reason {
+                trigger: Trigger::Merge,
+                independent: true
+            },
+            Some(&receipt),
+            &governing
+        ),
+        "a merge that absorbed the backstop owes independent coverage"
+    );
+    assert!(
+        !merge_deferred_by_receipt(Trigger::Merge.into(), None, &governing),
         "a direct merge has no receipt and runs"
     );
     assert!(!merge_deferred_by_receipt(
-        Trigger::Merge,
+        Trigger::Merge.into(),
         Some(&receipt),
         &ConfigRevision::WorkspaceCommit {
             project_id: "p".into(),
@@ -609,7 +621,7 @@ async fn a_filtered_row_stays_a_receipt_and_the_database_refuses_to_promote_it()
         .unwrap()
         .unwrap();
     assert!(merge_deferred_by_receipt(
-        Trigger::Merge,
+        Trigger::Merge.into(),
         Some(&receipt),
         &ConfigRevision::InTreeCommit("landed".into())
     ));
@@ -889,6 +901,7 @@ async fn the_entry_point_promotes_a_real_batch_row_and_records_a_filtered_one_on
         commit: &landed,
         governing_revision: &revision,
         trigger: Trigger::Merge,
+        independent: false,
     };
     let contract = resolve_lane_contract(
         orch,
