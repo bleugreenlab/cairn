@@ -1384,15 +1384,16 @@ checks:
     - CAIRN_SYNC_TESTS_OPTIONAL
     - CAIRN_TEST_SYNC_URL
     when: review
-    # This list is the lane's reuse key. It is a glob list, not a `scope`, so it
-    # folds no extraInputs on its own: every out-of-tree file a crate declares
-    # is restated here, and scripts/lib/rust-related.test.ts holds the two
-    # lists equal. The whole cargo workspace is one entry because every run
-    # compiles all of its test targets, and its crates' tests read packs,
-    # schemas, migrations and each other's fixtures.
+    # `impact` is the lane's branch trigger; its reuse key is `impact` plus
+    # `mainImpact`. `impact` is a glob list, not a `scope`, so it folds no
+    # extraInputs on its own: every out-of-tree file a crate declares is
+    # restated here, and scripts/lib/rust-related.test.ts holds the two lists
+    # equal. The whole cargo workspace is one entry because every run compiles
+    # all of its test targets, and its crates' tests read packs, schemas,
+    # migrations and each other's fixtures.
     #
-    # Apart from scan-only inputs, an entry outside src-tauri/ is one of three
-    # things, and the selection has to agree with each:
+    # An `impact` entry outside src-tauri/ is one of three things, and the
+    # selection has to agree with each:
     #  - an input a crate declares under extraInputs, which selects that crate;
     #  - the repo-root toolchain pin, which selects everything;
     #  - a file of the bun runner's own closure, named one by one (package.json,
@@ -1402,14 +1403,18 @@ checks:
     #    runner canary (RUNNER_CANARY) so the changed runner runs.
     # No other script is listed: a script nothing here reads owes this lane no
     # verdict, and a scripts/** glob would start it for every one of them.
-    # rust-related.test.ts holds the scripts/ entries equal to the runner
-    # closure, the declared inputs and the scans' inputs, and
+    # rust-related.test.ts holds the scripts/ entries of `impact` equal to the
+    # runner closure plus the declared scripts, and
     # scripts/lib/input-reads.test.ts fails when a crate's source reads a file
-    # this list or the declarations miss. Source-scan inputs also key this lane:
-    # main's full run ignores the default filter and records scans per test,
-    # with failures notified to testing. Related review runs exclude them,
-    # except that a diff editing a scan's own file (its test module, or the
-    # crate root that holds it) runs that scan beside the selection.
+    # this list or the declarations miss.
+    #
+    # The source scans' non-Rust inputs are `mainImpact`. They key the lane at
+    # every cadence but start only main's full run, which ignores the default
+    # filter and records scans per test, with failures notified to testing. A
+    # branch change confined to them owes no branch verdict. A related run still
+    # runs a scan whose own file the diff edits (its test module, or the crate
+    # root that holds it) or whose binary its build already compiles; both are
+    # triggered through src-tauri/**.
     # A branch can ask: `bun run test:rust --profile source-scans --no-fail-fast`.
     impact:
     - src-tauri/**
@@ -1435,23 +1440,14 @@ checks:
     - packages/runtime-files.json
     - packages/ui/src/actions/definitions.ts
     - packages/ui/src/actions/types.ts
-    - docs/**
-    - .cairn/skills/**
-    # Node's path.matchesGlob excludes dotfiles; globset already includes them.
-    - .cairn/skills/**/.*
-    - packages/ui/src/**/*.ts
-    - packages/ui/src/**/*.tsx
-    - packages/ui/src/transport/desktopLocalCommands.json
     - packages/ui/src/generated/query-keys.json
-    - src/**/*.ts
-    - src/**/*.tsx
     - src/test/fixtures/text-template.json
+    - docs/search.md
+    - docs/security/operator-act-encoding.md
     - tsconfig.json
     - tsconfig.node.json
     - web/package.json
     - web/tsconfig.json
-    # Scripts the scans read (SOURCE_SCAN_INPUTS).
-    - scripts/rebuild.ts
     # Scripts crates declare under extraInputs.
     - scripts/executor-wire-paths.json
     - scripts/cache-wrapper.sh
@@ -1505,6 +1501,20 @@ checks:
     - scripts/lib/workspace-hack.ts
     - package.json
     - bun.lock
+    # Exactly SOURCE_SCAN_INPUTS (scripts/lib/source-scans.ts), in its order;
+    # scripts/lib/rust-related.test.ts holds the two equal.
+    mainImpact:
+    - docs/**
+    - .cairn/skills/**
+    # Node's path.matchesGlob excludes dotfiles; globset already includes them.
+    - .cairn/skills/**/.*
+    - packages/ui/src/**/*.ts
+    - packages/ui/src/**/*.tsx
+    - packages/ui/src/transport/desktopLocalCommands.json
+    - src/**/*.ts
+    - src/**/*.tsx
+    # rebuilds::tests holds the ledger to the phases this script journals.
+    - scripts/rebuild.ts
     mainCadence:
       platforms:
       - linux

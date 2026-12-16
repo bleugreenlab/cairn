@@ -2817,9 +2817,10 @@ fn a_config_error_runs_nothing_and_caches_nothing() {
 
 /// cairn/9519: rust-tests as the REAL config declares it, under the real
 /// globset. A script no Rust lane reads (cairn/9362's diff) starts no review
-/// lane, while the runner's own closure, a crate's declared script and a
-/// crate's source still do. The merge queue's pool decision (`scope.rs`) plans
-/// through the same `plan_checks`.
+/// lane, while the runner's own closure, a crate's declared script or doc and a
+/// crate's source still do. A source scan's input (`mainImpact`) starts no
+/// review lane but moves the key, so main's full run answers to it. The merge
+/// queue's pool decision (`scope.rs`) plans through the same `plan_checks`.
 #[test]
 fn rust_tests_starts_for_what_it_reads_and_not_for_an_unrelated_script() {
     let config = include_str!("../../../../../../.cairn/config.yaml");
@@ -2833,9 +2834,11 @@ fn rust_tests_starts_for_what_it_reads_and_not_for_an_unrelated_script() {
         .expect("rust-tests is configured")
         .clone();
     let map = HashMap::from([("rust-tests".to_string(), rust_tests)]);
+    let resolved = inputs(&map);
+    let selector = resolved.for_check("rust-tests");
     let applies = |paths: &[&str]| {
         let changed: Vec<_> = paths.iter().map(|path| change(path)).collect();
-        plan_checks(&map, &inputs(&map), &changed, "")
+        plan_checks(&map, &resolved, &changed, "")
             .pop()
             .expect("one plan")
             .applies
@@ -2849,10 +2852,38 @@ fn rust_tests_starts_for_what_it_reads_and_not_for_an_unrelated_script() {
         "scripts/lib/rust-related.ts",
         "scripts/test-rust-nextest.ts",
         "scripts/lib/extra-inputs.ts",
-        "scripts/rebuild.ts",
+        "docs/search.md",
+        "docs/security/operator-act-encoding.md",
         "src-tauri/os/cairn-common/src/lib.rs",
     ] {
         assert!(applies(&[path]), "{path} starts rust-tests");
+    }
+    for path in [
+        "docs/checks.md",
+        "src/App.tsx",
+        "packages/ui/src/lib/x.ts",
+        ".cairn/skills/x/SKILL.md",
+        "scripts/rebuild.ts",
+    ] {
+        assert!(!applies(&[path]), "{path} starts a branch rust-tests lane");
+        assert!(
+            crate::execution::selection::keyed_by_change(selector, &[change(path)]),
+            "main's rust-tests does not answer to {path}"
+        );
+        let tree = |v: &str| {
+            vec![
+                (
+                    "src-tauri/os/cairn-common/src/lib.rs".to_string(),
+                    "a".to_string(),
+                ),
+                (path.to_string(), v.to_string()),
+            ]
+        };
+        assert_ne!(
+            crate::execution::selection::check_input_hash(&tree("1"), selector),
+            crate::execution::selection::check_input_hash(&tree("2"), selector),
+            "{path} is not in rust-tests' key"
+        );
     }
 }
 
