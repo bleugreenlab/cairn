@@ -1575,7 +1575,7 @@ pub(crate) fn review_wave_board(
         orch.invalidate_node_check_status(&job_id, "turn-end-wave-progress");
         let _ = orch.services.emitter.emit(
             "db-change",
-            serde_json::json!({"table": "check_result_cache", "action": "update"}),
+            crate::notify::check_result_cache_db_change("update", Some(&job_id), None),
         );
     })
 }
@@ -3278,7 +3278,7 @@ async fn run_turn_end_checks_inner(
     cancel.set_wave_board(board.clone());
     let _ = orch.services.emitter.emit(
         "db-change",
-        serde_json::json!({"table": "check_result_cache", "action": "update"}),
+        crate::notify::check_result_cache_db_change("update", Some(job_id), None),
     );
 
     // 11. Build the changed-files override consumed by diff-scoped check scripts.
@@ -3608,7 +3608,7 @@ async fn run_turn_end_checks_inner(
     // Nudge any live PR-node / `/checks` view to re-render with the fresh verdicts.
     let _ = orch.services.emitter.emit(
         "db-change",
-        serde_json::json!({"table": "check_result_cache", "action": "update"}),
+        crate::notify::check_result_cache_db_change("update", Some(job_id), None),
     );
 
     // 13. Deliver one push per distinct check state. Red execution evidence is
@@ -5456,10 +5456,12 @@ impl ReviewGroupRecorder {
                 self.attempt_id, self.job_id, self.evaluated, members, observations,
                 written_logs, received_members, failed_steps);
         }
+        // Recorded verdicts are reusable by any job in the project at the same
+        // inputs, so the change is the project's, not only this wave's job.
         self.orch.invalidate_project_check_results(&self.project_id);
         let _ = self.orch.services.emitter.emit(
             "db-change",
-            serde_json::json!({"table": "check_result_cache", "action": "update"}),
+            crate::notify::check_result_cache_db_change("update", None, Some(&self.project_id)),
         );
     }
 }

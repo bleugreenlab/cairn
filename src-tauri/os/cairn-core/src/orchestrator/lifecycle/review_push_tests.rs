@@ -2714,13 +2714,20 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
             .filter(|(event, payload)| {
                 event == "db-change" && payload["table"] == "check_result_cache"
             })
-            .count()
+            .map(|(_, payload)| payload["jobId"].clone())
+            .collect::<Vec<_>>()
     };
 
     board.transition(0, "running", None);
-    assert_eq!(check_changes(), 1, "a member starting is announced");
+    assert_eq!(check_changes().len(), 1, "a member starting is announced");
     board.transition(0, "finished", Some("finished in 2s (exit 0)".into()));
-    assert_eq!(check_changes(), 2, "a member finishing is announced");
+    // Each announcement names the wave's job, so a reader of another job's
+    // landing readiness is not refreshed by this wave's lane moves.
+    assert_eq!(
+        check_changes(),
+        vec![serde_json::json!("j-prod"); 2],
+        "a member finishing is announced, for its own job"
+    );
 }
 
 /// A node has handed off once its reviewable output is a `create-pr`; a plan

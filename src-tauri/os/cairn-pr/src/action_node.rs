@@ -389,6 +389,7 @@ pub async fn open_pr_for_job(
             Some(producing_job_id),
             issue_id,
             project_id,
+            None,
         ),
     );
 
@@ -456,6 +457,7 @@ pub async fn open_pr_for_job(
             Some(producing_job_id),
             issue_id,
             project_id,
+            None,
         ),
     );
 

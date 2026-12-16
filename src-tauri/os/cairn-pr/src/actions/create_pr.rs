@@ -762,6 +762,7 @@ pub(super) async fn sync_pr_prose(
             Some(&mr_context.job_id),
             mr_context.issue_id.as_deref(),
             &mr_context.project_id,
+            None,
         ),
     );
     Ok(true)

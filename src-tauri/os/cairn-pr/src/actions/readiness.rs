@@ -11,7 +11,8 @@ use super::merge::{
     unsettled_approval_refusal, BaseMergeGate,
 };
 use cairn_core::execution::checks_status::{
-    lane_existence, LaneExistence, NodeCheckState, NodeCheckStatus, WaveCadence,
+    landing_check_read, lane_existence, LandingCheckRead, LaneExistence, NodeCheckState,
+    NodeCheckStatus, WaveCadence,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::context::resolve_merge_mr_context_for_job;
@@ -36,6 +37,18 @@ pub struct LandingReadiness {
     /// asks again until it settles; each ask re-reads the projection, which
     /// re-polls GitHub.
     pub settling: bool,
+    /// The pull request this answer judged, so a reader holding it can tell
+    /// which `db-change` frames (naming a job, a project, or a source branch)
+    /// can have moved it.
+    pub scope: Option<ReadinessScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadinessScope {
+    pub job_id: String,
+    pub project_id: String,
+    pub source_branch: String,
 }
 
 /// Every gate landing applies, in the order the dry run reports them. A new
@@ -129,6 +142,7 @@ fn assess(inputs: &ReadinessInputs) -> LandingReadiness {
         notes,
         settling: inputs.landing.is_some()
             && inputs.pull_request.mergeable == MergeableState::Unknown,
+        scope: None,
     }
 }
 
@@ -330,9 +344,11 @@ fn short(oid: &str) -> &str {
 ///
 /// It reads only: no held commit is published, no merge attempt journaled, no
 /// store lock held, no check launched, and the project checkout is classified
-/// but never repaired (the merge heals a stale index). The checkout read and held-row
-/// description shell out to git, so a caller off the execution runtime runs
-/// this there.
+/// but never repaired (the merge heals a stale index). The checkout read shells
+/// out to git, so it runs on the blocking pool, overlapping the database and
+/// store reads rather than holding an async worker. The source and base
+/// coordinates are resolved once for the conflict diagnostic, the gate lanes
+/// and the approval head together ([`landing_check_read`]).
 pub async fn landing_readiness(
     orch: &Orchestrator,
     job_id: &str,
@@ -341,6 +357,11 @@ pub async fn landing_readiness(
         .await
         .map_err(|error| error.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
+    let scope = ReadinessScope {
+        job_id: job_id.to_string(),
+        project_id: merge_context.project_id.clone(),
+        source_branch: merge_context.source_branch.clone(),
+    };
     let snapshot = super::refresh::pr_snapshot_for_job(orch, job_id, None).await?;
     let pull_request = PullRequestFacts {
         state: snapshot.cache.state.clone(),
@@ -349,10 +370,13 @@ pub async fn landing_readiness(
         unknown_reason: snapshot.mergeability_unknown_reason(),
     };
     if pull_request.state != PrState::Open {
-        return Ok(assess(&ReadinessInputs {
-            pull_request,
-            landing: None,
-        }));
+        return Ok(LandingReadiness {
+            scope: Some(scope),
+            ..assess(&ReadinessInputs {
+                pull_request,
+                landing: None,
+            })
+        });
     }
 
     let (project_id, source) = (&merge_context.project_id, &merge_context.source_branch);
@@ -366,6 +390,13 @@ pub async fn landing_readiness(
     let resolved_default =
         resolve_project_default_branch(orch, project_id, &merge_context.default_branch).await?;
     let crosses_base = merge_context.target_branch == resolved_default;
+    let main_checkout = crosses_base.then(|| {
+        let git = orch.services.git.clone();
+        let (repo_path, resolved_default) = (repo_path.to_string(), resolved_default.clone());
+        tokio::task::spawn_blocking(move || {
+            read_main_checkout_for_default_merge(&*git, &repo_path, &resolved_default)
+        })
+    });
     let base_gate = match load_stored_base_merge_policy(&db, project_id).await {
         Ok(stored) => enforce_human_base_merge_policy(
             &HumanBaseMergePolicyReadState::from_stored(&stored),
@@ -378,32 +409,49 @@ pub async fn landing_readiness(
     } else {
         Ok(None)
     };
-    let main_checkout = crosses_base.then(|| {
-        read_main_checkout_for_default_merge(&*orch.services.git, repo_path, &resolved_default)
-    });
-    let base_conflict =
-        cairn_core::execution::checks_status::current_base_conflict(orch, job_id).await;
-    let checks = cairn_core::execution::checks_status::node_check_statuses(orch, job_id).await;
+    let LandingCheckRead {
+        statuses: checks,
+        base_conflict,
+        head: resolved_head,
+    } = landing_check_read(orch, job_id).await;
     let head = if requires_approval(&base_gate) {
-        let store =
-            cairn_core::internal::jj::project_store_dir(&orch.config_dir, Path::new(repo_path));
-        cairn_vcs::resolve_coordinate(&store, source).await.ok()
+        match resolved_head {
+            Some((branch, head)) if branch == *source => Some(head),
+            _ => {
+                let store = cairn_core::internal::jj::project_store_dir(
+                    &orch.config_dir,
+                    Path::new(repo_path),
+                );
+                cairn_vcs::resolve_coordinate(&store, source).await.ok()
+            }
+        }
     } else {
         None
     };
+    let main_checkout = match main_checkout {
+        None => None,
+        Some(read) => Some(read.await.unwrap_or_else(|error| {
+            Err(format!(
+                "Refusing to merge: the project checkout's status could not be read ({error})."
+            ))
+        })),
+    };
 
-    Ok(assess(&ReadinessInputs {
-        pull_request,
-        landing: Some(LandingFacts {
-            held,
-            base_gate,
-            unsettled_approval,
-            main_checkout,
-            base_conflict,
-            checks,
-            head,
-        }),
-    }))
+    Ok(LandingReadiness {
+        scope: Some(scope),
+        ..assess(&ReadinessInputs {
+            pull_request,
+            landing: Some(LandingFacts {
+                held,
+                base_gate,
+                unsettled_approval,
+                main_checkout,
+                base_conflict,
+                checks,
+                head,
+            }),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -449,6 +497,7 @@ mod tests {
                 refusals: Vec::new(),
                 notes: Vec::new(),
                 settling: false,
+                scope: None,
             }
         );
     }
@@ -609,6 +658,43 @@ mod tests {
         );
         assert_eq!(checkout.git(&["rev-parse", "HEAD"]), checkout.tip);
         assert_eq!(checkout.git(&["symbolic-ref", "--short", "HEAD"]), "main");
+    }
+
+    /// The frontend refreshes an answer only for frames naming the job, project
+    /// or branch it reports; an answer without its scope would take the
+    /// unknown-scope fallback on every frame.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_readiness_answer_names_the_pull_request_it_judged() {
+        use crate::actions::test_support::{migrated_db, test_orchestrator};
+        let orch = test_orchestrator(
+            migrated_db().await,
+            cairn_core::internal::services::testing::MockGitClient::new(),
+        );
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+                   VALUES ('proj-s', 'default', 'P', 'projs', '/repo', 'main', 1, 1);
+                 INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+                   VALUES ('issue-s', 'proj-s', 1, 'Issue', 'active', 1, 1);
+                 INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+                   VALUES ('mr-s', 'job-s', 'proj-s', 'issue-s', 'A change', 'agent/projs-1-builder', 'main', 'closed', 1, 1);",
+            )
+            .await
+            .unwrap();
+        let readiness = landing_readiness(&orch, "job-s").await.unwrap();
+        assert_eq!(
+            readiness.refusals,
+            vec!["This pull request is closed".to_string()]
+        );
+        assert_eq!(
+            serde_json::to_value(&readiness).unwrap()["scope"],
+            serde_json::json!({
+                "jobId": "job-s",
+                "projectId": "proj-s",
+                "sourceBranch": "agent/projs-1-builder",
+            })
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use crate::publication::{
     classify_heads, probe_unbound_publication, publication_summary, short_commit, DiscoveredPr,
-    HeadComparison, Publication, UNVERIFIED_VERDICT_NOTE,
+    HeadComparison, Publication, UnboundProbe, UNVERIFIED_VERDICT_NOTE,
 };
 use cairn_core::github::api;
 use cairn_core::github::credentials::get_owner_repo_for_pr;
@@ -367,7 +367,15 @@ async fn update_merge_request_github_cache(
 /// the whole project's status rollups with it, for a change to one row. Scope is
 /// available at every mutation boundary here, so there is no reason to make
 /// every reader recompute.
-fn emit_merge_request_change(orch: &Orchestrator, mr_context: &MrContext, action: &str) {
+///
+/// `status` is the row's recorded status when the caller has it; an `open`
+/// row's refresh then moves only its own job's readers.
+fn emit_merge_request_change(
+    orch: &Orchestrator,
+    mr_context: &MrContext,
+    action: &str,
+    status: Option<&str>,
+) {
     let _ = orch.services.emitter.emit(
         "db-change",
         cairn_core::internal::notify::merge_request_db_change_ids(
@@ -376,6 +384,7 @@ fn emit_merge_request_change(orch: &Orchestrator, mr_context: &MrContext, action
             Some(&mr_context.job_id),
             mr_context.issue_id.as_deref(),
             &mr_context.project_id,
+            status,
         ),
     );
 }
@@ -433,7 +442,7 @@ async fn bind_discovered_pr(
     })
     .await
     .map_err(|e| db_error("Failed to bind the discovered pull request", e))?;
-    emit_merge_request_change(orch, mr_context, "update");
+    emit_merge_request_change(orch, mr_context, "update", None);
     Ok(())
 }
 
@@ -1036,9 +1045,6 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     let write =
         update_merge_request_github_cache(&db, &mr_id, &pr_details, &checks, &checks_status, now)
             .await?;
-    if write.changed {
-        emit_merge_request_change(orch, &mr_context, "update");
-    }
     let recorded = db
         .query_opt_text(
             "SELECT status FROM merge_requests WHERE id = ?1",
@@ -1047,6 +1053,9 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
         .await
         .ok()
         .flatten();
+    if write.changed {
+        emit_merge_request_change(orch, &mr_context, "update", recorded.as_deref());
+    }
     // A publication whose outcome is unknown may be on the target already, so
     // GitHub reporting the pull request closed is not "closed without
     // merging": recovery settles it from the target's history instead.
@@ -1267,19 +1276,39 @@ async fn refresh_unbound_pr_for_job(
         .await
         .map_err(|e| db_error("Failed to load local PR", e))?;
 
-    let git = &*orch.services.git;
     let open = status == "open";
 
     // A merged or closed change has nothing left to publish, so it is not probed:
-    // the network call would serve a question nobody is asking.
-    let probe = open.then(|| {
-        probe_unbound_publication(
-            git,
-            Path::new(&repo_path),
-            &source_branch,
+    // the network call would serve a question nobody is asking. The probe waits
+    // on `git ls-remote` and `gh`, so it runs on the blocking pool rather than
+    // holding the async worker every reader of this snapshot shares.
+    let probe = if open {
+        let (probe_git, probe_repo, probe_branch, has_remote) = (
+            orch.services.git.clone(),
+            repo_path.clone(),
+            source_branch.clone(),
             !mr_context.is_local,
+        );
+        Some(
+            tokio::task::spawn_blocking(move || {
+                probe_unbound_publication(
+                    &*probe_git,
+                    Path::new(&probe_repo),
+                    &probe_branch,
+                    has_remote,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| UnboundProbe {
+                publication: Publication::Unknown {
+                    reason: format!("the publication probe did not finish: {error}"),
+                },
+                origin_tip: None,
+            }),
         )
-    });
+    } else {
+        None
+    };
 
     // Both sides of the measurement come from one pinned view of the branch
     // store, the branch authority. An open change whose branch the view cannot
@@ -1406,7 +1435,7 @@ async fn refresh_unbound_pr_for_job(
         .await
         .map_err(|e| db_error("Failed to update local PR cache", e))?;
 
-        emit_merge_request_change(orch, mr_context, "update");
+        emit_merge_request_change(orch, mr_context, "update", Some(status.as_str()));
     }
 
     let publication = probe.map(|probe| probe.publication);

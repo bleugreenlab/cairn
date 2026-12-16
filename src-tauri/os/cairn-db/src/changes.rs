@@ -951,13 +951,17 @@ pub async fn action_run_db_change_for_id(db: &LocalDb, action_run_id: &str, acti
 /// Build a project-scoped `merge_requests` db-change payload.
 ///
 /// `merge_request_id` and `job_id` are `None` only for a write that touched
-/// every open request on a branch at once.
+/// every open request on a branch at once. `status` is the row's status after
+/// the write when the emitter knows it: a reader may scope an `open` request's
+/// change to its own job, while any other status (or none said) may be a
+/// landing that moved the base under every other request in the project.
 pub fn merge_request_db_change_ids(
     action: &str,
     merge_request_id: Option<&str>,
     job_id: Option<&str>,
     issue_id: Option<&str>,
     project_id: &str,
+    status: Option<&str>,
 ) -> Value {
     json!({
         "table": "merge_requests",
@@ -965,6 +969,23 @@ pub fn merge_request_db_change_ids(
         "mergeRequestId": merge_request_id,
         "jobId": job_id,
         "issueId": issue_id,
+        "projectId": project_id,
+        "status": status,
+    })
+}
+
+/// Build a `check_result_cache` db-change payload naming whose results moved:
+/// the job whose lanes or verdicts changed, or (with no job) every job in the
+/// project. Neither is `None` only for a change that can have moved any job.
+pub fn check_result_cache_db_change(
+    action: &str,
+    job_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Value {
+    json!({
+        "table": "check_result_cache",
+        "action": action,
+        "jobId": job_id,
         "projectId": project_id,
     })
 }
@@ -980,24 +1001,30 @@ pub async fn merge_request_db_change_for_id(
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT job_id, issue_id, project_id FROM merge_requests WHERE id = ?1 LIMIT 1",
+                        "SELECT job_id, issue_id, project_id, status FROM merge_requests WHERE id = ?1 LIMIT 1",
                         (merge_request_id_owned.as_str(),),
                     )
                     .await?;
                 match rows.next().await? {
-                    Some(row) => Ok(Some((row.text(0)?, row.opt_text(1)?, row.text(2)?))),
+                    Some(row) => Ok(Some((
+                        row.text(0)?,
+                        row.opt_text(1)?,
+                        row.text(2)?,
+                        row.opt_text(3)?,
+                    ))),
                     None => Ok(None),
                 }
             })
         })
         .await;
     match scope {
-        Ok(Some((job_id, issue_id, project_id))) => merge_request_db_change_ids(
+        Ok(Some((job_id, issue_id, project_id, status))) => merge_request_db_change_ids(
             action,
             Some(merge_request_id),
             Some(&job_id),
             issue_id.as_deref(),
             &project_id,
+            status.as_deref(),
         ),
         Ok(None) => json!({
             "table": "merge_requests",
@@ -1384,17 +1411,52 @@ mod tests {
             Some("job-1"),
             Some("issue-1"),
             "project-1",
+            Some("open"),
         );
         assert_eq!(payload["table"], "merge_requests");
         assert_eq!(payload["mergeRequestId"], "mr-1");
         assert_eq!(payload["jobId"], "job-1");
         assert_eq!(payload["issueId"], "issue-1");
         assert_eq!(payload["projectId"], "project-1");
+        assert_eq!(payload["status"], "open");
 
         // A branch-wide write names no row or job, but still its project.
-        let branch = merge_request_db_change_ids("update", None, None, None, "project-1");
+        let branch = merge_request_db_change_ids("update", None, None, None, "project-1", None);
         assert_eq!(branch["projectId"], "project-1");
         assert!(branch["jobId"].is_null());
+        assert!(branch["status"].is_null());
+    }
+
+    /// The status a reader scopes by comes from the stored row, so a landing's
+    /// frame reaches every reader in the project and an open refresh only its own.
+    #[tokio::test]
+    async fn merge_request_change_for_a_stored_row_carries_its_status() {
+        let path = tempfile::tempdir().unwrap().keep().join("changes.db");
+        let db = LocalDb::open(path).await.unwrap();
+        db.execute_script(
+            "CREATE TABLE merge_requests (id TEXT PRIMARY KEY, job_id TEXT NOT NULL,
+                 issue_id TEXT, project_id TEXT NOT NULL, status TEXT NOT NULL);
+             INSERT INTO merge_requests VALUES ('mr-1', 'job-1', 'issue-1', 'project-1', 'merged');",
+        )
+        .await
+        .unwrap();
+        let payload = merge_request_db_change_for_id(&db, "mr-1", "update").await;
+        assert_eq!(payload["jobId"], "job-1");
+        assert_eq!(payload["projectId"], "project-1");
+        assert_eq!(payload["status"], "merged");
+    }
+
+    #[test]
+    fn check_result_cache_builder_names_whose_results_moved() {
+        let job = check_result_cache_db_change("update", Some("job-1"), None);
+        assert_eq!(job["table"], "check_result_cache");
+        assert_eq!(job["action"], "update");
+        assert_eq!(job["jobId"], "job-1");
+        assert!(job["projectId"].is_null());
+
+        let project = check_result_cache_db_change("update", None, Some("project-1"));
+        assert!(project["jobId"].is_null());
+        assert_eq!(project["projectId"], "project-1");
     }
 
     #[test]

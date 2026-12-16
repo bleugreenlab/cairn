@@ -1316,7 +1316,7 @@ impl WriteChecksInFlightGuard {
         orch.begin_write_checks(job_id);
         let _ = orch.services.emitter.emit(
             "db-change",
-            serde_json::json!({"table": "check_result_cache", "action": "update"}),
+            crate::notify::check_result_cache_db_change("update", Some(job_id), None),
         );
         Self {
             orch: orch.clone(),
@@ -1330,7 +1330,7 @@ impl Drop for WriteChecksInFlightGuard {
         self.orch.end_write_checks(&self.job_id);
         let _ = self.orch.services.emitter.emit(
             "db-change",
-            serde_json::json!({"table": "check_result_cache", "action": "update"}),
+            crate::notify::check_result_cache_db_change("update", Some(&self.job_id), None),
         );
     }
 }
@@ -2439,7 +2439,11 @@ pub(super) async fn drive_write_wave(
     // never surface live in the settings editor.
     let _ = orch.services.emitter.emit(
         "db-change",
-        serde_json::json!({"table": "check_result_cache", "action": "update"}),
+        crate::notify::check_result_cache_db_change(
+            "update",
+            Some(run_context.job_id.as_str()),
+            Some(run_context.project_id.as_str()),
+        ),
     );
 
     let verdicts: Vec<(String, bool)> = results
@@ -2860,7 +2864,11 @@ async fn fold_fixer_delta(
     );
     let _ = orch.services.emitter.emit(
         "db-change",
-        serde_json::json!({"table": "check_result_cache", "action": "invalidate"}),
+        crate::notify::check_result_cache_db_change(
+            "invalidate",
+            Some(fold.run_context.job_id.as_str()),
+            None,
+        ),
     );
     Ok(published)
 }

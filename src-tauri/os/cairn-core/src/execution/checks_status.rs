@@ -1918,6 +1918,76 @@ pub async fn node_check_statuses(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Option<Vec<NodeCheckStatus>> {
+    match recorded_node_check_statuses(orch, job_id).await? {
+        RecordedStatuses::Retired(statuses) => Some(statuses),
+        RecordedStatuses::Live(statuses) => Some(without_conflicting_verdicts(
+            statuses,
+            current_base_conflict(orch, job_id).await.as_deref(),
+        )),
+    }
+}
+
+/// What [`landing_check_read`] answers: the node's lanes, the base-conflict
+/// diagnostic at its head, and the head itself, from one resolution of the
+/// source and base coordinates.
+#[derive(Debug, Clone)]
+pub struct LandingCheckRead {
+    pub statuses: Option<Vec<NodeCheckStatus>>,
+    pub base_conflict: Option<String>,
+    /// The source branch and its head, when the head could be resolved.
+    pub head: Option<(String, String)>,
+}
+
+/// [`node_check_statuses`] and [`current_base_conflict`] together, resolving
+/// the source and base coordinates once for both. Landing readiness needs all
+/// three answers per call, and each separate read opens the store again.
+pub async fn landing_check_read(orch: &Orchestrator, job_id: &str) -> LandingCheckRead {
+    let conflict = base_conflict_read(orch, job_id).await;
+    let base_conflict = conflict.as_ref().and_then(|read| read.diagnostic.clone());
+    let statuses = match recorded_node_check_statuses(orch, job_id).await {
+        None => None,
+        Some(RecordedStatuses::Retired(statuses)) => Some(statuses),
+        Some(RecordedStatuses::Live(statuses)) => Some(without_conflicting_verdicts(
+            statuses,
+            base_conflict.as_deref(),
+        )),
+    };
+    LandingCheckRead {
+        statuses,
+        base_conflict,
+        head: conflict.map(|read| (read.branch, read.head)),
+    }
+}
+
+/// A node's lanes before the current base conflict is applied.
+enum RecordedStatuses {
+    /// Read at the retired node's last recorded head; a live conflict does not
+    /// apply to it.
+    Retired(Vec<NodeCheckStatus>),
+    Live(Vec<NodeCheckStatus>),
+}
+
+/// A refused check/run capture records evidence without moving the head or
+/// advancing the status cache's generation, so the conflict is applied outside
+/// the cached projection.
+fn without_conflicting_verdicts(
+    mut statuses: Vec<NodeCheckStatus>,
+    diagnostic: Option<&str>,
+) -> Vec<NodeCheckStatus> {
+    if let Some(diagnostic) = diagnostic {
+        for status in &mut statuses {
+            if status.state != NodeCheckState::Unsupported {
+                clear_conflicting_verdict(status, diagnostic);
+            }
+        }
+    }
+    statuses
+}
+
+async fn recorded_node_check_statuses(
+    orch: &Orchestrator,
+    job_id: &str,
+) -> Option<RecordedStatuses> {
     // Retirement changes the coordinate being answered: the live branch may
     // already be gone, and its cached applicability is not evidence about the
     // last recorded head. Both the page and wait must read that head directly.
@@ -1928,7 +1998,7 @@ pub async fn node_check_statuses(
         let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
         let mut statuses = retired_statuses(orch, job_id, &db, &coords, &retired).await?;
         cite_observations(&db, &coords, &mut statuses).await;
-        return Some(statuses);
+        return Some(RecordedStatuses::Retired(statuses));
     }
     // Both branches go through one cache. While a wave runs, its lanes move
     // with nothing to announce each move, so the live branch is bounded by age
@@ -1937,7 +2007,7 @@ pub async fn node_check_statuses(
     let live = WaveCadence::of(orch, job_id).any();
     orch.node_check_status_cache.record_read_branch(live);
     let compute = || compute_node_check_statuses(orch, job_id);
-    let mut statuses = if live {
+    let statuses = if live {
         orch.node_check_status_cache
             .get_or_compute_live(job_id, compute)
             .await
@@ -1946,25 +2016,34 @@ pub async fn node_check_statuses(
             .get_or_compute(job_id, compute)
             .await
     }?;
-    // A refused check/run capture records evidence without moving the head or
-    // advancing this cache's generation. Read it outside the cached projection.
-    if let Some(diagnostic) = current_base_conflict(orch, job_id).await {
-        for status in &mut statuses {
-            if status.state != NodeCheckState::Unsupported {
-                clear_conflicting_verdict(status, &diagnostic);
-            }
-        }
-    }
-    Some(statuses)
+    Some(RecordedStatuses::Live(statuses))
 }
 
 pub async fn current_base_conflict(orch: &Orchestrator, job_id: &str) -> Option<String> {
+    base_conflict_read(orch, job_id).await?.diagnostic
+}
+
+/// The source head and the base-conflict diagnostic recorded at it against
+/// the current base.
+struct BaseConflictRead {
+    branch: String,
+    head: String,
+    diagnostic: Option<String>,
+}
+
+/// `None` when the job's coordinates or its source head cannot be read; a
+/// base that cannot be named or resolved is no recorded conflict.
+async fn base_conflict_read(orch: &Orchestrator, job_id: &str) -> Option<BaseConflictRead> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
     let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
-    let base_branch = match coords.base_branch.filter(|base| !base.trim().is_empty()) {
-        Some(base) => base,
+    let base_branch = match coords
+        .base_branch
+        .clone()
+        .filter(|base| !base.trim().is_empty())
+    {
+        Some(base) => Some(base),
         None => crate::orchestrator::base_advance::load_project_default_branch(
             &db,
             &orch.config_dir,
@@ -1972,45 +2051,58 @@ pub async fn current_base_conflict(orch: &Orchestrator, job_id: &str) -> Option<
         )
         .await
         .ok()
-        .flatten()?,
+        .flatten(),
     };
     let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&coords.repository_path));
     // All DB reads above have released their connections before store work.
     let head = cairn_vcs::resolve_coordinate(&store, &coords.branch)
         .await
         .ok()?;
-    let base = cairn_vcs::resolve_coordinate(&store, &base_branch)
-        .await
-        .ok()?;
+    let unconflicted = |head: String| BaseConflictRead {
+        branch: coords.branch.clone(),
+        head,
+        diagnostic: None,
+    };
+    let Some(base_branch) = base_branch else {
+        return Some(unconflicted(head));
+    };
+    let Ok(base) = cairn_vcs::resolve_coordinate(&store, &base_branch).await else {
+        return Some(unconflicted(head));
+    };
     let store = store.to_string_lossy().into_owned();
-    db.read(|conn| {
-        let (project, store, branch, head, base_branch, base) = (
-            coords.project_id.clone(),
-            store.clone(),
-            coords.branch.clone(),
-            head.clone(),
-            base_branch.clone(),
-            base.clone(),
-        );
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT item.last_diagnostic FROM jj_reconcile_items item
+    let diagnostic = db
+        .read(|conn| {
+            let (project, store, branch, head, base_branch, base) = (
+                coords.project_id.clone(),
+                store.clone(),
+                coords.branch.clone(),
+                head.clone(),
+                base_branch.clone(),
+                base.clone(),
+            );
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT item.last_diagnostic FROM jj_reconcile_items item
                  JOIN jj_reconcile_intents intent ON intent.id=item.intent_id
                  WHERE intent.project_id=?1 AND intent.store_path=?2
                    AND item.bookmark=?3 AND item.observed_tip=?4
                    AND intent.target_branch=?5 AND intent.destination_commit=?6
                    AND item.outcome_kind='check_conflict'
                  ORDER BY item.updated_at DESC LIMIT 1",
-                    cairn_db::turso::params![project, store, branch, head, base_branch, base],
-                )
-                .await?;
-            rows.next().await?.map(|row| row.text(0)).transpose()
+                        cairn_db::turso::params![project, store, branch, head, base_branch, base],
+                    )
+                    .await?;
+                rows.next().await?.map(|row| row.text(0)).transpose()
+            })
         })
+        .await
+        .ok()
+        .flatten();
+    Some(BaseConflictRead {
+        diagnostic,
+        ..unconflicted(head)
     })
-    .await
-    .ok()
-    .flatten()
 }
 
 fn clear_conflicting_verdict(status: &mut NodeCheckStatus, diagnostic: &str) {
@@ -7365,6 +7457,11 @@ mod moved_wave_projection_tests {
         f.observe(&keys, true, "green-before-conflict");
         let green = node_check_statuses(&f.orch, "job-a").await.unwrap();
         assert_eq!(green[0].state, NodeCheckState::Passed);
+        // Landing readiness's one-pass read answers what the two reads do.
+        let read = landing_check_read(&f.orch, "job-a").await;
+        assert_eq!(read.statuses.unwrap()[0].state, NodeCheckState::Passed);
+        assert_eq!(read.base_conflict, None);
+        assert_eq!(read.head, Some(("review-branch".to_string(), head.clone())));
         for purpose in [PreparationPurpose::Check, PreparationPurpose::Run] {
             let refusal = prepare_branch(
                 &f.orch,
@@ -7406,6 +7503,17 @@ mod moved_wave_projection_tests {
             assert!(status.failed.is_none());
             assert!(status.evidence.is_none());
             assert!(status.failure_kind.is_none());
+            let read = landing_check_read(&f.orch, "job-a").await;
+            let diagnostic = current_base_conflict(&f.orch, "job-a").await;
+            assert!(diagnostic.is_some());
+            assert_eq!(read.base_conflict, diagnostic);
+            let read_status = &read.statuses.as_ref().unwrap()[0];
+            assert_eq!(read_status.state, NodeCheckState::Pending);
+            assert_eq!(
+                format_status_annotation(read_status),
+                format_status_annotation(status)
+            );
+            assert_eq!(read.head, Some(("review-branch".to_string(), head.clone())));
         }
         for (column, wrong) in [
             ("observed_tip", original_base.as_str()),

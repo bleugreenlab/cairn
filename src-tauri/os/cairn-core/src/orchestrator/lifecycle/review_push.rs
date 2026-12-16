@@ -47,10 +47,10 @@ pub(crate) async fn record_bounded_rearm_lookup_failure(
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
-    let job_id = job_id.to_string();
+    let owner = job_id.to_string();
     let output = format!("check wave preparation failed: {diagnostic}");
     db.write(move |conn| {
-        let job_id = job_id.clone();
+        let job_id = owner.clone();
         let output = output.clone();
         Box::pin(async move {
             conn.execute(
@@ -94,7 +94,7 @@ pub(crate) async fn record_bounded_rearm_lookup_failure(
     .map_err(|error| error.to_string())?;
     let _ = orch.services.emitter.emit(
         "db-change",
-        serde_json::json!({"table": "check_result_cache", "action": "update"}),
+        crate::notify::check_result_cache_db_change("update", Some(job_id), None),
     );
     Ok(())
 }

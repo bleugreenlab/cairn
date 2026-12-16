@@ -1662,6 +1662,7 @@ fn announce_pr_resolution(orch: &Orchestrator, merge_context: &MergeMrContext) {
             Some(&merge_context.mr.job_id),
             merge_context.issue_id.as_deref(),
             &merge_context.project_id,
+            None,
         ),
     );
     if let Some(issue_id) = merge_context.issue_id.as_deref() {

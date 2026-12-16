@@ -1411,7 +1411,7 @@ async fn mark_publication_unconfirmed(
     // Every open request on the branch moved, all within this one project.
     let _ = orch.services.emitter.emit(
         "db-change",
-        crate::notify::merge_request_db_change_ids("update", None, None, None, project_id),
+        crate::notify::merge_request_db_change_ids("update", None, None, None, project_id, None),
     );
     Ok(())
 }
