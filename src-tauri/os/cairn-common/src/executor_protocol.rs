@@ -12052,6 +12052,10 @@ pub struct LearnedResourceEstimate {
 /// fit a machine's whole announced capacity, and the runner reads that account
 /// to escalate a run batch no machine will take. Both are runner state derived
 /// from room every executor already announces; no frame or field changes.
+///
+/// Resident stop replies still use the existing State and Process failure
+/// variants. An older peer can read both; death certification now determines
+/// when the executor may answer, independently of exit-event publication.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above

@@ -1453,6 +1453,11 @@ async fn release_terminal_process(
         .await;
     let cell = match stop {
         ResidencyResult::State { cell } => cell,
+        ResidencyResult::Failed { diagnostic, .. } => {
+            return Err(format!(
+                "Failed to stop terminal before release: {diagnostic}"
+            ));
+        }
         other => orch
             .fleet
             .snapshot()
@@ -1467,6 +1472,15 @@ async fn release_terminal_process(
             })
             .ok_or_else(|| format!("Failed to stop terminal before release: {other:?}"))?,
     };
+    // The stop may certify death before its exit record is persisted.
+    // Keep the close pending until that record permits releasing the home.
+    if cell
+        .occupancy
+        .live_processes()
+        .any(|(key, _)| key == &binding.process_key)
+    {
+        return Err("Terminal exit is still being recorded; close will be retried".into());
+    }
     // Only terminal-owned homes return to the pool when their last process stops.
     let release_group = terminal_owns_residency_lifetime(&binding.fence.holder)
         && cell.residency.is_some()
@@ -1833,10 +1847,12 @@ pub async fn stop_terminal_by_session(
             },
         )
         .await;
-    if matches!(result, ResidencyResult::State { .. }) {
-        Ok(StopOutcome::Stopped)
-    } else {
-        Err(format!("Failed to stop terminal: {result:?}"))
+    match result {
+        ResidencyResult::State { .. } => Ok(StopOutcome::Stopped),
+        ResidencyResult::Failed { diagnostic, .. } => {
+            Err(format!("Failed to stop terminal: {diagnostic}"))
+        }
+        other => Err(format!("Failed to stop terminal: {other:?}")),
     }
 }
 
@@ -11389,6 +11405,20 @@ mod terminal_finalize_tests {
         );
 
         delete_terminal_by_resource(&orch, &node_terminal_resource("dev"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_terminal(&orch.db.local, &session_id).await.0,
+            "closing"
+        );
+        executor.mutate(|cell| {
+            cell.occupancy
+                .processes
+                .get_mut(&session_id)
+                .unwrap()
+                .status = ResidentProcessStatus::Stopped;
+        });
+        crate::terminal_host::reconcile_terminal_lifecycle(&orch)
             .await
             .unwrap();
         // A wait on the closed terminal answers rather than polling a row that
