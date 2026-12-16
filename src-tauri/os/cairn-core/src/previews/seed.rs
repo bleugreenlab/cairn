@@ -412,6 +412,9 @@ const OPERATIONAL: &[&str] = &[
     "route_firings",
     "run_batch_adopted_outcomes",
     "run_batch_detached",
+    // What agents' batches ran, agent-authored command text that can hold a
+    // credential; a preview re-runs nothing of the operator's.
+    "run_batch_payloads",
     "run_queue",
     "runner_events",
     "runtime_admission_cursors",

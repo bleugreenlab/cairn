@@ -136,6 +136,18 @@ pub async fn read_request(
     id: &str,
     json: bool,
 ) -> Result<String, String> {
+    read_request_as(orch, project, id, json, None).await
+}
+
+/// [`read_request`], naming the batch by `handle` (its node's `batches/{n}`)
+/// wherever the page offers a call on it; by its request address otherwise.
+pub(crate) async fn read_request_as(
+    orch: &Orchestrator,
+    project: &str,
+    id: &str,
+    json: bool,
+    handle: Option<&str>,
+) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
     let project_id =
         match cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await {
@@ -175,7 +187,13 @@ pub async fn read_request(
             if json {
                 serde_json::to_string_pretty(&lifecycle).map_err(|error| error.to_string())?
             } else {
-                render(&lifecycle)
+                let mut page = render(&lifecycle);
+                if lifecycle.ledger.is_some() {
+                    let own = lifecycle_uri(project, request_id);
+                    let handle = handle.unwrap_or(&own);
+                    page.push_str(&commands_section(&db, project, request_id, handle).await);
+                }
+                page
             }
         }
         many => {
@@ -189,6 +207,176 @@ pub async fn read_request(
             disambiguation(project, id, &resolution, &rows, run.as_ref(), json)
         }
     })
+}
+
+// --- Commands -------------------------------------------------------------
+
+/// A fence for `body` longer than any backtick run inside it.
+fn fenced(body: &str, language: &str) -> String {
+    let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    let body = body.strip_suffix('\n').unwrap_or(body);
+    format!("{fence}{language}\n{body}\n{fence}\n")
+}
+
+fn fence_language(interpreter: &str) -> &'static str {
+    match interpreter {
+        "python" | "py" => "python",
+        "typescript" | "ts" => "ts",
+        "javascript" | "js" => "js",
+        "matlab" => "matlab",
+        _ => "",
+    }
+}
+
+/// The batch's `## Commands`: what it ran, item by item and in full, its
+/// options, and for a re-run the batch it came from and the edits applied,
+/// closing with the call that re-runs it by `handle`.
+async fn commands_section(db: &LocalDb, project: &str, request_id: &str, handle: &str) -> String {
+    use cairn_core::internal::runs::batches::ledger::{self, StoredPayload};
+    let mut out = String::from("\n## Commands\n\n");
+    let lineage = db
+        .query_opt(
+            "SELECT b.replayed_from, b.commits, b.received_ms, s.number, s.job_id = b.job_id \
+             FROM run_batch_requests b LEFT JOIN run_batch_requests s ON s.request_id = b.replayed_from \
+             WHERE b.request_id=?1",
+            params![request_id.to_owned()],
+            |row| {
+                Ok((
+                    row.opt_text(0)?,
+                    row.i64(1)? != 0,
+                    row.i64(2)?,
+                    row.opt_i64(3)?,
+                    row.opt_i64(4)?.is_some_and(|same| same != 0),
+                ))
+            },
+        )
+        .await
+        .ok()
+        .flatten();
+    let Some((replayed_from, committed, received_ms, source_number, same_job)) = lineage else {
+        return String::new();
+    };
+    let (payload, patches) = match ledger::load_payload(db, request_id).await {
+        Ok(StoredPayload::Stored { payload, patches }) => (*payload, patches),
+        Ok(StoredPayload::OverCap { bytes }) => {
+            out.push_str(&format!(
+                "This batch was {}, over the {} KiB Cairn keeps for re-running, so only its size was stored and it cannot be re-run by handle.\n",
+                self::bytes(bytes),
+                ledger::PAYLOAD_CAP_BYTES / 1024
+            ));
+            return out;
+        }
+        Ok(StoredPayload::Withheld { incident }) => {
+            out.push_str(&cairn_db::storage::quarantine::withheld_notice(&incident));
+            out.push('\n');
+            return out;
+        }
+        Ok(StoredPayload::Absent) => {
+            let window_ms = cairn_db::storage::retention::BATCH_PAYLOAD_AGE_S * 1000;
+            let sentence = if chrono::Utc::now().timestamp_millis() - received_ms >= window_ms {
+                "What this batch ran is kept for 14 days after it was received, and that has passed, so it cannot be re-run by handle.\n"
+            } else {
+                "Cairn holds no record of what this batch ran: it was received before batches were kept for re-running.\n"
+            };
+            out.push_str(sentence);
+            return out;
+        }
+        Err(error) => {
+            out.push_str(&format!("What this batch ran could not be read: {error}\n"));
+            return out;
+        }
+    };
+    for (index, item) in payload.commands.iter().enumerate() {
+        let (kind, body, language) = if let Some(code) = &item.code {
+            let interpreter = item.interpreter.as_deref().unwrap_or("code");
+            let kind = match &item.repl {
+                Some(repl) => format!("{interpreter} in REPL `{repl}`"),
+                None => interpreter.to_string(),
+            };
+            (kind, code.clone(), fence_language(interpreter))
+        } else if let Some(command) = &item.command {
+            ("shell".to_string(), command.clone(), "sh")
+        } else {
+            let target = item.target.as_deref().unwrap_or("(no target)");
+            let arguments = item
+                .payload
+                .as_ref()
+                .and_then(|payload| match &payload.args_json {
+                    Some(args) => serde_json::to_string_pretty(args).ok(),
+                    None if payload.args.is_empty() => None,
+                    None => serde_json::to_string_pretty(&payload.args).ok(),
+                })
+                .unwrap_or_default();
+            (format!("`{target}`"), arguments, "json")
+        };
+        let mut facts = vec![format!("Item {index}"), kind];
+        if let Some(description) = &item.description {
+            facts.push(description.clone());
+        }
+        if let Some(timeout) = item.timeout {
+            facts.push(format!("timeout {timeout} ms"));
+        }
+        out.push_str(&format!("{}\n", facts.join(" · ")));
+        if !body.is_empty() {
+            out.push_str(&fenced(&body, language));
+        }
+        out.push('\n');
+    }
+    let mut options = Vec::new();
+    if payload.sequential == Some(true) {
+        options.push("sequential".to_string());
+        if payload.stop_on_error == Some(false) {
+            options.push("stop_on_error false".to_string());
+        }
+    }
+    if let Some(executor) = &payload.executor {
+        options.push(format!(
+            "executor `{}`",
+            serde_json::to_string(executor).unwrap_or_default()
+        ));
+    }
+    if let Some(branch) = &payload.branch {
+        options.push(format!("branch `{branch}`"));
+    }
+    if !payload.grants.is_empty() {
+        options.push(format!("grants {}", payload.grants.join(", ")));
+    }
+    options.push(if committed {
+        "committed (a re-run commits only with its own `commit_msg`)".to_string()
+    } else {
+        "no commit".to_string()
+    });
+    out.push_str(&format!("Options: {}.\n", options.join(", ")));
+    if let Some(source) = replayed_from {
+        let source_handle = match (source_number, same_job, handle.rsplit_once("/batches/")) {
+            (Some(number), true, Some((home, _))) => format!("{home}/batches/{number}"),
+            _ => lifecycle_uri(project, &source),
+        };
+        out.push_str(&format!("\nRe-run of `{source_handle}`"));
+        if patches.is_empty() {
+            out.push_str(".\n");
+        } else {
+            out.push_str(", with these edits applied in order:\n\n");
+            for (index, edit) in patches.iter().enumerate() {
+                let mut label = format!("patch[{index}]");
+                if let Some(item) = edit.item {
+                    label.push_str(&format!(" (item {item})"));
+                }
+                if edit.replace_all == Some(true) {
+                    label.push_str(" (replace_all)");
+                }
+                out.push_str(&format!("{label} old_string:\n"));
+                out.push_str(&fenced(&edit.old_string, ""));
+                out.push_str("new_string:\n");
+                out.push_str(&fenced(&edit.new_string, ""));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "\nRe-run it, editing its text first if you need to: `run({{from:\"{handle}\", patch:[{{old_string:\"...\", new_string:\"...\"}}]}})`.\n"
+    ));
+    out
 }
 
 // --- Resolution -----------------------------------------------------------

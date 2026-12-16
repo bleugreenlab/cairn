@@ -211,6 +211,9 @@ pub enum SinkKind {
     Embedding,
     /// `check_result_cache` and the test-result rows hanging off it.
     CheckResultCache,
+    /// `run_batch_payloads` — what a run batch ran, kept 14 days so it can be
+    /// re-run by handle and read on its page.
+    RunBatchPayload,
     /// Rows a team replica holds for the same content. Reachable only from the
     /// replica's own host.
     TeamReplica,
@@ -235,6 +238,7 @@ pub const ALL_SINKS: &[SinkKind] = &[
     SinkKind::SearchIndex,
     SinkKind::Embedding,
     SinkKind::CheckResultCache,
+    SinkKind::RunBatchPayload,
     SinkKind::TeamReplica,
     SinkKind::ExternalCopy,
 ];
@@ -259,6 +263,7 @@ impl SinkKind {
             Self::SearchIndex => "search_index",
             Self::Embedding => "embedding",
             Self::CheckResultCache => "check_result_cache",
+            Self::RunBatchPayload => cairn_db::storage::quarantine::RUN_BATCH_PAYLOAD_SINK,
             Self::TeamReplica => "team_replica",
             Self::ExternalCopy => "external_copy",
         }
@@ -281,6 +286,7 @@ impl SinkKind {
             Self::SearchIndex => "full-text search index",
             Self::Embedding => "embeddings",
             Self::CheckResultCache => "check result cache",
+            Self::RunBatchPayload => "stored run batch payloads",
             Self::TeamReplica => "team replica rows",
             Self::ExternalCopy => "copies off this machine",
         }
@@ -307,7 +313,10 @@ impl SinkKind {
             | Self::TerminalLog
             | Self::ArchivalBlob
             | Self::TeamReplica
-            | Self::ExternalCopy => RecordClass::Source,
+            | Self::ExternalCopy
+            // What a batch ran, as its page and a re-run read it: withheld
+            // rather than deleted, so the record survives for forensics.
+            | Self::RunBatchPayload => RecordClass::Source,
 
             // Derived: regenerable from the transcript, and regenerated clean
             // because the transcript it regenerates from is already withheld.
@@ -335,7 +344,8 @@ impl SinkKind {
             | Self::HistoryPack
             | Self::SearchIndex
             | Self::Embedding
-            | Self::CheckResultCache => Reach::Automatic,
+            | Self::CheckResultCache
+            | Self::RunBatchPayload => Reach::Automatic,
 
             Self::TeamReplica => Reach::Manual(
                 "A team replica is another machine's database. The quarantine table is \
@@ -378,7 +388,12 @@ impl SinkKind {
     /// none — it reports containment while the ungated paths keep serving.
     pub fn gate(self) -> Gate {
         match self {
-            Self::TranscriptEvent | Self::ArchivalBlob | Self::HistoryPack => Gate::Withholds,
+            // A stored batch payload is read only through its one loader,
+            // which both the batch page and a re-run use.
+            Self::TranscriptEvent
+            | Self::ArchivalBlob
+            | Self::HistoryPack
+            | Self::RunBatchPayload => Gate::Withholds,
 
             Self::Artifact | Self::Message | Self::IssueBody | Self::ReplExchange => Gate::Reports(
                 "This store is read from many call sites rather than one funnel, so there \
@@ -452,6 +467,7 @@ mod tests {
                 cairn_db::storage::quarantine::TRANSCRIPT_EVENT_SINK,
                 cairn_db::storage::quarantine::ARCHIVAL_BLOB_SINK,
                 cairn_db::storage::quarantine::HISTORY_PACK_SINK,
+                cairn_db::storage::quarantine::RUN_BATCH_PAYLOAD_SINK,
             ],
             "a sink claims to withhold records without a read gate that honours it"
         );

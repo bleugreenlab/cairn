@@ -9,6 +9,7 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "analytics"]
 
 [dependencies]
+cairn-common = { path = "../cairn-common" }
 cairn-db = { path = "../cairn-db" }
 cairn-models-types = { path = "../cairn-models-types" }
 chrono = { version = "0.4", features = ["serde"] }

@@ -288,6 +288,7 @@ mod tests {
                 over_ceiling: None,
                 items: Vec::new(),
                 batch: None,
+                handle: None,
             },
             detached: detached.map(str::to_string),
         }

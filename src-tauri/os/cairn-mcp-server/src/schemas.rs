@@ -131,8 +131,27 @@ pub fn validate_raw_run_input(raw: &serde_json::Value) -> Result<(), String> {
 }
 
 fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
+    if input.from.is_some() {
+        if !input.commands.is_empty() {
+            return Err("a run call takes `commands` or `from`, never both: `from` re-runs a recorded batch's own items (edit them with `patch`), and `commands` names new ones".to_string());
+        }
+        for (i, edit) in input.patch.iter().enumerate() {
+            if edit.old_string.is_empty() {
+                return Err(format!(
+                    "patch[{i}].old_string is empty; name the text to replace"
+                ));
+            }
+        }
+        if let Some(executor) = &input.executor {
+            validate_executor_selector(executor)?;
+        }
+        return Ok(());
+    }
+    if !input.patch.is_empty() || input.timeout.is_some() {
+        return Err("`patch` and a call-level `timeout` go only beside `from`, which names the recorded batch they edit; on a new batch, put `timeout` on each item".to_string());
+    }
     if input.commands.is_empty() {
-        return Err("`commands` must contain at least one item".to_string());
+        return Err("`commands` must contain at least one item, or `from` must name a recorded batch to re-run".to_string());
     }
     if input.commands.iter().any(|item| item.wait_for.is_some()) {
         if input.commands.len() != 1 {
@@ -293,7 +312,27 @@ pub struct RunInput {
     /// skill-script/MCP URI. Must contain at least one item. A batch may not mix
     /// tree-bound items (shell, inline code, skill scripts) with MCP gateway or
     /// REPL items; split different placement classes into separate run calls.
+    /// Omit it when `from` names a recorded batch to re-run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<RunItemInput>,
+    /// Re-run a recorded batch instead of naming `commands`: its handle, such
+    /// as `cairn:~/batches/5`, another node's or task's `.../batches/<n>`. The
+    /// new batch runs the recorded items (edited by `patch`) and inherits the
+    /// recorded `executor`, `branch`, `sequential`, `stop_on_error` and
+    /// `grants` unless this call names them; `commit_msg` and
+    /// `conflict_markers_reason` apply only when this call passes them. The
+    /// source batch is untouched and keeps running if it still is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Only with `from`: edits applied in order to the recorded items'
+    /// `command`/`code` text. Each edit must match in exactly one item, or
+    /// name it with `item` (0-based). A failed edit refuses the whole call
+    /// and nothing runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch: Vec<RunPatchInput>,
+    /// Only with `from`: the timeout (ms) every re-run item gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
     /// Run items in input order instead of concurrently (default: false = parallel).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequential: Option<bool>,
@@ -357,6 +396,24 @@ pub struct RunInput {
     #[serde(flatten)]
     #[schemars(skip)]
     pub(crate) unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One edit to a recorded batch's item text, applied by a re-run (`from`).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunPatchInput {
+    /// Exact text to replace; `~~*~~` between a head and tail anchor spans
+    /// everything between them, as in a file patch.
+    pub old_string: String,
+    /// The replacement text.
+    pub new_string: String,
+    /// Replace every occurrence in the item rather than exactly one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_all: Option<bool>,
+    /// The 0-based index of the item to edit, needed when the text occurs in
+    /// more than one item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<usize>,
 }
 
 /// Which machine a batch is asking for: `name` for one executor, or `os` for
@@ -885,6 +942,56 @@ mod tests {
                 .unwrap_err()
                 .contains("commit_msg")
         );
+    }
+
+    /// `from` replaces `commands`: exactly one of the two, and `patch` and a
+    /// call-level `timeout` only beside `from`.
+    #[test]
+    fn a_rerun_names_from_instead_of_commands() {
+        let valid = |raw: serde_json::Value| validate_raw_run_input(&raw);
+        assert!(valid(serde_json::json!({"from": "cairn:~/batches/5"})).is_ok());
+        assert!(valid(serde_json::json!({
+            "from": "cairn:~/batches/5",
+            "patch": [{"old_string": "rows[0]", "new_string": "rows[1]", "item": 0}],
+            "timeout": 9000,
+            "executor": {"name": "bbs"},
+            "branch": "main"
+        }))
+        .is_ok());
+        assert!(valid(serde_json::json!({
+            "from": "cairn:~/batches/5",
+            "commands": [{"command": "true"}]
+        }))
+        .unwrap_err()
+        .contains("never both"));
+        assert!(valid(serde_json::json!({
+            "from": "cairn:~/batches/5",
+            "patch": [{"old_string": "", "new_string": "x"}]
+        }))
+        .is_err());
+        assert!(
+            valid(serde_json::json!({"commands": [{"command": "true"}], "patch": []})).is_err(),
+            "`patch` names an edit to a recorded batch, so it is refused beside `commands`"
+        );
+        assert!(valid(serde_json::json!({})).unwrap_err().contains("from"));
+    }
+
+    #[test]
+    fn the_published_run_schema_requires_neither_commands_nor_from() {
+        let schema = serde_json::to_value(schemars::schema_for!(RunInput)).unwrap();
+        let required = schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !required.contains(&serde_json::json!("commands")),
+            "{required:?}"
+        );
+        let properties = schema["properties"].as_object().unwrap();
+        for key in ["from", "patch", "timeout"] {
+            assert!(properties.contains_key(key), "{key} is published");
+        }
     }
 
     #[test]

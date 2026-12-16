@@ -335,6 +335,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // measure of the receipt reads every one.
     owned("issue_duplicate_resolutions", "issues").budget(64),
     evict("outbound_calls", Eviction::OutboundCalls).budget(64),
+    // What each run batch ran, for re-running it by handle: one row per batch
+    // (about 75,000 a week on 12-15), most well under a kilobyte, each capped
+    // at 256 KiB of payload.
+    evict("run_batch_payloads", Eviction::StaleBatchPayloads).budget(256),
     evict("search_results", Eviction::SearchReads).budget(64),
     keep(
         "search_id_watermark",
@@ -1128,6 +1132,8 @@ pub const SEARCH_READ_AGE_S: i64 = 30 * DAY_S;
 pub const FILING_LOOKUP_AGE_S: i64 = 180 * DAY_S;
 /// Egress audit rows are kept for 90 days.
 const OUTBOUND_CALL_AGE_S: i64 = 90 * DAY_S;
+/// A run batch's stored payload can be re-run for 14 days after receipt.
+pub const BATCH_PAYLOAD_AGE_S: i64 = 14 * DAY_S;
 /// An ad-hoc compile identity not run for this long is forgotten: its next
 /// run stands on its class prior again and measures itself once.
 const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
@@ -1452,6 +1458,10 @@ pub enum Eviction {
     /// `object_grant_events` rows that occurred more than
     /// [`OBJECT_GRANT_EVENT_AGE_S`] ago, every kind alike.
     ObjectGrantEvents,
+    /// `run_batch_payloads` rows received more than [`BATCH_PAYLOAD_AGE_S`]
+    /// ago. The batch's `run_batch_requests` row stays; only what it ran, and
+    /// with it the ability to re-run it by handle, goes.
+    StaleBatchPayloads,
     /// `search_reads` rows written more than [`SEARCH_READ_AGE_S`] ago, with
     /// their `search_results`.
     SearchReads,
@@ -1515,7 +1525,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 27] = [
+    pub const ALL: [Eviction; 28] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1533,6 +1543,7 @@ impl Eviction {
         Eviction::SearchReads,
         Eviction::FilingLookups,
         Eviction::OutboundCalls,
+        Eviction::StaleBatchPayloads,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
@@ -1564,6 +1575,7 @@ impl Eviction {
             Eviction::SearchReads => "search_reads",
             Eviction::FilingLookups => "filing_lookups",
             Eviction::OutboundCalls => "outbound_calls",
+            Eviction::StaleBatchPayloads => "stale_batch_payloads",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
@@ -1601,6 +1613,7 @@ impl Eviction {
             Eviction::SearchReads => &["search_reads", "search_results"],
             Eviction::FilingLookups => &["issue_filing_lookups"],
             Eviction::OutboundCalls => &["outbound_calls"],
+            Eviction::StaleBatchPayloads => &["run_batch_payloads"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
@@ -1753,6 +1766,13 @@ impl Eviction {
                 "outbound_calls",
                 "SELECT id FROM outbound_calls WHERE created_at < ?1 ORDER BY created_at LIMIT ?2",
                 now - OUTBOUND_CALL_AGE_S,
+            )
+            .await?,
+            Eviction::StaleBatchPayloads => select_old_millisecond_rows(
+                db,
+                "run_batch_payloads",
+                "SELECT rowid FROM run_batch_payloads WHERE received_ms < ?1 ORDER BY received_ms LIMIT ?2",
+                now - BATCH_PAYLOAD_AGE_S,
             )
             .await?,
             Eviction::FinishedRunQueueEntries => {

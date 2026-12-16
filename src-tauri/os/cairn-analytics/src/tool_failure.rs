@@ -117,7 +117,9 @@ fn report_failure(json: &str) -> Option<String> {
 /// A `run` reply's first failing item's ending (`exited 1`, `timed out`,
 /// `did not run`).
 fn run_item_failure(text: &str) -> Option<String> {
-    let line = text.lines().next()?;
+    let line = cairn_common::run_contract::without_batch_line(text)
+        .lines()
+        .next()?;
     let listed = after_count(line, "items failed")
         .or_else(|| after_count(line, "item failed"))?
         .strip_prefix(": ")?;
@@ -131,6 +133,16 @@ fn run_item_failure(text: &str) -> Option<String> {
     let item = first.split(", ").next()?.strip_prefix("item ")?;
     let (_position, ending) = item.split_once(' ')?;
     Some(ending.to_string())
+}
+
+#[cfg(test)]
+mod batch_line_tests {
+    /// A run result opens with its batch's handle; the failure line follows it.
+    #[test]
+    fn the_failing_item_is_read_past_the_batch_line() {
+        let text = "Batch cairn:~/batches/6 (re-run of cairn:~/batches/5, 1 patch applied).\n1 of 2 items failed: item 2 exited 1.\nRan on **m**";
+        assert_eq!(super::run_item_failure(text).as_deref(), Some("exited 1"));
+    }
 }
 
 /// The shape of a failure message: the message with its particulars

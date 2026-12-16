@@ -36,7 +36,7 @@ fn result_text(tool: &str, content: &str) -> (String, Vec<cairn_common::read::Im
             if let Ok(envelope) =
                 serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(content)
             {
-                return (envelope.text, envelope.images);
+                return envelope.presented();
             }
         }
         tool if cairn_core::internal::callback::types::is_change_tool_name(tool) => {
@@ -1133,6 +1133,7 @@ mod placed_image_redaction_tests {
             over_ceiling: None,
             items: Vec::new(),
             batch: None,
+            handle: None,
         };
         let mut output = DispatchOutput {
             content: serde_json::to_string(&envelope).unwrap(),
@@ -1188,6 +1189,7 @@ mod placed_image_redaction_tests {
                 over_ceiling: None,
                 items: Vec::new(),
                 batch: None,
+                handle: None,
             })
             .unwrap(),
         ] {

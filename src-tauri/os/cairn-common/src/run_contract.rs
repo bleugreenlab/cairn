@@ -119,6 +119,34 @@ pub fn declared_need_of_payload(payload: &serde_json::Value) -> Option<Duration>
     declared_need(items?, sequential)
 }
 
+/// What opens every result of a batch that has a handle: `Batch <handle>.`,
+/// or for a re-run `Batch <handle> (re-run of <source>, 2 patches applied).`
+/// A reader of a result's own opening (its failure line, `Ran on ...`) reads
+/// past it with [`without_batch_line`].
+pub fn batch_line(handle: &str, rerun: Option<(&str, usize)>) -> String {
+    match rerun {
+        None => format!("Batch {handle}."),
+        Some((source, 0)) => format!("Batch {handle} (re-run of {source})."),
+        Some((source, 1)) => format!("Batch {handle} (re-run of {source}, 1 patch applied)."),
+        Some((source, patches)) => {
+            format!("Batch {handle} (re-run of {source}, {patches} patches applied).")
+        }
+    }
+}
+
+/// `text` past its [`batch_line`], or all of it when it opens with none.
+pub fn without_batch_line(text: &str) -> &str {
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let is_batch_line = first
+        .strip_prefix("Batch ")
+        .is_some_and(|tail| tail.starts_with("cairn:") && tail.ends_with('.'));
+    if is_batch_line {
+        rest
+    } else {
+        text
+    }
+}
+
 /// True for a batch that is host control flow rather than execution: a
 /// `waitFor`, or a workflow run target. Its answer window is the grace window
 /// whatever it declares, because it either answers at once or suspends.

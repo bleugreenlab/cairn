@@ -178,6 +178,118 @@ struct Receipt {
     commits: bool,
     received_ms: i64,
     incarnation: Option<String>,
+    recorded: Recorded,
+}
+
+/// The most serialized payload `run_batch_payloads` keeps. A larger batch
+/// records its size and nothing else, and cannot be re-run by handle.
+pub const PAYLOAD_CAP_BYTES: usize = 256 * 1024;
+
+/// What receipt records of the batch itself: what it runs, for a later
+/// `run({from})`, and where it came from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recorded {
+    /// The resolved batch, `None` when it was over [`PAYLOAD_CAP_BYTES`].
+    pub payload_json: Option<String>,
+    /// The serialized size of the resolved batch.
+    pub payload_bytes: i64,
+    /// The edits a re-run applied to produce it.
+    pub patches_json: Option<String>,
+    /// The request id of the batch a re-run came from.
+    pub replayed_from: Option<String>,
+    /// The size of the call's own normalized input.
+    pub input_bytes: Option<i64>,
+}
+
+impl Recorded {
+    /// The record of `payload`, the batch as it will run, received as `input`.
+    /// What a batch commits with is never stored: a re-run commits only when
+    /// its own call says so.
+    pub fn of(
+        payload: &super::types::RunPayload,
+        input: &serde_json::Value,
+        rerun: Option<(&str, &[super::types::RunPatch])>,
+    ) -> Self {
+        let mut stored = payload.clone();
+        stored.commit_msg = None;
+        stored.conflict_markers_reason = None;
+        stored.from = None;
+        stored.patch = Vec::new();
+        stored.timeout = None;
+        let json = serde_json::to_string(&stored).unwrap_or_default();
+        let payload_bytes = i64::try_from(json.len()).unwrap_or(i64::MAX);
+        Self {
+            payload_json: (!json.is_empty() && json.len() <= PAYLOAD_CAP_BYTES).then_some(json),
+            payload_bytes,
+            patches_json: rerun
+                .filter(|(_, patches)| !patches.is_empty())
+                .and_then(|(_, patches)| serde_json::to_string(patches).ok()),
+            replayed_from: rerun.map(|(source, _)| source.to_owned()),
+            input_bytes: serde_json::to_string(input)
+                .ok()
+                .and_then(|text| i64::try_from(text.len()).ok()),
+        }
+    }
+}
+
+/// A batch's stored payload, as a re-run or its page finds it.
+#[derive(Clone, Debug)]
+pub enum StoredPayload {
+    Stored {
+        payload: Box<super::types::RunPayload>,
+        patches: Vec<super::types::RunPatch>,
+    },
+    /// Over [`PAYLOAD_CAP_BYTES`] when it was received.
+    OverCap { bytes: i64 },
+    /// Quarantined by disclosure incident `incident`: the row is intact and
+    /// served to no one.
+    Withheld { incident: String },
+    /// No row: evicted after [`cairn_db::storage::retention::BATCH_PAYLOAD_AGE_S`],
+    /// or received before payloads were kept.
+    Absent,
+}
+
+/// What `run_batch_payloads` holds for `request_id`. The one read of a stored
+/// payload, so it is where the disclosure quarantine withholds one
+/// (`SinkKind::RunBatchPayload`): every reader, the batch page and a re-run
+/// alike, gets [`StoredPayload::Withheld`] for a quarantined row.
+pub async fn load_payload(db: &LocalDb, request_id: &str) -> Result<StoredPayload, String> {
+    use crate::storage::RowExt;
+    use cairn_db::storage::quarantine::{quarantine, RUN_BATCH_PAYLOAD_SINK};
+    if let Some(incident) = quarantine()
+        .snapshot()
+        .withheld_by(RUN_BATCH_PAYLOAD_SINK, request_id)
+    {
+        return Ok(StoredPayload::Withheld {
+            incident: incident.to_owned(),
+        });
+    }
+    let row = db
+        .query_opt(
+            "SELECT payload_json, payload_bytes, patches_json FROM run_batch_payloads WHERE request_id=?1",
+            (request_id.to_owned(),),
+            |row| Ok((row.opt_text(0)?, row.i64(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((json, bytes, patches)) = row else {
+        return Ok(StoredPayload::Absent);
+    };
+    let Some(json) = json else {
+        return Ok(StoredPayload::OverCap { bytes });
+    };
+    let payload = serde_json::from_str(&json)
+        .map_err(|error| format!("batch {request_id}'s stored payload does not parse: {error}"))?;
+    let patches = patches
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| format!("batch {request_id}'s stored patches do not parse: {error}"))?
+        .unwrap_or_default();
+    Ok(StoredPayload::Stored {
+        payload: Box::new(payload),
+        patches,
+    })
 }
 
 /// A request's ledger handle, held by its batch for its whole life.
@@ -201,6 +313,7 @@ impl Ledger {
         request_id: &str,
         commits: bool,
         received_ms: i64,
+        recorded: Recorded,
     ) {
         let Some(run_id) = request.run_id.as_deref().filter(|id| !id.is_empty()) else {
             return;
@@ -215,6 +328,7 @@ impl Ledger {
             commits,
             received_ms,
             incarnation: orch.fleet.runner_incarnation().map(str::to_owned),
+            recorded,
         };
         let db = match crate::callback::run_context::lookup_run_routed(&orch.db, request).await {
             Ok((ctx, db)) => {
@@ -459,10 +573,12 @@ async fn insert(
     run_id: &str,
     project_id: &str,
 ) -> Result<(), String> {
+    let recorded = &receipt.recorded;
     db.execute(
         "INSERT OR IGNORE INTO run_batch_requests \
-         (request_id, tool_use_id, job_id, run_id, session_id, turn_id, project_id, commits, received_ms, incarnation) \
-         VALUES (?1, ?2, ?3, ?4, (SELECT session_id FROM runs WHERE id=?4), ?5, ?6, ?7, ?8, ?9)",
+         (request_id, tool_use_id, job_id, run_id, session_id, turn_id, project_id, commits, received_ms, incarnation, \
+          replayed_from, input_bytes) \
+         VALUES (?1, ?2, ?3, ?4, (SELECT session_id FROM runs WHERE id=?4), ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             receipt.request_id.as_str(),
             receipt.tool_use_id.as_deref(),
@@ -473,11 +589,32 @@ async fn insert(
             receipt.commits as i64,
             receipt.received_ms,
             receipt.incarnation.as_deref(),
+            recorded.replayed_from.as_deref(),
+            recorded.input_bytes,
         ],
     )
     .await
-    .map(drop)
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    // Written at receipt, before the batch is placed or refused: a batch that
+    // never ran is exactly the one a fix-and-re-run needs.
+    if recorded.payload_bytes > 0 {
+        db.execute(
+            "INSERT OR IGNORE INTO run_batch_payloads \
+             (request_id, job_id, payload_json, payload_bytes, patches_json, received_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                receipt.request_id.as_str(),
+                job_id,
+                recorded.payload_json.as_deref(),
+                recorded.payload_bytes,
+                recorded.patches_json.as_deref(),
+                receipt.received_ms,
+            ],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Record the first accepted process dispatch, not offers or retry attempts.
@@ -648,6 +785,38 @@ pub mod testing {
                 commits: false,
                 received_ms,
                 incarnation: Some("incarnation-1".into()),
+                recorded: Recorded::default(),
+            },
+            job_id,
+            run_id,
+            project_id,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Seed a ledger row with what receipt records of the batch itself.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn seed_recorded(
+        db: &LocalDb,
+        request_id: &str,
+        tool_use_id: &str,
+        job_id: &str,
+        run_id: &str,
+        project_id: &str,
+        received_ms: i64,
+        recorded: Recorded,
+    ) {
+        insert(
+            db,
+            &Receipt {
+                request_id: request_id.into(),
+                tool_use_id: Some(tool_use_id.into()),
+                turn_id: Some("turn-1".into()),
+                commits: false,
+                received_ms,
+                incarnation: Some("incarnation-1".into()),
+                recorded,
             },
             job_id,
             run_id,
@@ -862,6 +1031,97 @@ pub(crate) mod tests {
                 false,
                 false
             )
+        );
+    }
+
+    /// Receipt keeps what the batch runs, never what it commits with, and the
+    /// size of the call that asked for it; a batch over the cap keeps only
+    /// its size.
+    #[tokio::test]
+    async fn receipt_records_the_batch_it_runs_without_its_commit() {
+        use super::super::types::{RunPatch, RunPayload};
+        let orch = crate::runs::batches::testing::env().await;
+        let db = orch.db.local.clone();
+        let payload: RunPayload = serde_json::from_value(serde_json::json!({
+            "commands": [{"code": "print(rows[1])", "interpreter": "python"}],
+            "commit_msg": "m",
+            "conflict_markers_reason": "r",
+            "branch": "main"
+        }))
+        .unwrap();
+        let input = serde_json::json!({"from": "cairn:~/batches/1", "patch": []});
+        let patches = [RunPatch {
+            old_string: "rows[0]".into(),
+            new_string: "rows[1]".into(),
+            replace_all: None,
+            item: None,
+        }];
+        let recorded = Recorded::of(&payload, &input, Some(("source", &patches)));
+        testing::seed_recorded(&db, "rerun", "tool", "job-1", "run-1", "p", 100, recorded).await;
+        let StoredPayload::Stored {
+            payload: stored,
+            patches: applied,
+        } = load_payload(&db, "rerun").await.unwrap()
+        else {
+            panic!("payload stored");
+        };
+        assert_eq!(stored.commit_msg, None);
+        assert_eq!(stored.conflict_markers_reason, None);
+        assert_eq!(stored.branch.as_deref(), Some("main"));
+        assert_eq!(stored.commands[0].code.as_deref(), Some("print(rows[1])"));
+        assert_eq!(applied, patches);
+        let (replayed_from, input_bytes) = db
+            .query_one(
+                "SELECT replayed_from, input_bytes FROM run_batch_requests WHERE request_id='rerun'",
+                (),
+                |row| Ok((row.opt_text(0)?, row.i64(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed_from.as_deref(), Some("source"));
+        assert_eq!(input_bytes, input.to_string().len() as i64);
+
+        let huge: RunPayload = serde_json::from_value(serde_json::json!({
+            "commands": [{"command": "x".repeat(PAYLOAD_CAP_BYTES)}]
+        }))
+        .unwrap();
+        let recorded = Recorded::of(&huge, &serde_json::json!({}), None);
+        testing::seed_recorded(&db, "huge", "tool", "job-1", "run-1", "p", 100, recorded).await;
+        assert!(matches!(
+            load_payload(&db, "huge").await.unwrap(),
+            StoredPayload::OverCap { bytes } if bytes > PAYLOAD_CAP_BYTES as i64
+        ));
+        assert!(matches!(
+            load_payload(&db, "nothing").await.unwrap(),
+            StoredPayload::Absent
+        ));
+
+        // An intact row a disclosure incident quarantined is served to no
+        // reader: its one loader withholds it.
+        use cairn_db::storage::quarantine::{quarantine, QuarantineSet, RUN_BATCH_PAYLOAD_SINK};
+        quarantine().install_for(
+            db.path(),
+            QuarantineSet::from_entries([(
+                RUN_BATCH_PAYLOAD_SINK.to_string(),
+                "rerun".to_string(),
+                "incident-1".to_string(),
+            )]),
+        );
+        let withheld = load_payload(&db, "rerun").await.unwrap();
+        quarantine().install_for(db.path(), QuarantineSet::default());
+        assert!(
+            matches!(&withheld, StoredPayload::Withheld { incident } if incident == "incident-1"),
+            "{withheld:?}"
+        );
+        assert!(
+            db.query_opt_i64(
+                "SELECT payload_bytes FROM run_batch_payloads WHERE request_id='rerun'",
+                ()
+            )
+            .await
+            .unwrap()
+            .is_some(),
+            "the row stays for forensics"
         );
     }
 

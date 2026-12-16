@@ -207,7 +207,7 @@ pub(super) fn model_callback_request(
 /// Non-envelope content (or a parse failure) passes through unchanged.
 pub(super) fn collapse_envelope_text(content: String) -> String {
     if let Ok(envelope) = serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&content) {
-        return envelope.text;
+        return envelope.presented().0;
     }
     if let Ok(envelope) = serde_json::from_str::<cairn_common::read::ReadBatchEnvelope>(&content) {
         return envelope.text;

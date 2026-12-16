@@ -604,6 +604,8 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "run_activity_minutes",
             "run_batch_adopted_outcomes",
             "run_batch_detached",
+            // A 14-day re-run cache of tool inputs the transcript already holds.
+            "run_batch_payloads",
             "run_batch_requests",
             "run_queue",
             "runs",

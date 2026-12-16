@@ -17,8 +17,17 @@ pub const RUN_CALL_KEYS: &[&str] = &[
     "commit_msg",
     "branch",
     "executor",
+    "grants",
     "conflict_markers_reason",
+    "from",
+    "patch",
 ];
+
+/// Keys one entry of a re-run's `patch` accepts.
+pub const RUN_PATCH_KEYS: &[&str] = &["old_string", "new_string", "replace_all", "item"];
+
+/// Keys a call may carry only beside `from`, never on an ordinary batch.
+const RERUN_ONLY_KEYS: &[&str] = &["patch"];
 
 /// Keys one item of `commands` accepts.
 pub const RUN_ITEM_KEYS: &[&str] = &[
@@ -57,6 +66,27 @@ pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), Stri
     normalize_keys(call, &all_keys, "", &mut adjustments, &mut findings);
 
     let had_commands = call.get("commands").is_some_and(Value::is_array);
+    let rerun = call.contains_key("from");
+    if let Some(Value::Array(edits)) = call.get_mut("patch") {
+        for (index, edit) in edits.iter_mut().enumerate() {
+            if let Value::Object(edit) = edit {
+                normalize_keys(
+                    edit,
+                    RUN_PATCH_KEYS,
+                    &format!("patch[{index}]."),
+                    &mut adjustments,
+                    &mut findings,
+                );
+            }
+        }
+    }
+    if !rerun {
+        for key in RERUN_ONLY_KEYS {
+            if call.contains_key(*key) {
+                findings.push(rerun_only_finding(key));
+            }
+        }
+    }
     let mut items = match call.remove("commands") {
         Some(Value::Array(items)) => items,
         other => {
@@ -67,6 +97,11 @@ pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), Stri
         }
     };
     for key in RUN_ITEM_KEYS {
+        // A re-run names no items of its own: its call-level `timeout` sets
+        // every recorded item's, so it stays beside `from`.
+        if rerun && !had_commands && *key == "timeout" {
+            continue;
+        }
         if let Some(value) = call.remove(*key) {
             if items.len() == 1 {
                 if let Some(item) = items[0].as_object_mut() {
@@ -314,6 +349,12 @@ fn item_key_finding(index: usize, key: &str, value: &Value) -> String {
     )
 }
 
+fn rerun_only_finding(key: &str) -> String {
+    format!(
+        "`{key}` edits a recorded batch, so it goes only beside `from`: `run({{from:\"cairn:~/batches/<n>\", {key}:[{{old_string:\"...\", new_string:\"...\"}}]}})`. Read a batch's handle to see the commands it ran."
+    )
+}
+
 /// Why a call-level key cannot ride on one item.
 fn call_level_reason(key: &str) -> &'static str {
     match key {
@@ -416,5 +457,49 @@ mod tests {
 
         let in_payload = json!({"commands": [{"target": "cairn://mcp/s/t", "payload": {"_cairn_origin": "model"}}]});
         assert!(normalize_run_input(&in_payload).is_err());
+    }
+
+    #[test]
+    fn grants_are_a_call_level_key() {
+        let call = json!({"commands": [{"command": "true"}], "grants": ["rig"]});
+        assert_eq!(normalize_run_input(&call).unwrap(), (call.clone(), vec![]));
+    }
+
+    /// A re-run names a recorded batch instead of items: its `timeout` stays
+    /// beside `from`, its patch entries' keys are normalized, and `patch`
+    /// without `from` is refused.
+    #[test]
+    fn a_rerun_keeps_its_timeout_and_normalizes_its_patch_entries() {
+        let call = json!({
+            "from": "cairn:~/batches/5",
+            "patch": [{"old_string": "a", "new_string": "b", "replace_all": true, "item": 1}],
+            "timeout": 9000,
+            "executor": {"name": "bbs"}
+        });
+        assert_eq!(normalize_run_input(&call).unwrap(), (call.clone(), vec![]));
+
+        let (normalized, adjustments) = normalize_run_input(&json!({
+            "from": "cairn:~/batches/5",
+            "patch": [{"oldString": "a", "newString": "b"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            normalized["patch"],
+            json!([{"old_string": "a", "new_string": "b"}])
+        );
+        assert_eq!(adjustments.len(), 2);
+
+        let refused = normalize_run_input(&json!({
+            "commands": [{"command": "true"}],
+            "patch": [{"old_string": "a", "new_string": "b"}]
+        }))
+        .unwrap_err();
+        assert!(refused.contains("only beside `from`"), "{refused}");
+
+        // Without `from`, a lone call-level timeout still belongs to the one item.
+        let (moved, _) =
+            normalize_run_input(&json!({"commands": [{"command": "true"}], "timeout": 5})).unwrap();
+        assert_eq!(moved["commands"][0]["timeout"], json!(5));
+        assert!(normalize_run_input(&json!({"timeout": 5})).is_err());
     }
 }

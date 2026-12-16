@@ -314,8 +314,12 @@ mod tests {
         // live run, not the test's two candidate invocations.
         let a_receipt = ledger::Ledger::default();
         let b_receipt = ledger::Ledger::default();
-        a_receipt.open(&orch, &a, "run-a", false, 0).await;
-        b_receipt.open(&orch, &b, "run-b", false, 0).await;
+        a_receipt
+            .open(&orch, &a, "run-a", false, 0, Default::default())
+            .await;
+        b_receipt
+            .open(&orch, &b, "run-b", false, 0, Default::default())
+            .await;
         let resolved = [(
             "true".into(),
             Ok(RunSpec::Shell {
@@ -326,7 +330,9 @@ mod tests {
             }),
         )];
         let ambiguous = ledger::Ledger::default();
-        ambiguous.open(&orch, &a, "run-unmatched", false, 0).await;
+        ambiguous
+            .open(&orch, &a, "run-unmatched", false, 0, Default::default())
+            .await;
         let unbound = register(&orch, db, &a, &ctx, "run-unmatched", &resolved, true).await;
         assert!(unbound[0].is_some(), "ambiguity must not suppress capture");
         finish_pending(&orch, &unbound).await;
@@ -334,7 +340,8 @@ mod tests {
         let mut sdk_request = a.clone();
         sdk_request.payload = input;
         let sdk = ledger::Ledger::default();
-        sdk.open(&orch, &sdk_request, "run-sdk", false, 0).await;
+        sdk.open(&orch, &sdk_request, "run-sdk", false, 0, Default::default())
+            .await;
         let sdk_owners = register(&orch, db, &sdk_request, &ctx, "run-sdk", &resolved, false).await;
         assert!(sdk_owners[0].is_some());
         finish_pending(&orch, &sdk_owners).await;

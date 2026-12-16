@@ -1581,6 +1581,105 @@ mod callback_surface {
         assert!(model.len() < 60_000, "{}", model.len());
     }
 
+    /// A failed batch is fixed by naming it and the edit, not by sending it
+    /// again: the re-run is a batch of its own, numbered after its source,
+    /// recording where it came from, and its page shows what it ran. An edit
+    /// that does not apply, and a handle that names nothing, run nothing.
+    #[tokio::test]
+    async fn a_failed_batch_is_rerun_by_handle_with_one_edit() {
+        let run_id = "run-rerun";
+        let (_temp, db, orch, cwd) = setup_without_executor(run_id).await;
+        // The handle rides beside the batch's own text, which code reads as
+        // the batch produced it; the model is shown its line first, as here.
+        let call = |payload: Value| {
+            let request = request(&cwd, Some(run_id), payload);
+            let orch = &orch;
+            async move {
+                let raw = handle_run(orch, &request).await;
+                let envelope: cairn_common::read::RunBatchEnvelope =
+                    serde_json::from_str(&raw).unwrap();
+                envelope.presented().0
+            }
+        };
+        let batches = || async {
+            db.query_all(
+                "SELECT request_id, replayed_from, input_bytes FROM run_batch_requests \
+                 WHERE run_id=?1 ORDER BY number",
+                params![run_id],
+                |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_i64(2)?)),
+            )
+            .await
+            .unwrap()
+        };
+
+        let failed = call(one_command("cat missing.txt")).await;
+        let (first, body) = failed.split_once('\n').unwrap();
+        let source = first
+            .strip_prefix("Batch ")
+            .and_then(|rest| rest.strip_suffix('.'))
+            .unwrap_or_else(|| panic!("the result opens with its handle: {failed}"));
+        assert!(source.ends_with("/batches/1"), "{failed}");
+        assert!(body.starts_with("1 of 1 item failed"), "{failed}");
+
+        let fixed = call(json!({
+            "from": source,
+            "patch": [{"old_string": "missing.txt", "new_string": "README.md"}]
+        }))
+        .await;
+        let (first, body) = fixed.split_once('\n').unwrap();
+        assert!(
+            first.ends_with(&format!(
+                "/batches/2 (re-run of {source}, 1 patch applied)."
+            )),
+            "{fixed}"
+        );
+        assert!(
+            body.starts_with("↳ read file:README.md") && body.contains("initial"),
+            "the edited command ran: {fixed}"
+        );
+        let rows = batches().await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1].1.as_deref(), Some(rows[0].0.as_str()));
+        assert!(
+            rows[1].2.unwrap() < rows[0].2.unwrap() + 120,
+            "a re-run's own input is its handle and edit: {rows:?}"
+        );
+
+        let project: String = db
+            .query_one(
+                "SELECT p.key FROM projects p JOIN run_batch_requests b ON b.project_id = p.id \
+                 WHERE b.request_id=?1",
+                params![rows[1].0.clone()],
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        let page = cairn_resources::testing::request_lifecycle::read_request(
+            &orch, &project, &rows[1].0, false,
+        )
+        .await
+        .unwrap();
+        for shown in [
+            "## Commands",
+            "cat README.md",
+            "Re-run of `",
+            "missing.txt",
+            "run({from:\"",
+        ] {
+            assert!(page.contains(shown), "{shown}: {page}");
+        }
+
+        let missed = call(json!({
+            "from": source,
+            "patch": [{"old_string": "absent.txt", "new_string": "README.md"}]
+        }))
+        .await;
+        assert!(missed.starts_with("patch[0] did not apply"), "{missed}");
+        let unknown = call(json!({"from": source.replace("/batches/1", "/batches/99")})).await;
+        assert!(unknown.contains("No run batch 99"), "{unknown}");
+        assert_eq!(batches().await.len(), 2, "a refused re-run records nothing");
+    }
+
     /// The same fixture proves the assertion above has teeth. Anything without a
     /// read equivalent, and any batch holding one, still needs the executor that
     /// does not exist.

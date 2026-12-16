@@ -15,7 +15,21 @@ use serde::{Deserialize, Serialize};
 /// Items run in parallel by default; `sequential` opts into ordered execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunPayload {
+    /// The batch's items. Empty on a re-run call, whose `from` names the
+    /// recorded batch whose items it runs.
+    #[serde(default)]
     pub commands: Vec<RunItem>,
+    /// Re-run a recorded batch: its handle. Expanded into `commands` and the
+    /// inherited options before anything else reads the payload, and kept on
+    /// the call's own payload so the call's identity is what it sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// A re-run's edits to the recorded items' `command`/`code` text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch: Vec<RunPatch>,
+    /// A re-run's timeout for every recorded item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
     /// Run items in input order instead of concurrently. Default false.
     #[serde(default)]
     pub sequential: Option<bool>,
@@ -47,6 +61,19 @@ pub struct RunPayload {
     /// and leaves the tree intact; see `cairn_common::conflict_scaffolding`.
     #[serde(default)]
     pub conflict_markers_reason: Option<String>,
+}
+
+/// One edit a re-run applies to a recorded item's `command`/`code` text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunPatch {
+    pub old_string: String,
+    pub new_string: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_all: Option<bool>,
+    /// The 0-based item it edits; without it the edit must match in exactly
+    /// one item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<usize>,
 }
 
 /// A single run invocation: exactly one of three kinds — a shell `command`, a

@@ -55,6 +55,11 @@ pub const ARCHIVAL_BLOB_SINK: &str = "archival_blob";
 /// The sink key of an event's copy inside a history pack, located by event id.
 pub const HISTORY_PACK_SINK: &str = "history_pack";
 
+/// The sink key of a run batch's stored payload (`run_batch_payloads`),
+/// located by request id and withheld by its one loader
+/// (`cairn_core::runs::batches::ledger::load_payload`).
+pub const RUN_BATCH_PAYLOAD_SINK: &str = "run_batch_payload";
+
 /// What a reader sees in place of a withheld record.
 ///
 /// Deliberately shaped like the archival reconstruction stub next door: a

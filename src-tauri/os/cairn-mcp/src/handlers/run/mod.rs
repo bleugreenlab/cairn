@@ -64,6 +64,7 @@ use cairn_core::internal::runs::batches::output;
 mod process;
 mod read_equivalent;
 mod redact;
+mod rerun;
 mod resolve;
 use cairn_core::internal::runs::batches::process_env::placed_process_env;
 use cairn_core::internal::runs::batches::sandbox_policy;
@@ -239,6 +240,7 @@ pub mod slot_publication_testing {
                 id,
                 true,
                 chrono::Utc::now().timestamp_millis(),
+                ledger::Recorded::default(),
             )
             .await;
         resolve_provisional_for_batch(
@@ -1626,8 +1628,37 @@ pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> St
     drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
     let mut normalized = request.clone();
     normalized.payload = payload;
-    let reply = handle_normalized_run(orch, &normalized, adjustments.clone(), None).await;
-    run_reply_with_adjustments(reply, &adjustments)
+    let mut line = None;
+    let reply = handle_normalized_run(orch, &normalized, &mut adjustments, &mut line, None).await;
+    with_batch_line(
+        run_reply_with_adjustments(reply, &adjustments),
+        line.as_ref(),
+    )
+}
+
+/// Whether `text` is a hand-off that a later result answers instead.
+fn is_suspension_marker(text: &str) -> bool {
+    text == RUN_BATCH_SUSPENDED_MARKER
+        || text == RUN_ITEM_SUSPENDED_MARKER
+        || text.starts_with(crate::handlers::owned_wait::WAIT_SUSPENDED_MARKER)
+}
+
+/// Give the reply its batch's handle, beside its text rather than in it: the
+/// model-facing edges show its line first
+/// ([`cairn_common::read::RunBatchEnvelope::presented`]), code reads it as
+/// data, and nothing that reads the batch's own opening or output sees it. A
+/// suspension hand-off takes none; its resumed result carries it.
+fn with_batch_line(reply: String, handle: Option<&cairn_common::read::BatchHandle>) -> String {
+    let Some(handle) = handle else {
+        return reply;
+    };
+    match serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&reply) {
+        Ok(mut envelope) if !is_suspension_marker(&envelope.text) => {
+            envelope.handle = Some(handle.clone());
+            serde_json::to_string(&envelope).expect("run envelope serializes")
+        }
+        _ => reply,
+    }
 }
 
 /// The nested call's side of [`handle_normalized_run`]: how it answers, and
@@ -1657,7 +1688,9 @@ pub async fn handle_nested_run(
             let mut normalized = request.clone();
             normalized.payload = payload;
             let reply =
-                handle_normalized_run(orch, &normalized, adjustments.clone(), Some(&call)).await;
+                // A nested run answers inside another verb's result, which has its
+            // own opening, so it takes no handle line.
+            handle_normalized_run(orch, &normalized, &mut adjustments, &mut None, Some(&call)).await;
             run_reply_with_adjustments(reply, &adjustments)
         }
         Err(error) => run_input_refusal(error),
@@ -1671,6 +1704,7 @@ pub async fn handle_nested_run(
             over_ceiling: None,
             items: Vec::new(),
             batch: None,
+            handle: None,
         });
     NestedRun {
         envelope,
@@ -1784,10 +1818,13 @@ fn run_reply_with_adjustments(
     }
 }
 
+/// `adjustments` gains any a re-run's expansion made, and `line` is set to the
+/// batch's handle line once its ledger row numbers it.
 async fn handle_normalized_run(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    adjustments: Vec<cairn_common::adjustment::Adjustment>,
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
+    line: &mut Option<cairn_common::read::BatchHandle>,
     nested: Option<&NestedCall>,
 ) -> String {
     let arrival = tokio::time::Instant::now();
@@ -1795,6 +1832,18 @@ async fn handle_normalized_run(
         Ok(payload) => payload,
         Err(error) => return run_input_refusal(error),
     };
+    // A re-run becomes the batch it names before anything else reads it; the
+    // call itself (`request`) is left as sent, which is what its correlation
+    // and reissue checks compare against the provider's record of the call.
+    let rerun::Expanded {
+        payload,
+        rerun,
+        adjustments: expansion,
+    } = match rerun::expand(orch, request, payload).await {
+        Ok(expanded) => expanded,
+        Err(refusal) => return run_input_refusal(refusal),
+    };
+    adjustments.extend(expansion);
 
     if payload.commands.is_empty() {
         return run_input_refusal(
@@ -1878,7 +1927,7 @@ async fn handle_normalized_run(
                 orch,
                 request,
                 item.wait_for.as_ref().expect("checked waitFor"),
-                &adjustments,
+                adjustments,
             )
             .await,
             Vec::new(),
@@ -1918,7 +1967,28 @@ async fn handle_normalized_run(
     };
     let inferred_tool_use = correlated.is_some();
     let request = correlated.as_ref().unwrap_or(request);
-    let deadlines = CallDeadlines::for_request(arrival, request);
+    // What the batch runs travels on its own request: a re-run's expansion,
+    // stamped with the call's origin, under the call's own identity.
+    let expanded = rerun.as_ref().map(|_| {
+        let mut runs = serde_json::to_value(&payload).expect("run payload serializes");
+        if let (Some(origin), Some(fields)) = (
+            request
+                .payload
+                .get(cairn_common::protocol::CALLBACK_ORIGIN_KEY),
+            runs.as_object_mut(),
+        ) {
+            fields.insert(
+                cairn_common::protocol::CALLBACK_ORIGIN_KEY.to_string(),
+                origin.clone(),
+            );
+        }
+        runs
+    });
+    let deadlines = CallDeadlines::for_batch(
+        arrival,
+        request,
+        expanded.as_ref().unwrap_or(&request.payload),
+    );
     if let Some(refusal) = reissue_refusal(orch, request).await {
         answer_timeline::set_outcome(AnswerOutcome::Refused);
         return run_envelope(refusal.to_string(), Vec::new());
@@ -1930,6 +2000,20 @@ async fn handle_normalized_run(
     if let Some(nested) = nested {
         let _ = control.nested.set(nested.answer);
     }
+    let execution_request = match expanded {
+        Some(runs) => {
+            let mut execution = request.clone();
+            execution.payload = runs.clone();
+            let _ = control.expanded.set(runs);
+            let _ = control.call.set(request.payload.clone());
+            execution
+        }
+        None => request.clone(),
+    };
+    let mut input = request.payload.clone();
+    if let Some(fields) = input.as_object_mut() {
+        fields.remove(cairn_common::protocol::CALLBACK_ORIGIN_KEY);
+    }
     control
         .ledger
         .open(
@@ -1938,8 +2022,22 @@ async fn handle_normalized_run(
             &control.request_id,
             commit_present,
             control.arrived_ms,
+            ledger::Recorded::of(
+                &payload,
+                &input,
+                rerun
+                    .as_ref()
+                    .map(|rerun| (rerun.source_request_id.as_str(), rerun.patches.as_slice())),
+            ),
         )
         .await;
+    if control.ledger.number().is_some() {
+        *line = Some(cairn_common::read::BatchHandle {
+            uri: control.handle(),
+            rerun_of: rerun.as_ref().map(|rerun| rerun.source_handle.clone()),
+            patches: rerun.as_ref().map_or(0, |rerun| rerun.patches.len()),
+        });
+    }
     // A service call's batches end with the call: its supervisor stops what
     // is still in flight when the call ends (`project_services::end_run`).
     let held_run = request.run_id.clone().filter(|_| service_branch.is_some());
@@ -1956,7 +2054,9 @@ async fn handle_normalized_run(
         }
     }
     let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
-    let (task_orch, task_request, task_control) = (orch.clone(), request.clone(), control.clone());
+    let (task_orch, task_request, task_control) =
+        (orch.clone(), execution_request, control.clone());
+    let (task_adjustments, task_line) = (adjustments.clone(), line.clone());
     log::info!(
         "run batch {} starts for run {}",
         control.request_id,
@@ -1995,7 +2095,10 @@ async fn handle_normalized_run(
         // that wrapper and reads resume_text instead.
         if !answer.item_suspended {
             answer.resume_text =
-                cairn_common::adjustment::with_summary(answer.resume_text, &adjustments);
+                cairn_common::adjustment::with_summary(answer.resume_text, &task_adjustments);
+            answer.handle_line = task_line
+                .as_ref()
+                .map(cairn_common::read::BatchHandle::line);
         }
         answer._result_ack = Some(result_ack);
         if let Err(answer) = answer_tx.send(answer) {
@@ -2007,6 +2110,14 @@ async fn handle_normalized_run(
         }
     });
     let reply = answer_call(orch, request, deadlines, control.clone(), answer_rx).await;
+    // A call that answered with the batch's handle (detached, backgrounded,
+    // steered, or ended with its turn) already names it.
+    if control
+        .answered_detached
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        *line = None;
+    }
     if let Some(nested) = nested {
         if control
             .answered_detached
@@ -2500,7 +2611,7 @@ async fn prepare_and_run_batch(
     let sequential = payload.sequential.unwrap_or(false);
     let timeouts: Vec<Option<u32>> = payload.commands.iter().map(|item| item.timeout).collect();
     control.ledger.describe(ledger::Description {
-        label: batch_label(&request.payload),
+        label: batch_label(control.runs(&request.payload)),
         item_count: resolved.len(),
         sequential,
         declared_timeout_ms: ledger::declared_timeout_ms(&timeouts, sequential),
@@ -4662,8 +4773,22 @@ fn is_this_batchs_call(
 /// schema does not model cannot make them differ.
 fn batch_identity(input: &serde_json::Value) -> Option<serde_json::Value> {
     let (normalized, _) = cairn_common::run_grammar::normalize_run_input(input).ok()?;
+    let explicit_no_grants = normalized
+        .get("grants")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(Vec::is_empty);
     let payload = serde_json::from_value::<RunPayload>(normalized).ok()?;
-    serde_json::to_value(payload).ok()
+    let rerun = payload.from.is_some();
+    let mut identity = serde_json::to_value(payload).ok()?;
+    // A re-run's `grants: []` clears the grants it would otherwise inherit, so
+    // it is a different call from one that omits the key; the parsed payload
+    // holds both as an empty list, which serializes as no key at all.
+    if rerun && explicit_no_grants {
+        if let Some(fields) = identity.as_object_mut() {
+            fields.insert("grants".into(), serde_json::json!([]));
+        }
+    }
+    Some(identity)
 }
 
 /// How much of a batch label survives: long enough to name a real command,
@@ -4741,6 +4866,17 @@ pub struct CallDeadlines {
 
 impl CallDeadlines {
     fn for_request(arrival: tokio::time::Instant, request: &McpCallbackRequest) -> Self {
+        Self::for_batch(arrival, request, &request.payload)
+    }
+
+    /// The deadlines of `request`'s call running `runs`: the call's own answer
+    /// bound, and the work window of the batch it runs. They differ for a
+    /// re-run, whose call names a recorded batch rather than its items.
+    fn for_batch(
+        arrival: tokio::time::Instant,
+        request: &McpCallbackRequest,
+        runs: &serde_json::Value,
+    ) -> Self {
         use cairn_common::callback_contract::{
             effective_answer_bound, run_work_window, HostAnswerBound,
         };
@@ -4748,7 +4884,7 @@ impl CallDeadlines {
             HostAnswerBound::Bounded(bound) => bound,
             HostAnswerBound::Unbounded => RUN_BATCH_CEILING,
         };
-        let need = run_work_window(&request.payload);
+        let need = run_work_window(runs);
         Self::new(
             arrival,
             run_grace_window(),
@@ -4989,7 +5125,14 @@ async fn establish_durable_record(
     // MCP-hosted agent has.
     let tool_use_id = match request.tool_use_id.clone() {
         Some(id) => id,
-        None => match claim_batch_tool_use_id(&db, &ctx.run_id, &turn_id, &request.payload).await {
+        None => match claim_batch_tool_use_id(
+            &db,
+            &ctx.run_id,
+            &turn_id,
+            control.sent(&request.payload),
+        )
+        .await
+        {
             Claim::One(id) => id,
             Claim::None => {
                 log::warn!(
@@ -5023,13 +5166,14 @@ async fn establish_durable_record(
         condition: Condition::RunBatch {
             request_id: control.request_id.clone(),
             commits: control.commits,
-            label: batch_label(&request.payload),
+            label: batch_label(control.runs(&request.payload)),
             host: facts.host,
-            identity: batch_identity(&request.payload).map(|identity| identity.to_string()),
+            identity: batch_identity(control.sent(&request.payload))
+                .map(|identity| identity.to_string()),
             verdict_only: facts.verdict_only,
             settlement: control.persisted_for_record(&orch.fleet).map(Box::new),
             bound: Some(durable_suspend::RunBound::of_payload(
-                &request.payload,
+                control.runs(&request.payload),
                 control.arrived_ms,
             )),
         },
@@ -5170,7 +5314,10 @@ fn spawn_parked_resolver(
             &orch,
             &db,
             &record,
-            durable_suspend::Answer::new(&answer.resume_text, answer.is_error),
+            // The model reads the resumed answer, so it opens with the handle
+            // line; settlement and the ledger read the text as the batch
+            // produced it.
+            durable_suspend::Answer::new(&answer.presented_resume_text(), answer.is_error),
             false,
         )
         .await;
@@ -5266,8 +5413,9 @@ pub async fn record_detached(
         request_id: control.request_id.clone(),
         job_id: ctx.job_id.clone(),
         run_id: ctx.run_id.clone(),
-        label: batch_label(&request.payload),
-        identity: batch_identity(&request.payload).map(|identity| identity.to_string()),
+        label: batch_label(control.runs(&request.payload)),
+        identity: batch_identity(control.sent(&request.payload))
+            .map(|identity| identity.to_string()),
         commits: control.commits,
         holds_branch: control.holds_branch(),
         state: match waiting_on {
@@ -6459,7 +6607,7 @@ pub async fn answer_call(
         orch.steerable_calls().open(
             run_id,
             request.tool_use_id.clone(),
-            batch_label(&request.payload),
+            batch_label(control.runs(&request.payload)),
             &control,
         );
         if !request.is_model_facing() {
@@ -9824,6 +9972,74 @@ pub(crate) mod host_batch_tests {
         assert_eq!(reissue_refusal(&orch, &different).await, None);
         detached::settle_answered_inline(&orch, &orch.db.local, "req-d", "passed", "done").await;
         assert_eq!(reissue_refusal(&orch, &call_request(payload)).await, None);
+    }
+    /// A committing re-run's detached row is written from the batch's own
+    /// request, which carries the expanded commands, yet keeps the identity of
+    /// the `from` call as sent: the same call reissued while the batch runs is
+    /// refused, so its work and its commit are never queued twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_rerun_refuses_its_own_reissue_by_the_call_as_sent() {
+        let orch = env().await;
+        let sent = json!({
+            "from": "cairn:~/batches/5",
+            "patch": [{"old_string": "check", "new_string": "test"}],
+            "commit_msg": "fix"
+        });
+        let expanded = json!({"commands": [{"command": "cargo test"}], "commit_msg": "fix"});
+        let control = BatchControl::new(true);
+        let _ = control.expanded.set(expanded.clone());
+        let _ = control.call.set(sent.clone());
+        record_detached(&orch, &call_request(expanded.clone()), &control, "x")
+            .await
+            .unwrap();
+        assert!(
+            reissue_refusal(&orch, &call_request(sent)).await.is_some(),
+            "the reissued `from` call is refused"
+        );
+        assert_eq!(
+            reissue_refusal(&orch, &call_request(expanded)).await,
+            None,
+            "a fresh call naming the same commands is a different call"
+        );
+    }
+
+    /// A re-run that clears its grants with `grants: []` asks for a different
+    /// fence from one that inherits them, so neither is the other's reissue,
+    /// while for an ordinary batch the two spellings stay one call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rerun_clearing_its_grants_is_not_the_reissue_of_one_inheriting_them() {
+        let orch = env().await;
+        let inheriting =
+            json!({"from": "cairn:~/batches/5", "patch": [{"old_string": "a", "new_string": "b"}]});
+        let mut clearing = inheriting.clone();
+        clearing["grants"] = json!([]);
+        assert_ne!(batch_identity(&inheriting), batch_identity(&clearing));
+        assert_eq!(
+            batch_identity(&json!({"commands": [{"command": "true"}]})),
+            batch_identity(&json!({"commands": [{"command": "true"}], "grants": []}))
+        );
+
+        let control = BatchControl::new(false);
+        let _ = control
+            .expanded
+            .set(json!({"commands": [{"command": "b"}], "grants": ["rig"]}));
+        let _ = control.call.set(inheriting.clone());
+        record_detached(
+            &orch,
+            &call_request(control.expanded.get().unwrap().clone()),
+            &control,
+            "x",
+        )
+        .await
+        .unwrap();
+        assert!(reissue_refusal(&orch, &call_request(inheriting))
+            .await
+            .is_some());
+        assert_eq!(
+            reissue_refusal(&orch, &call_request(clearing)).await,
+            None,
+            "clearing the grants asks for another fence"
+        );
     }
     fn pin_status_payload() -> serde_json::Value {
         json!({"commands": [{"command": "bun run codex:pin status", "timeout": 90_000}]})

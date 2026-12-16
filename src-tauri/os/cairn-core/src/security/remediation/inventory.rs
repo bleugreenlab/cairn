@@ -289,6 +289,13 @@ const CHECK_RESULTS: TextColumns = TextColumns {
     text_columns: &["output_tail"],
 };
 
+const RUN_BATCH_PAYLOADS: TextColumns = TextColumns {
+    sink: SinkKind::RunBatchPayload,
+    table: "run_batch_payloads",
+    id_column: "request_id",
+    text_columns: &["payload_json", "patches_json"],
+};
+
 /// Every table-backed store the inventory scans. Iterated rather than called one
 /// by one so adding a store is one line and cannot be half-added.
 const SCANNED_TABLES: &[TextColumns] = &[
@@ -299,6 +306,7 @@ const SCANNED_TABLES: &[TextColumns] = &[
     TERMINAL_TAILS,
     STREAM_CHUNKS,
     CHECK_RESULTS,
+    RUN_BATCH_PAYLOADS,
 ];
 
 async fn scan_text_column(

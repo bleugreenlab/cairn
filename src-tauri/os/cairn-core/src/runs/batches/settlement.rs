@@ -512,6 +512,9 @@ pub struct BatchAnswer {
     /// this answer is done with it, durably or not at all; see
     /// [`crate::fleet::DeferredResultAck`].
     pub _result_ack: Option<crate::fleet::DeferredResultAck>,
+    /// The batch's handle line, shown to the model ahead of a resumed answer
+    /// ([`Self::presented_resume_text`]) and never part of `resume_text`.
+    pub handle_line: Option<String>,
 }
 
 impl BatchAnswer {
@@ -540,6 +543,16 @@ impl BatchAnswer {
             is_error,
             item_suspended,
             _result_ack: None,
+            handle_line: None,
+        }
+    }
+
+    /// What a resumed call shows its model: `resume_text` opened by the
+    /// batch's handle line, when it has one.
+    pub fn presented_resume_text(&self) -> String {
+        match &self.handle_line {
+            Some(line) => format!("{line}\n{}", self.resume_text),
+            None => self.resume_text.clone(),
         }
     }
 

@@ -962,6 +962,7 @@ dependencies = [
 name = "cairn-analytics"
 version = "0.14.1"
 dependencies = [
+ "cairn-common",
  "cairn-db",
  "cairn-models-types",
  "chrono",

@@ -1281,7 +1281,10 @@ async fn render_batch(
     (request_id, shown): (&str, &str),
     cancellable: bool,
 ) -> Result<String, String> {
-    let mut out = super::request_lifecycle::read_request(orch, project, request_id, false).await?;
+    let handle = format!("{home}/batches/{shown}");
+    let mut out =
+        super::request_lifecycle::read_request_as(orch, project, request_id, false, Some(&handle))
+            .await?;
     // A batch that can still be cancelled has not settled, so it can still be
     // waited on.
     if cancellable {

@@ -1501,6 +1501,7 @@ mod tests {
             over_ceiling,
             items: Vec::new(),
             batch: None,
+            handle: None,
         }
     }
 

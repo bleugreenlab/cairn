@@ -230,7 +230,73 @@ pub async fn batch_condition(
     home: Option<&str>,
     caller_project: &str,
 ) -> Result<Condition, String> {
+    let batch =
+        resolve_batch_handle(orch, reference, home, caller_project, BatchHandleUse::Wait).await?;
+    Ok(Condition::Batch {
+        uri: batch.uri,
+        request_id: batch.request_id,
+        job_id: batch.job_id,
+        project: batch.project,
+    })
+}
+
+/// What a batch handle names once resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBatch {
+    /// The handle, expanded against the caller's home.
+    pub uri: String,
+    pub request_id: String,
+    pub job_id: String,
+    pub project: String,
+}
+
+/// Who is resolving a handle, which its refusals name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchHandleUse {
+    /// `waitFor {kind:"batch"}`.
+    Wait,
+    /// `run({from})`.
+    Rerun,
+}
+
+impl BatchHandleUse {
+    fn takes(self) -> &'static str {
+        match self {
+            Self::Wait => "A batch wait",
+            Self::Rerun => "A re-run's `from`",
+        }
+    }
+
+    fn nothing_done(self) -> &'static str {
+        match self {
+            Self::Wait => "nothing was armed",
+            Self::Rerun => "nothing ran",
+        }
+    }
+
+    fn reads(self) -> &'static str {
+        match self {
+            Self::Wait => "A batch wait reads only batches in your own project",
+            Self::Rerun => "A re-run runs only batches recorded in your own project",
+        }
+    }
+}
+
+/// The batch a handle names: a node's or task's `batches/{n}` (or a legacy
+/// request-id segment), or the project request address a service home's
+/// handle uses. Any batch in the caller's own project (`caller_project`)
+/// resolves, the same reach `read` gives a batch page: the address's project
+/// and the batch owner's project must both be the caller's. A batch that
+/// cannot be found is refused.
+pub async fn resolve_batch_handle(
+    orch: &Orchestrator,
+    reference: &str,
+    home: Option<&str>,
+    caller_project: &str,
+    used_by: BatchHandleUse,
+) -> Result<ResolvedBatch, String> {
     use cairn_db::storage::address_numbers::{resolve, Numbered};
+    let (takes, nothing_done) = (used_by.takes(), used_by.nothing_done());
     let reference = reference.trim();
     let expanded = if crate::resource_support::home::is_home_relative_target(reference) {
         let home = home.ok_or_else(|| {
@@ -244,7 +310,7 @@ pub async fn batch_condition(
     let canonical = expanded.trim_end_matches('/').to_string();
     let not_a_batch = || {
         format!(
-            "`{reference}` is not a run batch. A batch wait takes the handle a call answered with, such as `cairn:~/batches/3`, another node's `.../batches/<n>`, or a project request address `cairn://p/<project>/requests/<id>`."
+            "`{reference}` is not a run batch. {takes} takes the handle a call answered with, such as `cairn:~/batches/3`, another node's `.../batches/<n>`, or a project request address `cairn://p/<project>/requests/<id>`."
         )
     };
     let resolved = cairn_uri::parse_uri(&canonical)
@@ -275,7 +341,8 @@ pub async fn batch_condition(
     };
     if !project.eq_ignore_ascii_case(caller_project) {
         return Err(format!(
-            "`{reference}` names a batch in project `{project}`. A batch wait reads only batches in your own project, `{caller_project}`, so nothing was armed."
+            "`{reference}` names a batch in project `{project}`. {}, `{caller_project}`, so {nothing_done}.",
+            used_by.reads()
         ));
     }
     let db = orch.db.for_project(&project).await;
@@ -313,10 +380,10 @@ pub async fn batch_condition(
             .rsplit_once('/')
             .map_or(canonical.as_str(), |(parent, _)| parent);
         return Err(format!(
-            "No run batch {segment} was found under `{collection}`, so there is nothing to wait for and nothing was armed. Read `{collection}` for the batches it holds."
+            "No run batch {segment} was found under `{collection}`, so {nothing_done}. Read `{collection}` for the batches it holds."
         ));
     };
-    Ok(Condition::Batch {
+    Ok(ResolvedBatch {
         uri: canonical,
         request_id,
         job_id,

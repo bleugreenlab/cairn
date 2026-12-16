@@ -161,6 +161,16 @@ pub struct BatchControl {
     pub arrived_ms: i64,
     /// The request's durable lifecycle row ([`ledger`]).
     pub ledger: ledger::Ledger,
+    /// The batch as it runs, when that differs from the call that asked for
+    /// it: a re-run's call names a recorded batch with `from`, and this is
+    /// what that expanded to. Its label and declared bound are read from here;
+    /// its identity stays the call's own ([`Self::runs`]).
+    pub expanded: std::sync::OnceLock<serde_json::Value>,
+    /// The payload of the call that asked for a re-run, as it was sent. The
+    /// batch's own request carries [`Self::expanded`], so this is what every
+    /// durable row's identity and tool-use claim compare instead
+    /// ([`Self::sent`]): a reissue of the same `from` call must match it.
+    pub call: std::sync::OnceLock<serde_json::Value>,
     /// Fired once preparation finds an item that asked for `background:
     /// true`, so the call answers with the handle at once rather than at its
     /// window ([`Background::Now`]).
@@ -355,6 +365,19 @@ impl BatchControl {
         detached::batch_handle(home.as_deref(), self.ledger.number(), &self.request_id)
     }
 
+    /// The payload this batch runs: its expansion when it was a re-run, else
+    /// `call`, the payload of the call that asked for it.
+    pub fn runs<'a>(&'a self, call: &'a serde_json::Value) -> &'a serde_json::Value {
+        self.expanded.get().unwrap_or(call)
+    }
+
+    /// The payload of the call as it was sent: its re-run call when it was
+    /// one, else `payload`, whichever request (the call's or the batch's own)
+    /// it was read from.
+    pub fn sent<'a>(&'a self, payload: &'a serde_json::Value) -> &'a serde_json::Value {
+        self.call.get().unwrap_or(payload)
+    }
+
     pub fn new(commits: bool) -> std::sync::Arc<Self> {
         Self::with_request_id(&Uuid::new_v4().to_string(), commits)
     }
@@ -399,6 +422,8 @@ impl BatchControl {
             attempt: std::sync::Mutex::new(None),
             arrived_ms: chrono::Utc::now().timestamp_millis(),
             ledger: ledger::Ledger::default(),
+            expanded: std::sync::OnceLock::new(),
+            call: std::sync::OnceLock::new(),
             backgrounded: tokio::sync::Notify::new(),
             steered_by: std::sync::Mutex::new(None),
             steered: tokio::sync::Notify::new(),

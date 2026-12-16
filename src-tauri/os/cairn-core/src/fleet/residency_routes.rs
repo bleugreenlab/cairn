@@ -302,7 +302,7 @@ impl HomePrices {
 
 /// A final acquisition result, with what the machines before it answered. A
 /// refusal keeps its kind and outcome, so it classifies as it would have alone.
-/// A success needs no account: the batch's first line names the machine it ran
+/// A success needs no account: the batch's result names the machine it ran
 /// on, and the refusals before it stay in the log and the placement record.
 pub(super) fn naming_earlier_refusals(
     result: ResidencyResult,

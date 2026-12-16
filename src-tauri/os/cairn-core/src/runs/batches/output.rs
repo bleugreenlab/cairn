@@ -226,6 +226,7 @@ pub fn run_envelope_with_data(
         over_ceiling,
         items,
         batch,
+        handle: None,
     })
 }
 

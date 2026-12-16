@@ -865,6 +865,39 @@ pub struct RunBatchEnvelope {
     /// Cairn. Absent for every batch whose items reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<RunItemStatus>,
+    /// The batch's handle, for code to re-run or read it by, and for the
+    /// line a model is shown ahead of `text` ([`Self::presented`]). Kept apart
+    /// from `text` so code that reads a batch's own opening or output (a shell
+    /// action, a settlement's verdict, the SDKs' `text`) never sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<BatchHandle>,
+}
+
+/// A batch's handle as its result carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchHandle {
+    /// `cairn:~/batches/<n>` or a canonical batch address: what `read`,
+    /// `waitFor:{kind:"batch"}` and `run({from})` take.
+    pub uri: String,
+    /// For a re-run, the handle of the batch it came from, as its call named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_of: Option<String>,
+    /// For a re-run, how many patches it applied.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub patches: usize,
+}
+
+impl BatchHandle {
+    /// The line a model is shown: `Batch cairn:~/batches/5.`
+    /// ([`crate::run_contract::batch_line`]).
+    pub fn line(&self) -> String {
+        crate::run_contract::batch_line(
+            &self.uri,
+            self.rerun_of
+                .as_deref()
+                .map(|source| (source, self.patches)),
+        )
+    }
 }
 
 impl RunBatchEnvelope {
@@ -878,7 +911,36 @@ impl RunBatchEnvelope {
             over_ceiling: None,
             items: Vec::new(),
             batch: None,
+            handle: None,
         }
+    }
+
+    /// What a model is shown: `text` opened by the handle line, the images'
+    /// anchors moved with it. Every model-facing edge renders through this.
+    ///
+    /// ```
+    /// use cairn_common::read::{BatchHandle, ImageBlock, RunBatchEnvelope};
+    /// let envelope = RunBatchEnvelope {
+    ///     images: vec![ImageBlock::inline("image/png", "b64").placed_at(3)],
+    ///     handle: Some(BatchHandle {
+    ///         uri: "cairn:~/batches/6".into(),
+    ///         rerun_of: Some("cairn:~/batches/5".into()),
+    ///         patches: 1,
+    ///     }),
+    ///     ..RunBatchEnvelope::text("abcdef".into())
+    /// };
+    /// let line = "Batch cairn:~/batches/6 (re-run of cairn:~/batches/5, 1 patch applied).\n";
+    /// let (text, images) = envelope.presented();
+    /// assert_eq!(text, format!("{line}abcdef"));
+    /// assert_eq!(images[0].at, Some(line.len() + 3));
+    /// ```
+    pub fn presented(self) -> (String, Vec<ImageBlock>) {
+        let Some(handle) = self.handle else {
+            return (self.text, self.images);
+        };
+        let mut anchored = AnchoredText::new(self.text, self.images);
+        anchored.prepend(&format!("{}\n", handle.line()));
+        anchored.into_parts()
     }
 
     /// Whether this answer is a failed tool result: the call was malformed,
