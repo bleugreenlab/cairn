@@ -455,7 +455,9 @@ pub struct RunItemInput {
     /// (any node's lanes, your own while a wave is in flight, or a check
     /// request),
     /// `{waitFor:{kind:"terminal",ref:"cairn:~/terminal/dev",on:"output",phrase:"ready"}}`,
-    /// and `{waitFor:{duration:"3m"}}` for a state that is only about time. A
+    /// and `{waitFor:{duration:"3m"}}` for a state that is only about time,
+    /// which ends early (`superseded_by_notice`) when anything Cairn owes you
+    /// arrives: a batch, check or task result, a review, a terminal match. A
     /// checks wait whose work no machine has taken for 20 minutes resumes with
     /// `outcome:"not_placed"` and the reasons, leaving the work queued.
     #[serde(default, rename = "waitFor", skip_serializing_if = "Option::is_none")]

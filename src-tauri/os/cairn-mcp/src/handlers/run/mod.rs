@@ -19,6 +19,7 @@ use cairn_core::internal::runs::batches::checks;
 pub(crate) use cairn_core::internal::runs::batches::control::BindCommit;
 #[cfg(test)]
 use cairn_core::internal::runs::batches::control::UNSTEERED_CAPPED_HOST_BATCH;
+use cairn_core::internal::runs::batches::control::UNSTEERED_FOR_NOTICE;
 use cairn_core::internal::runs::batches::control::{Background, BatchFacts, CALL_ABANDONED_REASON};
 use cairn_core::internal::runs::batches::control::{
     NestedAnswer, FILED_WITHOUT_WAIT, NESTED_IN_WRITE,
@@ -6105,6 +6106,7 @@ impl CallAnswer {
         let reason = match &cause {
             SetAside::Message(_) => STEERED_WHILE_RUNNING,
             SetAside::TurnEnded => TURN_ENDED_WHILE_RUNNING,
+            SetAside::Notice => unreachable!("{UNSTEERED_FOR_NOTICE}"),
         };
         let record = match self.detached.take() {
             Some(record) => record,
@@ -6162,6 +6164,7 @@ impl CallAnswer {
                 detached::steered_answer_text(&handle, &message.from)
             }
             (SetAside::TurnEnded, _) => detached::turn_ended_answer_text(&handle),
+            (SetAside::Notice, _) => unreachable!("{UNSTEERED_FOR_NOTICE}"),
         };
         let rx = self
             .rx
@@ -12474,6 +12477,7 @@ pub(crate) mod host_batch_tests {
             None,
             InlineWaitKind::WaitFor {
                 label: "waitFor: duration".into(),
+                duration: true,
             },
         );
         let tasks = orch.steerable_calls().open_wait(
@@ -12488,8 +12492,48 @@ pub(crate) mod host_batch_tests {
             None,
             InlineWaitKind::WaitFor {
                 label: "waitFor: duration".into(),
+                duration: true,
             },
         );
+
+        // A notice cuts short only a duration: a terminal wait and a task
+        // wait of the same turn keep waiting.
+        let (timer, terminal, task) = (
+            orch.steerable_calls().open_wait(
+                "run-3",
+                None,
+                InlineWaitKind::WaitFor {
+                    label: "waitFor: duration".into(),
+                    duration: true,
+                },
+            ),
+            orch.steerable_calls().open_wait(
+                "run-3",
+                None,
+                InlineWaitKind::WaitFor {
+                    label: "waitFor: terminal tests exit".into(),
+                    duration: false,
+                },
+            ),
+            orch.steerable_calls().open_wait(
+                "run-3",
+                None,
+                InlineWaitKind::Tasks {
+                    addresses: vec!["cairn://p/prj/1/1/builder/task/probe".into()],
+                },
+            ),
+        );
+        use cairn_core::internal::runs::batches::open_calls::{
+            open_duration_waits, park_open_duration_waits,
+        };
+        assert_eq!(open_duration_waits(&orch, "run-3"), (1, true));
+        assert_eq!(
+            park_open_duration_waits(&orch, "run-3"),
+            vec!["waitFor: duration".to_string()]
+        );
+        assert!(matches!(timer.set_aside_cause(), Some(SetAside::Notice)));
+        assert!(terminal.set_aside_cause().is_none() && task.set_aside_cause().is_none());
+        drop((timer, terminal, task));
 
         let steering = set_aside_open_calls(&orch, "run-1", &SetAside::Message(escalation()));
         assert_eq!(steering.ended_waits, vec!["waitFor: duration".to_string()]);

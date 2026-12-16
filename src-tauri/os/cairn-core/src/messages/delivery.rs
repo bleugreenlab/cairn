@@ -442,11 +442,13 @@ pub(crate) enum HeadTurn {
     /// is decided, the wait fires), draining anything queued for it then. Two
     /// consequences follow. It must NOT be woken by an external attention push,
     /// even a `wake`/`interrupt` one (`docs/attention-redesign.md` — "Wakeable vs
-    /// self-suspended"; CAIRN-1876). The one exception is a steered message to
-    /// a park on work that runs on by itself, which sets the park aside through
-    /// its owner's release path rather than resuming around it
+    /// self-suspended"; CAIRN-1876). The exceptions are a steered message to a
+    /// park on work that runs on by itself, and a waking notice from Cairn to a
+    /// park on `waitFor` durations alone, each of which sets the park aside
+    /// through its owner's release path rather than resuming around it
     /// ([`crate::runs::durable_suspend::steer_parked_waits`],
-    /// [`crate::execution::delegation::runtime::release_task_wait_for_message`]). And
+    /// [`crate::execution::delegation::runtime::release_task_wait_for_message`],
+    /// [`crate::runs::durable_suspend::end_duration_park_for_notice`]). And
     /// the review-check settle probe yields to this work within its bounded
     /// ceiling instead of treating a yielded turn as quiet.
     SelfSuspended,
@@ -1543,10 +1545,11 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
     // be resumed here by an external attention push — even a `wake`/`interrupt`
     // one. The push stays queued (undelivered) and rides along on the agent's
     // own-work-resolution resume, which drains the queue then. Direct messages
-    // are `direct:` pushes and are held the same way. The one exception is taken
-    // before this gate, in `nudge_job_for_urgency`: a steered message to a park
-    // on work that runs on by itself sets the park aside through its own release
-    // path, never by resuming around it. A queued operator message is counted above
+    // are `direct:` pushes and are held the same way. Two exceptions are taken
+    // before this gate, in `nudge_job_for_urgency`, each through the park's own
+    // release path, never by resuming around it: a steered message to a park on
+    // work that runs on by itself, and a waking notice from Cairn to a park on
+    // `waitFor` durations alone. A queued operator message is counted above
     // without this check, because the operator stays authoritative.
     // (docs/attention-redesign.md — "Wakeable vs self-suspended".)
     let self_suspended = head_turn_sync(db, &job_id).is_self_suspended();
@@ -1806,6 +1809,230 @@ pub struct MessageRef {
     pub message_id: String,
 }
 
+/// Something waking Cairn sent a job on its own behalf, rather than a message
+/// whose sender chose an urgency ([`waiting_waking_notice`]). A `waitFor`
+/// duration it ends names it; the notice itself arrives in the resume
+/// briefing.
+#[derive(Debug, Clone)]
+pub struct NoticeRef {
+    /// One line naming it: a system direct's first line, an owed result's
+    /// first sentence, or a keyed push's key.
+    pub(crate) label: String,
+    /// When it was queued, in unix seconds.
+    pub(crate) created_at: i64,
+}
+
+/// The longest a [`NoticeRef`] label runs, in characters.
+const NOTICE_LABEL_CHARS: usize = 120;
+
+/// `text`'s first non-empty line, cut to its first sentence when `sentence`,
+/// and to [`NOTICE_LABEL_CHARS`].
+fn notice_label(text: &str, sentence: bool) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let line = match line.find(". ").filter(|_| sentence) {
+        Some(end) => &line[..=end],
+        None => line,
+    };
+    if line.chars().count() <= NOTICE_LABEL_CHARS {
+        return line.to_string();
+    }
+    let mut cut: String = line.chars().take(NOTICE_LABEL_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// The direct message `?1`'s text when Cairn sent it on the job's behalf (a
+/// check verdict, a terminal match). A message an agent, thread or the
+/// operator addressed carries `wake_cause = 'addressed'` and is not a notice.
+const SYSTEM_DIRECT_CONTENT_SQL: &str =
+    "SELECT content FROM messages WHERE id = ?1 AND wake_cause = 'system'";
+
+/// The oldest waking notice still undelivered to `job_id` and queued at or
+/// after `since` (unix seconds). A waking notice is anything waking Cairn
+/// sends on the job's behalf:
+///
+/// - a result Cairn owes it (a detached batch's settlement, a durable wait's
+///   or write's outcome, an inference verification);
+/// - an attention push at `wake` or `interrupt` that is not a direct message
+///   (a task's result, a turn-end or handoff check verdict, a review, a
+///   question or permission answer, a schedule), its liveness resolved as the
+///   idle flush resolves it;
+/// - a direct message at `wake` or `interrupt` whose `wake_cause` is
+///   `system` (a check request's verdict, a terminal match).
+///
+/// A message someone addressed to it is not one: it follows its sender's
+/// urgency. `since` is the guard against spinning: a turn's start claims
+/// everything pending, so anything older still pending is stuck, and ending
+/// a wait for it would end every wait after.
+pub(crate) async fn waiting_waking_notice(
+    db: &LocalDb,
+    job_id: &str,
+    since: i64,
+) -> Result<Option<NoticeRef>, String> {
+    let mut oldest: Option<NoticeRef> = None;
+    let mut consider = |notice: NoticeRef| {
+        if oldest
+            .as_ref()
+            .is_none_or(|held| notice.created_at < held.created_at)
+        {
+            oldest = Some(notice);
+        }
+    };
+    let pushes = crate::orchestrator::attention_push::list_pending_live(db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    for push in pushes {
+        if push.wake == crate::orchestrator::attention_push::Wake::Passive
+            || push.created_at < since
+        {
+            continue;
+        }
+        let label = match crate::orchestrator::attention_push::direct_message_id_from_key(&push.key)
+        {
+            Some(message_id) => {
+                let content = db
+                    .query_opt_text(SYSTEM_DIRECT_CONTENT_SQL, (message_id.to_string(),))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                match content {
+                    Some(content) => notice_label(&content, false),
+                    None => continue,
+                }
+            }
+            None => push.key.clone(),
+        };
+        consider(NoticeRef {
+            label,
+            created_at: push.created_at,
+        });
+    }
+    for notice in
+        crate::messages::side_channel::peek_pending_side_channel_for_job_async(db, job_id).await?
+    {
+        if notice.origin.is_owed_result() && notice.created_at >= since {
+            consider(NoticeRef {
+                label: notice_label(&notice.content, true),
+                created_at: notice.created_at,
+            });
+        }
+    }
+    Ok(oldest)
+}
+
+/// [`waiting_waking_notice`] queued since turn `turn_id` of `job_id` began.
+async fn waking_notice_since_turn(
+    db: &LocalDb,
+    job_id: &str,
+    turn_id: &str,
+) -> Result<Option<NoticeRef>, String> {
+    let began = db
+        .query_opt(
+            "SELECT created_at FROM turns WHERE id = ?1",
+            (turn_id.to_string(),),
+            |row| row.i64(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    match began {
+        Some(since) => waiting_waking_notice(db, job_id, since).await,
+        None => Ok(None),
+    }
+}
+
+/// [`waking_notice_since_turn`] for the synchronous nudge. A failed read finds
+/// no notice, and the wait runs on to its own end.
+fn waking_notice_since_turn_sync(db: &LocalDb, job_id: &str, turn_id: &str) -> Option<NoticeRef> {
+    let (job, turn) = (job_id.to_string(), turn_id.to_string());
+    match run_db_blocking(move || async move { waking_notice_since_turn(db, &job, &turn).await }) {
+        Ok(found) => found,
+        Err(error) => {
+            log::warn!("could not look for a waking notice for job {job_id}: {error}");
+            None
+        }
+    }
+}
+
+/// The waking notice pending for `run_id`'s job since its head turn began,
+/// with the job: what a duration wait of that turn may end for.
+pub(crate) async fn waiting_waking_notice_for_run(
+    orch: &Orchestrator,
+    run_id: &str,
+) -> Result<Option<(String, NoticeRef)>, String> {
+    let db = owning_db_for_run(&orch.db, run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(job_id) = db
+        .query_opt_text(
+            "SELECT job_id FROM runs WHERE id = ?1",
+            (run_id.to_string(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let Some(head) = head_turn_row(&db, &job_id).await? else {
+        return Ok(None);
+    };
+    Ok(waking_notice_since_turn(&db, &job_id, &head.id)
+        .await?
+        .map(|notice| (job_id, notice)))
+}
+
+/// The waking notice an inline `waitFor` duration of `run_id`'s head turn
+/// may park for: only while every call the turn has outstanding is such a
+/// duration ([`durations_alone_outstanding`]). Parking cuts the inline phase
+/// short, and a park interrupts the turn, so a sibling call still in flight
+/// (a terminal wait, a `run` batch, a read) keeps every duration inline.
+pub(crate) async fn waking_notice_for_inline_durations(
+    orch: &Orchestrator,
+    run_id: &str,
+) -> Result<Option<NoticeRef>, String> {
+    let (durations, others) = crate::runs::batches::open_calls::open_duration_waits(orch, run_id);
+    if durations == 0 || others {
+        return Ok(None);
+    }
+    let db = owning_db_for_run(&orch.db, run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(job_id) = db
+        .query_opt_text(
+            "SELECT job_id FROM runs WHERE id = ?1",
+            (run_id.to_string(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let Some(head) = head_turn_row(&db, &job_id).await? else {
+        return Ok(None);
+    };
+    if !durations_alone_outstanding(&db, run_id, &head.id, durations).await? {
+        return Ok(None);
+    }
+    waking_notice_since_turn(&db, &job_id, &head.id).await
+}
+
+/// Whether turn `turn_id` of `run_id` has no more unanswered calls in its
+/// transcript than `durations`, the duration waits it is known to hold: no
+/// sibling call is in flight that a park or a resume would leave unowned.
+async fn durations_alone_outstanding(
+    db: &LocalDb,
+    run_id: &str,
+    turn_id: &str,
+    durations: usize,
+) -> Result<bool, String> {
+    let open = crate::orchestrator::lifecycle::open_call_names(db, run_id, turn_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(open.len() <= durations)
+}
+
 /// A launch the run queue gave no seat left a queue hold and started nothing:
 /// the sender is told the job is queued, not that its wake failed. Any other
 /// failure stays the failure it was.
@@ -1933,11 +2160,14 @@ impl NudgeOutcome {
 ///   and one parked on its sub-agent tasks is released while they run on
 ///   ([`crate::execution::delegation::runtime::release_task_wait_for_message`]).
 ///   A turn that parks after the message arrived is steered once its park
-///   lands ([`steer_park_for_waiting_message`]).
+///   lands ([`steer_park_for_waiting_wake`]).
 ///
 /// Set-aside work reports to the job as a notice when it ends. A wake with no
 /// message row behind it (a batch's notice, a task's result, a check verdict)
-/// is the agent's own work reporting and sets nothing aside. `interrupt` adds
+/// is the agent's own work reporting and sets no work aside. At any waking
+/// urgency it does end a park on `waitFor` durations alone, and cuts short a
+/// duration still inside its inline budget, since a timer is the agent's guess
+/// at when such news would come ([`waiting_waking_notice`]). `interrupt` adds
 /// one thing: a turn that is only generating is interrupted
 /// ([`crate::orchestrator::lifecycle::interrupt_turn_for_message`]), which
 /// cancels none of its work, where at `steer` it reads the message at its next
@@ -2012,6 +2242,7 @@ fn nudge_unobserved(
     let head_active = head_turn_active_sync(&db, job_id);
     let steers = matches!(urgency, DeliveryUrgency::Steer | DeliveryUrgency::Interrupt);
     if head_active && !steers {
+        park_duration_waits_for_notice(orch, live_run_id.as_deref());
         return Ok(NudgeOutcome::QueuedForActiveTurn);
     }
 
@@ -2033,9 +2264,13 @@ fn nudge_unobserved(
                     )
                 }
                 _ if urgency == DeliveryUrgency::Steer => {
-                    return Ok(NudgeOutcome::QueuedForActiveTurn)
+                    park_duration_waits_for_notice(orch, live_run_id.as_deref());
+                    return Ok(NudgeOutcome::QueuedForActiveTurn);
                 }
-                _ => return Ok(NudgeOutcome::steered_nothing(calls)),
+                _ => {
+                    park_duration_waits_for_notice(orch, live_run_id.as_deref());
+                    return Ok(NudgeOutcome::steered_nothing(calls));
+                }
             };
             return Ok(NudgeOutcome::Steered {
                 calls,
@@ -2071,6 +2306,9 @@ fn nudge_unobserved(
         if let Some(outcome) = steer_self_suspension(orch, &db, job_id)? {
             return Ok(outcome);
         }
+    }
+    if let Some(outcome) = end_duration_park_for_notice(orch, &db, job_id)? {
+        return Ok(outcome);
     }
 
     let flushed = if let Some(run_id) = live_run_id.or_else(|| latest_run_for_job(&db, job_id)) {
@@ -2176,18 +2414,9 @@ fn steer_self_suspension(
     let Some(message) = waiting_steered_message_sync(db, job_id) else {
         return Ok(None);
     };
-    // The turn has yielded but its process has not parked yet. Resuming now
-    // would race the park, which must be the last thing that happens to the
-    // predecessor (CAIRN-2970); the park's own completion delivers the message
-    // instead ([`steer_park_for_waiting_message`]). An armed park slot is not
-    // enough to tell: a task wait publishes its yield before it arms the park,
-    // and until the park lands the live process still serves the yielded turn,
-    // so either fact means the handoff is still under way.
-    let handing_off = run_id.as_deref().is_some_and(|run_id| {
-        orch.park_slots.armed(run_id)
-            || orch.process_state.get_current_turn_id(run_id).as_deref() == Some(turn_id.as_str())
-    });
-    if handing_off {
+    // The park's own completion delivers the message instead
+    // ([`steer_park_for_waiting_wake`]).
+    if handing_off(orch, run_id.as_deref(), &turn_id) {
         let calls = match reason {
             TurnYieldReason::Wait => run_db_blocking({
                 let (db, job_id, turn_id) = (db.clone(), job_id.to_string(), turn_id.clone());
@@ -2227,6 +2456,107 @@ fn steer_self_suspension(
     }))
 }
 
+/// Whether the turn `turn_id` has yielded but its process has not parked yet.
+/// Resuming it now would race the park, which must be the last thing that
+/// happens to the predecessor (CAIRN-2970). An armed park slot is not enough
+/// to tell: a task wait publishes its yield before it arms the park, and until
+/// the park lands the live process still serves the yielded turn, so either
+/// fact means the handoff is still under way.
+fn handing_off(orch: &Orchestrator, run_id: Option<&str>, turn_id: &str) -> bool {
+    run_id.is_some_and(|run_id| {
+        orch.park_slots.armed(run_id)
+            || orch.process_state.get_current_turn_id(run_id).as_deref() == Some(turn_id)
+    })
+}
+
+/// End a job's park on `waitFor` durations alone for a waking notice Cairn
+/// sent it since the parked turn began ([`waiting_waking_notice`]), at any
+/// waking urgency. A timer is the agent's guess at when its news would come,
+/// so the news itself ends it; any other call in the park keeps the whole
+/// park held. A park still landing is left to the park's own completion
+/// ([`steer_park_for_waiting_wake`]).
+fn end_duration_park_for_notice(
+    orch: &Orchestrator,
+    db: &std::sync::Arc<LocalDb>,
+    job_id: &str,
+) -> Result<Option<NudgeOutcome>, String> {
+    let Some(SelfSuspension {
+        reason,
+        turn_id,
+        run_id,
+    }) = self_suspension_sync(db, job_id)
+    else {
+        return Ok(None);
+    };
+    if reason != crate::models::TurnYieldReason::Wait
+        || handing_off(orch, run_id.as_deref(), &turn_id)
+    {
+        return Ok(None);
+    }
+    let Some(notice) = waking_notice_since_turn_sync(db, job_id, &turn_id) else {
+        return Ok(None);
+    };
+    // A sibling call of the parked turn that has no wait row yet (still
+    // inside its own inline phase) is in flight: resuming would leave its
+    // answer owed to a turn the agent has left.
+    if let Some(run_id) = run_id.as_deref() {
+        let (job, turn, run) = (job_id.to_string(), turn_id.clone(), run_id.to_string());
+        let alone = run_db_blocking(move || async move {
+            let parked =
+                crate::runs::durable_suspend::parked_waits_of_turn(db, &job, &turn).await?;
+            durations_alone_outstanding(db, &run, &turn, parked.labels.len()).await
+        });
+        if !alone.unwrap_or(false) {
+            return Ok(None);
+        }
+    }
+    let labels = crate::runs::durable_suspend::end_duration_park_for_notice(
+        orch, db, job_id, &turn_id, &notice,
+    )?;
+    Ok(labels.map(|labels| {
+        log::info!(
+            "queue_nudge: notice {} ended job {}'s parked {}",
+            notice.label,
+            &job_id[..job_id.len().min(8)],
+            labels.join(", ")
+        );
+        NudgeOutcome::SupersededWait { labels }
+    }))
+}
+
+/// Cut short the inline `waitFor` durations open in `run_id`'s active turn
+/// when a waking notice is pending for its job: each parks now, and the park
+/// ends for the notice as it lands. The nudge still reports the content as
+/// queued for the active turn, which the resume after the park delivers.
+fn park_duration_waits_for_notice(orch: &Orchestrator, run_id: Option<&str>) {
+    let Some(run_id) = run_id else {
+        return;
+    };
+    if crate::runs::batches::open_calls::open_duration_waits(orch, run_id).0 == 0 {
+        return;
+    }
+    let found = run_db_blocking({
+        let (orch, run_id) = (orch.clone(), run_id.to_string());
+        move || async move { waking_notice_for_inline_durations(&orch, &run_id).await }
+    });
+    let notice = match found {
+        Ok(Some(notice)) => notice,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!("could not look for a waking notice for run {run_id}: {error}");
+            return;
+        }
+    };
+    let parked = crate::runs::batches::open_calls::park_open_duration_waits(orch, run_id);
+    if !parked.is_empty() {
+        log::info!(
+            "queue_nudge: notice {} parks run {run_id}'s open {}",
+            notice.label,
+            parked.join(", ")
+        );
+    }
+}
+
 /// Find the oldest pending steer for a run's job without consuming it.
 pub async fn waiting_steered_message_for_run(
     orch: &Orchestrator,
@@ -2250,15 +2580,16 @@ pub async fn waiting_steered_message_for_run(
         .map(|message| (job_id, message)))
 }
 
-/// Deliver a steered message that reached `run_id`'s turn while it was in the
-/// call that has just parked it (tenet 1439).
+/// Deliver a steered message, or a waking notice, that reached `run_id`'s turn
+/// while it was in the call that has just parked it (tenet 1439).
 ///
-/// The nudge that carried the message left it for that call's return, and a
-/// park is not a return: the turn now waits on its own work, which would hold
-/// the message until the work ended. So once the park has landed, the turn is
-/// steered exactly as a message to an already-parked turn steers it. A park
-/// with no steered message waiting for its job does nothing.
-pub fn steer_park_for_waiting_message(orch: &Orchestrator, run_id: &str) {
+/// The nudge that carried it left it for that call's return, and a park is not
+/// a return: the turn now waits on its own work, which would hold it until the
+/// work ended. So once the park has landed, the turn is steered exactly as a
+/// message to an already-parked turn steers it, or, with no steered message
+/// waiting, nudged for the notice, which ends a park on durations alone. A
+/// park with neither waiting for its job does nothing.
+pub fn steer_park_for_waiting_wake(orch: &Orchestrator, run_id: &str) {
     let found = run_db_blocking({
         let orch = orch.clone();
         let run_id = run_id.to_string();
@@ -2266,7 +2597,7 @@ pub fn steer_park_for_waiting_message(orch: &Orchestrator, run_id: &str) {
     });
     let (job_id, message) = match found {
         Ok(Some(found)) => found,
-        Ok(None) => return,
+        Ok(None) => return nudge_park_for_waiting_notice(orch, run_id),
         Err(error) => {
             log::warn!(
                 "could not look for a steered message waiting on run {run_id}'s park: {error}"
@@ -2287,6 +2618,38 @@ pub fn steer_park_for_waiting_message(orch: &Orchestrator, run_id: &str) {
             "steered message {} waiting on job {}'s park was not delivered: {error}",
             message.message_id,
             &job_id[..job_id.len().min(8)]
+        ),
+    }
+}
+
+/// The notice half of [`steer_park_for_waiting_wake`]: a waking notice that
+/// arrived while `run_id`'s park was landing reaches it through the ordinary
+/// nudge, whose notice rung ends a park on durations alone.
+fn nudge_park_for_waiting_notice(orch: &Orchestrator, run_id: &str) {
+    let found = run_db_blocking({
+        let orch = orch.clone();
+        let run_id = run_id.to_string();
+        move || async move { waiting_waking_notice_for_run(&orch, &run_id).await }
+    });
+    let (job_id, notice) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!(
+                "could not look for a waking notice waiting on run {run_id}'s park: {error}"
+            );
+            return;
+        }
+    };
+    let short = &job_id[..job_id.len().min(8)];
+    match nudge_job_for_urgency(orch, &job_id, DeliveryUrgency::Queue) {
+        Ok(outcome) => log::info!(
+            "notice {} waiting on job {short}'s park: {outcome:?}",
+            notice.label
+        ),
+        Err(error) => log::warn!(
+            "notice {} waiting on job {short}'s park was not delivered: {error}",
+            notice.label
         ),
     }
 }

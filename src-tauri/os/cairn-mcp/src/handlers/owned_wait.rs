@@ -269,6 +269,7 @@ async fn serve_owned_wait(
             Some(record.tool_use_id.clone()),
             cairn_core::runs::batches::open_calls::InlineWaitKind::WaitFor {
                 label: record.condition.label(),
+                duration: matches!(record.condition, Condition::Duration),
             },
         )
     });
@@ -338,8 +339,11 @@ async fn serve_owned_wait(
         }
         inline => inline,
     };
+    // `None` leaves the inline phase for the durable path: the budget ran
+    // out, or a waking notice cut a duration short. Parking is what delivers
+    // a notice, so the park ends for it as it lands.
     let inline = match inline {
-        Ok(triggered) => triggered,
+        Ok(triggered) => triggered.ok(),
         Err(SetAside::Message(message)) => {
             log::info!(
                 "waitFor of run {} ended inside its inline budget for message {}",
@@ -348,15 +352,22 @@ async fn serve_owned_wait(
             );
             return durable_suspend::superseded_by_message_result(&message);
         }
+        Err(SetAside::Notice) => {
+            log::info!(
+                "waitFor duration of run {} parks inside its inline budget for a waking notice",
+                record.run_id
+            );
+            None
+        }
         Err(SetAside::TurnEnded) => {
             unreachable!("a turn-end set-aside was handled above")
         }
     };
     drop(steerable);
     match inline {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => error,
-        Err(_) => {
+        Some(Ok(result)) => result,
+        Some(Err(error)) => error,
+        None => {
             // Durable path. Suspension is established BEFORE the trigger is
             // armed; see `durable_suspend` for why that order is load-bearing.
             // A refusal is already a complete, agent-facing sentence: it says
@@ -1705,6 +1716,246 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
+    }
+
+    /// A waking notice cuts a duration's inline budget short, whether it was
+    /// already pending when the wait opened or arrives while it waits: the
+    /// call parks at once rather than after the budget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waking_notice_parks_an_inline_duration_at_once() {
+        use crate::handlers::run::host_batch_testing;
+        use cairn_core::internal::runs::durable_suspend::testing::seed_system_direct;
+        let wake = cairn_core::internal::orchestrator::attention_push::Wake::Wake;
+        let verdict = "[Check request settled] `rust-lint` on `abc123` — passed.";
+        for pending_at_open in [true, false] {
+            let orch = cairn_core::internal::runs::batches::testing::env().await;
+            if pending_at_open {
+                seed_system_direct(&orch, "chk-1", wake, verdict).await;
+            }
+            let call = cairn_common::task::spawn({
+                let orch = orch.clone();
+                async move {
+                    let wait = WaitFor::Duration {
+                        duration: WaitDuration::Human("10m".into()),
+                    };
+                    let request = host_batch_testing::call_request(serde_json::json!({}));
+                    handle_owned_wait(&orch, &request, &wait, &[]).await
+                }
+            });
+            if !pending_at_open {
+                for _ in 0..200 {
+                    if orch.steerable_calls().has_open("run-1") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                seed_system_direct(&orch, "chk-1", wake, verdict).await;
+                let nudged = tokio::task::spawn_blocking({
+                    let orch = orch.clone();
+                    move || {
+                        cairn_core::messages::delivery::nudge_job_for_urgency(
+                            &orch,
+                            "job-1",
+                            cairn_core::messages::queued::DeliveryUrgency::Queue,
+                        )
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    nudged,
+                    cairn_core::messages::delivery::NudgeOutcome::QueuedForActiveTurn
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("pending at open {pending_at_open}: the wait sat out its inline budget")
+                })
+                .unwrap();
+            assert_eq!(
+                orch.db
+                    .local
+                    .query_opt_i64("SELECT COUNT(*) FROM agent_waits WHERE kind='duration'", ())
+                    .await
+                    .unwrap(),
+                Some(1),
+                "pending at open {pending_at_open}: the wait parked"
+            );
+            // The park ends for the notice as it lands.
+            let mut answer = None;
+            for _ in 0..400 {
+                answer = orch
+                    .db
+                    .local
+                    .query_opt_text(
+                        "SELECT json_extract(resolution_json,'$.outcome') FROM agent_waits WHERE kind='duration' AND resolution_json IS NOT NULL",
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                if answer.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(
+                answer.as_deref(),
+                Some("superseded_by_notice"),
+                "pending at open {pending_at_open}"
+            );
+        }
+    }
+
+    /// Two duration waits issued in parallel with a notice already pending:
+    /// the first opens while its sibling is still unregistered and keeps
+    /// waiting, and the second, finding both durations, parks both. The turn
+    /// resumes for the notice without sitting out the first's inline budget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_notice_pending_at_open_parks_every_parallel_duration() {
+        use crate::handlers::run::host_batch_testing;
+        use cairn_core::internal::runs::durable_suspend::testing::seed_system_direct;
+        let orch = cairn_core::internal::runs::batches::testing::env().await;
+        let db = orch.db.local.clone();
+        let input = serde_json::json!({"commands": [{"waitFor": {"duration": "10m"}}]});
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at) VALUES('ev-calls','run-1','session-1','pred-turn',1,1,'assistant',?1,1)",
+            (serde_json::json!({"eventType": "assistant", "isError": false, "toolUses": [
+                {"id": "tool-1", "name": "mcp__cairn__run", "input": input.clone()},
+                {"id": "tool-2", "name": "mcp__cairn__run", "input": input.clone()}
+            ]})
+            .to_string(),),
+        )
+        .await
+        .unwrap();
+        seed_system_direct(
+            &orch,
+            "chk-1",
+            cairn_core::internal::orchestrator::attention_push::Wake::Wake,
+            "[Check request settled] `rust-lint` on `abc123` — passed.",
+        )
+        .await;
+        let open = |tool_use_id: &'static str| {
+            let (orch, input) = (orch.clone(), input.clone());
+            cairn_common::task::spawn(async move {
+                let wait = WaitFor::Duration {
+                    duration: WaitDuration::Human("10m".into()),
+                };
+                let mut request = host_batch_testing::call_request(input);
+                request.tool_use_id = Some(tool_use_id.into());
+                handle_owned_wait(&orch, &request, &wait, &[]).await
+            })
+        };
+        let first = open("tool-1");
+        for _ in 0..200 {
+            if orch.steerable_calls().has_open("run-1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!first.is_finished(), "alone, the first keeps waiting");
+        let second = open("tool-2");
+        for call in [first, second] {
+            tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .expect("each duration parks well inside its inline budget")
+                .unwrap();
+        }
+        let mut answers = Vec::new();
+        for _ in 0..400 {
+            answers = db
+                .query_all(
+                    "SELECT json_extract(resolution_json,'$.outcome') FROM agent_waits WHERE resolution_json IS NOT NULL",
+                    (),
+                    |r| r.text(0),
+                )
+                .await
+                .unwrap();
+            if answers.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            answers,
+            vec!["superseded_by_notice", "superseded_by_notice"],
+            "the park ends for the notice"
+        );
+    }
+
+    /// A duration beside another call of the same turn still in flight keeps
+    /// its inline phase for a notice: parking would interrupt the turn while
+    /// the sibling still owes its answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_notice_leaves_an_inline_duration_beside_an_outstanding_sibling() {
+        use crate::handlers::run::host_batch_testing;
+        use cairn_core::internal::runs::durable_suspend::testing::seed_system_direct;
+        let orch = cairn_core::internal::runs::batches::testing::env().await;
+        let db = orch.db.local.clone();
+        let wait_input = serde_json::json!({"commands": [{"waitFor": {"duration": "10m"}}]});
+        let terminal_input = serde_json::json!({"commands": [{"waitFor": {"kind": "terminal", "ref": "cairn:~/terminal/tests", "on": "exit"}}]});
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at) VALUES('ev-calls','run-1','session-1','pred-turn',1,1,'assistant',?1,1)",
+            (serde_json::json!({"eventType": "assistant", "isError": false, "toolUses": [
+                {"id": "tool-1", "name": "mcp__cairn__run", "input": wait_input.clone()},
+                {"id": "tool-2", "name": "mcp__cairn__run", "input": terminal_input}
+            ]})
+            .to_string(),),
+        )
+        .await
+        .unwrap();
+        seed_system_direct(
+            &orch,
+            "chk-1",
+            cairn_core::internal::orchestrator::attention_push::Wake::Wake,
+            "[Check request settled] `rust-lint` on `abc123` — passed.",
+        )
+        .await;
+        let call = cairn_common::task::spawn({
+            let orch = orch.clone();
+            async move {
+                let wait = WaitFor::Duration {
+                    duration: WaitDuration::Human("10m".into()),
+                };
+                let request = host_batch_testing::call_request(wait_input);
+                handle_owned_wait(&orch, &request, &wait, &[]).await
+            }
+        });
+        for _ in 0..200 {
+            if orch.steerable_calls().has_open("run-1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let nudged = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || {
+                cairn_core::messages::delivery::nudge_job_for_urgency(
+                    &orch,
+                    "job-1",
+                    cairn_core::messages::queued::DeliveryUrgency::Queue,
+                )
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            nudged,
+            cairn_core::messages::delivery::NudgeOutcome::QueuedForActiveTurn
+        );
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(!call.is_finished(), "the duration keeps its inline phase");
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM agent_waits", ())
+                .await
+                .unwrap(),
+            Some(0),
+            "nothing parked"
+        );
+        call.abort();
     }
 
     /// A provider can end a turn while its `waitFor` is still inside the

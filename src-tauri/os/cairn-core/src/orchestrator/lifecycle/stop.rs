@@ -832,7 +832,7 @@ fn arm_coalesced_park(
         // here: a `waitFor`, a `run` batch, and a sub-agent task wait.
         if parked_ok {
             let _ = tokio::task::spawn_blocking(move || {
-                crate::messages::delivery::steer_park_for_waiting_message(&orch, &run_id)
+                crate::messages::delivery::steer_park_for_waiting_wake(&orch, &run_id)
             })
             .await;
         }

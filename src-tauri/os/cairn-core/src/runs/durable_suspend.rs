@@ -457,6 +457,11 @@ enum ParkClaim {
     /// A direct message from someone who may confirm a parked resume gate:
     /// only the gate's call ends, answered `changes_requested`.
     GateFeedback(crate::messages::delivery::MessageRef),
+    /// Something waking Cairn sent the job on its own behalf (a batch, check
+    /// or task result, a review, a terminal match): only a park on `waitFor`
+    /// durations alone ends, since a timer is the agent's guess at when that
+    /// news would come ([`crate::messages::delivery::waiting_waking_notice`]).
+    Notice(crate::messages::delivery::NoticeRef),
 }
 
 impl ParkClaim {
@@ -465,13 +470,14 @@ impl ParkClaim {
             Self::TimedWaits { .. } => condition.is_wait_for(),
             Self::Message(_) => condition.is_steerable(),
             Self::GateFeedback(_) => matches!(condition, Condition::ArtifactGate { .. }),
+            Self::Notice(_) => matches!(condition, Condition::Duration),
         }
     }
 
     /// What the call is answered with. `waiting` is what its batch waits for
     /// when no machine has it yet.
-    fn result_for(&self, condition: &Condition, waiting: Option<&str>) -> String {
-        match (self, condition) {
+    fn result_for(&self, record: &Record, waiting: Option<&str>) -> String {
+        match (self, &record.condition) {
             (Self::TimedWaits { result }, _) => result.clone(),
             (Self::Message(message), Condition::RunBatch { request_id, .. }) => {
                 detached_by_message_result(message, request_id, waiting)
@@ -480,6 +486,17 @@ impl ParkClaim {
             (Self::GateFeedback(message), condition) => {
                 crate::execution::gates::resume_gate::changes_requested_result(condition, message)
             }
+            (Self::Notice(notice), _) => superseded_by_notice_result(notice, record),
+        }
+    }
+
+    /// How the turn the claim resumes is classified: a notice re-enters the
+    /// agent as Cairn's own news, exactly as the timer elapsing would, and
+    /// every other claim answers someone who addressed it.
+    fn resume_cause(&self) -> &'static str {
+        match self {
+            Self::Notice(_) => "system",
+            Self::TimedWaits { .. } | Self::Message(_) | Self::GateFeedback(_) => "addressed",
         }
     }
 
@@ -567,6 +584,22 @@ pub fn superseded_by_message_result(message: &crate::messages::delivery::Message
         "outcome": "superseded_by_message",
         "from": message.from,
         "messageId": message.message_id,
+    })
+    .to_string()
+}
+
+/// The result a `waitFor` duration returns when a waking notice ends it early:
+/// the notice's name, and the same timing keys an elapsed timer reports. The
+/// notice itself arrives in the resume briefing.
+pub(crate) fn superseded_by_notice_result(
+    notice: &crate::messages::delivery::NoticeRef,
+    record: &Record,
+) -> String {
+    serde_json::json!({
+        "outcome": "superseded_by_notice",
+        "notice": notice.label,
+        "elapsedMs": chrono::Utc::now().timestamp_millis() - record.created,
+        "deadlineMs": record.deadline,
     })
     .to_string()
 }
@@ -714,6 +747,23 @@ pub(crate) fn steer_gate_feedback(
     .map(|labels| (labels, record)))
 }
 
+/// End `job_id`'s park on `waitFor` durations alone for a waking notice Cairn
+/// sent it ([`crate::messages::delivery::waiting_waking_notice`]): each
+/// duration answers `superseded_by_notice`, and the turn resumes with the
+/// notice in its briefing. The same one-write claim and owner's resume as a
+/// steered message's ([`steer_parked_waits`]), so the timer's own resolver
+/// and the notice race to one winner. `None` when the park holds anything but
+/// durations, which keeps the whole park held.
+pub(crate) fn end_duration_park_for_notice(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    turn_id: &str,
+    notice: &crate::messages::delivery::NoticeRef,
+) -> Result<Option<Vec<String>>, String> {
+    steer_with(orch, db, job_id, turn_id, ParkClaim::Notice(notice.clone()))
+}
+
 /// The parked resume gate of `job_id`, when its producer's `write` waits on
 /// one ([`cairn_db::pending_artifact_gate_sql!`]). A job has at most one.
 pub(crate) async fn pending_gate_record_conn(
@@ -841,13 +891,15 @@ async fn claim_parked_waits(
                 }
                 let waiting = match claim {
                     ParkClaim::Message(_) => unplaced_wait(&record.condition),
-                    ParkClaim::TimedWaits { .. } | ParkClaim::GateFeedback(_) => None,
+                    ParkClaim::TimedWaits { .. }
+                    | ParkClaim::GateFeedback(_)
+                    | ParkClaim::Notice(_) => None,
                 };
-                let result = claim.result_for(&record.condition, waiting.as_deref());
+                let result = claim.result_for(&record, waiting.as_deref());
                 let changed = c
                     .execute(
-                        "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=?3,resume_cause='addressed' WHERE id=?1 AND state='pending'",
-                        params![record.id.as_str(), result.as_str(), now],
+                        "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=?3,resume_cause=?4 WHERE id=?1 AND state='pending'",
+                        params![record.id.as_str(), result.as_str(), now, claim.resume_cause()],
                     )
                     .await?;
                 if changed == 0 {
@@ -5319,8 +5371,8 @@ pub mod testing {
         orch.db
             .local
             .execute(
-                "INSERT INTO messages (id, channel_type, sender_name, content, created_at, urgency)
-                 VALUES ('msg-1', 'direct', 'cairn://p/prj/1/1/coordinator', 'stop waiting, the plan changed', 1, ?1)",
+                "INSERT INTO messages (id, channel_type, sender_name, content, created_at, urgency, wake_cause)
+                 VALUES ('msg-1', 'direct', 'cairn://p/prj/1/1/coordinator', 'stop waiting, the plan changed', 1, ?1, 'addressed')",
                 (urgency.to_string(),),
             )
             .await
@@ -5352,6 +5404,54 @@ pub mod testing {
             from: "cairn://p/prj/1/1/coordinator".into(),
             message_id: "msg-1".into(),
         }
+    }
+
+    /// A direct Cairn sends the parked builder on its own behalf (a check
+    /// request's verdict), pushed at `wake` level, persisted as
+    /// `queue_system_direct` persists one before it nudges.
+    pub async fn seed_system_direct(
+        orch: &Orchestrator,
+        id: &str,
+        wake: crate::orchestrator::attention_push::Wake,
+        content: &str,
+    ) {
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO messages (id, channel_type, sender_name, content, created_at, urgency, wake_cause)
+                 VALUES (?1, 'direct', 'system', ?2, 1, 'queue', 'system')",
+                (id.to_string(), content.to_string()),
+            )
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO message_recipients (message_id, position, recipient_job_id, recipient_run_id, created_at)
+                 VALUES (?1, 0, 'job-1', 'run-1', 1)",
+                (id.to_string(),),
+            )
+            .await
+            .unwrap();
+        seed_push(orch, &format!("direct:{id}"), wake).await;
+    }
+
+    /// An attention push keyed `key` for the builder at `wake`.
+    pub async fn seed_push(
+        orch: &Orchestrator,
+        key: &str,
+        wake: crate::orchestrator::attention_push::Wake,
+    ) {
+        crate::orchestrator::attention_push::push(
+            &orch.db.local,
+            "job-1",
+            "cairn://p/prj/1/1/builder",
+            wake,
+            crate::orchestrator::attention_push::Boundary::Event,
+            key,
+        )
+        .await
+        .unwrap();
     }
 
     pub async fn direct_push_delivered(orch: &Orchestrator) -> bool {
@@ -11172,6 +11272,504 @@ mod tests {
         assert!(wait_resolved_turns(&orch).await.is_empty());
         assert!(!direct_push_delivered(&orch).await);
     }
+    const CHECK_SETTLED: &str = "[Check request settled] `rust-lint` on `abc123` — passed.";
+
+    /// The stored answer of `wait-1`.
+    async fn resolution(orch: &Orchestrator) -> serde_json::Value {
+        let stored = wait_row(orch, "wait-1")
+            .await
+            .1
+            .expect("the wait was answered");
+        serde_json::from_str(&stored).unwrap()
+    }
+
+    async fn resume_cause(orch: &Orchestrator) -> String {
+        orch.db
+            .local
+            .query_one(
+                "SELECT resume_cause FROM agent_waits WHERE id='wait-1'",
+                (),
+                |r| r.text(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn eventually_delivered(orch: &Orchestrator, sql: &str) {
+        for _ in 0..200 {
+            if orch
+                .db
+                .local
+                .query_opt_text(sql, ())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("never delivered: {sql}");
+    }
+
+    /// A check verdict Cairn sends a job parked on a duration alone ends the
+    /// wait at `queue`, naming the notice, and the resumed turn takes it.
+    #[tokio::test]
+    async fn a_system_direct_ends_a_parked_duration_and_reaches_its_successor() {
+        let (orch, base, _) = durable_env().await;
+        let wait = ten_minute_wait(base);
+        insert(&orch.db.local, &wait).await.unwrap();
+        register_warm(&orch);
+        seed_system_direct(
+            &orch,
+            "chk-1",
+            crate::orchestrator::attention_push::Wake::Wake,
+            CHECK_SETTLED,
+        )
+        .await;
+
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap(),
+            NudgeOutcome::SupersededWait {
+                labels: vec!["waitFor: duration".into()]
+            }
+        );
+        eventually_resolved_turns(&orch, 1).await;
+        let answer = resolution(&orch).await;
+        assert_eq!(answer["outcome"], "superseded_by_notice");
+        assert_eq!(answer["notice"], CHECK_SETTLED);
+        assert!(answer["elapsedMs"].is_i64() && answer["deadlineMs"].is_i64());
+        assert_eq!(resume_cause(&orch).await, "system");
+        assert_eq!(tool_result_count(&orch).await, 1);
+        eventually_delivered(
+            &orch,
+            "SELECT 'delivered' FROM attention_pushes WHERE key='direct:chk-1' AND delivered_event_id IS NOT NULL",
+        )
+        .await;
+
+        // The timer's own resolver, finishing later, loses the race.
+        drive_resolution(&orch, &orch.db.local, &wait, ELAPSED, false).await;
+        assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
+        assert_eq!(tool_result_count(&orch).await, 1);
+    }
+
+    /// A detached batch's settlement, owed to the job as a notice, ends the
+    /// duration it parked on, named by the notice's first sentence.
+    #[tokio::test]
+    async fn an_owed_batch_result_ends_a_parked_duration() {
+        let (orch, base, _) = durable_env().await;
+        insert(&orch.db.local, &ten_minute_wait(base))
+            .await
+            .unwrap();
+        register_warm(&orch);
+        let now = chrono::Utc::now().timestamp();
+        orch.db
+            .local
+            .write(|c| {
+                Box::pin(async move {
+                    crate::messages::side_channel::queue_owed_notice(
+                        c,
+                        "notice-1",
+                        "job-1",
+                        crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH,
+                        "request-9",
+                        "Batch `cargo test` finished: passed. Its output is at cairn:~/batches/request-9.",
+                        now,
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap(),
+            NudgeOutcome::SupersededWait {
+                labels: vec!["waitFor: duration".into()]
+            }
+        );
+        eventually_resolved_turns(&orch, 1).await;
+        assert_eq!(
+            resolution(&orch).await["notice"],
+            "Batch `cargo test` finished: passed."
+        );
+        eventually_delivered(
+            &orch,
+            "SELECT 'delivered' FROM suppressed_wakes WHERE id='notice-1' AND delivered_at IS NOT NULL",
+        )
+        .await;
+    }
+
+    /// A keyed push with no message behind it (a task's result, a turn-end
+    /// check verdict), nudged at `steer` as those paths nudge, ends the park.
+    #[tokio::test]
+    async fn a_keyed_push_without_a_message_ends_a_parked_duration() {
+        for key in ["tasks:anchor-1:wait", "turn-checks:job-1"] {
+            let (orch, base, _) = durable_env().await;
+            insert(&orch.db.local, &ten_minute_wait(base))
+                .await
+                .unwrap();
+            register_warm(&orch);
+            seed_push(&orch, key, crate::orchestrator::attention_push::Wake::Wake).await;
+            assert_eq!(
+                nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
+                NudgeOutcome::SupersededWait {
+                    labels: vec!["waitFor: duration".into()]
+                },
+                "{key}"
+            );
+            eventually_resolved_turns(&orch, 1).await;
+            assert_eq!(resolution(&orch).await["notice"], key);
+        }
+    }
+
+    /// What does not wake does not end a timer: passive pushes and a passive
+    /// system direct leave the park held.
+    #[tokio::test]
+    async fn a_passive_notice_leaves_a_parked_duration_held() {
+        let (orch, base, _) = durable_env().await;
+        insert(&orch.db.local, &ten_minute_wait(base))
+            .await
+            .unwrap();
+        register_warm(&orch);
+        let passive = crate::orchestrator::attention_push::Wake::Passive;
+        for key in [
+            "queue-placement:job-1",
+            "catchup:job-1",
+            "tasks:anchor-1:wait",
+        ] {
+            seed_push(&orch, key, passive).await;
+        }
+        seed_system_direct(&orch, "chk-1", passive, CHECK_SETTLED).await;
+
+        let outcome = nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap();
+        assert!(matches!(outcome, NudgeOutcome::Held(_)), "{outcome:?}");
+        assert_eq!(wait_state(&orch).await, "pending");
+        assert!(wait_resolved_turns(&orch).await.is_empty());
+    }
+
+    /// When a steered message and a notice are both pending, the message ends
+    /// the park and names itself.
+    #[tokio::test]
+    async fn a_steered_message_outranks_a_notice_at_a_parked_duration() {
+        let (orch, base, _) = durable_env().await;
+        insert(&orch.db.local, &ten_minute_wait(base))
+            .await
+            .unwrap();
+        register_warm(&orch);
+        seed_system_direct(
+            &orch,
+            "chk-1",
+            crate::orchestrator::attention_push::Wake::Wake,
+            CHECK_SETTLED,
+        )
+        .await;
+        seed_direct(&orch, "steer").await;
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
+            NudgeOutcome::SupersededWait {
+                labels: vec!["waitFor: duration".into()]
+            }
+        );
+        eventually_resolved_turns(&orch, 1).await;
+        assert_eq!(resolution(&orch).await["outcome"], "superseded_by_message");
+        assert_eq!(resume_cause(&orch).await, "addressed");
+    }
+
+    /// A notice ends only a park on durations alone: a terminal or checks
+    /// wait, or a `run` batch, in the park keeps all of it held.
+    #[tokio::test]
+    async fn a_notice_holds_for_a_park_on_anything_but_durations() {
+        let terminal = Condition::Terminal {
+            uri: "cairn://p/prj/1/1/builder/terminal/tests".into(),
+            slug: "tests".into(),
+            owner: None,
+            on: TerminalWaitEvent::Exit,
+            phrase: None,
+        };
+        let checks = Condition::Checks {
+            uri: "cairn://p/prj/1/1/reviewer/checks".into(),
+            job_id: "job-other".into(),
+            suite: Some("rust-tests".into()),
+            own: false,
+        };
+        let batch = run_batch_condition(false, Some("cargo test"));
+        let parks: [(Option<Condition>, Condition); 4] = [
+            (Some(Condition::Duration), terminal),
+            (None, checks),
+            (None, batch.clone()),
+            (Some(Condition::Duration), batch),
+        ];
+        for (duration, other) in parks {
+            let (orch, base, _) = durable_env().await;
+            let mut parked = 1;
+            if duration.is_some() {
+                insert(&orch.db.local, &ten_minute_wait(base.clone()))
+                    .await
+                    .unwrap();
+                parked += 1;
+            }
+            let other = Record {
+                condition: other,
+                deadline: None,
+                ..sibling_record(&base)
+            };
+            insert(&orch.db.local, &other).await.unwrap();
+            register_warm(&orch);
+            seed_system_direct(
+                &orch,
+                "chk-1",
+                crate::orchestrator::attention_push::Wake::Wake,
+                CHECK_SETTLED,
+            )
+            .await;
+            let outcome = nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap();
+            assert!(
+                matches!(outcome, NudgeOutcome::Held(_)),
+                "{}: {outcome:?}",
+                other.condition.label()
+            );
+            assert_eq!(active_wait_count(&orch).await, parked, "nothing was ended");
+        }
+    }
+
+    /// A parked duration whose turn still has a sibling call in flight, one
+    /// with no wait row yet, is held: resuming would leave that call's answer
+    /// owed to a turn the agent has left.
+    #[tokio::test]
+    async fn a_notice_holds_a_parked_duration_beside_a_call_still_in_flight() {
+        let (orch, base, _) = durable_env().await;
+        insert(&orch.db.local, &ten_minute_wait(base))
+            .await
+            .unwrap();
+        register_warm(&orch);
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at) VALUES('ev-calls','run-1','session-1','pred-turn',1,1,'assistant',?1,1)",
+                (serde_json::json!({"eventType": "assistant", "isError": false, "toolUses": [
+                    {"id": "tool-1", "name": "mcp__cairn__run", "input": {}},
+                    {"id": "tool-2", "name": "mcp__cairn__run", "input": {}}
+                ]})
+                .to_string(),),
+            )
+            .await
+            .unwrap();
+        seed_system_direct(
+            &orch,
+            "chk-1",
+            crate::orchestrator::attention_push::Wake::Wake,
+            CHECK_SETTLED,
+        )
+        .await;
+        let outcome = nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap();
+        assert!(matches!(outcome, NudgeOutcome::Held(_)), "{outcome:?}");
+        assert_eq!(wait_state(&orch).await, "pending");
+        assert!(wait_resolved_turns(&orch).await.is_empty());
+    }
+
+    /// The timer and a notice resolving the same duration at once leave one
+    /// answer, one successor, and the notice delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timer_and_a_notice_racing_leave_one_answer_and_one_successor() {
+        let (orch, base, _) = durable_env().await;
+        let wait = ten_minute_wait(base);
+        insert(&orch.db.local, &wait).await.unwrap();
+        register_warm(&orch);
+        seed_system_direct(
+            &orch,
+            "chk-1",
+            crate::orchestrator::attention_push::Wake::Wake,
+            CHECK_SETTLED,
+        )
+        .await;
+        let timer = cairn_common::task::spawn({
+            let (orch, wait) = (orch.clone(), wait.clone());
+            async move {
+                drive_resolution(&orch, &orch.db.local, &wait, ELAPSED, false).await;
+            }
+        });
+        let notice = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue)
+        });
+        timer.await.unwrap();
+        notice.await.unwrap().unwrap();
+
+        eventually_resolved_turns(&orch, 1).await;
+        assert_eq!(tool_result_count(&orch).await, 1, "one answer");
+        let outcome = resolution(&orch).await["outcome"].clone();
+        assert!(
+            outcome == "elapsed" || outcome == "superseded_by_notice",
+            "{outcome}"
+        );
+        eventually_delivered(
+            &orch,
+            "SELECT 'delivered' FROM attention_pushes WHERE key='direct:chk-1' AND delivered_event_id IS NOT NULL",
+        )
+        .await;
+    }
+
+    /// A Codex job parked on a duration with its goal paused resumes once on
+    /// a notice: the goal is reactivated before the successor starts, and the
+    /// successor's prompt carries the answer and the notice.
+    #[tokio::test]
+    async fn a_notice_resumes_a_codex_duration_park_with_its_goal_reactivated() {
+        let (orch, batch, requests, goal_status) = owned_goal_env().await;
+        let record = Record {
+            condition: Condition::Duration,
+            deadline: Some(chrono::Utc::now().timestamp_millis() + 600_000),
+            ..batch
+        };
+        assert!(
+            suspend(&orch, &orch.db.local, &record)
+                .await
+                .unwrap()
+                .parked()
+                .await
+        );
+        orch.process_state.set_current_turn_id("run-1", None);
+        let parked_row = orch
+            .db
+            .local
+            .query_one(
+                "SELECT state || '/' || COALESCE(hold,'-') || '/' || predecessor_turn_id FROM agent_waits",
+                (),
+                |r| r.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(parked_row, "pending/-/pred-turn", "the duration is parked");
+        assert!(!orch.park_slots.armed("run-1"), "the park has landed");
+        seed_system_direct(
+            &orch,
+            "chk-1",
+            crate::orchestrator::attention_push::Wake::Wake,
+            CHECK_SETTLED,
+        )
+        .await;
+        let outcome = nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap();
+        let rows = orch
+            .db
+            .local
+            .query_all(
+                "SELECT state || '/' || COALESCE(hold,'-') || '/' || COALESCE(resolution_json,'-') FROM agent_waits",
+                (),
+                |r| r.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            NudgeOutcome::SupersededWait {
+                labels: vec!["waitFor: duration".into()]
+            },
+            "waits after the nudge: {rows:?}; current turn {:?}",
+            orch.process_state.get_current_turn_id("run-1")
+        );
+        let mut prompts = Vec::new();
+        for _ in 0..400 {
+            prompts = owned_prompts(&requests);
+            if !prompts.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(prompts.len(), 1, "one successor");
+        assert!(
+            prompts[0].contains("superseded_by_notice"),
+            "{}",
+            prompts[0]
+        );
+        assert!(
+            prompts[0].contains("[Check request settled]"),
+            "{}",
+            prompts[0]
+        );
+        assert_eq!(owned_active_requests(&requests), 1);
+        assert_eq!(*goal_status.lock().unwrap(), "active");
+        // The successor's send and the goal's lift happen under one hold of
+        // the control, so no stop lands between them.
+        let events = owned_event_data(&orch, "system:codex_goal_reactivated").await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].contains("durable_wait"), "{events:?}");
+    }
+
+    /// A waking notice queued before the parked turn began is one its start
+    /// failed to claim, and ending waits for it would end every wait after.
+    #[tokio::test]
+    async fn a_notice_older_than_the_parked_turn_does_not_end_it() {
+        let (orch, base, _) = durable_env().await;
+        insert(&orch.db.local, &ten_minute_wait(base))
+            .await
+            .unwrap();
+        register_warm(&orch);
+        seed_system_direct(
+            &orch,
+            "chk-1",
+            crate::orchestrator::attention_push::Wake::Wake,
+            CHECK_SETTLED,
+        )
+        .await;
+        orch.db
+            .local
+            .execute(
+                "UPDATE turns SET created_at = ?1 WHERE id = 'pred-turn'",
+                (chrono::Utc::now().timestamp() + 60,),
+            )
+            .await
+            .unwrap();
+        let outcome = nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap();
+        assert!(matches!(outcome, NudgeOutcome::Held(_)), "{outcome:?}");
+        assert_eq!(wait_state(&orch).await, "pending");
+    }
+
+    /// A notice that arrives while the park is still landing is left to the
+    /// park's completion, which ends it then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_notice_during_the_handoff_ends_the_park_once_it_lands() {
+        let (orch, base, _) = durable_env().await;
+        insert(&orch.db.local, &ten_minute_wait(base))
+            .await
+            .unwrap();
+        register_warm(&orch);
+        orch.process_state
+            .set_current_turn_id("run-1", Some("pred-turn"));
+        seed_system_direct(
+            &orch,
+            "chk-1",
+            crate::orchestrator::attention_push::Wake::Wake,
+            CHECK_SETTLED,
+        )
+        .await;
+        let held = {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        assert!(
+            !matches!(held, NudgeOutcome::SupersededWait { .. }),
+            "{held:?}"
+        );
+        assert_eq!(wait_state(&orch).await, "pending");
+
+        orch.process_state.set_current_turn_id("run-1", None);
+        {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::messages::delivery::steer_park_for_waiting_wake(&orch, "run-1")
+            })
+            .await
+            .unwrap();
+        }
+        eventually_resolved_turns(&orch, 1).await;
+        assert_eq!(resolution(&orch).await["outcome"], "superseded_by_notice");
+    }
+
     /// A `waitFor` beside a routed batch ends with it, in one resume, and a
     /// parked host batch detaches the same way. A park beside an MCP
     /// continuation still holds: it has no detached form.

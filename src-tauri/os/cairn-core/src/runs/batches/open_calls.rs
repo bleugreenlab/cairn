@@ -49,8 +49,9 @@ enum SteerableCall {
 
 /// What an inline wait is waiting on, as the sender is told it was set aside.
 pub enum InlineWaitKind {
-    /// A `waitFor`, by its label.
-    WaitFor { label: String },
+    /// A `waitFor`, by its label. `duration` marks a timer, which a waking
+    /// notice cuts short ([`park_open_duration_waits`]).
+    WaitFor { label: String, duration: bool },
     /// A sub-agent task append, by each task's address.
     Tasks { addresses: Vec<String> },
 }
@@ -65,6 +66,10 @@ pub enum SetAside {
     /// answer on the call's socket would reach nobody. A wait is kept durably
     /// and a batch runs on detached; each reports to the job as a notice.
     TurnEnded,
+    /// A waking notice Cairn sent the job is pending, so an inline `waitFor`
+    /// duration leaves its inline budget now and parks, and the park ends for
+    /// the notice as it lands. Only duration waits are ever set aside for it.
+    Notice,
 }
 
 impl SetAside {
@@ -73,6 +78,7 @@ impl SetAside {
         match self {
             Self::Message(message) => format!("steered message {}", message.message_id),
             Self::TurnEnded => "the end of its turn".to_string(),
+            Self::Notice => "a waking notice".to_string(),
         }
     }
 }
@@ -89,6 +95,10 @@ impl InlineWait {
     fn steer(&self, cause: &SetAside) {
         let _ = self.steered_by.set(cause.clone());
         self.steered.notify_one();
+    }
+
+    fn is_duration(&self) -> bool {
+        matches!(self.what, InlineWaitKind::WaitFor { duration: true, .. })
     }
 
     /// Resolves once this wait is set aside, with the cause.
@@ -113,17 +123,49 @@ pub struct OpenInlineWait {
 impl OpenInlineWait {
     /// Resolves once this wait is set aside, with the cause: a steered message,
     /// including one already waiting when the wait opened, or its turn's end.
+    /// A duration wait is also set aside for a waking notice already pending
+    /// when it opened, so a notice that reached the turn mid-turn does not
+    /// cost it its inline budget.
     pub async fn steered(&self, orch: &Orchestrator, model_facing: bool) -> SetAside {
         tokio::select! {
             biased;
             cause = self.wait.steered() => return cause,
-            pending = pending_steer_at_open(orch, &self.run_id), if model_facing => {
-                if let Some(message) = pending {
-                    self.wait.steer(&SetAside::Message(message));
+            pending = self.pending_at_open(orch, model_facing) => {
+                if let Some(cause) = pending {
+                    self.wait.steer(&cause);
                 }
             }
         }
         self.wait.steered().await
+    }
+
+    async fn pending_at_open(&self, orch: &Orchestrator, model_facing: bool) -> Option<SetAside> {
+        if model_facing {
+            if let Some(message) = pending_steer_at_open(orch, &self.run_id).await {
+                return Some(SetAside::Message(message));
+            }
+        }
+        if !self.wait.is_duration() {
+            return None;
+        }
+        // A sibling duration that opened first may have found its turn still
+        // issuing calls and gone on waiting; the notice is for the turn, so
+        // every open duration parks with this one.
+        match crate::messages::delivery::waking_notice_for_inline_durations(orch, &self.run_id)
+            .await
+        {
+            Ok(found) => found.map(|_| {
+                park_open_duration_waits(orch, &self.run_id);
+                SetAside::Notice
+            }),
+            Err(error) => {
+                log::warn!(
+                    "could not look for a waking notice at a duration wait's opening for run {}: {error}",
+                    self.run_id
+                );
+                None
+            }
+        }
     }
 
     /// What this wait was already set aside for, if anything, without waiting.
@@ -287,7 +329,9 @@ pub(crate) fn set_aside_open_calls(
             SteerableCall::Wait(wait) => {
                 wait.steer(cause);
                 match &wait.what {
-                    InlineWaitKind::WaitFor { label } => steering.ended_waits.push(label.clone()),
+                    InlineWaitKind::WaitFor { label, .. } => {
+                        steering.ended_waits.push(label.clone())
+                    }
                     InlineWaitKind::Tasks { addresses } => {
                         steering.set_aside_tasks.extend(addresses.iter().cloned())
                     }
@@ -323,6 +367,43 @@ pub(crate) fn set_aside_open_calls(
         }
     }
     steering
+}
+
+/// Cut short every open inline `waitFor` duration of `run_id`'s turn for a
+/// waking notice pending for its job: each leaves its inline budget now and
+/// parks, and the park ends with `superseded_by_notice` as it lands
+/// ([`crate::messages::delivery::steer_park_for_waiting_wake`]). Parking is what
+/// delivers the notice, through the resume that follows. Every other open call
+/// is left alone. Returns the labels of the waits it cut short.
+pub fn park_open_duration_waits(orch: &Orchestrator, run_id: &str) -> Vec<String> {
+    let mut parked = Vec::new();
+    for (_, call) in orch.steerable_calls.of_run(run_id) {
+        let SteerableCall::Wait(wait) = call else {
+            continue;
+        };
+        if let InlineWaitKind::WaitFor {
+            label,
+            duration: true,
+        } = &wait.what
+        {
+            wait.steer(&SetAside::Notice);
+            parked.push(label.clone());
+        }
+    }
+    parked
+}
+
+/// How many of `run_id`'s registered open calls are inline `waitFor`
+/// durations, and whether any other call is registered beside them.
+pub fn open_duration_waits(orch: &Orchestrator, run_id: &str) -> (usize, bool) {
+    let (mut durations, mut others) = (0, false);
+    for (_, call) in orch.steerable_calls.of_run(run_id) {
+        match call {
+            SteerableCall::Wait(wait) if wait.is_duration() => durations += 1,
+            _ => others = true,
+        }
+    }
+    (durations, others)
 }
 
 /// Check after publishing the registration: a send missed by this read can

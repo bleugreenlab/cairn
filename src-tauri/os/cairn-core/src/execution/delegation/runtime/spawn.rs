@@ -1248,7 +1248,8 @@ async fn wait_for_tasks_completion(
                             crate::runs::batches::open_calls::SetAside::Message(message) => {
                                 Some(message.from.as_str())
                             }
-                            crate::runs::batches::open_calls::SetAside::TurnEnded => None,
+                            crate::runs::batches::open_calls::SetAside::TurnEnded
+                            | crate::runs::batches::open_calls::SetAside::Notice => None,
                         },
                     ),
                     ..Default::default()

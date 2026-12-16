@@ -144,7 +144,7 @@ async fn a_steered_message_waiting_when_a_run_parks_is_delivered_once_the_park_l
     register_warm(&orch);
     seed_direct(&orch, "interrupt").await;
 
-    cairn_core::messages::delivery::steer_park_for_waiting_message(&orch, "run-1");
+    cairn_core::messages::delivery::steer_park_for_waiting_wake(&orch, "run-1");
     await_wait_state(&orch, "wait-1", "resolved").await;
     let results = tool_results(&orch).await;
     assert_eq!(results.len(), 1);
@@ -162,7 +162,7 @@ async fn a_steered_message_waiting_when_a_run_parks_is_delivered_once_the_park_l
         .unwrap();
     register_warm(&orch);
     seed_direct(&orch, "queue").await;
-    cairn_core::messages::delivery::steer_park_for_waiting_message(&orch, "run-1");
+    cairn_core::messages::delivery::steer_park_for_waiting_wake(&orch, "run-1");
     assert_eq!(wait_state(&orch).await, "pending");
     assert!(!direct_push_delivered(&orch).await);
 }

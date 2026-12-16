@@ -468,6 +468,9 @@ impl BatchControl {
     /// call to reach, so its answer within the window would reach nobody, and
     /// only the detached row's notice carries its result.
     pub fn steer(&self, cause: &super::open_calls::SetAside) -> Result<(), &'static str> {
+        if matches!(cause, super::open_calls::SetAside::Notice) {
+            return Err(UNSTEERED_FOR_NOTICE);
+        }
         if !self.steerable() && matches!(cause, super::open_calls::SetAside::Message(_)) {
             return Err(UNSTEERED_CAPPED_HOST_BATCH);
         }
@@ -1480,6 +1483,12 @@ impl BatchControl {
 /// Why a steered message did not answer a host batch whose items are all capped at the window.
 #[doc(hidden)]
 pub const UNSTEERED_CAPPED_HOST_BATCH: &str = "its batch runs inside Cairn on the runner (decide, embed or REPL items), which are capped at the call's window, so it answers within that window";
+
+/// Why a waking notice never answers a `run` call early: a notice is the
+/// agent's own work reporting, and detaching a batch because another finished
+/// would only scatter its results.
+#[doc(hidden)]
+pub const UNSTEERED_FOR_NOTICE: &str = "a notice from Cairn never answers a run call early";
 
 /// A delegated run's batch stops the way its own call would: its items are
 /// interrupted as cancelled, then its placement and fleet request end.
