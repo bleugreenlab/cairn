@@ -1,0 +1,7 @@
+{
+  "description": "Derived from the v198 fixture: v198 added stated admission (a defaulted reservation and batch-item field), not this frame.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v198"
+  }
+}

@@ -11681,7 +11681,9 @@ pub struct LearnedResourceEstimate {
 /// alone, admits interactive work under its stated floor, and cannot decode a
 /// hold of the new reason in its own room. A batch stating a floor or
 /// exclusive admission is therefore placed only on a peer at this version.
-/// Older executors: gated by [`PeerFeature::StatedAdmission`].
+/// Older executors: raises the minimum to this version, because cairn/9596's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/8851 does not move the number. The executor's storage guard wakes a
 /// waiting capacity refresh as soon as a probe or inventory worker returns,
@@ -12084,7 +12086,26 @@ pub struct LearnedResourceEstimate {
 /// runner state the executor never sees: a cancelled request still reaches
 /// its machine as the same `Cancel` frame, and an older executor is simply
 /// told to cancel fewer requests.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
+///
+/// Version 206 (cairn/9596) lets an idle macOS machine take one request
+/// whose whole memory charge is more than its live available memory or its
+/// memory planning budget, when no machine fits the request ordinarily.
+/// [`ResourceReservation`] gains a defaulted `admission` ([`AdmissionMode`]),
+/// which the runner sets to `idleMemoryFallback` only on the attempt it
+/// assigns that way, so the offer and its grant carry it. [`AnnouncedRoom`]
+/// gains a defaulted `transientWork`, the transient work the machine holds,
+/// which only an executor that admits the fallback (macOS) announces. [`fits`]
+/// admits a marked need past live memory and the memory budget only on a
+/// room [`AnnouncedRoom::idle_for_fallback`] calls idle, and still enforces
+/// every closure, disk, pressure, slot, core and disk-budget gate.
+/// [`AloneReason`] gains `idleMemoryFallback`, the hold the admitted work
+/// keeps from its claim until its tree is gone, which refuses every other
+/// admission, interactive work included. What a runner gets wrong talking to
+/// an older executor: that executor ignores the mode, declines a marked offer
+/// on memory, and announces no transient work, so it is never judged idle;
+/// the runner sends it no marked offer and says the work waits for its update.
+/// Older executors: gated by [`PeerFeature::IdleMemoryFallback`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -12190,11 +12211,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// A batch whose caller stated a memory floor or exclusive admission
-    /// ([`StatedAdmission`]). An older peer drops the statement: it admits
-    /// interactive work under the floor and compile work beside the hold, so
-    /// such a batch is not placed there.
-    StatedAdmission,
     /// The object-plane mirror: the executor reports a proof key, takes
     /// [`ObjectMirrorRoute`]s, and can be assigned as a mirror. An older peer
     /// is never made a mirror and never receives a route.
@@ -12224,11 +12240,14 @@ pub enum PeerFeature {
     /// a sticky cell hold, and companion-group exclusivity. An older peer
     /// cannot decode the class, so no merge-queue lane is placed there.
     MergeQueueLanes,
+    /// Idle-memory fallback admission ([`AdmissionMode::IdleMemoryFallback`])
+    /// and the transient work a room announces. An older peer ignores the
+    /// mode and is never judged idle, so no marked offer is sent it.
+    IdleMemoryFallback,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::StatedAdmission,
         Self::ObjectPlaneMirror,
         Self::WithheldLogins,
         Self::OperatorActStop,
@@ -12236,6 +12255,7 @@ impl PeerFeature {
         Self::StandingGrants,
         Self::HeldScratchInput,
         Self::MergeQueueLanes,
+        Self::IdleMemoryFallback,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12246,7 +12266,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::StatedAdmission => "StatedAdmission",
             Self::ObjectPlaneMirror => "ObjectPlaneMirror",
             Self::WithheldLogins => "WithheldLogins",
             Self::OperatorActStop => "OperatorActStop",
@@ -12254,15 +12273,13 @@ impl PeerFeature {
             Self::StandingGrants => "StandingGrants",
             Self::HeldScratchInput => "HeldScratchInput",
             Self::MergeQueueLanes => "MergeQueueLanes",
+            Self::IdleMemoryFallback => "IdleMemoryFallback",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::StatedAdmission => {
-                "a batch whose caller stated a memory floor or exclusive admission"
-            }
             Self::ObjectPlaneMirror => {
                 "Git objects fetched from or served as an object-plane mirror"
             }
@@ -12278,6 +12295,7 @@ impl PeerFeature {
             Self::MergeQueueLanes => {
                 "a merge-queue lane's class, sticky cell and companion exclusivity"
             }
+            Self::IdleMemoryFallback => "admission to an idle machine past its available memory",
         }
     }
 }
@@ -12408,32 +12426,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v197/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v198/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v197/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v198/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v197/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v198/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v197 Hello decodes as a Hello");
+            panic!("a v198 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v197"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v198"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v197 batch Result decodes as a completed outcome");
+            panic!("a v198 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -14811,6 +14829,11 @@ pub struct ResourceReservation {
     /// stated nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stated: Option<StatedReservation>,
+    /// How the attempt is admitted: set by the runner on the attempt it
+    /// assigned, never by a caller. Absent reads as
+    /// [`AdmissionMode::Ordinary`].
+    #[serde(default, skip_serializing_if = "AdmissionMode::is_ordinary")]
+    pub admission: AdmissionMode,
 }
 
 /// What a caller's statement about its work ([`StatedAdmission`]) asks of a
@@ -14948,6 +14971,7 @@ impl Default for ResourceReservation {
             measured_peak_bytes: None,
             test_phase: None,
             stated: None,
+            admission: AdmissionMode::Ordinary,
         }
     }
 }
@@ -15944,6 +15968,32 @@ pub struct StandingRoom {
     pub disk_bytes: u64,
 }
 
+/// How an attempt is admitted to the machine it is offered to. The runner
+/// marks an attempt's reservation when it assigns it, so the offer, the claim
+/// and the grant all read the same mode, and an absent mode is `Ordinary`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum AdmissionMode {
+    /// The work must fit the machine's live memory and every budget.
+    #[default]
+    Ordinary,
+    /// The work may run alone on an idle macOS machine whose live available
+    /// memory or soft planning budget is short of its whole charge, when no
+    /// machine fits it ordinarily (cairn/9596). macOS compresses and swaps
+    /// rather than killing an oversized process, so the shortfall is a
+    /// slowdown, not a kill. [`fits`] waives only those two memory figures,
+    /// and only on a room [`AnnouncedRoom::idle_for_fallback`] calls idle;
+    /// the admitted work holds the machine alone
+    /// ([`AloneReason::IdleMemoryFallback`]) until its tree is gone.
+    IdleMemoryFallback,
+}
+
+impl AdmissionMode {
+    pub fn is_ordinary(&self) -> bool {
+        *self == Self::Ordinary
+    }
+}
+
 /// What one piece of work needs of a machine's [`AnnouncedRoom`], worked out
 /// from its reservation the same way wherever admission is decided
 /// ([`fits`]).
@@ -16004,6 +16054,9 @@ pub struct Need {
     /// The project whose provisioning hold this work would take, when it
     /// provisions a cell.
     pub provisions: Option<String>,
+    /// How the work is admitted, read from its reservation
+    /// ([`ResourceReservation::admission`]).
+    pub admission: AdmissionMode,
 }
 
 impl Need {
@@ -16055,6 +16108,16 @@ impl Need {
             work,
             needs_build_volume,
             provisions: provisions.map(str::to_string),
+            admission: reservation.admission,
+        }
+    }
+
+    /// This need as an idle-memory fallback would be judged
+    /// ([`AdmissionMode::IdleMemoryFallback`]).
+    pub fn as_idle_fallback(&self) -> Self {
+        Self {
+            admission: AdmissionMode::IdleMemoryFallback,
+            ..self.clone()
         }
     }
 }
@@ -16316,6 +16379,13 @@ pub struct AnnouncedRoom {
     pub holds: Vec<HeadroomRoomHold>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closures: Vec<RoomClosure>,
+    /// The transient work the machine holds: outstanding claims, admissions
+    /// not yet in a cell, commands in cells, and adopted trees, counted
+    /// whatever each still owes. Standing residency is not transient.
+    /// Announced only by an executor that admits idle-memory fallback
+    /// ([`AdmissionMode::IdleMemoryFallback`]); `None` is never idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_work: Option<u32>,
 }
 
 /// The figure [`fits`] found short, in the order it looks: a refusal, a
@@ -16338,10 +16408,46 @@ pub enum RoomShort {
 
 /// Whether work that needs `need` fits `room`: the one definition of
 /// admissible (tenet 834).
+///
+/// A need marked [`AdmissionMode::IdleMemoryFallback`] is admitted only on a
+/// room [`AnnouncedRoom::idle_for_fallback`] calls idle, even when it would fit
+/// ordinarily: its admission holds the machine alone, which is only true of a
+/// machine holding nothing else. There it is judged with live memory and the
+/// memory planning budget waived. Every other gate (closures, provisioning,
+/// disk, pressure, slots, cores, the disk budget) still holds, and a refusal
+/// then names the gate that held it.
 // The shortfall carries the condition a refusal is rendered from, as every
 // admission verdict here does; it is returned once per offer, never stored.
 #[allow(clippy::result_large_err)]
 pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
+    if need.admission.is_ordinary() {
+        return fits_ordinarily(room, need);
+    }
+    if !room.idle_for_fallback() {
+        return Err(fits_ordinarily(room, need)
+            .err()
+            .unwrap_or_else(|| RoomShort::Closed(fallback_not_idle())));
+    }
+    fits_ordinarily(&room.memory_waived(need), need)
+}
+
+/// Why a marked fallback that would otherwise fit is refused: the machine is
+/// no longer idle, so the hold its admission takes would not be alone.
+fn fallback_not_idle() -> RoomClosure {
+    RoomClosure {
+        scope: RoomScope::Everything,
+        reason: DeclineReason::Capacity,
+        detail: Some(
+            "an idle-memory fallback is admitted only to an idle machine, and this one holds other work"
+                .into(),
+        ),
+        disk: None,
+        conditions: Vec::new(),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn fits_ordinarily(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
     if let Some(closure) = room
         .closures
         .iter()
@@ -16370,6 +16476,28 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
     if !pressure.is_empty() {
         return Err(RoomShort::Pressure(pressure));
     }
+    let memory_short = |floor_bytes: u64, alone_beside: Option<AloneHold>| {
+        RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+            available_bytes: room.memory.map_or(0, |memory| memory.available_bytes),
+            floor_bytes,
+            owed_bytes: room.memory.map_or(0, |memory| memory.owed_bytes),
+            owing: Vec::new(),
+            total_bytes: room.memory.map(|memory| memory.total_bytes),
+            alone_beside,
+        })
+    };
+    // Work admitted past the machine's memory holds it alone against every
+    // arrival, interactive work included: its charge already leaves nothing.
+    if let Some(alone) = room
+        .alone
+        .as_ref()
+        .filter(|alone| alone.hold.reason == AloneReason::IdleMemoryFallback)
+    {
+        return Err(memory_short(
+            need.memory_bytes.saturating_add(alone.charge_bytes),
+            Some(alone.hold.clone()),
+        ));
+    }
     // Interactive work that compiles nothing (a shell, a diagnostic, a
     // recovery command) must run on a machine however busy (tenet 1323). An
     // interactive compile is fitted as any compile is: its rustc kills a
@@ -16394,16 +16522,6 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
     if memory_exempt && !(need.unclassified && compile_company) {
         return Ok(());
     }
-    let memory_short = |floor_bytes: u64, alone_beside: Option<AloneHold>| {
-        RoomShort::Memory(HostPressureCondition::MemoryAvailable {
-            available_bytes: room.memory.map_or(0, |memory| memory.available_bytes),
-            floor_bytes,
-            owed_bytes: room.memory.map_or(0, |memory| memory.owed_bytes),
-            owing: Vec::new(),
-            total_bytes: room.memory.map(|memory| memory.total_bytes),
-            alone_beside,
-        })
-    };
     if need.compile || need.unclassified || need.exclusive {
         // A lane running alone admits its own companion group beside it:
         // while it holds, nothing outside the group compiles there.
@@ -16450,6 +16568,60 @@ impl CapacityShort {
 }
 
 impl AnnouncedRoom {
+    /// Whether this machine holds no transient work, so an idle-memory
+    /// fallback ([`AdmissionMode::IdleMemoryFallback`]) may be admitted: it
+    /// announced its transient work and that is none, it has a memory reading
+    /// with at least [`ADMISSION_MEMORY_FLOOR_BYTES`] available and nothing
+    /// owed, no compile or test lane, no alone hold, no units committed beyond
+    /// standing residency, and no provisioning. A protected headroom hold is
+    /// owed memory and committed units, so a room beside one is not idle; a
+    /// counterfactual ([`Self::drained`], [`Self::capacity`]) announces no
+    /// transient work and never is.
+    pub fn idle_for_fallback(&self) -> bool {
+        self.transient_work == Some(0)
+            && self.memory.is_some_and(|memory| {
+                memory.owed_bytes == 0 && memory.available_bytes >= ADMISSION_MEMORY_FLOOR_BYTES
+            })
+            && self.compiling == 0
+            && self.test_cores == 0
+            && self.alone.is_none()
+            && self.cores.committed <= u64::from(self.standing.cores)
+            && self.provisioning.is_empty()
+    }
+
+    /// This room with `need`'s live-memory and memory-budget shortfalls
+    /// lifted, and nothing else: what an idle-memory fallback is judged by.
+    fn memory_waived(&self, need: &Need) -> Self {
+        let mut room = self.clone();
+        if let Some(memory) = room.memory.as_mut() {
+            memory.available_bytes = memory.available_bytes.max(need.memory_bytes);
+        }
+        if let Some(budget) = room.memory_budget.as_mut() {
+            budget.limit = budget
+                .limit
+                .max(budget.committed.saturating_add(need.budget_memory_bytes));
+        }
+        room
+    }
+
+    /// One more transient admission, and an idle-memory fallback's alone
+    /// hold: what a claim of `need` adds beyond its figures.
+    fn take_transient(&mut self, need: &Need) {
+        if let Some(transient) = self.transient_work.as_mut() {
+            *transient = transient.saturating_add(1);
+        }
+        if need.admission == AdmissionMode::IdleMemoryFallback {
+            self.alone = Some(AloneRoom {
+                hold: AloneHold {
+                    request_id: String::new(),
+                    reason: AloneReason::IdleMemoryFallback,
+                    group: None,
+                },
+                charge_bytes: need.budget_memory_bytes,
+            });
+        }
+    }
+
     /// The concurrency units `need` is judged against. A compile does not pay
     /// for standalone test phases' units while a memory reading or budget
     /// bounds accumulation ([`Self::test_cores`]).
@@ -16535,8 +16707,10 @@ pub fn fits_offer(
 impl AnnouncedRoom {
     /// Charge `need` to this room the way the machine's ledger does once it
     /// claims the work or protects a hold for it: units and the budgets
-    /// committed, memory owed, disk reserved.
+    /// committed, memory owed, disk reserved, one more transient admission,
+    /// and an idle-memory fallback's alone hold.
     pub fn charge(&mut self, need: &Need) {
+        self.take_transient(need);
         self.compiling = self.compiling.saturating_add(u32::from(need.compile));
         self.cores.committed = self
             .cores
@@ -16557,7 +16731,9 @@ impl AnnouncedRoom {
     }
 
     /// Give back what [`Self::charge`] took for `need`: the room as it was
-    /// before, short of a figure that saturated.
+    /// before, short of a figure that saturated. What is given back is a
+    /// headroom hold, never a claim, so the transient work stands: giving a
+    /// hold back cannot make a machine that holds other work read as idle.
     pub fn give_back(&mut self, need: &Need) {
         self.compiling = self.compiling.saturating_sub(u32::from(need.compile));
         self.cores.committed = self
@@ -16618,6 +16794,7 @@ impl AnnouncedRoom {
             provisioning: self.provisioning.clone(),
             holds: Vec::new(),
             closures: self.closures.clone(),
+            transient_work: None,
         }
     }
 
@@ -16653,6 +16830,7 @@ impl AnnouncedRoom {
     /// so only its own companion group fits beside it.
     pub fn admitting(&self, need: &Need) -> Self {
         let mut room = self.clone();
+        room.take_transient(need);
         if let Some(memory) = room.memory.as_mut() {
             memory.owed_bytes = memory.owed_bytes.saturating_add(need.memory_bytes);
         }
@@ -16744,6 +16922,11 @@ impl AnnouncedRoom {
             || self.provisioning != before.provisioning
             || self.holds != before.holds
             || closures(self) != closures(before)
+            || self.transient_work.map(|work| work == 0)
+                != before.transient_work.map(|work| work == 0)
+            // Whether an idle-memory fallback may be admitted turns on
+            // readings (the admission floor) finer than the memory step.
+            || self.idle_for_fallback() != before.idle_for_fallback()
     }
 }
 
@@ -16832,6 +17015,7 @@ mod room_tests {
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),
+            transient_work: None,
         }
     }
 
@@ -16908,6 +17092,217 @@ mod room_tests {
         room.give_back(&need);
         assert_eq!(room.memory_budget.unwrap().committed, 0);
         assert_eq!(room.memory.unwrap().owed_bytes, 0);
+    }
+
+    /// cairn/9596's Mac: 24 GiB, 18 GiB available with nothing running, a
+    /// planning budget of 85% of the machine, and its transient work
+    /// announced as none.
+    fn idle_mac() -> AnnouncedRoom {
+        AnnouncedRoom {
+            slots: CompileSlots::of(12),
+            cores: Allowance {
+                limit: 12,
+                committed: 0,
+            },
+            memory: Some(MemoryRoom {
+                available_bytes: 18 * GIB,
+                owed_bytes: 0,
+                total_bytes: 24 * GIB,
+            }),
+            memory_budget: Some(Allowance {
+                limit: 24 * GIB * 85 / 100,
+                committed: 0,
+            }),
+            transient_work: Some(0),
+            ..idle()
+        }
+    }
+
+    fn charge(bytes: u64, admission: AdmissionMode) -> Need {
+        let mut work = reservation(bytes);
+        work.concurrency_units = 4;
+        work.admission = admission;
+        Need::of(
+            &work,
+            CellCommandClass::Other,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
+            false,
+            PipeFloorWork::Process,
+            true,
+            None,
+            CompileSlots::of(12),
+        )
+    }
+
+    /// The incident's charge: 15.94 GiB measured elsewhere, with headroom.
+    const INCIDENT: u64 = 199 * GIB / 10;
+    /// A later run whose slot-width tree peak is above the soft budget.
+    const SECOND_RUN: u64 = 22 * GIB;
+
+    #[test]
+    fn an_idle_mac_admits_a_fallback_past_live_memory_and_the_soft_budget() {
+        use AdmissionMode::{IdleMemoryFallback as Fallback, Ordinary};
+        let mac = idle_mac();
+        assert!(mac.idle_for_fallback());
+        // Short of live memory only.
+        assert!(matches!(
+            fits(&mac, &charge(INCIDENT, Ordinary)),
+            Err(RoomShort::Memory(_))
+        ));
+        assert_eq!(fits(&mac, &charge(INCIDENT, Fallback)), Ok(()));
+        // Short of live memory and the soft budget both.
+        assert!(fits(&mac, &charge(SECOND_RUN, Ordinary)).is_err());
+        assert_eq!(fits(&mac, &charge(SECOND_RUN, Fallback)), Ok(()));
+        // Short of the soft budget alone, with live memory to spare.
+        let mut roomy = mac.clone();
+        roomy.memory.as_mut().unwrap().available_bytes = 23 * GIB;
+        assert_eq!(
+            fits(&roomy, &charge(SECOND_RUN, Ordinary)),
+            Err(RoomShort::Capacity)
+        );
+        assert_eq!(fits(&roomy, &charge(SECOND_RUN, Fallback)), Ok(()));
+        // Work that fits ordinarily on the idle machine is admitted either way.
+        assert_eq!(fits(&mac, &charge(4 * GIB, Fallback)), Ok(()));
+        // A stale marked offer: other work arrived and memory rose, so the
+        // charge now fits ordinarily, but the hold it takes would not be
+        // alone. Refused; the same charge unmarked is admitted.
+        let mut shared = roomy.clone();
+        shared.transient_work = Some(1);
+        assert_eq!(fits(&shared, &charge(INCIDENT, Ordinary)), Ok(()));
+        assert!(matches!(
+            fits(&shared, &charge(INCIDENT, Fallback)),
+            Err(RoomShort::Closed(_))
+        ));
+    }
+
+    #[test]
+    // The closure below returns `fits`' verdict, whose shortfall is large, as
+    // `fits` itself allows.
+    #[allow(clippy::result_large_err)]
+    fn a_fallback_needs_an_idle_room_above_the_floor_and_every_other_gate() {
+        let fallback = charge(INCIDENT, AdmissionMode::IdleMemoryFallback);
+        let with = |need: &Need, edit: &dyn Fn(&mut AnnouncedRoom)| {
+            let mut room = idle_mac();
+            edit(&mut room);
+            fits(&room, need)
+        };
+        let floor = |bytes: u64| {
+            move |room: &mut AnnouncedRoom| room.memory.as_mut().unwrap().available_bytes = bytes
+        };
+        assert_eq!(
+            with(&fallback, &floor(ADMISSION_MEMORY_FLOOR_BYTES)),
+            Ok(())
+        );
+        assert!(with(&fallback, &floor(ADMISSION_MEMORY_FLOOR_BYTES - 1)).is_err());
+        // No reading, no announced transient work, or any work at all: not idle.
+        let over_budget = charge(SECOND_RUN, AdmissionMode::IdleMemoryFallback);
+        assert!(with(&over_budget, &|room| room.memory = None).is_err());
+        assert!(with(&fallback, &|room| room.transient_work = None).is_err());
+        assert!(with(&fallback, &|room| room.transient_work = Some(1)).is_err());
+        assert!(with(&fallback, &|room| room
+            .memory
+            .as_mut()
+            .unwrap()
+            .owed_bytes = 1)
+        .is_err());
+        assert!(with(&fallback, &|room| room.compiling = 1).is_err());
+        assert!(with(&fallback, &|room| room.test_cores = 1).is_err());
+        assert!(with(&fallback, &|room| room.cores.committed = 1).is_err());
+        assert!(with(&fallback, &|room| room.provisioning.push(
+            ProvisioningRoomHold {
+                project_id: "p".into(),
+                request_id: "r".into(),
+                since_unix_ms: 0,
+            }
+        ))
+        .is_err());
+        // Every gate but the two memory figures still holds.
+        let closure = RoomClosure {
+            scope: RoomScope::Everything,
+            reason: DeclineReason::Constraint,
+            detail: Some("this executor is draining".into()),
+            disk: None,
+            conditions: Vec::new(),
+        };
+        assert!(matches!(
+            with(&fallback, &|room| room.closures.push(closure.clone())),
+            Err(RoomShort::Closed(_))
+        ));
+        assert!(matches!(
+            with(&fallback, &|room| room.disk.as_mut().unwrap().free_bytes =
+                50 * GIB),
+            Err(RoomShort::Disk(_))
+        ));
+        assert_eq!(
+            with(&fallback, &|room| room.disk_budget = Some(Allowance {
+                limit: 0,
+                committed: 0,
+            })),
+            Err(RoomShort::Capacity)
+        );
+        assert_eq!(
+            with(&fallback, &|room| room.cores.limit = 2),
+            Err(RoomShort::Capacity)
+        );
+    }
+
+    #[test]
+    fn an_admitted_fallback_holds_its_machine_alone() {
+        let fallback = charge(INCIDENT, AdmissionMode::IdleMemoryFallback);
+        let mut charged = idle_mac();
+        charged.charge(&fallback);
+        let shell = Need::of(
+            &reservation(0),
+            CellCommandClass::Other,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
+            true,
+            PipeFloorWork::ShortCommand,
+            false,
+            None,
+            CompileSlots::of(12),
+        );
+        for after in [idle_mac().admitting(&fallback), charged] {
+            assert_eq!(after.memory.unwrap().free_bytes(), 0);
+            assert_eq!(after.memory_budget.unwrap().committed, INCIDENT);
+            assert_eq!(after.transient_work, Some(1));
+            assert_eq!(
+                after.alone.as_ref().map(|alone| alone.hold.reason),
+                Some(AloneReason::IdleMemoryFallback)
+            );
+            assert!(fits(&after, &fallback).is_err(), "no second fallback");
+            assert!(
+                matches!(fits(&after, &shell), Err(RoomShort::Memory(_))),
+                "not even an interactive shell"
+            );
+        }
+        // Counterfactuals and a given-back hold never read as idle.
+        assert!(!idle_mac().drained().idle_for_fallback());
+        assert!(!idle_mac().capacity().idle_for_fallback());
+        let mut beside = idle_mac();
+        beside.charge(&charge(GIB, AdmissionMode::Ordinary));
+        let hold = charge(4 * GIB, AdmissionMode::Ordinary);
+        beside.charge(&hold);
+        beside.give_back(&hold);
+        assert!(!beside.idle_for_fallback());
+        // A machine becoming idle is news; its count moving while busy is not.
+        let mut busy = idle_mac();
+        busy.transient_work = Some(1);
+        assert!(idle_mac().differs_materially(&busy));
+        let mut busier = busy.clone();
+        busier.transient_work = Some(2);
+        assert!(!busier.differs_materially(&busy));
+        // Crossing the admission floor with nothing else moving is news too:
+        // it alone decides whether a parked fallback may now be offered.
+        let at_floor = |bytes: u64| {
+            let mut room = idle_mac();
+            room.memory.as_mut().unwrap().available_bytes = bytes;
+            room
+        };
+        let below = at_floor(ADMISSION_MEMORY_FLOOR_BYTES - 1);
+        let at = at_floor(ADMISSION_MEMORY_FLOOR_BYTES);
+        assert!(!below.idle_for_fallback() && at.idle_for_fallback());
+        assert!(at.differs_materially(&below));
+        assert!(below.differs_materially(&at));
     }
 
     #[test]
@@ -18406,6 +18801,10 @@ pub enum AloneReason {
     /// for work the executor cannot see. Held from the moment the request is
     /// admitted until its process tree is gone, whatever its class.
     CallerStated,
+    /// It was admitted past the machine's live memory or memory budget on an
+    /// idle machine ([`AdmissionMode::IdleMemoryFallback`]). Held from its
+    /// claim until its process tree is gone, against every other admission.
+    IdleMemoryFallback,
 }
 
 pub mod build_jobs;
@@ -18417,6 +18816,9 @@ impl AloneReason {
             Self::CommandSetsJobs => "it sets its own build jobs, which nothing priced",
             Self::CallerStated => {
                 "its caller stated exclusive admission for work the executor cannot see"
+            }
+            Self::IdleMemoryFallback => {
+                "it was admitted to this idle machine past its available memory"
             }
         }
     }
@@ -18430,6 +18832,7 @@ impl AloneReason {
             Self::CommandSetsJobs | Self::CallerStated => {
                 "compile-class and unclassified work wait until it ends"
             }
+            Self::IdleMemoryFallback => "all other work waits until it ends",
         }
     }
 }
@@ -19977,6 +20380,7 @@ impl ResidencyFootprint {
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         }
     }
 }
@@ -20521,6 +20925,7 @@ impl CellOccupancy {
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         };
         for (key, process) in self.live_processes() {
             let reservation = process.reservation.as_ref();
@@ -31439,15 +31844,6 @@ impl ProcessBatch {
     /// serializer that set it cannot drift.
     pub fn required_peer_features(&self) -> Vec<PeerFeature> {
         let mut features = Vec::new();
-        // A floor or a hold is the executor's to enforce at its own claim, so
-        // either needs an executor that reads the statement. A class alone
-        // travels in the request's existing class and needs none.
-        if self.items.iter().any(|item| {
-            item.stated_admission
-                .is_some_and(|stated| stated.exclusive || stated.memory_bytes.is_some())
-        }) {
-            features.push(PeerFeature::StatedAdmission);
-        }
         if self.items.iter().any(|item| item.stop_grace_ms.is_some()) {
             features.push(PeerFeature::OperatorActStop);
         }
@@ -35478,6 +35874,7 @@ mod tests {
                     provisioning: Vec::new(),
                     holds: Vec::new(),
                     closures: Vec::new(),
+                    transient_work: None,
                 },
             },
         ]
@@ -35804,6 +36201,7 @@ mod tests {
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         };
         let process = |status: ResidentProcessStatus| ResidentProcess {
             recorded_descendants: Vec::new(),
@@ -35875,6 +36273,7 @@ mod tests {
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         }
     }
 
@@ -36315,8 +36714,7 @@ mod tests {
                     concurrency_units: 1,
                     source: ResourceReservationSource::Learned,
                     measured_peak_bytes: None,
-                    test_phase: None,
-                },
+                    test_phase: None, admission: Default::default(), },
                 reservation_rationale: ReservationRationale { stated_admission: None,
                     declared_concurrency_units: Some(1),
                     profile_key: Some("check:rust".into()),
@@ -36424,6 +36822,7 @@ mod tests {
                 source: ResourceReservationSource::Unmeasured,
                 measured_peak_bytes: None,
                 test_phase: None,
+                admission: Default::default(),
             },
             learned_estimate: None,
             scratch_sync: None,
@@ -37035,6 +37434,7 @@ mod tests {
                 source: ResourceReservationSource::Declared,
                 measured_peak_bytes: None,
                 test_phase: None,
+                admission: Default::default(),
             }),
             live_usage: None,
             charge: None,
@@ -37248,6 +37648,7 @@ mod tests {
             source: ResourceReservationSource::Learned,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         };
         let learned_estimate = LearnedResourceEstimate {
             sample_count: 5,
@@ -42211,7 +42612,6 @@ mod stated_admission_tests {
             item(Some(release)).command_class(),
             CellCommandClass::ReleaseBuild
         );
-        // The peer gate is required exactly when an item states a floor or exclusive.
         let batch = |items: Vec<ProcessBatchItem>| ProcessBatch {
             grant_widening: None,
             preview: None,
@@ -42227,29 +42627,10 @@ mod stated_admission_tests {
             containment: None,
             node_scratch: None,
         };
-        let gate = crate::executor_protocol::PeerFeature::StatedAdmission;
-        assert!(batch(vec![item(Some(release))])
-            .required_peer_features()
-            .contains(&gate));
         let floor_only = crate::executor_protocol::StatedAdmission {
             exclusive: false,
             ..release
         };
-        assert!(batch(vec![item(Some(floor_only))])
-            .required_peer_features()
-            .contains(&gate));
-        let class_only = crate::executor_protocol::StatedAdmission {
-            class: Some(CellCommandClass::ReleaseBuild),
-            memory_bytes: None,
-            exclusive: false,
-            companion_group: None,
-        };
-        assert!(!batch(vec![item(Some(class_only))])
-            .required_peer_features()
-            .contains(&gate));
-        assert!(!batch(vec![item(None)])
-            .required_peer_features()
-            .contains(&gate));
         // Floors combine as the items run: the largest in turn, summed at once.
         let two = batch(vec![item(Some(floor_only)), item(Some(floor_only))]);
         assert_eq!(two.stated_admission().unwrap().memory_bytes, Some(18 << 30));

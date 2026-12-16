@@ -500,6 +500,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             publication: false,
             work_class: entry.work_class,
             machine_role: source.machine.role,
+            idle_fallback: Default::default(),
             hosted: None,
         });
         #[cfg(test)]
@@ -651,6 +652,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             provisioning: vec![],
             holds: vec![],
             closures: vec![],
+            transient_work: None,
         };
         for running in self.running.values().filter(|r| r.machine == id) {
             room.charge(&running.need);

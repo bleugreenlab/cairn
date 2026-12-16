@@ -1945,6 +1945,7 @@ fn vite_reservation() -> ResourceReservation {
         source: ResourceReservationSource::Declared,
         measured_peak_bytes: None,
         test_phase: None,
+        admission: Default::default(),
     }
 }
 
@@ -1957,6 +1958,7 @@ fn runner_reservation() -> ResourceReservation {
         source: ResourceReservationSource::Declared,
         measured_peak_bytes: None,
         test_phase: None,
+        admission: Default::default(),
     }
 }
 

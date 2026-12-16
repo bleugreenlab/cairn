@@ -2148,7 +2148,7 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
 #[tokio::test]
 async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() {
     use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-    let older = PeerProtocol::accept(PeerFeature::StatedAdmission.since() - 1).unwrap();
+    let older = PeerProtocol::accept(PeerFeature::ObjectPlaneMirror.since() - 1).unwrap();
     let pool = Fleet::default();
     let (_, connection) = fleet_entry("fedora", "linux", 0, &[]);
     let first = pool
@@ -2661,7 +2661,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     assert!(fenced.required_peer_features.is_empty());
     assert!(place(&connections, &fenced).unwrap().selected.is_some());
 
-    let gate = PeerFeature::StatedAdmission;
+    let gate = PeerFeature::OperatorActStop;
     let mut agent = targeted_request("linux");
     agent.required_peer_features = vec![gate];
     connections.get_mut(&id).unwrap().peer_protocol =
@@ -3188,6 +3188,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),
+        transient_work: None,
     };
     let candidates = |machines: &[&str]| {
         machines
@@ -3201,6 +3202,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
                         preference: Default::default(),
                         key: Default::default(),
                         away: false,
+                        idle_fallback: Default::default(),
                         hosted: None,
                     },
                 )
@@ -4436,6 +4438,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),
+        transient_work: None,
     };
     assert_eq!(fits(&room(0, 0), &need), Ok(()), "an idle machine takes it");
     // The rust-tests lane admitted moments earlier owes its 30.5 GiB charge;
@@ -4937,6 +4940,7 @@ async fn a_declared_concurrency_and_a_learned_lookup_are_both_on_the_record() {
         source: ResourceReservationSource::Declared,
         measured_peak_bytes: None,
         test_phase: None,
+        admission: Default::default(),
     };
     let resolved = ReservationPlan::new(db.clone(), &request, None)
         .resolve_for(
@@ -6080,6 +6084,7 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),
+            transient_work: None,
         },
     );
     let pinned = |request_id: &str, command: &str, horizon_ms: u64| {
@@ -10124,6 +10129,7 @@ fn sized_room(total_bytes: u64, free_cores: u64) -> cairn_common::executor_proto
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),
+        transient_work: None,
     }
 }
 
@@ -12760,6 +12766,7 @@ fn snapshot_aggregates_lifetime_count_and_reservations_across_executors() {
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         },
     });
     let mut second = fleet_entry("second", "linux", 0, &[]).1;
@@ -12773,6 +12780,7 @@ fn snapshot_aggregates_lifetime_count_and_reservations_across_executors() {
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         },
     });
     pool.lock_connections()
@@ -24160,10 +24168,38 @@ fn a_batch_does_not_bind_a_drained_home_or_restore_its_released_route() {
     }
 }
 
+/// cairn/9596: only a macOS machine with a memory reading, and a protocol that
+/// admits it, may take work as an idle-memory fallback; a Linux machine's
+/// kernel kills an oversized process, so it never may.
+#[test]
+fn idle_memory_fallback_is_a_macos_machine_at_the_current_protocol() {
+    use super::dispatcher::IdleFallback;
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let machine = |os: &str| {
+        let (_, mut entry) = fleet_entry_at("m", os, 0, &[], NOW);
+        Arc::make_mut(&mut entry.health).machine.memory = Measurement::measured(
+            NOW,
+            MachineMemory {
+                total_bytes: 24 * GIB,
+                available_bytes: 18 * GIB,
+            },
+        );
+        entry
+    };
+    let eligibility =
+        |entry: &ExecutorConnectionState| super::selection::idle_fallback(entry, None);
+    assert_eq!(eligibility(&machine("macos")), IdleFallback::Eligible);
+    assert_eq!(eligibility(&machine("linux")), IdleFallback::Ineligible);
+    let mut older = machine("macos");
+    older.peer_protocol =
+        PeerProtocol::accept(PeerFeature::IdleMemoryFallback.since() - 1).unwrap();
+    assert_eq!(eligibility(&older), IdleFallback::PeerTooOld);
+}
+
 /// A peer feature a batch can require of its executor, which these tests hold
 /// a job's home to.
 const BATCH_GATE: cairn_common::executor_protocol::PeerFeature =
-    cairn_common::executor_protocol::PeerFeature::StatedAdmission;
+    cairn_common::executor_protocol::PeerFeature::OperatorActStop;
 
 /// cairn/5423's specimen with fedora attached and undrained, but speaking the
 /// protocol just below what the batch relies on ([`BATCH_GATE`]).

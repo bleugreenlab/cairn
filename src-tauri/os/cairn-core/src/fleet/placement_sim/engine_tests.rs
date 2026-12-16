@@ -1,13 +1,13 @@
 use super::*;
 use serde_json::json;
 
-/// The frozen fixtures' capture era: their runner and every machine spoke protocol 197. A
+/// The frozen fixtures' capture era: their runner and every machine spoke protocol 198. A
 /// literal, never derived from the current protocol constants, so the era moves only by an edit.
 /// Replay refuses an era below the supported minimum ([`PeerProtocolEra::of`]): it cannot read an
 /// older capture faithfully once the gates that era needed are deleted. A raise of the minimum past
 /// this era therefore carries the fixtures forward to the new minimum, and the assertion below
 /// stops the build at that raise rather than leaving every replay test to fail at run time.
-pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 197;
+pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 198;
 const _: () = assert!(
     HISTORICAL_FIXTURE_PEER_PROTOCOL >= MIN_SUPPORTED_EXECUTOR_PROTOCOL,
     "the placement-sim fixtures' era is below the supported executor minimum, which replay refuses: raise HISTORICAL_FIXTURE_PEER_PROTOCOL to the new minimum"
@@ -131,6 +131,7 @@ impl PlacementPolicy for Overcommit {
                         reserve: false,
                         authorized: false,
                         shared_charge_id: None,
+                        admission: Default::default(),
                     }],
                     ..Effects::default()
                 }
@@ -1310,6 +1311,7 @@ fn counterfactual_unclassified_override_reaches_policy_and_executor_fits() {
         provisioning: vec![],
         holds: vec![],
         closures: vec![],
+        transient_work: None,
     };
     for force_classified in [false, true] {
         let need = audit::executor_need_with_options(
@@ -1807,6 +1809,7 @@ impl PlacementPolicy for OutsideCandidateSet {
                         reserve: false,
                         authorized: false,
                         shared_charge_id: None,
+                        admission: Default::default(),
                     }],
                     ..Effects::default()
                 }
@@ -2020,6 +2023,7 @@ impl PlacementPolicy for PhantomAssignments {
                     reserve: false,
                     authorized: false,
                     shared_charge_id: None,
+                    admission: Default::default(),
                 });
             }
         }

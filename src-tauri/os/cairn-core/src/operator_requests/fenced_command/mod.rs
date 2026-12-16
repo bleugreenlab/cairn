@@ -988,8 +988,9 @@ pub(crate) fn alone(
             FencedCommandAloneReason::CommandSetsJobs,
             "it sets cargo's build jobs itself".to_string(),
         ),
-        // A filed command states no admission, so no caller hold applies.
-        (AloneReason::CallerStated, ..) => return None,
+        // A filed command states no admission, and shell text never earns an
+        // idle-memory fallback, so neither hold applies.
+        (AloneReason::CallerStated | AloneReason::IdleMemoryFallback, ..) => return None,
     };
     Some(FencedCommandAlone {
         reason,

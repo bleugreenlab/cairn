@@ -84,6 +84,7 @@ fn room(full: bool) -> AnnouncedRoom {
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),
+        transient_work: None,
     }
 }
 

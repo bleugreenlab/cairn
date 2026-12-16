@@ -387,6 +387,7 @@ pub async fn spawn_workflow_process(
                     source: ResourceReservationSource::Declared,
                     measured_peak_bytes: None,
                     test_phase: None,
+                    admission: Default::default(),
                 }),
                 process: Box::new(ResidentProcessSpec {
                     preview: None,

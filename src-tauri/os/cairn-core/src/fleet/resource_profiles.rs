@@ -2825,6 +2825,7 @@ pub(super) fn cold_start_prior(
         source: ResourceReservationSource::Unmeasured,
         measured_peak_bytes: None,
         test_phase: None,
+        admission: Default::default(),
     }
 }
 
@@ -2897,6 +2898,7 @@ fn fleet_prior(
         source: ResourceReservationSource::Unmeasured,
         measured_peak_bytes: None,
         test_phase: None,
+        admission: Default::default(),
     })
 }
 
@@ -3759,6 +3761,7 @@ fn reservation_for_profile(
         },
         measured_peak_bytes: None,
         test_phase: None,
+        admission: Default::default(),
     }
 }
 
@@ -7396,6 +7399,7 @@ mod tests {
                 source: ResourceReservationSource::Unmeasured,
                 measured_peak_bytes: None,
                 test_phase: None,
+                admission: Default::default(),
             };
             for sample_count in [1, MIN_CONFIDENT_SAMPLES] {
                 let reservation = reservation_for_profile(
@@ -7431,6 +7435,7 @@ mod tests {
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         };
         for sample_count in 0..MIN_CONFIDENT_SAMPLES {
             let smaller = reservation_for_profile(
@@ -7493,6 +7498,7 @@ mod tests {
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         }
     }
 
@@ -7638,6 +7644,7 @@ mod tests {
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         };
         let profile = |upper_peak_rss_bytes| ResourceProfile {
             sample_count: 50,
@@ -7849,6 +7856,7 @@ mod tests {
                 source: ResourceReservationSource::Unmeasured,
                 measured_peak_bytes: None,
                 test_phase: None,
+                admission: Default::default(),
             },
             None,
             test_duration_context(),
@@ -7901,6 +7909,7 @@ mod tests {
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
             test_phase: None,
+            admission: Default::default(),
         };
         let resolved = resolve_reservation(
             db,

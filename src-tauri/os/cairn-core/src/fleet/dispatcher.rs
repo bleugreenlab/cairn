@@ -59,8 +59,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cairn_common::executor_protocol::{
-    fits, fits_offer, passes_protected_hold, queue_rank, AnnouncedRoom, HeadroomRoomHold, Need,
-    Precedence, QueueRank, RoomShort,
+    fits, fits_offer, passes_protected_hold, queue_rank, AdmissionMode, AnnouncedRoom,
+    HeadroomRoomHold, Need, Precedence, QueueRank, RoomShort,
 };
 use cairn_common::wire_vocabulary::CellPriority;
 
@@ -90,6 +90,10 @@ pub(crate) struct Candidate {
     /// it; it can still keep a deferred or clamped entry off a machine its
     /// key ranks ahead of, until the entry's reserve-from instant.
     pub(crate) away: bool,
+    /// Whether the machine may take the entry alone, idle, past its live
+    /// memory and memory budget when no machine fits it ordinarily
+    /// ([`AdmissionMode::IdleMemoryFallback`]).
+    pub(crate) idle_fallback: IdleFallback,
     /// The need of the work a fresh home placed here would host, when the
     /// entry is one. While the machine's announced capacity (its room with
     /// nothing running and its standing residents still charged) does not
@@ -107,6 +111,22 @@ fn hosts(capacity: &AnnouncedRoom, candidate: &Candidate) -> Result<(), RoomShor
         .hosted
         .as_ref()
         .map_or(Ok(()), |hosted| fits(capacity, hosted))
+}
+
+/// Whether a candidate machine may admit its entry as an idle-memory
+/// fallback, worked out once with the entry's needs: a fact about the
+/// machine's platform, its single-process verdict and its protocol, never a
+/// reading of its load.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum IdleFallback {
+    #[default]
+    Ineligible,
+    /// A macOS machine whose single-process verdict passed or was waived,
+    /// speaking a protocol that admits the fallback.
+    Eligible,
+    /// It would be eligible, but its executor predates the fallback: it is
+    /// never sent a marked offer, and a wait there says so.
+    PeerTooOld,
 }
 
 /// Affinities among machines whose room fits. Smaller is better. These do
@@ -227,6 +247,9 @@ pub(crate) struct Assignment {
     pub(crate) authorized: bool,
     /// Runner-local lifetime obligation; never sent as wire vocabulary.
     pub(crate) shared_charge_id: Option<u64>,
+    /// How the machine is to admit the offer: the attempt's reservation
+    /// carries it to the offer and its grant.
+    pub(crate) admission: AdmissionMode,
 }
 
 /// What a mutator decided, for the caller to carry out.
@@ -661,6 +684,81 @@ impl Dispatcher {
             .room
             .as_ref()
             .map(|announced| announced.since_unix_ms)
+    }
+
+    /// Whether `entry_id` waits on `executor_id` only for its executor to
+    /// speak the protocol that admits idle-memory fallback: the machine
+    /// would be eligible ([`IdleFallback::PeerTooOld`]), the entry does not
+    /// fit its room ordinarily, and the room, were the machine to announce
+    /// its transient work as none, would admit it as a fallback. An older
+    /// executor announces no transient work, so that much is assumed.
+    pub(crate) fn fallback_awaits_peer(
+        &self,
+        entry_id: &str,
+        executor_id: &str,
+        now_unix_ms: u64,
+    ) -> bool {
+        let Some(entry) = self.entries.get(entry_id) else {
+            return false;
+        };
+        let Some(candidate) = entry.waiting.candidates.get(executor_id) else {
+            return false;
+        };
+        let Some(announced) = self.machines.get(executor_id).and_then(|m| m.room.as_ref()) else {
+            return false;
+        };
+        if candidate.idle_fallback != IdleFallback::PeerTooOld
+            || self.fits_left(
+                entry,
+                executor_id,
+                &announced.left,
+                &candidate.need,
+                now_unix_ms,
+            )
+        {
+            return false;
+        }
+        let mut assumed = announced.left.clone();
+        assumed.transient_work.get_or_insert(0);
+        self.fits_left(
+            entry,
+            executor_id,
+            &assumed,
+            &candidate.need.as_idle_fallback(),
+            now_unix_ms,
+        )
+    }
+
+    /// The need `entry` would be offered `executor_id` at as an idle-memory
+    /// fallback, when that is the only way it fits: the candidate is
+    /// [`IdleFallback::Eligible`] and offerable, its ordinary need does not
+    /// fit what is left of the room (an ordinary fit belongs to the ordinary
+    /// tier, and is never marked), and the marked need does.
+    fn idle_fallback_need(
+        &self,
+        entry: &Entry,
+        executor_id: &str,
+        now_unix_ms: u64,
+    ) -> Option<Need> {
+        let candidate = entry.waiting.candidates.get(executor_id)?;
+        if candidate.away || candidate.idle_fallback != IdleFallback::Eligible {
+            return None;
+        }
+        let announced = self.machines.get(executor_id)?.room.as_ref()?;
+        if entry.refused_under(executor_id, announced.figures_seq)
+            || self.fits_left(
+                entry,
+                executor_id,
+                &announced.left,
+                &candidate.need,
+                now_unix_ms,
+            )
+        {
+            return None;
+        }
+        let need = candidate.need.as_idle_fallback();
+        self.fits_left(entry, executor_id, &announced.left, &need, now_unix_ms)
+            .then_some(need)
     }
 
     /// Whether `entry_id`'s need fits what is left of `executor_id`'s room at
@@ -2070,6 +2168,10 @@ impl Dispatcher {
         };
         let (generation, seq) = (machine.generation, announced.seq);
         let mut fitting = Vec::new();
+        // Entries only an idle-memory fallback here would take: a room that
+        // just became idle places them, and placing them tries every
+        // ordinary fit first.
+        let mut fallback = Vec::new();
         for entry_id in self.eligible.get(executor_id).into_iter().flatten() {
             let Some(entry) = self.entries.get(entry_id) else {
                 continue;
@@ -2097,9 +2199,15 @@ impl Dispatcher {
             ) && self.blocker(entry, executor_id, now_unix_ms).is_none()
             {
                 fitting.push((entry.waiting.rank(now_unix_ms), entry_id.clone()));
+            } else if self
+                .idle_fallback_need(entry, executor_id, now_unix_ms)
+                .is_some()
+            {
+                fallback.push((entry.waiting.rank(now_unix_ms), entry_id.clone()));
             }
         }
         fitting.sort_by(|a, b| b.cmp(a));
+        fallback.sort_by(|a, b| b.cmp(a));
         let mut effects = Effects::default();
         let mut turned = Vec::new();
         for (_, entry_id) in fitting {
@@ -2142,6 +2250,15 @@ impl Dispatcher {
         }
         for entry_id in turned {
             effects.absorb(self.place(&entry_id, now_unix_ms, admit));
+        }
+        for (_, entry_id) in fallback {
+            if self
+                .entries
+                .get(&entry_id)
+                .is_some_and(|entry| entry.standing == Standing::Waiting)
+            {
+                effects.absorb(self.place(&entry_id, now_unix_ms, admit));
+            }
         }
         effects
     }
@@ -2379,7 +2496,80 @@ impl Dispatcher {
             }
             self.turn_away(entry_id, &executor_id);
         }
+        if let Some(effects) = self.place_idle_fallback(entry_id, now_unix_ms, admit) {
+            return effects;
+        }
         self.reserve(entry_id, now_unix_ms, admit)
+    }
+
+    /// Offer an entry that fits no room ordinarily to an idle machine that
+    /// may take it alone past its memory ([`IdleFallback::Eligible`]), in the
+    /// order fitting rooms are tried. Only after every ordinary fit, and
+    /// before a hold: a fallback is placed now, never held for. `None` when
+    /// no fallback candidate is offered the entry.
+    fn place_idle_fallback(
+        &mut self,
+        entry_id: &str,
+        now_unix_ms: u64,
+        admit: &mut impl FnMut(&str, &str) -> bool,
+    ) -> Option<Effects> {
+        let entry = self.entries.get(entry_id)?;
+        if entry.standing != Standing::Waiting {
+            return None;
+        }
+        type Fallback = (
+            (bool, Reverse<Option<Option<u64>>>, bool),
+            (bool, bool, bool, bool),
+            MachineId,
+            u64,
+            u64,
+            Need,
+        );
+        let mut fallback: Vec<Fallback> = entry
+            .waiting
+            .candidates
+            .iter()
+            .filter_map(|(executor_id, candidate)| {
+                let need = self.idle_fallback_need(entry, executor_id, now_unix_ms)?;
+                let machine = self.machines.get(executor_id)?;
+                Some((
+                    candidate.key.order(),
+                    (
+                        candidate.preference.restart_demoted,
+                        !candidate.preference.role_affinity,
+                        !candidate.preference.scratch_holder,
+                        !candidate.warm,
+                    ),
+                    executor_id.clone(),
+                    machine.generation,
+                    machine.room.as_ref()?.seq,
+                    need,
+                ))
+            })
+            .collect();
+        self.work.fit_evaluations += fallback.len() as u64;
+        fallback.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (_, _, executor_id, generation, seq, need) in fallback {
+            if self
+                .blocker(&self.entries[entry_id], &executor_id, now_unix_ms)
+                .is_some()
+            {
+                continue;
+            }
+            if admit(entry_id, &executor_id) {
+                return Some(self.assign(
+                    entry_id,
+                    &executor_id,
+                    generation,
+                    seq,
+                    &need,
+                    false,
+                    now_unix_ms,
+                ));
+            }
+            self.turn_away(entry_id, &executor_id);
+        }
+        None
     }
 
     /// Hold room for an entitled entry that fits no room. The machine that
@@ -2639,6 +2829,7 @@ impl Dispatcher {
             reserve,
             authorized,
             shared_charge_id,
+            admission: need.admission,
         });
         effects
     }
@@ -2787,7 +2978,10 @@ impl Dispatcher {
                     && !self.hold_yields_on(entry, executor_id, now_unix_ms)
                     && fits(&announced.room.drained(), &candidate.need).is_ok()
                     && hosts(&announced.capacity, candidate).is_ok();
-                let fits = self.fits_left(entry, executor_id, left, &candidate.need, now_unix_ms);
+                let fits = self.fits_left(entry, executor_id, left, &candidate.need, now_unix_ms)
+                    || self
+                        .idle_fallback_need(entry, executor_id, now_unix_ms)
+                        .is_some();
                 // The named exception: the machine refused twice under these
                 // figures with no claim between and keeps the second share,
                 // so it is owed nothing more until it announces.
@@ -2966,6 +3160,7 @@ mod tests {
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),
+            transient_work: None,
         }
     }
 
@@ -3008,6 +3203,7 @@ mod tests {
                             preference: Preference::default(),
                             key: HardKey::default(),
                             away: false,
+                            idle_fallback: Default::default(),
                             hosted: None,
                         },
                     )
@@ -3489,6 +3685,7 @@ mod tests {
                     warm: false,
                     key: HardKey::default(),
                     away: false,
+                    idle_fallback: IdleFallback::Ineligible,
                     executor_id: name,
                     scratch_holder_executor_id: None,
                     publication: false,
@@ -3627,6 +3824,166 @@ mod tests {
             .iter()
             .map(|assignment| assignment.entry_id.as_str())
             .collect()
+    }
+
+    /// cairn/9596's Mac: 24 GiB, 18 GiB available, a planning budget of 85%
+    /// of the machine, and no transient work.
+    fn idle_mac() -> AnnouncedRoom {
+        let mut mac = room(12, 24);
+        mac.memory.as_mut().unwrap().available_bytes = 18 * GIB;
+        mac.memory_budget = Some(Allowance {
+            limit: 24 * GIB * 85 / 100,
+            committed: 0,
+        });
+        mac.transient_work = Some(0);
+        mac
+    }
+
+    fn need_bytes(memory_bytes: u64) -> Need {
+        Need::of(
+            &ResourceReservation {
+                memory_bytes,
+                disk_growth_bytes: GIB,
+                concurrency_units: 4,
+                source: ResourceReservationSource::Learned,
+                ..ResourceReservation::default()
+            },
+            CellCommandClass::Other,
+            cairn_common::wire_vocabulary::CellAdmissionKind::Command,
+            false,
+            PipeFloorWork::Process,
+            true,
+            None,
+            CompileSlots::of(8),
+        )
+    }
+
+    /// An entry needing `bytes` on `machines`, `mac` among them.
+    fn on_mac(id: usize, machines: &[&str], bytes: u64, mac: IdleFallback) -> Waiting {
+        let mut entry = waiting(id, machines, &need_bytes(bytes));
+        entry.candidates.get_mut("mac").unwrap().idle_fallback = mac;
+        entry
+    }
+
+    const INCIDENT: u64 = 199 * GIB / 10;
+    const SECOND_RUN: u64 = 22 * GIB;
+
+    fn mac_dispatcher(rooms: &[(&str, AnnouncedRoom)]) -> Dispatcher {
+        let mut d = Dispatcher::default();
+        for (id, room) in rooms {
+            d.attach(id, 1);
+            d.set_room(id, 1, 1, room.clone(), 0, &mut yes());
+        }
+        d
+    }
+
+    #[test]
+    fn a_sole_idle_mac_is_offered_work_past_its_memory_alone() {
+        for bytes in [INCIDENT, SECOND_RUN] {
+            let mut d = mac_dispatcher(&[("mac", idle_mac())]);
+            let placed = d.enqueue(
+                on_mac(0, &["mac"], bytes, IdleFallback::Eligible),
+                0,
+                &mut yes(),
+            );
+            assert_eq!(offered(&placed), ["e0"]);
+            assert_eq!(
+                placed.assigned[0].admission,
+                AdmissionMode::IdleMemoryFallback
+            );
+            // Its whole charge and its hold are taken at once: nothing joins it.
+            let small = d.enqueue(
+                on_mac(1, &["mac"], GIB, IdleFallback::Eligible),
+                0,
+                &mut yes(),
+            );
+            assert!(small.assigned.is_empty());
+            assert!(matches!(
+                d.shortfall("e1", "mac", 0),
+                Some(Err(RoomShort::Memory(_)))
+            ));
+            assert!(d.stranded(0).is_empty());
+        }
+        // Work that fits is never marked, whatever the machine supports.
+        let mut d = mac_dispatcher(&[("mac", idle_mac())]);
+        let placed = d.enqueue(
+            on_mac(0, &["mac"], 4 * GIB, IdleFallback::Eligible),
+            0,
+            &mut yes(),
+        );
+        assert_eq!(placed.assigned[0].admission, AdmissionMode::Ordinary);
+    }
+
+    #[test]
+    fn a_room_that_fits_beats_an_idle_mac_fallback() {
+        for bytes in [INCIDENT, SECOND_RUN] {
+            let mut d = mac_dispatcher(&[("mac", idle_mac()), ("studio", room(32, 96))]);
+            let mut entry = on_mac(0, &["mac", "studio"], bytes, IdleFallback::Eligible);
+            entry
+                .candidates
+                .get_mut("mac")
+                .unwrap()
+                .preference
+                .role_affinity = true;
+            let placed = d.enqueue(entry, 0, &mut yes());
+            assert_eq!(placed.assigned[0].executor_id, "studio");
+            assert_eq!(placed.assigned[0].admission, AdmissionMode::Ordinary);
+        }
+        // Turned away from the room that fits at its final look, the entry
+        // falls back to the idle Mac.
+        let mut d = mac_dispatcher(&[("mac", idle_mac()), ("studio", room(32, 96))]);
+        let entry = on_mac(0, &["mac", "studio"], INCIDENT, IdleFallback::Eligible);
+        let placed = d.enqueue(entry, 0, &mut |_: &str, machine: &str| machine != "studio");
+        assert_eq!(placed.assigned[0].executor_id, "mac");
+        assert_eq!(
+            placed.assigned[0].admission,
+            AdmissionMode::IdleMemoryFallback
+        );
+        // So does one whose larger machine is busy now.
+        let mut busy = room(32, 96);
+        busy.memory.as_mut().unwrap().available_bytes = 10 * GIB;
+        let mut d = mac_dispatcher(&[("mac", idle_mac()), ("studio", busy)]);
+        let entry = on_mac(0, &["mac", "studio"], INCIDENT, IdleFallback::Eligible);
+        let placed = d.enqueue(entry, 0, &mut yes());
+        assert_eq!(placed.assigned[0].executor_id, "mac");
+    }
+
+    #[test]
+    fn an_idle_announcement_offers_work_only_a_fallback_takes() {
+        let mut busy = idle_mac();
+        busy.transient_work = Some(1);
+        let mut d = mac_dispatcher(&[("mac", busy)]);
+        let parked = d.enqueue(
+            on_mac(0, &["mac"], INCIDENT, IdleFallback::Eligible),
+            0,
+            &mut yes(),
+        );
+        assert!(parked.assigned.is_empty());
+        let woken = d.set_room("mac", 1, 2, idle_mac(), 0, &mut yes());
+        assert_eq!(offered(&woken), ["e0"]);
+        assert_eq!(
+            woken.assigned[0].admission,
+            AdmissionMode::IdleMemoryFallback
+        );
+    }
+
+    #[test]
+    fn an_outdated_mac_is_never_offered_a_fallback_and_says_why() {
+        let mut d = mac_dispatcher(&[("mac", idle_mac())]);
+        let parked = d.enqueue(
+            on_mac(0, &["mac"], INCIDENT, IdleFallback::PeerTooOld),
+            0,
+            &mut yes(),
+        );
+        assert!(parked.assigned.is_empty());
+        assert!(d.fallback_awaits_peer("e0", "mac", 0));
+        // It still takes ordinary work that fits.
+        let small = d.enqueue(
+            on_mac(1, &["mac"], 4 * GIB, IdleFallback::PeerTooOld),
+            0,
+            &mut yes(),
+        );
+        assert_eq!(small.assigned[0].admission, AdmissionMode::Ordinary);
     }
 
     /// `room`, net of a protected hold for entry `entry` needing `need`, as
@@ -4775,6 +5132,7 @@ mod tests {
                 clamped: rng.gen_bool(0.2),
             },
             away: rng.gen_bool(0.1),
+            idle_fallback: Default::default(),
             hosted: None,
         }
     }

@@ -62,6 +62,7 @@ fn room(free_cores: u64, available_gib: u64) -> AnnouncedRoom {
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),
+        transient_work: None,
     }
 }
 
@@ -210,6 +211,7 @@ async fn wait_for_a_machine(
             attempt.resource_reservation = resolved.reservation;
             attempt.learned_estimate = resolved.learned_estimate;
         }
+        attempt.resource_reservation.admission = placement.admission;
         match fleet
             .offer_once(
                 &entry_id,

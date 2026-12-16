@@ -13583,6 +13583,7 @@ pub(crate) mod tests {
                     source: ResourceReservationSource::Learned,
                     measured_peak_bytes: None,
                     test_phase: None,
+                    admission: Default::default(),
                 },
                 reservation_rationale: ReservationRationale {
                     stated_admission: None,

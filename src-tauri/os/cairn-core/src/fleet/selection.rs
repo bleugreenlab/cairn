@@ -342,6 +342,9 @@ pub(super) struct Placement {
     /// Set when the dispatcher assigned this to hold room for aged work that
     /// fits no announced room (tenet 1444): the offer carries it.
     pub(super) headroom: Option<cairn_common::executor_protocol::HeadroomAuthorization>,
+    /// How the machine is to admit the attempt, set on its reservation so
+    /// the offer and its grant carry it.
+    pub(super) admission: cairn_common::executor_protocol::AdmissionMode,
 }
 
 /// Work placed on a machine whose single-request share its measured memory
@@ -2919,6 +2922,45 @@ pub(super) fn process_fit(
         ),
         kernel_kills_for_memory(&entry.advertisement.capabilities.os),
     )
+}
+
+/// Whether `entry` may admit work as an idle-memory fallback
+/// ([`cairn_common::executor_protocol::AdmissionMode::IdleMemoryFallback`]):
+/// a machine whose kernel does not kill for memory (macOS), with a memory
+/// total read, and whose single-process verdict for the work passed or was
+/// waived for having no memory killer or an unattributed peak. A deferred or
+/// refused verdict never qualifies. An executor that predates the fallback is
+/// [`IdleFallback::PeerTooOld`], never offered it.
+pub(super) fn idle_fallback(
+    entry: &ExecutorConnectionState,
+    reservation: Option<&resource_profiles::ResolvedResourceProfile>,
+) -> super::dispatcher::IdleFallback {
+    use super::dispatcher::IdleFallback;
+    use cairn_common::executor_protocol::{PeerFeature, ProcessFitWaiverReason};
+    if kernel_kills_for_memory(&entry.advertisement.capabilities.os)
+        || entry.health.machine.memory.value().is_none()
+    {
+        return IdleFallback::Ineligible;
+    }
+    let verdict = reservation.and_then(|resolved| process_fit(&resolved.process_evidence, entry));
+    let passes = match verdict {
+        None => true,
+        Some(ProcessFit::Waived(waiver)) => matches!(
+            waiver.reason,
+            ProcessFitWaiverReason::NoMemoryKiller | ProcessFitWaiverReason::UnattributedPeak
+        ),
+        Some(ProcessFit::Deferred(_) | ProcessFit::Refused(_)) => false,
+    };
+    if !passes {
+        IdleFallback::Ineligible
+    } else if entry
+        .peer_protocol
+        .supports(PeerFeature::IdleMemoryFallback)
+    {
+        IdleFallback::Eligible
+    } else {
+        IdleFallback::PeerTooOld
+    }
 }
 
 /// The memory bound a connected machine's executor unit enforces, when it

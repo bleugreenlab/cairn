@@ -4298,6 +4298,7 @@ impl Fleet {
                 mut decision,
                 above_ceiling,
                 headroom,
+                admission,
             } = match tokio::select! {
                 biased;
                 stopped_at = self.runner_stop.stopped() => {
@@ -4357,6 +4358,9 @@ impl Fleet {
                 attempt_request.resource_reservation = resolved.reservation;
                 attempt_request.learned_estimate = resolved.learned_estimate;
             }
+            // The mode the dispatcher assigned under, on the reservation the
+            // offer and its grant both carry; never a caller's to set.
+            attempt_request.resource_reservation.admission = admission;
             if !selected.colocated {
                 let identity = attempt_request.repository.identity();
                 attempt_request.repository = RepositoryLocator::ManagedObjects {

@@ -1331,6 +1331,7 @@ async fn run_launch_session_from(
                     source: ResourceReservationSource::Declared,
                     measured_peak_bytes: None,
                     test_phase: None,
+                    admission: Default::default(),
                 }),
                 process: Box::new(ResidentProcessSpec {
                     preview: None,

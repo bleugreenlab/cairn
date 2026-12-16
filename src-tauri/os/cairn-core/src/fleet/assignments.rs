@@ -60,6 +60,7 @@ pub(super) struct CandidateInputs<'a> {
     pub(super) warm: bool,
     pub(super) key: HardKey,
     pub(super) away: bool,
+    pub(super) idle_fallback: super::dispatcher::IdleFallback,
     pub(super) executor_id: &'a str,
     pub(super) scratch_holder_executor_id: Option<&'a str>,
     pub(super) publication: bool,
@@ -95,6 +96,7 @@ pub(super) fn assemble_candidate(input: CandidateInputs<'_>) -> Candidate {
         },
         key: input.key,
         away: input.away,
+        idle_fallback: input.idle_fallback,
         // Judged as the hosted work's own command, never as interactive: an
         // interactive need that compiles nothing fits before capacity is read.
         hosted: input.hosted.map(|hosted| {
@@ -617,6 +619,12 @@ fn account_rows(
                                         }
                                         None => needs,
                                     };
+                                    let needs =
+                                        if core.fallback_awaits_peer(entry_id, executor_id, now) {
+                                            format!("{needs}; {}", fallback_awaits_peer_words())
+                                        } else {
+                                            needs
+                                        };
                                     CheckCandidateStatus::NoRoomFits {
                                         needs,
                                         never_fits,
@@ -1622,6 +1630,7 @@ impl Fleet {
                 &offered_repository(request, machine.colocated),
                 resident_here,
             );
+            let idle_fallback = super::selection::idle_fallback(machine, resolved.as_ref());
             figured.candidates.insert(
                 executor_id.clone(),
                 assemble_candidate(CandidateInputs {
@@ -1655,6 +1664,7 @@ impl Fleet {
                         },
                     ),
                     away: *away,
+                    idle_fallback,
                     executor_id: executor_id.as_str(),
                     scratch_holder_executor_id: request
                         .scratch_sync
@@ -2379,6 +2389,7 @@ impl Fleet {
             rejected,
         );
         Some(Placement {
+            admission: assignment.admission,
             shared_charge_id: assignment.shared_charge_id,
             selected,
             reservation: resolved,
@@ -3214,6 +3225,17 @@ pub struct ParkedRequest {
     pub waits_for: Option<String>,
 }
 
+/// What a wait adds when an idle-memory fallback would take the work on a
+/// machine whose executor predates it ([`Dispatcher::fallback_awaits_peer`]).
+fn fallback_awaits_peer_words() -> String {
+    let feature = cairn_common::executor_protocol::PeerFeature::IdleMemoryFallback;
+    format!(
+        "idle, this machine would take it alone past its memory, but its executor must speak v{} for {}",
+        feature.since(),
+        feature.describe()
+    )
+}
+
 /// Why a waiting entry is not offered a machine it may run on.
 enum KeptOff {
     /// In words: what the room is short of, or what refused it there.
@@ -3253,11 +3275,14 @@ fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> O
                 return Some(KeptOff::Short(standing_words(&never, judged, &capacity)));
             }
         }
-        return Some(KeptOff::Short(describe_room_short(
-            &short,
-            &candidate.need,
-            left,
-        )));
+        let words = describe_room_short(&short, &candidate.need, left);
+        return Some(KeptOff::Short(
+            if core.fallback_awaits_peer(entry_id, executor_id, now) {
+                format!("{words}; {}", fallback_awaits_peer_words())
+            } else {
+                words
+            },
+        ));
     }
     core.held_off_by(entry_id, executor_id, now)
         .map(|better| KeptOff::Behind(better.to_string()))
@@ -3512,6 +3537,7 @@ mod room_short_tests {
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),
+            transient_work: None,
         }
     }
 
@@ -3531,6 +3557,7 @@ mod room_short_tests {
             needs_build_volume: false,
             provisions: None,
             companion_group: None,
+            admission: Default::default(),
         }
     }
 
@@ -3731,6 +3758,7 @@ mod candidate_assembly_tests {
             provisioning: vec![],
             holds: vec![],
             closures: vec![],
+            transient_work: None,
         };
         // These are already resolved charges, including a possible class prior.
         // Assembly must not run resolution again or reduce a recorded charge. The
@@ -3762,6 +3790,7 @@ mod candidate_assembly_tests {
                     publication: false,
                     work_class: PlacementWorkClass::ReviewChecks,
                     machine_role: MachineRole::General,
+                    idle_fallback: Default::default(),
                     hosted: None,
                 });
                 let expected = Need::of(
@@ -3876,6 +3905,7 @@ mod candidate_assembly_tests {
                         publication,
                         work_class: class,
                         machine_role: role,
+                        idle_fallback: Default::default(),
                         hosted: None,
                     });
                     let expected = Candidate {
@@ -3897,6 +3927,7 @@ mod candidate_assembly_tests {
                         },
                         key,
                         away,
+                        idle_fallback: Default::default(),
                         hosted: None,
                     };
                     // Exhaustive destructuring also makes a new candidate field
@@ -3907,8 +3938,10 @@ mod candidate_assembly_tests {
                         preference,
                         key,
                         away,
+                        idle_fallback,
                         hosted,
                     } = actual;
+                    assert_eq!(idle_fallback, expected.idle_fallback);
                     assert_eq!(hosted, expected.hosted);
                     assert_eq!(need, expected.need);
                     assert_eq!(warm, expected.warm);
@@ -3973,6 +4006,7 @@ mod parked_tests {
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),
+            transient_work: None,
         }
     }
 
@@ -4038,6 +4072,7 @@ mod parked_tests {
                     preference: Default::default(),
                     key: Default::default(),
                     away: false,
+                    idle_fallback: Default::default(),
                     hosted: None,
                 },
             )]

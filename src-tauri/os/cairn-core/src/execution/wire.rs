@@ -416,6 +416,7 @@ pub(crate) fn declared_check_reservation(
         source: ResourceReservationSource::Declared,
         measured_peak_bytes: None,
         test_phase: None,
+        admission: Default::default(),
     }
 }
 
