@@ -727,11 +727,11 @@ async fn red_pair(
         .clone();
     assert_eq!(
         queue::batch_members(db(fx), &probe.id).await.unwrap(),
-        [b.clone()]
+        std::slice::from_ref(&b)
     );
     assert_eq!(
         queue::batch_members(db(fx), &survivor.id).await.unwrap(),
-        [a.clone()]
+        std::slice::from_ref(&a)
     );
     (a, b, parent, survivor, probe)
 }
