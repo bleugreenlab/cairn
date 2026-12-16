@@ -3262,7 +3262,10 @@ fn is_routine_placement(decision: &PlacementDecision) -> bool {
         PlacementOutcome::Selected(selection)
             if matches!(
                 selection.reason,
-                PlacementReason::Pinned | PlacementReason::ColocatedHome | PlacementReason::OnlyCandidate
+                PlacementReason::Pinned
+                    | PlacementReason::Warm
+                    | PlacementReason::ColocatedHome
+                    | PlacementReason::OnlyCandidate
             )
     )
 }
@@ -5395,6 +5398,13 @@ fn placement_ask(decision: &PlacementDecision) -> String {
         .as_ref()
         .filter(|selector| !selector.is_empty());
     match (selector, &decision.pinned_executor_id) {
+        (Some(selector), Some(_)) if decision.pin_warmth => format!(
+            "{}, preferring the machine holding its working tree",
+            selector.describe()
+        ),
+        (None, Some(_)) if decision.pin_warmth => {
+            "any executor, preferring the machine holding its working tree".to_string()
+        }
         (Some(selector), Some(_)) => format!(
             "pinned to the machine holding its working tree, and {}",
             selector.describe()
@@ -13530,6 +13540,7 @@ pub(crate) mod tests {
             mobility: PlacementMobility::SpillEligible,
             selector: None,
             pinned_executor_id: None,
+            pin_warmth: false,
             unpinned_winner: None,
             binding: Vec::new(),
             binding_elided: 0,

@@ -526,6 +526,12 @@ pub(crate) struct PinnedPlacement {
     /// (its selector, fence and verdict platforms) and are rejected only
     /// because the work is pinned elsewhere, in executor-id order.
     pub(crate) passed_over: Vec<String>,
+    /// What binds the work to the pinned machine, when its caller said
+    /// (`terminal `dev` is running in this job's working tree`).
+    pub(crate) binding: Option<String>,
+    /// The pin is only warmth: the work is released to another machine
+    /// whenever the pinned one cannot take it and another can.
+    pub(crate) warmth: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

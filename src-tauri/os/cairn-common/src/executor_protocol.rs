@@ -7228,7 +7228,7 @@ pub struct LearnedResourceEstimate {
 /// cairn/4931 adds runner-side placement vocabulary without a bump.
 /// [`MemoryCeiling`] and [`PlacementSelection::memory_ceiling`],
 /// [`PlacementRejectionReason::ExceedsMemoryCeiling`],
-/// [`CellUnavailableReason::HomeCannotHold`], and
+/// `CellUnavailableReason::HomeCannotHold` (since widened, cairn/9642), and
 /// [`RemoteConnectionPhase::EnvironmentEvicted`] are produced by the runner
 /// alone and read only by its own surfaces: no executor build constructs,
 /// decodes, or matches any of them, and nothing the runner sends an executor
@@ -12094,6 +12094,15 @@ pub struct LearnedResourceEstimate {
 /// its machine as the same `Cancel` frame, and an older executor is simply
 /// told to cancel fewer requests.
 ///
+/// cairn/9642 does not move the number. [`CellRequest::pin_basis`]
+/// ([`PinBasis`]) says whether a run batch's pin binds or is only warmth, and
+/// `CellUnavailableReason::HomeCannotHold`, which nothing produced, becomes
+/// [`CellUnavailableReason::HomeCannotPlace`] with a [`HomeShortfall`]. The
+/// field is `#[serde(skip)]` and the reason is produced and read by the
+/// runner's placement alone, so nothing new crosses the link: a released
+/// batch reaches its machine as an ordinary unpinned attempt with no
+/// residency fence, a shape every executor version already runs.
+///
 /// Version 206 (cairn/9596) lets an idle macOS machine take one request
 /// whose whole memory charge is more than its live available memory or its
 /// memory planning budget, when no machine fits the request ordinarily.
@@ -15624,6 +15633,12 @@ pub struct CellRequest {
     /// placement. Runner-side only for the same reason as [`Self::scratch_sync`].
     #[serde(skip)]
     pub home_affinity: Option<HomeAffinity>,
+    /// Why [`Self::pinned_executor_id`] is set. `None` is a pin that binds for
+    /// a reason its caller does not state (a residency acquisition, a check
+    /// lane, a service). Runner-side only for the same reason as
+    /// [`Self::scratch_sync`].
+    #[serde(skip)]
+    pub pin_basis: Option<PinBasis>,
     /// Set when this request is a publication leg, with what custody it
     /// needs. Runner-side only for the same reason as [`Self::scratch_sync`]:
     /// the leg still travels as a `reviewChecks` batch, and placement alone
@@ -15736,6 +15751,33 @@ const OFF_RUNNER_PLATFORM_MS: u64 = 120_000;
 /// platform and the machine that last held the home. An affinity, never a
 /// filter: every machine stays selectable, and one that is the only candidate
 /// takes the home whatever it costs.
+/// Why a run batch's attempt is pinned to a machine (tenet 1395).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinBasis {
+    /// The pin binds: the batch waits for that machine. `by` is what a waiting
+    /// line or refusal names ("terminal `dev` is running in this job's
+    /// working tree", "this batch's `executor` names it").
+    Bound { by: String },
+    /// The machine is only where the work is warm. Placement prefers it while
+    /// it can take the work, and releases the work to a machine that can
+    /// whenever it cannot ([`CellUnavailableReason::HomeCannotPlace`]).
+    Warmth,
+}
+
+impl PinBasis {
+    pub fn is_warmth(basis: Option<&Self>) -> bool {
+        matches!(basis, Some(Self::Warmth))
+    }
+
+    /// What binds the pin, when something stated does.
+    pub fn binding(basis: Option<&Self>) -> Option<&str> {
+        match basis {
+            Some(Self::Bound { by }) => Some(by),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeAffinity {
     pub runner_os: String,
@@ -20079,20 +20121,21 @@ pub enum CellUnavailableReason {
         reason: AdmissionRejectionReason,
     },
     ObjectInfrastructure(ObjectInfrastructureStage),
-    /// Pinned to its job's execution home, and that machine can never hold
-    /// this work's measured memory demand while another usable machine can.
-    /// Refused at once rather than queued, because the home would only run it
-    /// into its own memory limit. `alternative_executor_id` is where placement
-    /// would put it with the pin lifted, so the caller can run it there from
-    /// the branch head and leave the environment where it is.
+    /// Pinned to its job's execution home only for warmth
+    /// ([`PinBasis::Warmth`]), and on a dispatch pass that machine could not
+    /// take the work while another could. Released at once rather than held,
+    /// because nothing binds the work there. `alternative_executor_id` is the
+    /// machine placement ranked best among those that can, so the caller can
+    /// run it there from the branch head and leave the environment where it
+    /// is.
     ///
     /// Emitted by the runner's placement alone; no executor produces or reads
     /// it.
-    HomeCannotHold {
+    HomeCannotPlace {
         home: String,
-        ceiling: MemoryCeiling,
         alternative_executor_id: String,
         alternative_executor_name: String,
+        shortfall: HomeShortfall,
     },
     /// The runner began shutting down while this request was waiting to be
     /// placed, offered, or running, and withdrew it. Neither the machine it was
@@ -28018,6 +28061,10 @@ pub struct PlacementDecision {
     /// Where the work already lived, when it already lived somewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_executor_id: Option<String>,
+    /// The pin is only warmth ([`PinBasis::Warmth`]): the work prefers that
+    /// machine and is released to another whenever it cannot take it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pin_warmth: bool,
     /// Where the same batch would have landed if its execution-home constraints
     /// were replaced by transferable, spill-eligible placement. This is a
     /// shadow decision only: dispatch still follows `outcome`.
@@ -28236,6 +28283,9 @@ pub struct PlacementSelection {
 pub enum PlacementReason {
     /// The work already lives here. Policy chose nothing.
     Pinned,
+    /// The work is warm here and nothing binds it: this machine could take
+    /// it, so it was preferred over every other that could (tenet 1395).
+    Warm,
     /// Conservative untargeted work runs on the executor holding the runner's
     /// own checkout.
     ColocatedHome,
@@ -28271,6 +28321,7 @@ impl PlacementReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pinned => "pinned",
+            Self::Warm => "warm",
             Self::ColocatedHome => "colocatedHome",
             Self::OnlyCandidate => "onlyCandidate",
             Self::PredictedEarliestVerdict => "predictedEarliestVerdict",
@@ -29654,6 +29705,38 @@ pub struct PlacementRejection {
 /// work forever. A kill is the exception the quarantine cannot see past: when
 /// the kernel killed the command here for memory, [`Self::killed_here`] says so
 /// and the estimate is the floor that kill proved.
+/// Why a home could not take a warmth-pinned request
+/// ([`CellUnavailableReason::HomeCannotPlace`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HomeShortfall {
+    /// The home can never hold this work's measured memory. It holds for every
+    /// later attempt of the same work: a machine's size does not change.
+    Ceiling(MemoryCeiling),
+    /// The home cannot take the work on this pass, in placement's own words:
+    /// room short, drained or updating, braked, leased whole, or its link
+    /// stale or gone. It holds for one attempt only.
+    Unavailable(String),
+}
+
+impl HomeShortfall {
+    /// The sentence a result reads: why the home could not take the work.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Ceiling(ceiling) => ceiling.describe(),
+            Self::Unavailable(sentence) => sentence.clone(),
+        }
+    }
+
+    /// The stored label: `ceiling` or `unavailable`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ceiling(_) => "ceiling",
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryCeiling {
@@ -36733,6 +36816,7 @@ mod tests {
             mobility: PlacementMobility::SpillEligible,
             selector: None,
             pinned_executor_id: None,
+            pin_warmth: false,
             unpinned_winner: None,
             binding: Vec::new(),
             binding_elided: 0,
@@ -36893,6 +36977,7 @@ mod tests {
             },
             learned_estimate: None,
             scratch_sync: None,
+            pin_basis: None,
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),

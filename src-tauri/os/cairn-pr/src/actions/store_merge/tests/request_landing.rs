@@ -109,6 +109,7 @@ fn request_delta(
         resource_reservation: Default::default(),
         learned_estimate: None,
         scratch_sync: None,
+        pin_basis: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),

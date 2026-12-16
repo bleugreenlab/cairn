@@ -448,7 +448,7 @@ pub(super) fn no_start(reason: &cairn_common::executor_protocol::CellUnavailable
         }
         // The pinned machine can never hold the work's measured memory: the
         // pin, not the fleet, is what left no machine to run it on.
-        CellUnavailableReason::HomeCannotHold { .. } => Substrate(Shape::NoMachine),
+        CellUnavailableReason::HomeCannotPlace { .. } => Substrate(Shape::NoMachine),
         // The runner withdrew the work because the runner itself was stopping.
         // That is Cairn ending the check, not a machine lost or missing, and
         // not a substrate failure either: charged to the substrate, a runner

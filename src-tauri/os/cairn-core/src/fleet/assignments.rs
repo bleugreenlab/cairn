@@ -123,6 +123,83 @@ pub(super) enum Delivery {
     /// doing with it then, worked out before the dispatcher let it go, for
     /// the refusal's record.
     Expired(Vec<PlacementRejection>),
+    /// The entry was pinned to its home only for warmth, its home could not
+    /// take it, and `executor_id` can: it has left the dispatcher.
+    Released {
+        home: String,
+        executor_id: String,
+        executor_name: String,
+        shortfall: cairn_common::executor_protocol::HomeShortfall,
+    },
+}
+
+/// The form a warmth-pinned request is figured and admitted in: its pin
+/// lifted and free to move, so every machine that could take it is a
+/// candidate it may be released to. `None` for any other request.
+pub(super) fn release_form(request: &CellRequest) -> Option<CellRequest> {
+    request.pinned_executor_id.as_ref()?;
+    if !cairn_common::executor_protocol::PinBasis::is_warmth(request.pin_basis.as_ref()) {
+        return None;
+    }
+    let mut released = request.clone();
+    released.pinned_executor_id = None;
+    released.pin_basis = None;
+    released.placement_mobility = PlacementMobility::SpillEligible;
+    Some(released)
+}
+
+/// Why a warmth-pinned entry's home could not take it on the pass that
+/// released it, in the words its account row would have used.
+fn home_shortfall(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    core: &Dispatcher,
+    pending: &Pending,
+    home: &str,
+    release: &super::dispatcher::Unpinned,
+    now: u64,
+) -> cairn_common::executor_protocol::HomeShortfall {
+    use cairn_common::executor_protocol::HomeShortfall;
+    if release.home_clamped {
+        if let Some(ceiling) = pending
+            .resolved
+            .get(home)
+            .and_then(|resolved| resolved.memory_fit.ceiling())
+        {
+            return HomeShortfall::Ceiling(ceiling);
+        }
+    }
+    let Some(machine) = connections.get(home) else {
+        return HomeShortfall::Unavailable(format!("{home} is not connected"));
+    };
+    let name = executor_public_name(machine);
+    if let Some(excluded) = pending
+        .excluded
+        .iter()
+        .find(|rejection| rejection.executor_id == home)
+    {
+        return HomeShortfall::Unavailable(format!("{name}: {}", excluded.reason.describe()));
+    }
+    match candidate_rejection(machine, PlacementScope::of(&pending.request), now) {
+        Some(reason) if away_for_now(&reason) => {
+            return HomeShortfall::Unavailable(drain_sentence(&name, &machine.drain_blockers));
+        }
+        Some(reason) => {
+            return HomeShortfall::Unavailable(format!("{name}: {}", reason.describe()));
+        }
+        None => {}
+    }
+    HomeShortfall::Unavailable(match (core.room(home), release.home_need.as_ref()) {
+        (None, _) => format!("{name} has announced no room since it attached"),
+        (Some((_, _, left)), Some(need)) => match cairn_common::executor_protocol::fits(left, need)
+        {
+            Err(short) => format!(
+                "no room on {name} fits it: needs {}",
+                describe_room_short(&short, need, left)
+            ),
+            Ok(()) => format!("{name} turned it away on this pass"),
+        },
+        (Some(_), None) => format!("{name} cannot take it now"),
+    })
 }
 
 /// One waiting entry's side of the dispatcher: what `admit` and the offer
@@ -146,6 +223,9 @@ struct Pending {
     /// memory-kill exclusion among them), as last figured. They are named in
     /// the why-queued account and in the decision records.
     excluded: Vec<PlacementRejection>,
+    /// The machine the request is pinned to only for warmth
+    /// ([`super::dispatcher::Waiting::warm_home`]).
+    warm_home: Option<String>,
     deliveries: mpsc::UnboundedSender<Delivery>,
 }
 
@@ -938,7 +1018,13 @@ fn admit_pair(
     else {
         return false;
     };
-    let scope = PlacementScope::of(&pending.request);
+    // A warmth-pinned entry may be released to any machine that could take
+    // it with the pin lifted; its home is judged the same way.
+    let released = pending
+        .warm_home
+        .as_ref()
+        .and_then(|_| release_form(&pending.request));
+    let scope = PlacementScope::of(released.as_ref().unwrap_or(&pending.request));
     if candidate_rejection(machine, scope, now_unix_ms).is_some() {
         refused_on.push(executor_id.to_string());
         return false;
@@ -1028,6 +1114,31 @@ fn carry_out(
             .shared_memory
             .release_headroom(&entry_id, &executor_id, generation);
         release_headroom(connections, &entry_id, &executor_id, Some(generation));
+    }
+    for release in effects.unpinned {
+        let Some(pending) = placing.pending.remove(&release.entry_id) else {
+            continue;
+        };
+        let home = pending.warm_home.clone().unwrap_or_default();
+        let shortfall = home_shortfall(
+            connections,
+            &placing.core,
+            &pending,
+            &home,
+            &release,
+            unix_time_ms(),
+        );
+        let name_of = |id: &str| {
+            connections
+                .get(id)
+                .map_or_else(|| id.to_string(), executor_public_name)
+        };
+        let _ = pending.deliveries.send(Delivery::Released {
+            home: name_of(&home),
+            executor_name: name_of(&release.executor_id),
+            executor_id: release.executor_id,
+            shortfall,
+        });
     }
     gone
 }
@@ -1481,6 +1592,11 @@ impl Fleet {
         hosted_work: Option<&HostedWork>,
         only: Option<&str>,
     ) -> Figured {
+        // A warmth pin is a preference among the machines that could take
+        // the work, so they are all figured; the dispatcher keeps the home
+        // first.
+        let released = release_form(request);
+        let request = released.as_ref().unwrap_or(request);
         let now = unix_time_ms();
         let identity = (request.request_id.clone(), request.attempt_id.clone());
         let lane = preference_inputs::cadence_lane(&self.purposes.lock().unwrap(), &identity);
@@ -2027,7 +2143,10 @@ impl Fleet {
                 .await;
             let stamp = plan.as_ref().map(|plan| plan.needs_stamp());
             let now = unix_time_ms();
-            let refusal = self.refusal_at_join(request, policy, &figured, now);
+            // A warmth pin refuses nothing its release could place.
+            let released = release_form(request);
+            let refusal =
+                self.refusal_at_join(released.as_ref().unwrap_or(request), policy, &figured, now);
             let connections = self.lock_connections();
             let mut placing = self.lock_placing();
             // Refusals, resolved reservations and candidate needs all describe
@@ -2117,6 +2236,7 @@ impl Fleet {
                 _ => planned_reserve_from,
             };
             let (deliveries, receiver) = mpsc::unbounded_channel();
+            let warm_home = release_form(request).and(request.pinned_executor_id.clone());
             placing.pending.insert(
                 entry_id.to_string(),
                 Pending {
@@ -2131,6 +2251,7 @@ impl Fleet {
                     stamp,
                     reserve_from_unix_ms: reserve_from,
                     excluded: figured.excluded,
+                    warm_home: warm_home.clone(),
                     deliveries,
                 },
             );
@@ -2149,6 +2270,7 @@ impl Fleet {
                         .executor
                         .as_ref()
                         .is_none_or(|selector| selector.name.is_none()),
+                warm_home,
             };
             self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
                 core.enqueue(waiting, now, &mut admit)
@@ -2218,6 +2340,30 @@ impl Fleet {
                     self.stamp_update_bounds(&mut rejected);
                     self.leave_dispatcher(entry_id);
                     return Err(self.refuse_at_horizon(request, policy, Some(entry_id), rejected));
+                }
+                Some(Delivery::Released {
+                    home,
+                    executor_id,
+                    executor_name,
+                    shortfall,
+                }) => {
+                    self.leave_dispatcher(entry_id);
+                    log::info!(
+                        "placement: entry {entry_id} released from its warm home {home} to {executor_name}: {}",
+                        shortfall.describe()
+                    );
+                    return Err(CellOutcome::Unavailable {
+                        diagnostic: format!(
+                            "{home} could not take this work ({}); {executor_name} can, and nothing binds it to {home}",
+                            shortfall.describe()
+                        ),
+                        reason: CellUnavailableReason::HomeCannotPlace {
+                            home,
+                            alternative_executor_id: executor_id,
+                            alternative_executor_name: executor_name,
+                            shortfall,
+                        },
+                    });
                 }
                 None => {
                     *deliveries = None;
@@ -2328,7 +2474,11 @@ impl Fleet {
         drop(placing);
         let executor_name = executor_public_name(machine);
         let scope = PlacementScope::of(request);
-        let reason = if request.pinned_executor_id.is_some() {
+        let reason = if request.pinned_executor_id.is_some()
+            && cairn_common::executor_protocol::PinBasis::is_warmth(request.pin_basis.as_ref())
+        {
+            PlacementReason::Warm
+        } else if request.pinned_executor_id.is_some() {
             PlacementReason::Pinned
         } else if candidates == 1 {
             PlacementReason::OnlyCandidate
@@ -2439,6 +2589,13 @@ impl Fleet {
                 PinnedPlacement {
                     executor_name,
                     passed_over: account.pinned_elsewhere,
+                    binding: cairn_common::executor_protocol::PinBasis::binding(
+                        request.pin_basis.as_ref(),
+                    )
+                    .map(str::to_string),
+                    warmth: cairn_common::executor_protocol::PinBasis::is_warmth(
+                        request.pin_basis.as_ref(),
+                    ),
                 }
             });
             (
@@ -3309,6 +3466,31 @@ fn entry_holds(
 
 #[cfg(any(test, feature = "test-utils"))]
 impl Fleet {
+    /// Every dispatcher entry of `request_id`, with its warm home and the
+    /// machines it may run on, for a test to say where a batch waits.
+    pub fn waiting_entries_for_test(&self, request_id: &str) -> Vec<String> {
+        let placing = self.lock_placing();
+        placing
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.request.request_id == request_id)
+            .map(|(entry_id, pending)| {
+                let mut candidates: Vec<&String> = placing
+                    .core
+                    .candidates(entry_id)
+                    .map(|candidates| candidates.keys().collect())
+                    .unwrap_or_default();
+                candidates.sort();
+                format!(
+                    "pinned {:?} warm home {:?} candidates {candidates:?} in core {}",
+                    pending.request.pinned_executor_id,
+                    pending.warm_home,
+                    placing.core.contains(entry_id)
+                )
+            })
+            .collect()
+    }
+
     /// Whether the dispatcher placed this offer in the deferred seat.
     pub fn waiting_entry_is_deferred_for_test(&self, entry_id: &str) -> Option<bool> {
         self.lock_placing()
@@ -3371,6 +3553,7 @@ impl Fleet {
                 stamp: None,
                 reserve_from_unix_ms: 0,
                 excluded: Vec::new(),
+                warm_home: None,
                 deliveries,
             },
         );
@@ -4077,6 +4260,7 @@ mod parked_tests {
                 },
             )]
             .into(),
+            warm_home: None,
             may_spill: false,
         }
     }

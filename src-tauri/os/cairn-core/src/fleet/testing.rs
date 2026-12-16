@@ -278,6 +278,30 @@ impl Fleet {
         self.connection_ready.notify_waiters();
     }
 
+    /// Record that job `job_id`'s home, holding `repository`, is routed to
+    /// `executor_id`, whether or not that machine is attached: what the
+    /// runner holds for a home whose machine has since gone away.
+    pub fn route_job_home_for_test(
+        &self,
+        executor_id: &str,
+        job_id: &str,
+        repository: RepositoryLocator,
+    ) {
+        let holder = cairn_common::executor_protocol::ResidencyHolder::Job {
+            job_id: job_id.into(),
+        };
+        let route = super::residency_routes::ResidencyRoute {
+            holder: holder.clone(),
+            repository,
+            executor_id: executor_id.into(),
+            pending: false,
+        };
+        self.residency_routes
+            .lock()
+            .unwrap()
+            .insert((executor_id.to_string(), holder.storage_key()), route);
+    }
+
     /// A job's home as a machine reports it once acquired, under
     /// `incarnation_id`, for tests that script a machine's residency answers.
     pub fn job_home_cell_for_test(
@@ -316,6 +340,20 @@ impl Fleet {
         granted: &[(&str, &str)],
     ) -> mpsc::UnboundedReceiver<ExecutorMessage> {
         self.attach_reported_project_machine_for_test(id, "p", granted)
+    }
+
+    /// [`Self::attach_reported_machine_for_test`] for a machine joining while
+    /// work waits: the dispatcher hears of the link as a real attach tells
+    /// it, so waiting entries are worked out again for the new machine.
+    pub fn attach_joining_machine_for_test(
+        &self,
+        id: &str,
+    ) -> mpsc::UnboundedReceiver<ExecutorMessage> {
+        let receiver = self.attach_reported_project_machine_for_test(id, "p", &[]);
+        let generation = self.link_generation(id).expect("just attached");
+        self.dispatcher_attached(id, generation);
+        self.announce_room_for_test(id, generation);
+        receiver
     }
 
     pub(crate) fn attach_reported_project_machine_for_test(

@@ -183,13 +183,19 @@ fn held_off_clause(status: &crate::fleet::CheckCandidateStatus) -> Option<String
 /// The pin a queued request waits under, and the machines it keeps the work
 /// off, as one clause.
 fn pinned_clause(pin: &crate::fleet::PinnedPlacement) -> String {
+    if pin.warmth {
+        return format!(
+            "preferring {}, where its working tree is warm, and released to another machine whenever {} cannot take it",
+            pin.executor_name, pin.executor_name
+        );
+    }
+    let pinned = match &pin.binding {
+        Some(binding) => format!("pinned to {} ({binding})", pin.executor_name),
+        None => format!("pinned to {}", pin.executor_name),
+    };
     match pin.passed_over.as_slice() {
-        [] => format!("pinned to {}", pin.executor_name),
-        names => format!(
-            "pinned to {}, so not offered to {}",
-            pin.executor_name,
-            names.join(", ")
-        ),
+        [] => pinned,
+        names => format!("{pinned}, so not offered to {}", names.join(", ")),
     }
 }
 

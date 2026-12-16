@@ -3298,6 +3298,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
             horizon_unix_ms: now + 3_600_000,
             reserve_from_unix_ms: now,
             candidates: candidates(machines),
+            warm_home: None,
             may_spill: true,
         };
         pool.with_dispatcher_for_test(|core| {
@@ -5526,6 +5527,8 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
         Some(PinnedPlacement {
             executor_name: "local".into(),
             passed_over: vec!["bginf-studio".into(), "bgsrv-mac".into()],
+            binding: None,
+            warmth: false,
         })
     );
     let held =
@@ -5576,6 +5579,8 @@ fn a_stall_is_read_from_typed_candidate_status() {
             pinned: pinned.map(|name| PinnedPlacement {
                 executor_name: name.into(),
                 passed_over: Vec::new(),
+                binding: None,
+                warmth: false,
             }),
         };
     for moving in [
@@ -5707,6 +5712,8 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
         pinned: Some(PinnedPlacement {
             executor_name: "home".into(),
             passed_over: vec!["kept-off".into()],
+            binding: None,
+            warmth: false,
         }),
     };
     let held = crate::execution::checks::describe_queued_hold(&[], Some(&account), None).unwrap();
@@ -6514,6 +6521,7 @@ fn provenance_request() -> CellRequest {
         resource_reservation: Default::default(),
         learned_estimate: None,
         scratch_sync: None,
+        pin_basis: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -7774,6 +7782,7 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
         resource_reservation: Default::default(),
         learned_estimate: None,
         scratch_sync: None,
+        pin_basis: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -7856,6 +7865,7 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
         resource_reservation: Default::default(),
         learned_estimate: None,
         scratch_sync: None,
+        pin_basis: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -8519,6 +8529,7 @@ async fn absent_executor_fails_fast_with_typed_unavailable() {
         resource_reservation: Default::default(),
         learned_estimate: None,
         scratch_sync: None,
+        pin_basis: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -17031,6 +17042,7 @@ pub(super) fn targeted_request(os: &str) -> CellRequest {
         resource_reservation: Default::default(),
         learned_estimate: None,
         scratch_sync: None,
+        pin_basis: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),

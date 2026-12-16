@@ -537,7 +537,7 @@ fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
         | Reason::NoMatchingExecutor { .. }
         | Reason::AdmissionRejected { .. }
         | Reason::ObjectInfrastructure(_)
-        | Reason::HomeCannotHold { .. }
+        | Reason::HomeCannotPlace { .. }
         | Reason::BuildVolumeAbsent { .. }
         | Reason::ResidencySuperseded => Observed::NotRun(format!("{reason:?}: {diagnostic}")),
     }

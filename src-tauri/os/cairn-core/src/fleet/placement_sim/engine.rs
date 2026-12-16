@@ -600,6 +600,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             horizon_unix_ms: e.horizon_ms,
             reserve_from_unix_ms: e.reserve_from_ms,
             candidates: self.candidates(&e)?,
+            warm_home: None,
             may_spill: e.mobility.may_spill()
                 && e.pinned_machine.is_none()
                 && e.selector.as_ref().is_none_or(|s| s.machine.is_none()),

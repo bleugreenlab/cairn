@@ -1483,6 +1483,7 @@ fn pre_1502_adapter_preserves_valid_standing_rank_and_entitlement() {
                 horizon_unix_ms: entry.horizon_ms,
                 reserve_from_unix_ms: entry.reserve_from_ms,
                 candidates: HashMap::new(),
+                warm_home: None,
                 may_spill: true,
             },
             entry.at_ms,

@@ -4334,8 +4334,22 @@ impl Fleet {
             } {
                 Ok(placement) => placement,
                 Err(outcome) => {
-                    self.queue
-                        .take(&key, queue::TerminalState::Expired, unix_time_ms());
+                    // Released from a home it was pinned to only for warmth:
+                    // its caller presents it again where it can run.
+                    if let CellOutcome::Unavailable {
+                        reason: CellUnavailableReason::HomeCannotPlace { .. },
+                        diagnostic,
+                    } = &outcome
+                    {
+                        self.queue.withdraw(
+                            &key,
+                            format!("withdrawn: released from its warm home: {diagnostic}"),
+                            unix_time_ms(),
+                        );
+                    } else {
+                        self.queue
+                            .take(&key, queue::TerminalState::Expired, unix_time_ms());
+                    }
                     guard.disarm();
                     return outcome.into();
                 }

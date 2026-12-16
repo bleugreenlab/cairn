@@ -257,10 +257,10 @@ pub(crate) fn classify_unavailable(
         // or toolchain nothing in the fleet provides. Time does not add one, and
         // no link coming back changes what an executor will advertise.
         CellUnavailableReason::NoMatchingExecutor { .. } => PlacementVerdict::Structural,
-        // The home can never hold this work's measured memory, which is a fact
-        // about the machine's size rather than its load: waiting on it waits
-        // for nothing. Another machine can, and the caller is told which.
-        CellUnavailableReason::HomeCannotHold { .. } => PlacementVerdict::Structural,
+        // The work was pinned to its home only for warmth, and the home could
+        // not take it while another machine could: waiting on the home is
+        // what the release exists to avoid. The caller is told which machine.
+        CellUnavailableReason::HomeCannotPlace { .. } => PlacementVerdict::Structural,
         // The runner asking is going away. Nothing it could wait for would be
         // waited for by anyone.
         CellUnavailableReason::RunnerStopping { .. } => PlacementVerdict::Structural,

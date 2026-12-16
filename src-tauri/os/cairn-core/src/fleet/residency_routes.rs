@@ -3787,6 +3787,50 @@ impl Fleet {
         None
     }
 
+    /// Why the machine `holder`'s recorded route names cannot take a rejoin
+    /// now, as `(executor id, sentence)`: its link dropped or went silent, it
+    /// refuses resident work (a full drain), or a whole-machine lease keeps
+    /// `job_id` off it. `None` when it can, or when nothing is routed.
+    ///
+    /// Read before a run batch acquires its home. Acquisition waits out a
+    /// dropped link's grace, is refused by a lease, and evicts a drained home,
+    /// none of which work pinned there only for warmth should meet: it runs
+    /// elsewhere instead and leaves the route as it is (tenet 1395).
+    pub fn home_unavailable_for_rejoin(
+        &self,
+        holder: &ResidencyHolder,
+        job_id: &str,
+    ) -> Option<(String, String)> {
+        let executor_id = self.residency_route_executor(holder)?;
+        let name = self.executor_name_for_text(&executor_id);
+        if let RouteAnswer::Unanswered(unanswered) =
+            self.route_answer(&executor_id, super::unix_time_ms())
+        {
+            let how = match unanswered.cause {
+                UnansweredCause::Disconnected => "is not connected",
+                UnansweredCause::Silent { .. } => "has stopped answering",
+            };
+            return Some((executor_id, format!("{name} {how}")));
+        }
+        let connections = self.lock_connections();
+        let entry = connections.get(&executor_id)?;
+        let refusal = if drain_projection::entry_refuses(entry, true) {
+            Some(drain_projection::rejection(entry))
+        } else {
+            super::leases::entry_rejection(
+                entry,
+                cairn_common::executor_protocol::PlacementWorkClass::AgentSessions,
+                [Some(job_id), None],
+            )
+        };
+        refusal.map(|reason| {
+            (
+                executor_id.clone(),
+                format!("{name}: {}", reason.describe()),
+            )
+        })
+    }
+
     /// Withdraw a drained home when no live process binds it and another
     /// machine could take it. A bound batch delays executor-side release,
     /// but does not bind the owner's next acquisition.
@@ -4148,6 +4192,7 @@ pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest)
         resource_reservation: acquisition.footprint.reservation(),
         learned_estimate: None,
         scratch_sync: None,
+        pin_basis: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),

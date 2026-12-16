@@ -273,6 +273,7 @@ pub(crate) fn build_check_batch_wire(
             scratch_sync: None,
             // A merge-queue lane prefers the machine holding its warm cell, among
             // the machines that fit; it never waits for it.
+            pin_basis: None,
             home_affinity: merge_queue.and_then(|cell| cell.warm_executor.clone()).map(
                 |executor_id| cairn_common::executor_protocol::HomeAffinity {
                     runner_os: std::env::consts::OS.to_string(),
@@ -393,6 +394,7 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
         resource_reservation: declared_check_reservation(input.resource_class),
         learned_estimate: None,
         scratch_sync: None,
+        pin_basis: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),

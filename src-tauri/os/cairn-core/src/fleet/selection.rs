@@ -483,6 +483,8 @@ pub(super) fn placement_decision(
             .filter(|selector| !selector.is_empty())
             .cloned(),
         pinned_executor_id: request.pinned_executor_id.clone(),
+        pin_warmth: request.pinned_executor_id.is_some()
+            && cairn_common::executor_protocol::PinBasis::is_warmth(request.pin_basis.as_ref()),
         unpinned_winner,
         binding: Vec::new(),
         binding_elided: 0,

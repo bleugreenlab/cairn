@@ -163,6 +163,17 @@ enum Write {
         alone_waited_ms: Option<i64>,
         at_ms: i64,
     },
+    /// An attempt is presented pinned (or not) on this basis.
+    Pinned {
+        executor_id: Option<String>,
+        basis: Option<&'static str>,
+    },
+    /// Placement released the batch from a machine it was pinned to only
+    /// for warmth.
+    Unpinned {
+        from_executor_id: String,
+        shortfall: &'static str,
+    },
     End {
         end: End,
         detail: Option<String>,
@@ -425,6 +436,33 @@ impl Ledger {
         });
     }
 
+    /// The attempt about to be presented is pinned to `executor_id` on
+    /// `basis`, or unpinned. The last attempt's pin is the one recorded.
+    pub fn pinned(
+        &self,
+        executor_id: Option<&str>,
+        basis: Option<&cairn_common::executor_protocol::PinBasis>,
+    ) {
+        use cairn_common::executor_protocol::PinBasis;
+        self.send(Write::Pinned {
+            executor_id: executor_id.map(str::to_string),
+            basis: executor_id.and(basis).map(|basis| match basis {
+                PinBasis::Bound { .. } => "bound",
+                PinBasis::Warmth => "warmth",
+            }),
+        });
+    }
+
+    /// Placement released the batch from `from_executor_id`, which it was
+    /// pinned to only for warmth, for `shortfall` (`ceiling` or
+    /// `unavailable`). The first release is the one recorded.
+    pub fn unpinned(&self, from_executor_id: &str, shortfall: &'static str) {
+        self.send(Write::Unpinned {
+            from_executor_id: from_executor_id.to_string(),
+            shortfall,
+        });
+    }
+
     pub fn note_refusal(&self, detail: &str) {
         let mut refusal = self.refusal.lock().unwrap_or_else(|p| p.into_inner());
         if refusal.is_none() {
@@ -494,6 +532,16 @@ async fn write_ledger(
                 }
                 Some(Write::Released { alone_waited_ms, at_ms }) => {
                     if let Err(error) = record_release(&db, &id, alone_waited_ms, at_ms).await {
+                        log::warn!("run batch {id}: could not record its release: {error}");
+                    }
+                }
+                Some(Write::Pinned { executor_id, basis }) => {
+                    if let Err(error) = record_pin(&db, &id, executor_id.as_deref(), basis).await {
+                        log::warn!("run batch {id}: could not record its pin: {error}");
+                    }
+                }
+                Some(Write::Unpinned { from_executor_id, shortfall }) => {
+                    if let Err(error) = record_unpin(&db, &id, &from_executor_id, shortfall).await {
                         log::warn!("run batch {id}: could not record its release: {error}");
                     }
                 }
@@ -672,6 +720,37 @@ async fn record_claim(
         "UPDATE run_batch_requests SET reserved_memory_bytes=?2, hold_claimed_ms=?3, \
          hold_released_ms=NULL, alone_waited_ms=NULL WHERE request_id=?1",
         params![id, reserved_memory_bytes, hold_claimed_ms],
+    )
+    .await
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+async fn record_pin(
+    db: &LocalDb,
+    id: &str,
+    executor_id: Option<&str>,
+    basis: Option<&'static str>,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE run_batch_requests SET pinned_executor_id=?2, pin_basis=?3 WHERE request_id=?1",
+        params![id, executor_id, basis],
+    )
+    .await
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+async fn record_unpin(
+    db: &LocalDb,
+    id: &str,
+    from_executor_id: &str,
+    shortfall: &'static str,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE run_batch_requests SET released_from=?2, released_shortfall=?3 \
+         WHERE request_id=?1 AND released_from IS NULL",
+        params![id, from_executor_id, shortfall],
     )
     .await
     .map(drop)

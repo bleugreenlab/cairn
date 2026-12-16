@@ -208,6 +208,14 @@ pub(crate) struct Waiting {
     /// The caller left the machine to placement: neither pinned nor named,
     /// and free to move. Only such work waits for a better machine.
     pub(crate) may_spill: bool,
+    /// The machine this entry is pinned to only because its work is warm
+    /// there (tenet 1395). `candidates` then holds every machine the entry
+    /// could run on with the pin lifted. The home is taken whenever it can
+    /// take the entry; on any pass where it cannot and another candidate
+    /// can, the entry is released ([`Effects::unpinned`]) rather than
+    /// offered there, so the caller can run it away from its home. Room is
+    /// only ever held for it on the home.
+    pub(crate) warm_home: Option<MachineId>,
 }
 
 impl Waiting {
@@ -261,6 +269,24 @@ pub(crate) struct Effects {
     /// Headroom an entry no longer needs on a machine: the caller sends
     /// `ReleaseHeadroom`.
     pub(crate) released: Vec<(EntryId, MachineId, u64)>,
+    /// Entries pinned only for warmth whose home could not take them while
+    /// another machine could: they have left the dispatcher, and the caller
+    /// tells each one where it can run instead.
+    pub(crate) unpinned: Vec<Unpinned>,
+}
+
+/// A warmth-pinned entry released from its home ([`Waiting::warm_home`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unpinned {
+    pub(crate) entry_id: EntryId,
+    /// The machine that can take it, ranked best among those that can.
+    pub(crate) executor_id: MachineId,
+    /// Its need on its home, when the home was a candidate: what the caller
+    /// words the home's shortfall against.
+    pub(crate) home_need: Option<Need>,
+    /// The home's room fit it, but only clamped below its measured demand,
+    /// while `executor_id` runs it whole.
+    pub(crate) home_clamped: bool,
 }
 
 impl Effects {
@@ -268,6 +294,7 @@ impl Effects {
         self.assigned.extend(other.assigned);
         self.expired.extend(other.expired);
         self.released.extend(other.released);
+        self.unpinned.extend(other.unpinned);
     }
 }
 
@@ -942,6 +969,48 @@ impl Dispatcher {
                     })
                     .map(|(id, _)| id.as_str())
             })
+    }
+
+    /// Whether `executor_id` is a machine `entry` may only be released to,
+    /// never offered or held on: any but the home of a warmth-pinned entry.
+    fn release_only(entry: &Entry, executor_id: &str) -> bool {
+        entry
+            .waiting
+            .warm_home
+            .as_deref()
+            .is_some_and(|home| home != executor_id)
+    }
+
+    /// Release a warmth-pinned entry to `executor_id`, which can take it
+    /// while its home cannot: it leaves the dispatcher as a withdrawal does.
+    fn release_warmth(
+        &mut self,
+        entry_id: &str,
+        executor_id: &str,
+        now_unix_ms: u64,
+        admit: &mut impl FnMut(&str, &str) -> bool,
+    ) -> Effects {
+        let entry = &self.entries[entry_id];
+        let home = entry
+            .waiting
+            .warm_home
+            .as_ref()
+            .and_then(|home| entry.waiting.candidates.get(home).map(|c| (home, c)));
+        let home_need = home.map(|(_, candidate)| candidate.need.clone());
+        let home_clamped = home.is_some_and(|(home, candidate)| {
+            candidate.key.clamped
+                && self
+                    .shortfall(entry_id, home, now_unix_ms)
+                    .is_some_and(|fit| fit.is_ok())
+        });
+        let mut effects = self.withdraw(entry_id, now_unix_ms, admit);
+        effects.unpinned.push(Unpinned {
+            entry_id: entry_id.to_string(),
+            executor_id: executor_id.to_string(),
+            home_need,
+            home_clamped,
+        });
+        effects
     }
 
     /// A silent host gets grace for only its next waiting entry, not every
@@ -2222,13 +2291,17 @@ impl Dispatcher {
             // Use the same fitting-room ranking as join, including after
             // opening grace ends; announcement order must not erase it.
             let here = &entry.waiting.candidates[executor_id];
-            if entry.waiting.candidates.iter().any(|(id, other)| {
-                !other.away
-                    && (other.key.order() < here.key.order()
-                        || (other.key.order() == here.key.order()
-                            && other.preference.order() < here.preference.order()))
-                    && self.machines.contains_key(id)
-            }) {
+            // A warmth-pinned entry fitting another machine is placed whole:
+            // its home comes first, and this room only ever releases it.
+            if Self::release_only(entry, executor_id)
+                || entry.waiting.candidates.iter().any(|(id, other)| {
+                    !other.away
+                        && (other.key.order() < here.key.order()
+                            || (other.key.order() == here.key.order()
+                                && other.preference.order() < here.preference.order()))
+                        && self.machines.contains_key(id)
+                })
+            {
                 effects.absorb(self.place(&entry_id, now_unix_ms, admit));
                 continue;
             }
@@ -2476,6 +2549,21 @@ impl Dispatcher {
                 .then(b.2.cmp(&a.2))
                 .then(a.3.cmp(&b.3))
         });
+        // A warmth-pinned entry goes to its home whenever the home fits,
+        // unless the home could run it only clamped below its measured
+        // demand while another fitting machine runs it whole. A home that
+        // has not announced room cannot take it on this pass either, so it
+        // gets no opening grace: warmth never makes fitting room wait.
+        if let Some(home) = entry.waiting.warm_home.clone() {
+            let whole_elsewhere = fitting.iter().any(|fit| fit.3 != home && !fit.0 .2);
+            if let Some(at) = fitting
+                .iter()
+                .position(|fit| fit.3 == home && !(fit.0 .2 && whole_elsewhere))
+            {
+                let fit = fitting.remove(at);
+                fitting.insert(0, fit);
+            }
+        }
         for (_, _, _, executor_id, generation, seq, need) in fitting {
             if self
                 .blocker(&self.entries[entry_id], &executor_id, now_unix_ms)
@@ -2484,6 +2572,9 @@ impl Dispatcher {
                 continue;
             }
             if admit(entry_id, &executor_id) {
+                if Self::release_only(&self.entries[entry_id], &executor_id) {
+                    return self.release_warmth(entry_id, &executor_id, now_unix_ms, admit);
+                }
                 return self.assign(
                     entry_id,
                     &executor_id,
@@ -2529,6 +2620,7 @@ impl Dispatcher {
             .waiting
             .candidates
             .iter()
+            .filter(|(executor_id, _)| !Self::release_only(entry, executor_id))
             .filter_map(|(executor_id, candidate)| {
                 let need = self.idle_fallback_need(entry, executor_id, now_unix_ms)?;
                 let machine = self.machines.get(executor_id)?;
@@ -2660,6 +2752,7 @@ impl Dispatcher {
         let mut choices: Vec<HoldChoice> = Vec::new();
         for (executor_id, candidate) in &entry.waiting.candidates {
             if candidate.away
+                || Self::release_only(entry, executor_id)
                 || !self.shared_memory.can_offer(
                     entry_id,
                     executor_id,
@@ -3209,6 +3302,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            warm_home: None,
             may_spill: true,
         }
     }
@@ -4626,6 +4720,164 @@ mod tests {
             .iter()
             .map(|a| (a.entry_id.as_str(), a.executor_id.as_str()))
             .collect()
+    }
+
+    /// An entry pinned to `home` only for warmth (tenet 1395), with every
+    /// machine in `machines` a candidate it may be released to.
+    fn warm(id: usize, machines: &[&str], need: &Need, home: &str) -> Waiting {
+        let mut w = waiting(id, machines, need);
+        w.may_spill = false;
+        w.warm_home = Some(home.into());
+        w
+    }
+
+    fn released_to(effects: &Effects) -> Vec<(&str, &str)> {
+        effects
+            .unpinned
+            .iter()
+            .map(|u| (u.entry_id.as_str(), u.executor_id.as_str()))
+            .collect()
+    }
+
+    /// Two attached machines, `a` the home, each announcing `rooms`.
+    fn homes(a: AnnouncedRoom, b: AnnouncedRoom) -> Dispatcher {
+        let mut d = Dispatcher::default();
+        for (id, room) in [("a", a), ("b", b)] {
+            d.attach(id, 1);
+            d.set_room(id, 1, 1, room, 0, &mut yes());
+        }
+        d
+    }
+
+    #[test]
+    fn a_warm_home_that_cannot_take_the_entry_releases_it_to_one_that_can() {
+        // Room short on the home, room elsewhere: released at once, nothing
+        // offered anywhere, and the entry has left the dispatcher.
+        let mut d = homes(room(8, 4), room(8, 64));
+        let effects = d.enqueue(warm(0, &["a", "b"], &need(1, 40), "a"), 0, &mut yes());
+        assert!(effects.assigned.is_empty(), "{effects:?}");
+        assert_eq!(released_to(&effects), [("e0", "b")]);
+        assert!(!effects.unpinned[0].home_clamped);
+        assert!(effects.unpinned[0].home_need.is_some());
+        assert!(!d.contains("e0"));
+        assert!(d.stranded(0).is_empty());
+
+        // A home that fits takes it, however much roomier the other is.
+        let mut d = homes(room(8, 64), room(32, 256));
+        let effects = d.enqueue(warm(0, &["a", "b"], &need(1, 40), "a"), 0, &mut yes());
+        assert_eq!(assigned_to(&effects), [("e0", "a")]);
+        assert!(effects.unpinned.is_empty());
+
+        // Nothing else fits either: it waits for its home, holding nothing
+        // and released nowhere.
+        let mut d = homes(room(8, 4), room(8, 4));
+        let effects = d.enqueue(warm(0, &["a", "b"], &need(1, 40), "a"), 0, &mut yes());
+        assert!(effects.assigned.is_empty() && effects.unpinned.is_empty());
+        assert!(d.contains("e0"));
+        assert!(d.stranded(0).is_empty());
+    }
+
+    #[test]
+    fn a_warm_home_too_small_for_the_measured_demand_releases_to_one_that_holds_it_whole() {
+        let mut d = homes(room(8, 64), room(8, 64));
+        let entry = keyed(warm(0, &["a", "b"], &need(1, 8), "a"), "a", CLAMPED);
+        let effects = d.enqueue(entry, 0, &mut yes());
+        assert_eq!(released_to(&effects), [("e0", "b")]);
+        assert!(effects.unpinned[0].home_clamped);
+
+        // Clamped everywhere: the home is still where it goes.
+        let mut d = homes(room(8, 64), room(8, 64));
+        let entry = keyed(
+            keyed(warm(0, &["a", "b"], &need(1, 8), "a"), "a", CLAMPED),
+            "b",
+            CLAMPED,
+        );
+        assert_eq!(assigned_to(&d.enqueue(entry, 0, &mut yes())), [("e0", "a")]);
+    }
+
+    #[test]
+    fn a_waiting_warm_entry_is_released_when_another_machine_frees_or_joins() {
+        // Both full at enqueue; then the other machine frees room.
+        let mut d = homes(room(8, 4), room(8, 4));
+        d.enqueue(warm(0, &["a", "b"], &need(1, 40), "a"), 0, &mut yes());
+        let effects = d.set_room("b", 1, 2, room(8, 64), 1, &mut yes());
+        assert!(effects.assigned.is_empty(), "{effects:?}");
+        assert_eq!(released_to(&effects), [("e0", "b")]);
+        assert!(d.stranded(1).is_empty());
+
+        // Both full at enqueue; then a third machine attaches with room and
+        // the entry's candidates are figured again to include it.
+        let mut d = homes(room(8, 4), room(8, 4));
+        let entry = warm(0, &["a", "b"], &need(1, 40), "a");
+        let joined = warm(0, &["a", "b", "c"], &need(1, 40), "a").candidates;
+        d.enqueue(entry, 0, &mut yes());
+        d.attach("c", 1);
+        assert!(released_to(&d.set_room("c", 1, 1, room(8, 64), 1, &mut yes())).is_empty());
+        let effects = d.set_candidates("e0", joined, 2, &mut yes());
+        assert_eq!(released_to(&effects), [("e0", "c")]);
+        assert!(d.stranded(2).is_empty());
+    }
+
+    #[test]
+    fn a_warm_home_that_is_away_braked_turned_away_or_gone_releases_the_entry() {
+        use cairn_common::executor_protocol::{DeclineReason, RoomClosure, RoomScope};
+        // Away (drained, or emptied for an executor update).
+        let mut d = homes(room(8, 64), room(8, 64));
+        let mut entry = warm(0, &["a", "b"], &need(1, 8), "a");
+        entry.candidates.get_mut("a").unwrap().away = true;
+        assert_eq!(released_to(&d.enqueue(entry, 0, &mut yes())), [("e0", "b")]);
+
+        // Braked: its room is closed for pressure.
+        let mut braked = room(8, 64);
+        braked.closures.push(RoomClosure {
+            scope: RoomScope::Everything,
+            reason: DeclineReason::Pressure,
+            detail: None,
+            disk: None,
+            conditions: Vec::new(),
+        });
+        let mut d = homes(braked, room(8, 64));
+        let effects = d.enqueue(warm(0, &["a", "b"], &need(1, 8), "a"), 0, &mut yes());
+        assert_eq!(released_to(&effects), [("e0", "b")]);
+
+        // The last look turns the home away (a stale link, a lease).
+        let mut d = homes(room(8, 64), room(8, 64));
+        let effects = d.enqueue(warm(0, &["a", "b"], &need(1, 8), "a"), 0, &mut refuses("a"));
+        assert_eq!(released_to(&effects), [("e0", "b")]);
+
+        // Gone: the home is not attached at all.
+        let mut d = Dispatcher::default();
+        d.attach("b", 1);
+        d.set_room("b", 1, 1, room(8, 64), 0, &mut yes());
+        let effects = d.enqueue(warm(0, &["a", "b"], &need(1, 8), "a"), 0, &mut yes());
+        assert_eq!(released_to(&effects), [("e0", "b")]);
+    }
+
+    /// Warmth gets no opening grace: a home attached but silent cannot take
+    /// the entry on this pass, so fitting room elsewhere releases it at once.
+    #[test]
+    fn a_warm_home_that_has_not_spoken_releases_the_entry_on_the_first_pass() {
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.attach("b", 1);
+        d.set_room("b", 1, 1, room(8, 64), 0, &mut yes());
+        let effects = d.enqueue(warm(0, &["a", "b"], &need(1, 8), "a"), 0, &mut yes());
+        assert!(effects.assigned.is_empty(), "{effects:?}");
+        assert_eq!(released_to(&effects), [("e0", "b")]);
+        assert!(d.stranded(0).is_empty());
+    }
+
+    #[test]
+    fn a_warm_entry_holds_room_only_on_its_home() {
+        // Entitled, and both machines busy but able to hold it once their
+        // running work ends: room is held on the home, never elsewhere.
+        let mut d = homes(busy(8, 64), busy(8, 64));
+        let mut entry = warm(0, &["a", "b"], &need(1, 8), "a");
+        entry.reserve_from_unix_ms = 0;
+        let effects = d.enqueue(entry, 0, &mut yes());
+        assert_eq!(assigned_to(&effects), [("e0", "a")]);
+        assert!(effects.assigned[0].reserve);
+        assert!(effects.unpinned.is_empty());
     }
 
     #[test]

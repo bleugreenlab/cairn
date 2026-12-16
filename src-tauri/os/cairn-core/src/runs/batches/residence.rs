@@ -3,13 +3,13 @@
 use super::records::BatchResidence;
 use crate::fleet::CellOutcome;
 use crate::orchestrator::Orchestrator;
-use cairn_common::executor_protocol::ExecutorSelector;
+use cairn_common::executor_protocol::{ExecutorSelector, HomeShortfall, PinBasis};
 
 #[derive(Default)]
 pub struct HomeConstraints<'a> {
     pub selector: Option<&'a ExecutorSelector>,
     pub commit_present: bool,
-    pub cannot_hold: Option<CannotHold>,
+    pub cannot_place: Option<CannotPlace>,
     pub outdated_protocol: Option<OutdatedHome>,
 }
 
@@ -25,11 +25,11 @@ pub struct HomeFacts {
     /// an agent addresses them (`terminal \`dev\``). Always empty for a guessed
     /// home: with no recorded environment there is no tree for a process to hold.
     pub(crate) resident_processes: Vec<String>,
-    /// Set when placement found this machine can never hold the batch's
-    /// measured memory while another machine can. Means exactly what a
-    /// selector the home fails means: the batch leaves, unless it would strand
-    /// a live process.
-    pub(crate) cannot_hold: Option<CannotHold>,
+    /// Set when placement released the batch from this machine, which it was
+    /// pinned to only for warmth, because the machine could not take it while
+    /// another could. Means what a selector the home fails means: the batch
+    /// leaves, unless something now binds it there.
+    pub(crate) cannot_place: Option<CannotPlace>,
     /// Set when this machine's executor speaks a protocol older than the
     /// batch relies on. The home is kept through the update; the batch leaves
     /// it for the alternative, unless it would strand a live process, its
@@ -52,7 +52,7 @@ impl HomeFacts {
                 .iter()
                 .map(|name| (*name).into())
                 .collect(),
-            cannot_hold: None,
+            cannot_place: None,
             outdated_protocol: None,
         }
     }
@@ -68,8 +68,24 @@ impl HomeFacts {
         alternative_executor_id: &str,
         alternative_executor_name: &str,
     ) -> Self {
-        self.cannot_hold = Some(CannotHold {
-            ceiling,
+        self.cannot_place = Some(CannotPlace {
+            home: self.executor_name.clone(),
+            shortfall: HomeShortfall::Ceiling(ceiling),
+            alternative_executor_id: alternative_executor_id.into(),
+            alternative_executor_name: alternative_executor_name.into(),
+        });
+        self
+    }
+
+    pub fn with_unavailable_for_test(
+        mut self,
+        sentence: &str,
+        alternative_executor_id: &str,
+        alternative_executor_name: &str,
+    ) -> Self {
+        self.cannot_place = Some(CannotPlace {
+            home: self.executor_name.clone(),
+            shortfall: HomeShortfall::Unavailable(sentence.into()),
             alternative_executor_id: alternative_executor_id.into(),
             alternative_executor_name: alternative_executor_name.into(),
         });
@@ -96,29 +112,33 @@ pub enum UpdateGap {
     LeavesFor { executor_id: String, detail: String },
 }
 
-/// A home that can never hold one batch, as placement reported it.
+/// A machine a batch was pinned to only for warmth that could not take it,
+/// as placement reported it when it released the batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CannotHold {
-    pub(crate) ceiling: cairn_common::executor_protocol::MemoryCeiling,
-    /// The machine placement would choose with the pin lifted, which can.
+pub struct CannotPlace {
+    /// The public name of the machine that could not take it.
+    pub(crate) home: String,
+    pub(crate) shortfall: HomeShortfall,
+    /// The machine placement ranked best among those that can.
     pub alternative_executor_id: String,
     pub(crate) alternative_executor_name: String,
 }
 
-impl CannotHold {
+impl CannotPlace {
     pub fn from_outcome(outcome: &CellOutcome) -> Option<Self> {
         match outcome {
             CellOutcome::Unavailable {
                 reason:
-                    cairn_common::executor_protocol::CellUnavailableReason::HomeCannotHold {
-                        ceiling,
+                    cairn_common::executor_protocol::CellUnavailableReason::HomeCannotPlace {
+                        home,
                         alternative_executor_id,
                         alternative_executor_name,
-                        ..
+                        shortfall,
                     },
                 ..
             } => Some(Self {
-                ceiling: *ceiling,
+                home: home.clone(),
+                shortfall: shortfall.clone(),
                 alternative_executor_id: alternative_executor_id.clone(),
                 alternative_executor_name: alternative_executor_name.clone(),
             }),
@@ -126,17 +146,88 @@ impl CannotHold {
         }
     }
 
-    /// Why a batch left its home for this reason. The machine it ran on is the
-    /// result's first line; this says why it is not the home.
+    /// Whether it holds for every later attempt of the batch: a machine's
+    /// size does not change between them, its load does.
+    pub fn sticky(&self) -> bool {
+        matches!(self.shortfall, HomeShortfall::Ceiling(_))
+    }
+
+    /// `ceiling` or `unavailable`, as the batch's record stores it.
+    pub fn label(&self) -> &'static str {
+        self.shortfall.label()
+    }
+
+    /// Why a batch left `home`, its job's environment machine, for this
+    /// reason. The machine it ran on is the result's first line; this says
+    /// why it is not the home.
     pub fn ran_elsewhere_note(&self, home: &str) -> String {
         use cairn_common::executor_protocol::describe_gib;
-        format!(
-            "It ran on **{}** because this batch's measured memory (~{}) is above {home}'s single-request share ({}). Your execution environment there is unchanged.",
-            self.alternative_executor_name,
-            describe_gib(self.ceiling.estimate_bytes),
-            describe_gib(self.ceiling.ceiling_bytes),
-        )
+        let alternative = &self.alternative_executor_name;
+        let unchanged = match self.home == home {
+            true => " Your execution environment there is unchanged.",
+            false => "",
+        };
+        match &self.shortfall {
+            HomeShortfall::Ceiling(ceiling) => format!(
+                "It ran on **{alternative}** because this batch's measured memory (~{}) is above {}'s single-request share ({}).{unchanged}",
+                describe_gib(ceiling.estimate_bytes),
+                self.home,
+                describe_gib(ceiling.ceiling_bytes),
+            ),
+            HomeShortfall::Unavailable(sentence) if self.home == home => format!(
+                "It ran on **{alternative}** because its job's environment on **{home}** could not take it: {sentence}. Your execution environment there is unchanged."
+            ),
+            HomeShortfall::Unavailable(sentence) => format!(
+                "It ran on **{alternative}** because **{}** could not take it: {sentence}.",
+                self.home
+            ),
+        }
     }
+}
+
+/// Why a batch ran away from its job's environment on `home` without
+/// acquiring it: the machine could not take a rejoin (`sentence`) and
+/// nothing bound the batch there.
+pub fn unavailable_home_note(home: &str, sentence: &str) -> String {
+    format!(
+        "It ran away from its job's environment on **{home}**, which could not take it: {sentence}. Your execution environment there is unchanged."
+    )
+}
+
+/// What a run batch's pin to its home's machine rests on (tenet 1395). Only
+/// two things bind it there: a selector naming that machine, which the caller
+/// chose, and a live process in the job's working tree beside a batch that
+/// commits, which a commit made elsewhere would leave on a stale tree.
+/// Anything else is warmth: the machine is preferred while it can take the
+/// batch, and placement releases the batch whenever it cannot.
+pub fn pin_basis(
+    selector: Option<&ExecutorSelector>,
+    home: Option<&HomeFacts>,
+    commit_present: bool,
+) -> PinBasis {
+    let selector = selector.filter(|value| !value.is_empty());
+    let Some(home) = home else {
+        return PinBasis::Warmth;
+    };
+    if names_home(selector, home) {
+        return PinBasis::Bound {
+            by: format!("this batch's `executor` names {}", home.executor_name),
+        };
+    }
+    if commit_present {
+        let by = match home.resident_processes.as_slice() {
+            [] => None,
+            [only] => Some(format!("{only} is running in this job's working tree")),
+            many => Some(format!(
+                "{} are running in this job's working tree",
+                many.join(", ")
+            )),
+        };
+        if let Some(by) = by {
+            return PinBasis::Bound { by };
+        }
+    }
+    PinBasis::Warmth
 }
 
 impl BatchResidence {
@@ -163,9 +254,14 @@ impl BatchResidence {
     /// process stays home: acquisition then establishes where the tree actually
     /// is, and the rule is applied again there rather than refusing on a guess.
     ///
-    /// A home that placement found can never hold the batch's measured memory
-    /// is refused the batch by the same rule: the batch leaves unless leaving
-    /// would strand a live process, and then the refusal names the process.
+    /// A home that placement released the batch from (pinned there only for
+    /// warmth, it could not take the batch while another machine could) is
+    /// left by the same rule. A home that can never hold the batch's measured
+    /// memory is refused it when leaving would strand a live process, and the
+    /// refusal names the process. A home that only could not take it on that
+    /// pass keeps a batch that something now binds there: a process that
+    /// started since, or a selector naming the machine. It waits there,
+    /// since time fixes this one.
     ///
     /// A home whose executor is too old for the batch is left the same way,
     /// with the home kept for after its update. What would bind the batch to
@@ -192,10 +288,16 @@ impl BatchResidence {
                 false => Ok(Self::Detached),
             };
         }
-        if let Some(cannot_hold) = &home.cannot_hold {
-            return match protects_a_live_process {
-                true => Err(cannot_hold_refusal(cannot_hold, home)),
-                false => Ok(Self::Detached),
+        if let Some(cannot_place) = &home.cannot_place {
+            return match (&cannot_place.shortfall, protects_a_live_process) {
+                (HomeShortfall::Ceiling(ceiling), true) => {
+                    Err(cannot_hold_refusal(ceiling, cannot_place, home))
+                }
+                (HomeShortfall::Unavailable(_), true) => Ok(Self::Home),
+                (HomeShortfall::Unavailable(_), false) if names_home(selector, home) => {
+                    Ok(Self::Home)
+                }
+                (_, false) => Ok(Self::Detached),
             };
         }
         if home
@@ -309,7 +411,7 @@ pub fn update_gap(
             outdated_home_wait(selector, home, commit_present).map(UpdateGap::Waits)
         }
         BatchResidence::Detached
-            if home.cannot_hold.is_none() && home.satisfies_selector == Some(true) =>
+            if home.cannot_place.is_none() && home.satisfies_selector == Some(true) =>
         {
             outdated
                 .alternative_executor_id
@@ -403,8 +505,9 @@ fn ran_on_text(
 /// The facts [`BatchResidence::decide`] reads about the machine holding a job's
 /// environment, given as `(executor id, recorded)`: whether a residency route
 /// names it, or it is only the machine guessed for an owner with no environment.
-/// Resident processes are looked up only when they can change the answer, a
-/// committing batch that machine may refuse, and only for a recorded home.
+/// Resident processes are looked up only when they can change the answer: for
+/// a committing batch, whose pin they bind ([`pin_basis`]), and only for a
+/// recorded home.
 pub async fn home_facts(
     orch: &Orchestrator,
     db: Option<&crate::storage::LocalDb>,
@@ -416,7 +519,7 @@ pub async fn home_facts(
     let HomeConstraints {
         selector,
         commit_present,
-        cannot_hold,
+        cannot_place,
         outdated_protocol,
     } = constraints;
     let satisfies_selector = match selector {
@@ -425,19 +528,15 @@ pub async fn home_facts(
             .recorded_executor_satisfies_selector(executor_id, selector),
         None => Some(true),
     };
-    let may_refuse =
-        satisfies_selector != Some(true) || cannot_hold.is_some() || outdated_protocol.is_some();
     let resident_processes = match db {
-        Some(db) if recorded && commit_present && may_refuse => {
-            resident_processes(orch, db, job_id).await
-        }
+        Some(db) if recorded && commit_present => resident_processes(orch, db, job_id).await,
         _ => Vec::new(),
     };
     Some(HomeFacts {
         executor_name: orch.fleet.executor_name_for_text(executor_id),
         satisfies_selector,
         resident_processes,
-        cannot_hold,
+        cannot_place,
         outdated_protocol,
     })
 }
@@ -473,7 +572,11 @@ fn split_tree_refusal(selector: &ExecutorSelector, home: &HomeFacts) -> String {
 
 /// Why a committing batch its home can never hold cannot run elsewhere either:
 /// the live process it would strand, the numbers, and the two ways out.
-fn cannot_hold_refusal(cannot_hold: &CannotHold, home: &HomeFacts) -> String {
+fn cannot_hold_refusal(
+    ceiling: &cairn_common::executor_protocol::MemoryCeiling,
+    cannot_place: &CannotPlace,
+    home: &HomeFacts,
+) -> String {
     use cairn_common::executor_protocol::describe_gib;
     let processes = match home.resident_processes.as_slice() {
         [only] => format!("{only} is"),
@@ -482,8 +585,8 @@ fn cannot_hold_refusal(cannot_hold: &CannotHold, home: &HomeFacts) -> String {
     format!(
         "this batch commits, and {processes} running in this job's working tree on {machine}, which cannot hold this batch's measured ~{demand} (the most it will ever reserve is {ceiling}). A commit made on {alternative}, which can, would leave that live process on a stale tree. Stop the process, or drop `commit_msg` to run it on {alternative} as a verdict-only batch",
         machine = home.executor_name,
-        demand = describe_gib(cannot_hold.ceiling.estimate_bytes),
-        ceiling = describe_gib(cannot_hold.ceiling.ceiling_bytes),
-        alternative = cannot_hold.alternative_executor_name,
+        demand = describe_gib(ceiling.estimate_bytes),
+        ceiling = describe_gib(ceiling.ceiling_bytes),
+        alternative = cannot_place.alternative_executor_name,
     )
 }
