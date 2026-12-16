@@ -36,10 +36,12 @@ nodes:
         Your branch is the feature's integration branch, and this PR ships it to
         the default branch. Merged children are already on your branch, so
         verify the combined result in your worktree (build, test) and fix only
-        integration-level gaps here. Writing this artifact opens the PR and
-        hands the feature off for review — the workflow pushes the branch and
-        opens it, so don't run `gh pr create` yourself. Write it when the
-        feature is whole rather than holding it back.
+        integration-level gaps here. Writing this artifact pushes your committed
+        head and opens the PR for review; it does not end your turn or your
+        session, and you don't run `gh pr create` yourself. Write it when the
+        feature is whole. Each later write submits the head you have then: if
+        you merge another child into this branch after the PR is open, write
+        `create-pr` again in that turn so the PR carries the new head.
       schema:
         properties:
           body:
@@ -102,7 +104,7 @@ edges:
 - from: trigger-1@context-out
   to: coordinator-1@context-in
   type: context
-- from: coordinator-1@control-out
+- from: coordinator-1@publish
   to: pr-1@control-in
   type: control
 - from: coordinator-1@context-out

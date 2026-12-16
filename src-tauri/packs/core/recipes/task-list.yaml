@@ -112,7 +112,7 @@ edges:
 - from: taskplanner-1@control-out
   to: executor-1@control-in
   type: control
-- from: executor-1@control-out
+- from: executor-1@publish
   to: pr-1@control-in
   type: control
 - from: executor-1@context-out

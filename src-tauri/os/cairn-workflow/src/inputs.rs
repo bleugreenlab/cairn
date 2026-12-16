@@ -2019,7 +2019,9 @@ mod port_model_tests {
     /// Read against the recipes Cairn actually ships: in each one exactly the
     /// agent whose branch becomes the pull request qualifies, and every agent
     /// that only reads, plans, or reviews that work does not. This is the rule
-    /// the turn-end review cadence is scoped on (CAIRN-3334).
+    /// the turn-end review cadence is scoped on (CAIRN-3334). Every bundled PR
+    /// recipe also publishes: the shipping agent, and no bystander, is a
+    /// delivery node, so its job is submission-gated.
     #[test]
     fn bundled_recipes_qualify_only_the_agent_whose_branch_ships() {
         let cases: [(&str, &str, &[&str]); 5] = [
@@ -2036,10 +2038,18 @@ mod port_model_tests {
                 node_ships_a_pr(&snap, &agent_node_id(&snap, shipper)),
                 "{name}: '{shipper}' ships the PR"
             );
+            assert!(
+                is_delivery_node(&snap, &agent_node_id(&snap, shipper)),
+                "{name}: '{shipper}' publishes its PR"
+            );
             for bystander in bystanders {
                 assert!(
                     !node_ships_a_pr(&snap, &agent_node_id(&snap, bystander)),
                     "{name}: '{bystander}' does not ship a PR"
+                );
+                assert!(
+                    !is_delivery_node(&snap, &agent_node_id(&snap, bystander)),
+                    "{name}: '{bystander}' is not a delivery node"
                 );
             }
         }
@@ -2058,6 +2068,7 @@ mod port_model_tests {
         let mut snap = snapshot(recipe.nodes.clone(), recipe.edges.clone());
         let coordinator = agent_node_id(&snap, "coordinator");
         assert!(node_ships_a_pr(&snap, &coordinator));
+        assert!(is_delivery_node(&snap, &coordinator));
 
         crate::branch_target::apply_branch_target(
             &mut snap,
@@ -2066,5 +2077,9 @@ mod port_model_tests {
         )
         .expect("the coordinator recipe declares the base target");
         assert!(!node_ships_a_pr(&snap, &coordinator));
+        assert!(
+            !is_delivery_node(&snap, &coordinator),
+            "a standing coordinator is not submission-gated"
+        );
     }
 }

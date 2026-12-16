@@ -47,6 +47,6 @@ edges:
 - from: setup-1@context-out
   to: pr-1@context-in
   type: context
-- from: setup-1@control-out
+- from: setup-1@publish
   to: pr-1@control-in
   type: control

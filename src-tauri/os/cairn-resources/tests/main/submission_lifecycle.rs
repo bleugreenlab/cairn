@@ -1,4 +1,5 @@
-//! A `build` delivery producer's PR submissions, driven through the paths that
+//! A delivery producer's PR submissions, on the shipped Chore graph (a builder
+//! publishing to its PR, no review node), driven through the paths that
 //! open, rewrite, check and land a pull request (docs/recipe-execution.md,
 //! "Submission").
 //!
@@ -32,8 +33,8 @@ use cairn_core::internal::services::{RealGitClient, TransportKind};
 use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::merge_requests::resolution::PrResolutionAttribution;
 use cairn_core::models::{
-    AgentSnapshot, ExecutionSnapshot, Fence, RecipeNode, RecipeSnapshot, RecipeTrigger,
-    TriggerContext, TriggerType,
+    AgentSnapshot, ExecutionSnapshot, Fence, RecipeFile, RecipeNode, RecipeNodeType,
+    RecipeSnapshot, TriggerContext, TriggerType,
 };
 use cairn_db::storage::pr_submissions::{self, Submission};
 use cairn_db::turso::params;
@@ -98,29 +99,54 @@ fn git(repo: &Path, args: &[&str]) {
     );
 }
 
-fn recipe_nodes() -> serde_json::Value {
-    json!([
-        {
-            "id": "builder", "nodeType": "agent", "name": "builder",
-            "position": {"x": 0, "y": 0}, "agentConfig": {"agentConfigId": "builder"}
-        },
-        {
-            "id": "pr", "nodeType": "pr", "name": "pr",
-            "position": {"x": 200, "y": 0},
-            "actionConfig": {"inputSchema": {
-                "name": "create-pr",
-                "schema": {
-                    "type": "object", "required": ["title", "body"],
-                    "properties": {"title": {"type": "string"}, "body": {"type": "string"}},
-                    "additionalProperties": false
-                }
-            }}
+const CHORE_YAML: &str = include_str!("../../../../packs/core/recipes/chore.yaml");
+
+/// The shipped Chore recipe, with its builder and PR nodes keyed by the ids the
+/// fixture's rows name (`into_recipe` mints fresh ones). Its topology, handles
+/// and PR input schema are the bundled file's own.
+fn chore_recipe() -> RecipeSnapshot {
+    let recipe = RecipeFile::from_yaml(CHORE_YAML)
+        .expect("chore parses")
+        .into_recipe(None, None);
+    let renamed: HashMap<String, &str> = recipe
+        .nodes
+        .iter()
+        .filter_map(|node| match node.node_type {
+            RecipeNodeType::Agent => Some((node.id.clone(), "builder")),
+            RecipeNodeType::Pr => Some((node.id.clone(), "pr")),
+            _ => None,
+        })
+        .collect();
+    let rename = |id: &mut String| {
+        if let Some(to) = renamed.get(id.as_str()) {
+            *id = (*to).to_string();
         }
-    ])
+    };
+    let mut nodes = recipe.nodes.clone();
+    for node in &mut nodes {
+        rename(&mut node.id);
+    }
+    let mut edges = recipe.edges.clone();
+    for edge in &mut edges {
+        rename(&mut edge.source_node_id);
+        rename(&mut edge.target_node_id);
+    }
+    RecipeSnapshot {
+        id: recipe.id.clone(),
+        name: recipe.name.clone(),
+        description: recipe.description.clone(),
+        trigger: recipe.trigger.clone(),
+        nodes,
+        edges,
+    }
 }
 
 fn pr_node() -> RecipeNode {
-    serde_json::from_value(recipe_nodes()[1].clone()).unwrap()
+    chore_recipe()
+        .nodes
+        .into_iter()
+        .find(|node| node.id == "pr")
+        .expect("chore has a PR node")
 }
 
 /// The builder's agent, with the fence its file writes are judged under.
@@ -149,21 +175,7 @@ fn builder_agent() -> AgentSnapshot {
 /// The delivery shape: the builder opens its PR from `create-pr` mid-session.
 fn snapshot(project_id: &str) -> String {
     ExecutionSnapshot::new(
-        RecipeSnapshot {
-            id: "build".into(),
-            name: "Build".into(),
-            description: None,
-            trigger: RecipeTrigger::Manual,
-            nodes: serde_json::from_value(recipe_nodes()).unwrap(),
-            edges: serde_json::from_value(json!([
-                {"id": "control", "edgeType": "control", "sourceNodeId": "builder",
-                 "sourceHandle": cairn_core::models::PUBLISH_HANDLE,
-                 "targetNodeId": "pr", "targetHandle": "control-in"},
-                {"id": "context", "edgeType": "context", "sourceNodeId": "builder",
-                 "sourceHandle": "context-out", "targetNodeId": "pr", "targetHandle": "context-in"}
-            ]))
-            .unwrap(),
-        },
+        chore_recipe(),
         HashMap::from([("builder".to_string(), builder_agent())]),
         HashMap::new(),
         TriggerContext {

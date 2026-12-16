@@ -12129,6 +12129,15 @@ pub struct LearnedResourceEstimate {
 /// ingress, before anything is placed. Only that object ever reaches a
 /// [`CellRequest`], and its serde shape is unchanged, so an executor of any
 /// version decodes exactly what it did before. No frame or field changes.
+///
+/// cairn/9588 does not move the number. An executor now refuses the toolchain
+/// probes a branch preview's processes make (Cargo's package-cache locks,
+/// Xcode's user Toolchains directory) without tagging a kernel violation, so
+/// those probes no longer arrive as `SandboxDenialEvidence` with an
+/// operation. The policy is built and applied by the executor alone from its
+/// own environment; `PreviewSandbox` and the evidence's shape are unchanged.
+/// An older executor keeps reporting the probes, which a runner reads exactly
+/// as it does today.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 /// The version `build.rs` derived from the paragraphs above

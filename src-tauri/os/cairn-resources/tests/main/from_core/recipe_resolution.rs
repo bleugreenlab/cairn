@@ -375,6 +375,19 @@ mod doors {
         assert_eq!(agent_steps(&env, 100).await, "planner > build > pr-review");
         assert_eq!(agent_steps(&env, 101).await, "planner > build > pr-review");
         assert_eq!(agent_steps(&env, 102).await, "build");
+        // Chore's builder publishes its PR, so it materializes as a
+        // submission-gated delivery job.
+        assert_eq!(
+            text(
+                &env,
+                "SELECT j.delivery_lifecycle || ' ' || j.submission_gate
+                   FROM jobs j JOIN issues i ON i.id = j.issue_id
+                  WHERE i.number = 102 AND j.recipe_node_id IS NOT NULL
+                    AND j.parent_job_id IS NULL"
+            )
+            .await,
+            "1 1"
+        );
         assert_eq!(
             text(
                 &env,

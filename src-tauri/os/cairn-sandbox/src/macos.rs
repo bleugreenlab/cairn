@@ -168,6 +168,40 @@ fn sbpl_profile_with_metal_leaf(
     let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
     // Confine writes: deny everything, then re-allow the writable set.
     out.push_str(&format!("(deny file-write* (subpath \"/\") {report})\n"));
+    // A probe a toolchain tolerates is refused as before, but untagged, so it
+    // never becomes the spawn's denial evidence. Each quiet rule restates part
+    // of the reported deny just above it and sits before every allow, so every
+    // allow still wins exactly as before.
+    let quiet = match &policy.reach.reads {
+        crate::ReadScope::Withholding { quiet, .. } => quiet.as_slice(),
+        _ => &[],
+    };
+    let quiet_subtrees: Vec<PathBuf> = quiet
+        .iter()
+        .filter_map(|probe| match probe {
+            crate::QuietProbe::Subtree(path) => Some(path.clone()),
+            crate::QuietProbe::Xattr(_) => None,
+        })
+        .collect();
+    let quiet_xattrs: Vec<PathBuf> = quiet
+        .iter()
+        .filter_map(|probe| match probe {
+            crate::QuietProbe::Xattr(path) => Some(path.clone()),
+            crate::QuietProbe::Subtree(_) => None,
+        })
+        .collect();
+    if !quiet_subtrees.is_empty() {
+        out.push_str(&format!(
+            "(deny file-write* {} (with no-report))\n",
+            subpath_rules(&quiet_subtrees)
+        ));
+    }
+    if !quiet_xattrs.is_empty() {
+        out.push_str(&format!(
+            "(deny file-write-xattr {} (with no-report))\n",
+            literal_rules(&quiet_xattrs)
+        ));
+    }
 
     let mut writable: Vec<PathBuf> = policy.writable_paths();
     // /dev is I/O plumbing (tty, null, fd) and must stay writable.
@@ -230,11 +264,35 @@ fn sbpl_profile_with_metal_leaf(
             withheld,
             carved,
             listable,
+            quiet: _,
         } => {
             out.push_str(&format!(
                 "(deny file-read* {} {report})\n",
                 subpath_rules(withheld)
             ));
+            // Only a subtree that resolves beneath a withheld root is quieted
+            // for reads: anywhere else the policy allows its reads, and a
+            // quiet deny would close them.
+            let roots: Vec<PathBuf> = withheld
+                .iter()
+                .map(|root| canonicalize_best_effort(root))
+                .collect();
+            let quiet_reads: Vec<PathBuf> = quiet_subtrees
+                .iter()
+                .filter(|path| {
+                    let path = canonicalize_best_effort(path);
+                    roots
+                        .iter()
+                        .any(|root| path != *root && path.starts_with(root))
+                })
+                .cloned()
+                .collect();
+            if !quiet_reads.is_empty() {
+                out.push_str(&format!(
+                    "(deny file-read* {} (with no-report))\n",
+                    subpath_rules(&quiet_reads)
+                ));
+            }
             // Metadata stays visible everywhere, as the page-call profile
             // keeps it: a tool walking up for a config file must hear "not
             // found", not "not permitted" (bun install aborts on the second),
@@ -423,6 +481,22 @@ fn subpath_rules_with_metal_leaf(paths: &[PathBuf], metal_leaf: Option<&Path>) -
         };
         let literal = escape_sbpl(&canonical.to_string_lossy());
         let clause = format!("(subpath \"{}\")", literal);
+        if !seen.contains(&clause) {
+            seen.push(clause);
+        }
+    }
+    seen.join(" ")
+}
+
+/// `(literal ...)` clauses for each path, canonicalized as `subpath_rules`
+/// canonicalizes, each once.
+fn literal_rules(paths: &[PathBuf]) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for path in paths {
+        let clause = format!(
+            "(literal \"{}\")",
+            escape_sbpl(&canonicalize_best_effort(path).to_string_lossy())
+        );
         if !seen.contains(&clause) {
             seen.push(clause);
         }
@@ -2000,6 +2074,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 withheld: vec![PathBuf::from("/b")],
                 toolchain: vec![PathBuf::from("/Users/tester/.cargo/registry")],
                 ports: vec![5390],
+                quiet: Vec::new(),
             },
             &test_floor(),
         )
@@ -2011,6 +2086,10 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 "(deny file-read* (subpath \"/Users/tester\") (subpath \"/b\") {report})"
             )),
             "{profile}"
+        );
+        assert!(
+            !profile.contains("no-report"),
+            "no quiet probe, no quiet rule:\n{profile}"
         );
         assert!(
             profile.contains(
@@ -2048,6 +2127,65 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(profile.rfind("(allow file-read*").unwrap() < floor_at);
     }
 
+    /// A preview's quiet probes are restated untagged right after the reported
+    /// deny they cover and before the first allow that follows, so the
+    /// writable set, metadata and carved reads still win. A subtree probe is
+    /// quiet for writes and, beneath a withheld root, for reads; an attribute
+    /// probe only for setting an attribute on that one path, so any other
+    /// refused write to the registry is still tagged.
+    #[test]
+    fn a_preview_profile_refuses_its_quiet_probes_without_tagging_them() {
+        let policy = SandboxPolicy::for_preview_on(
+            &crate::PreviewScope {
+                own: vec![PathBuf::from("/b/previews/p1")],
+                readable: Vec::new(),
+                withheld: vec![PathBuf::from("/b")],
+                toolchain: vec![PathBuf::from("/Users/tester/.cargo/registry")],
+                ports: Vec::new(),
+                quiet: vec![
+                    crate::QuietProbe::Subtree("/Users/tester/.cargo/.package-cache".into()),
+                    crate::QuietProbe::Subtree("/opt/cargo/.package-cache".into()),
+                    crate::QuietProbe::Xattr("/Users/tester/.cargo/registry".into()),
+                ],
+            },
+            &test_floor(),
+        )
+        .unwrap();
+        let profile = sbpl_profile(&policy, &test_floor());
+        let lines: Vec<&str> = profile.lines().collect();
+        let at = |wanted: &str| {
+            lines
+                .iter()
+                .position(|line| line.starts_with(wanted))
+                .unwrap_or_else(|| panic!("no line starting {wanted}:\n{profile}"))
+        };
+        let quiet_write = "(deny file-write* (subpath \"/Users/tester/.cargo/.package-cache\") (subpath \"/opt/cargo/.package-cache\") (with no-report))";
+        let quiet_xattr =
+            "(deny file-write-xattr (literal \"/Users/tester/.cargo/registry\") (with no-report))";
+        // Reads outside every withheld root are allowed, so only the probe
+        // beneath the home is quiet for reads.
+        let quiet_read =
+            "(deny file-read* (subpath \"/Users/tester/.cargo/.package-cache\") (with no-report))";
+        assert_eq!(at(quiet_write), at("(deny file-write* (subpath \"/\")") + 1);
+        assert_eq!(at(quiet_xattr), at(quiet_write) + 1);
+        assert_eq!(at(quiet_xattr) + 1, at("(allow file-write*"));
+        assert!(
+            !profile.lines().any(|line| line.contains("no-report")
+                && line.contains("registry")
+                && !line.starts_with("(deny file-write-xattr")),
+            "only the attribute write to the registry is quiet:\n{profile}"
+        );
+        assert_eq!(
+            at(quiet_read),
+            at("(deny file-read* (subpath \"/Users/tester\")") + 1
+        );
+        assert_eq!(at(quiet_read) + 1, at("(allow file-read-metadata)"));
+        assert!(
+            at("(allow file-read* (subpath \"/Users/tester/.cargo/registry\")") > at(quiet_read)
+        );
+        assert_eq!(profile.matches("no-report").count(), 3, "{profile}");
+    }
+
     /// A preview process that names no port (the dependency install, the
     /// runner build) is refused every socket: the network deny stands with no
     /// allow after it, loopback included.
@@ -2060,6 +2198,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 withheld: vec![PathBuf::from("/b")],
                 toolchain: Vec::new(),
                 ports: Vec::new(),
+                quiet: Vec::new(),
             },
             &test_floor(),
         )
@@ -2156,6 +2295,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             withheld: vec![PathBuf::from("/b")],
             carved: vec![PathBuf::from("/b/previews/p1")],
             listable: vec![PathBuf::from("/b")],
+            quiet: Vec::new(),
         };
         let preview = SandboxPolicy::for_preview_on(
             &crate::PreviewScope {
@@ -2164,6 +2304,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 withheld: vec![PathBuf::from("/b")],
                 toolchain: Vec::new(),
                 ports: vec![5390],
+                quiet: Vec::new(),
             },
             &test_floor(),
         )

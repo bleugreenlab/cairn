@@ -620,7 +620,7 @@ fn every_preview_step_is_confinable_and_the_portless_ones_reach_no_port() {
             Some(tmp.to_str().unwrap()),
             "the {step} names its temp"
         );
-        let spawn = preview_confinement(Some(sandbox), &cell, build_root, &[])
+        let spawn = preview_confinement(Some(sandbox), &cell, build_root, &[], &[])
             .unwrap_or_else(|error| panic!("the {step} was refused: {error}"));
         assert_eq!(spawn.temp, tmp, "{step}");
         assert!(
@@ -711,7 +711,7 @@ fn the_runner_build_fetches_crates_with_network_then_builds_with_none() {
         "the confined build names its own temp, where clang makes its files"
     );
     assert!(!compile.env.iter().any(|(name, _)| name == "TMPDIR"));
-    let spawn = preview_confinement(compile.preview.as_ref(), &cell, build_root, &[])
+    let spawn = preview_confinement(compile.preview.as_ref(), &cell, build_root, &[], &[])
         .expect("the runner build is confinable");
     assert_eq!(
         spawn.confinement.policy().expect("fenced").reach.network,
@@ -930,7 +930,23 @@ fn executor_failures_do_not_inherit_branch_ownership() {
 
 #[test]
 fn branch_output_and_text_derived_paths_do_not_override_phase_ownership() {
+    // A failed runner build as it arrives once the toolchain probes are quiet:
+    // the compiler's error beside xcodebuild's tolerated Toolchains refusal,
+    // which leaves only a text-derived path with no kernel operation.
+    let toolchains = "/Users/op/Library/Developer/Toolchains";
+    let noisy_compile_error = format!(
+        "error[E0308]: mismatched types\n  cargo:warning=xcodebuild: Error Domain=NSCocoaErrorDomain Code=257 NSFilePath={toolchains}, NSUnderlyingError={{Error Domain=NSPOSIXErrorDomain Code=1 \"Operation not permitted\"}}"
+    );
     for (phase, output, denial) in [
+        (
+            Phase::RunnerBuild,
+            noisy_compile_error.as_str(),
+            Some(cairn_common::executor_protocol::SandboxDenialEvidence {
+                denial: SandboxDenial::Path(toolchains.into()),
+                operation: None,
+                ..read_denial()
+            }),
+        ),
         (Phase::RunnerBuild, "error[E0308]: mismatched types", None),
         (
             Phase::DependencyInstall,

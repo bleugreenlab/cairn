@@ -58,7 +58,7 @@ pub use operator_credential::{
     credential_denial, detect_credential_floor_denial, Confinement, MacosProfile,
     OperatorCredentialFloor, OPERATOR_CREDENTIAL_REFUSAL,
 };
-pub use preview::{preview_toolchain_reads, PreviewScope};
+pub use preview::{preview_quiet_probes, preview_toolchain_reads, PreviewScope, QuietProbe};
 pub use profile_refusal::{explained_profile_refusal, profile_refusal, profile_refusal_note};
 pub use withheld_login::{withheld_login_denial, withheld_login_refusal};
 pub use write_refusal::{out_of_bounds_write_note, sandbox_denial_clause, sandbox_denial_note};
@@ -207,10 +207,16 @@ pub enum ReadScope {
     /// resolved and a missing file reads as missing. The branch-preview scope
     /// ([`SandboxPolicy::for_preview`]); macOS only, since Landlock cannot
     /// withhold a subtree of a readable tree.
+    ///
+    /// `quiet` names accesses toolchains make and carry on without
+    /// ([`preview_quiet_probes`]). They are refused exactly as before, but no
+    /// violation is tagged for them, so they never become a spawn's denial
+    /// evidence.
     Withholding {
         withheld: Vec<PathBuf>,
         carved: Vec<PathBuf>,
         listable: Vec<PathBuf>,
+        quiet: Vec<QuietProbe>,
     },
 }
 

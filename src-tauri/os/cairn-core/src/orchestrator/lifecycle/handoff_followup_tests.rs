@@ -1544,3 +1544,117 @@ pub const OPEN_RUN_REQUEST: &str =
                                     normalized_target_json, filing_key, active, created_at)
        VALUES ('rr', 'rq', 'cairn://p/prj/2/1/builder', 'run-b', '{}',
                'cairn://p/prj/2/1/builder', 'rebuild please', '{}', '{}', 'key', 1, 11);";
+
+/// Gate the builder as a delivery job is from materialization.
+async fn gate_builder(orch: &Orchestrator) {
+    orch.db
+        .local
+        .execute(
+            "UPDATE jobs SET submission_gate = 1, branch = 'agent/i' WHERE id = 'j-builder'",
+            (),
+        )
+        .await
+        .unwrap();
+}
+
+/// File a child issue `gc` under the builder's issue, spawned by `spawner`,
+/// with one execution in `status`. `held` is filed the way an authored hold is
+/// filed as a new attempt: `pending`, unsequenced, with an unmet `after` gate.
+async fn add_child_issue(orch: &Orchestrator, spawner: &str, status: &str) {
+    let execution = if status == "held" {
+        "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,lifecycle,started_at,seq)
+           VALUES('gc-exec','r','gc','p','held','pending',11,NULL);
+         INSERT INTO execution_gates(id,execution_id,seq,predicate_json,created_at)
+           VALUES('gc-gate','gc-exec',0,'{}',11);"
+            .to_string()
+    } else {
+        format!(
+            "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('gc-exec','r','gc','p','{status}',11,1);"
+        )
+    };
+    orch.db
+        .local
+        .execute_script(format!(
+            "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at,
+                                parent_issue_id,parent_job_id)
+               VALUES('gc','p',3,'Grandchild','active','active','none',11,11,'i','{spawner}');
+             {execution}"
+        ))
+        .await
+        .unwrap();
+}
+
+/// A coordinator ends many clean turns while its children build. A live child
+/// whose attention routes to it, running or held behind an `after` gate, is
+/// what resumes it, so its unsubmitted head owes nothing; once the child
+/// resolves, the same head is owed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gated_coordinator_awaiting_a_live_child_owes_no_submission() {
+    for (index, status) in ["running", "held"].into_iter().enumerate() {
+        let orch = fixture(&format!("handoff-followup-live-child-{index}.db")).await;
+        gate_builder(&orch).await;
+        add_child_issue(&orch, BUILDER, status).await;
+        end_turn(&orch).await;
+        assert_eq!(
+            settle_at(&orch, Some("h1h1h1h1h1h1h1")).await,
+            MissingHandoff::NotOwed,
+            "a {status} child routed to the coordinator"
+        );
+        assert!(unsubmitted_steers(&orch).await.is_empty(), "{status}");
+
+        orch.db
+            .local
+            .execute(
+                "UPDATE issues SET status = 'merged', merged_at = 12 WHERE id = 'gc'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            settle_at(&orch, Some("h1h1h1h1h1h1h1")).await,
+            MissingHandoff::Asked,
+            "a resolved {status} child no longer exempts the head"
+        );
+        let asked = unsubmitted_steers(&orch).await;
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].contains("`h1h1h1h1h1h1`"), "{}", asked[0]);
+    }
+}
+
+/// A live child of the same issue whose attention routes to another node
+/// awaits nothing of this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_child_routed_elsewhere_exempts_nothing() {
+    let orch = fixture("handoff-followup-child-elsewhere.db").await;
+    gate_builder(&orch).await;
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,status,uri_segment,
+                              current_session_id,created_at,updated_at,started_at)
+               VALUES('other-root','e','other','i','p','running','other','other-session',6,6,6);
+             INSERT INTO sessions(id,job_id,status,sequence,created_at,updated_at)
+               VALUES('other-session','other-root','open',1,6,6);",
+        )
+        .await
+        .unwrap();
+    add_child_issue(&orch, "other-root", "running").await;
+    end_turn(&orch).await;
+    assert_eq!(
+        settle_at(&orch, Some("h1h1h1h1h1h1h1")).await,
+        MissingHandoff::Asked
+    );
+}
+
+/// An ungated coordinator is not steered for its missing artifact while a
+/// child it spawned is still being worked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ungated_coordinator_awaiting_a_live_child_is_untouched() {
+    let orch = fixture("handoff-followup-live-child-ungated.db").await;
+    add_child_issue(&orch, BUILDER, "running").await;
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(job_status(&orch).await, "blocked");
+    assert_eq!(settle_directly(&orch).await, MissingHandoff::NotOwed);
+    assert!(steers(&orch).await.is_empty());
+}

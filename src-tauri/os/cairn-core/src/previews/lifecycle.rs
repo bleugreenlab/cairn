@@ -3025,6 +3025,8 @@ fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
             ..
         } => {
             // Only kernel evidence supplies an operation; branch text cannot override phase ownership.
+            // Path evidence is a denial the preview policy did not expect: the probes toolchains
+            // tolerate are refused without a tagged violation (`cairn_sandbox::preview_quiet_probes`).
             let denial = sandbox_denials.iter().find_map(|evidence| {
                 match (&evidence.denial, evidence.operation.as_deref()) {
                     (SandboxDenial::Path(path), Some(operation)) if !operation.is_empty() => {

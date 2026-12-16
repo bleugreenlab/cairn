@@ -20,6 +20,11 @@
 //!   other host daemon out of reach. A process that serves nothing (the
 //!   dependency install, the runner build) names no port and reaches no
 //!   socket at all;
+//! - refuses a few paths that toolchains probe and carry on without (Cargo's
+//!   package-cache locks, Xcode's user Toolchains directory) without tagging
+//!   the refusal ([`preview_quiet_probes`]). A tagged denial is evidence that
+//!   the policy, and so Cairn, broke the process; a probe the toolchain
+//!   tolerates is not, and left tagged it would be the first denial found;
 //! - is closed by the operator credential floor, like every other fence.
 //!
 //! The profile is the one the executor applies at spawn, never one a preview
@@ -56,6 +61,30 @@ pub struct PreviewScope {
     /// The loopback ports this process serves on and dials. Empty for a
     /// process that serves nothing, which then binds and dials no port.
     pub ports: Vec<u16>,
+    /// Probes the policy refuses without a tagged violation
+    /// ([`preview_quiet_probes`]). One that does not apply to this scope is
+    /// left out of the policy, never a reason to refuse the spawn.
+    pub quiet: Vec<QuietProbe>,
+}
+
+/// An access a toolchain makes and carries on without when it is refused. The
+/// preview policy refuses it exactly as before but tags no violation for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuietProbe {
+    /// Any write to the path or beneath it, and any read of it where the
+    /// policy withholds it. Reads the policy allows stay allowed.
+    Subtree(PathBuf),
+    /// Setting an extended attribute on the path itself, and nothing else:
+    /// any other write to it, or reads of what it holds, are untouched.
+    Xattr(PathBuf),
+}
+
+impl QuietProbe {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Subtree(path) | Self::Xattr(path) => path,
+        }
+    }
 }
 
 impl SandboxPolicy {
@@ -149,6 +178,12 @@ impl SandboxPolicy {
                     withheld,
                     carved,
                     listable: scope.withheld.clone(),
+                    quiet: scope
+                        .quiet
+                        .iter()
+                        .filter(|probe| quiet_probe_applies(probe, scope))
+                        .cloned()
+                        .collect(),
                 },
                 network: NetworkScope::Loopback {
                     ports: scope.ports.clone(),
@@ -156,6 +191,33 @@ impl SandboxPolicy {
             },
             withheld_logins: crate::withheld_from_fenced_runs(),
         })
+    }
+}
+
+/// Whether a quiet probe silences something this policy refuses and nothing it
+/// opens. A relative probe does not apply, nor one the preview's own
+/// directories reach (it writes there, so nothing is refused). A subtree probe
+/// must also stay clear of every readable and toolchain directory, so its quiet
+/// rules never cover a path the policy opens. Writes are refused everywhere
+/// outside the preview's own directories, so a probe whose path resolves
+/// outside every withheld root (a symlinked Cargo home) still applies; only
+/// its reads, which are allowed there, are left alone (see `sbpl_profile`).
+fn quiet_probe_applies(probe: &QuietProbe, scope: &PreviewScope) -> bool {
+    let path = probe.path();
+    if !path.is_absolute() {
+        return false;
+    }
+    match probe {
+        QuietProbe::Subtree(_) => !scope
+            .own
+            .iter()
+            .chain(&scope.readable)
+            .chain(&scope.toolchain)
+            .any(|opened| crate::paths_overlap(opened, path)),
+        QuietProbe::Xattr(_) => !scope
+            .own
+            .iter()
+            .any(|own| path == own.as_path() || beneath(path, own)),
     }
 }
 
@@ -183,6 +245,37 @@ pub fn preview_toolchain_reads() -> Vec<PathBuf> {
         std::env::var_os("RUSTUP_HOME").map(PathBuf::from),
         std::env::var_os("PATH").as_deref(),
     )
+}
+
+/// The accesses a preview's toolchains make and carry on without, which the
+/// policy refuses without tagging a violation. Measured from an offline `cargo
+/// build` with a `cc` build script under the policy; each entry names the tool
+/// that tolerates it. Read from this process's environment, so the executor
+/// answers for its own machine; the policy leaves out any that do not apply.
+pub fn preview_quiet_probes() -> Vec<QuietProbe> {
+    let Some(home) = cairn_common::paths::os_home_dir() else {
+        return Vec::new();
+    };
+    quiet_probes_in(&home, std::env::var_os("CARGO_HOME").map(PathBuf::from))
+}
+
+fn quiet_probes_in(home: &Path, cargo_home: Option<PathBuf>) -> Vec<QuietProbe> {
+    let cargo_home = cargo_home.unwrap_or_else(|| home.join(".cargo"));
+    [
+        // Cargo's package-cache locks: it opens them read-write to lock, and
+        // an offline build that cannot goes on without the lock.
+        QuietProbe::Subtree(cargo_home.join(".package-cache")),
+        QuietProbe::Subtree(cargo_home.join(".package-cache-mutate")),
+        // Cargo's last-use tracking database; unopened, Cargo skips tracking.
+        QuietProbe::Subtree(cargo_home.join(".global-cache")),
+        // Cargo marks its registry excluded from backups with an extended
+        // attribute on every build and ignores the failure.
+        QuietProbe::Xattr(cargo_home.join("registry")),
+        // xcodebuild and xcrun list the user's Swift toolchains and fall back
+        // to Xcode's own when they cannot.
+        QuietProbe::Subtree(home.join("Library/Developer/Toolchains")),
+    ]
+    .into()
 }
 
 /// The programs a preview's processes run by name.
@@ -255,6 +348,7 @@ mod tests {
             withheld: vec![PathBuf::from("/b")],
             toolchain: vec![PathBuf::from("/Users/op/.cargo/registry")],
             ports: vec![5390, 3990],
+            quiet: Vec::new(),
         }
     }
 
@@ -348,6 +442,93 @@ mod tests {
             policy.reach.network,
             NetworkScope::Loopback { ports: Vec::new() }
         );
+    }
+
+    #[test]
+    fn quiet_probes_name_cargos_locks_and_the_toolchains_directory_only() {
+        let home = Path::new("/Users/op");
+        let probes = quiet_probes_in(home, None);
+        assert_eq!(
+            probes,
+            [
+                QuietProbe::Subtree(home.join(".cargo/.package-cache")),
+                QuietProbe::Subtree(home.join(".cargo/.package-cache-mutate")),
+                QuietProbe::Subtree(home.join(".cargo/.global-cache")),
+                QuietProbe::Xattr(home.join(".cargo/registry")),
+                QuietProbe::Subtree(home.join("Library/Developer/Toolchains")),
+            ]
+        );
+        for never in [home.to_path_buf(), home.join(".cargo"), home.join(".cairn")] {
+            assert!(
+                probes.iter().all(|probe| probe.path() != never),
+                "{never:?}"
+            );
+        }
+        let moved = quiet_probes_in(home, Some(PathBuf::from("/opt/cargo")));
+        assert!(moved.contains(&QuietProbe::Subtree("/opt/cargo/.package-cache".into())));
+        assert!(moved.contains(&QuietProbe::Xattr("/opt/cargo/registry".into())));
+    }
+
+    #[test]
+    fn a_quiet_probe_that_does_not_apply_is_left_out_never_refused() {
+        let floor = floor_at(Path::new("/Users/op"));
+        let mut declared = scope();
+        declared.quiet = quiet_probes_in(Path::new("/Users/op"), None);
+        let policy = SandboxPolicy::for_preview_on(&declared, &floor).unwrap();
+        let ReadScope::Withholding { quiet, .. } = &policy.reach.reads else {
+            panic!("{:?}", policy.reach.reads);
+        };
+        assert_eq!(quiet, &declared.quiet);
+        for probe in [
+            QuietProbe::Subtree("relative/.package-cache".into()),
+            QuietProbe::Subtree("/Users/op".into()),
+            QuietProbe::Subtree("/b/previews/p1/home/.cache".into()),
+            QuietProbe::Subtree("/b/previews".into()),
+            QuietProbe::Subtree("/b/previews/runner/bin/cairn-orch".into()),
+            QuietProbe::Subtree("/Users/op/.cargo".into()),
+            QuietProbe::Subtree("/Users/op/.cargo/registry/index".into()),
+            QuietProbe::Xattr("/b/previews/p1/home".into()),
+            QuietProbe::Xattr("/b/previews/p1/checkout/src".into()),
+        ] {
+            let mut scope = scope();
+            scope.quiet = vec![probe.clone()];
+            let policy = SandboxPolicy::for_preview_on(&scope, &floor)
+                .unwrap_or_else(|why| panic!("{probe:?} refused the spawn: {why}"));
+            let ReadScope::Withholding { quiet, .. } = &policy.reach.reads else {
+                panic!("{:?}", policy.reach.reads);
+            };
+            assert!(quiet.is_empty(), "{probe:?} was kept");
+        }
+        // A probe outside every withheld root still applies: its writes are
+        // refused there too.
+        let mut outside = scope();
+        outside.quiet = vec![QuietProbe::Subtree("/opt/cargo/.package-cache".into())];
+        let policy = SandboxPolicy::for_preview_on(&outside, &floor).unwrap();
+        let ReadScope::Withholding { quiet, .. } = &policy.reach.reads else {
+            panic!("{:?}", policy.reach.reads);
+        };
+        assert_eq!(quiet, &outside.quiet);
+    }
+
+    /// A Cargo registry symlinked outside the home is still carved for reads,
+    /// and its quiet attribute probe still applies: the preview spawns.
+    #[test]
+    fn a_registry_symlinked_outside_the_home_keeps_the_preview_spawnable() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let (home, volume) = (base.join("home"), base.join("volume/registry"));
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        std::fs::create_dir_all(&volume).unwrap();
+        std::os::unix::fs::symlink(&volume, home.join(".cargo/registry")).unwrap();
+        let mut linked = scope();
+        linked.toolchain = vec![home.join(".cargo/registry")];
+        linked.quiet = quiet_probes_in(&home, None);
+        let policy = SandboxPolicy::for_preview_on(&linked, &floor_at(&home))
+            .expect("a symlinked registry must not refuse the spawn");
+        let ReadScope::Withholding { quiet, .. } = &policy.reach.reads else {
+            panic!("{:?}", policy.reach.reads);
+        };
+        assert!(quiet.contains(&QuietProbe::Xattr(home.join(".cargo/registry"))));
     }
 
     #[test]

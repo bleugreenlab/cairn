@@ -102,6 +102,19 @@
 //! cadence, and the handoff-cadence lanes are filed by writing the artifact
 //! this module is about, so they never apply.
 //!
+//! A node with a child issue still being worked owes nothing either: an
+//! unresolved child whose canonical execution is running, paused or held behind
+//! an `after` gate (or whose authored next attempt is still held at `pending`),
+//! and whose attention routes to this node
+//! ([`live_child_routed_here`], through the same gate-owner walk the child's
+//! notices take). A coordinator ends many clean turns while its children build,
+//! and the child's review or settlement is what resumes it. A child resting
+//! Idle for its coordinator's review still counts: its review notice has
+//! already reached the coordinator, and what the coordinator owes next is that
+//! review, not a submission. A child with no execution, or a resolved one, does
+//! not count, so the merge of the last live child leaves the coordinator owing
+//! its handoff at its next turn end.
+//!
 //! A profile generation's agent that ended its turn while its draft's trial
 //! (its verification) runs owes nothing either: the trial's settlement wakes
 //! it with what to do next. That fact lives in the private database, so it is
@@ -111,7 +124,7 @@
 //!
 //! The predicate is the union of two different facts. What the job *awaits*
 //! (a wait, a question, a permission, a started sub-task, a detached batch, a
-//! check request of its own, an armed wake) is work outside its turn whose own settlement wakes
+//! check request of its own, an armed wake, a live child issue) is work outside its turn whose own settlement wakes
 //! it, however long that takes. What Cairn *owes* it and has not carried yet (a
 //! queued message, an owed result) is a delivery that should resume it now.
 //! For a turn end both mean the same thing, so [`will_wake_by_itself`] reads
@@ -732,11 +745,69 @@ pub(crate) async fn will_wake_by_itself_at(
     {
         return Ok(true);
     }
-    armed_wake_outstanding(conn, job_id).await
+    awaited_beyond_its_rows(conn, job_id).await
+}
+
+/// The awaited facts the arms cannot spell in SQL: an armed wake whose trigger
+/// can still fire, and a live child issue whose attention routes to the job.
+async fn awaited_beyond_its_rows(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<bool> {
+    Ok(armed_wake_outstanding(conn, job_id).await? || live_child_routed_here(conn, job_id).await?)
+}
+
+/// The unresolved child issues of job `?1`'s issue with a live attempt: a
+/// canonical execution running, paused or held behind an `after` gate, or an
+/// authored next attempt still held at `pending`, which is how a hold filed as
+/// a new attempt stands until release. Whether each child's attention routes
+/// to the job is judged per row afterwards.
+const LIVE_CHILD_CANDIDATES_SQL: &str = concat!(
+    "SELECT child.id FROM jobs me
+       JOIN issues child ON child.parent_issue_id = me.issue_id
+      WHERE me.id = ?1
+        AND NOT EXISTS (SELECT 1 FROM issues resolved_issue
+                         WHERE resolved_issue.id = child.id AND ",
+    cairn_db::resolved_issue_sql!(),
+    ")
+        AND EXISTS (SELECT 1 FROM executions e
+                     WHERE e.issue_id = child.id
+                       AND ((e.lifecycle = 'canonical'
+                             AND e.status IN ('running', 'paused', 'held'))
+                            OR (e.lifecycle = 'pending' AND e.status = 'held')))
+      ORDER BY child.id"
+);
+
+/// Whether job `job_id` has a child issue still being worked whose notices
+/// (its questions, its review, its settlement) reach the job: the routing the
+/// child's own facts use, so this never exempts a node the child would not wake.
+pub(crate) async fn live_child_routed_here(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<bool> {
+    use crate::storage::RowExt;
+    let mut rows = conn
+        .query(LIVE_CHILD_CANDIDATES_SQL, params![job_id])
+        .await?;
+    let mut children = Vec::new();
+    while let Some(row) = rows.next().await? {
+        children.push(row.text(0)?);
+    }
+    drop(rows);
+    for child in &children {
+        if matches!(
+            crate::orchestrator::wakes::gate_owner_for_child_conn(conn, child).await?,
+            cairn_attention::wakes::GateOwner::Job(owner) if owner == job_id
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether job `job_id` awaits something whose settlement wakes it: the
-/// awaited half of [`will_wake_by_itself`], with the armed wakes.
+/// awaited half of [`will_wake_by_itself`], with the armed wakes and live
+/// children.
 pub(crate) async fn awaits_something(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
@@ -748,7 +819,7 @@ pub(crate) async fn awaits_something(
     {
         return Ok(true);
     }
-    armed_wake_outstanding(conn, job_id).await
+    awaited_beyond_its_rows(conn, job_id).await
 }
 
 /// Whether Cairn owes job `job_id` a delivery it has not carried yet: the
