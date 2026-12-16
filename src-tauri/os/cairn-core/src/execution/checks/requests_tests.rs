@@ -1523,6 +1523,81 @@ async fn cancel_settles_queued_before_placement_and_running_as_incomplete() {
     let settled = row(&orch, &running).await;
     assert_eq!(settled.state, "cancelled");
 }
+/// The control for [`an_edit_or_an_interrupt_leaves_a_request_to_its_verdict`]:
+/// an operator Stop of the requester cancels its queued request, durably.
+#[tokio::test]
+async fn an_operator_stop_cancels_its_requesters_queued_request() {
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    let id = insert_request(&orch, "queued", "cadence='requested'").await;
+    let settle_spawned = || async {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+
+    let _ = crate::orchestrator::lifecycle::stop_session_internal(
+        &orch,
+        "j-run",
+        crate::orchestrator::lifecycle::StopReason::OperatorStop,
+    );
+    settle_spawned().await;
+    let stopped = row(&orch, &id).await;
+    assert_eq!(stopped.state, "cancelled");
+    assert!(
+        stopped
+            .evidence
+            .as_deref()
+            .is_some_and(|evidence| evidence.contains("the stop of its requester")),
+        "{:?}",
+        stopped.evidence
+    );
+}
+
+/// The fleet's cancel reaches a request's driver as a lane result with no
+/// observation. The request settles `cancelled`, naming Cairn and the cause,
+/// and never `recorded`.
+#[tokio::test]
+async fn a_request_the_fleet_cancelled_settles_cancelled() {
+    let (_root, orch) = row_fixture().await;
+    let id = insert_request(&orch, "queued", "cadence='requested'").await;
+    let outcome = super::super::planning::record_cancelled_check(
+        "j",
+        "rust-tests",
+        crate::fleet::CancelCause::JobStopped,
+    );
+    assert!(
+        !outcome.output_tail.contains("runs again"),
+        "{}",
+        outcome.output_tail
+    );
+    let result = super::super::manual::manual_configured_check_result(
+        "rust-tests",
+        "proj",
+        "commit".into(),
+        "tree".into(),
+        "input".into(),
+        None,
+        outcome,
+    );
+    settle(
+        &orch,
+        &orch.db.local,
+        &row(&orch, &id).await,
+        CheckRequestAnswer::Complete {
+            result: Box::new(result),
+        },
+    )
+    .await;
+    let settled = row(&orch, &id).await;
+    assert_eq!(settled.state, "cancelled");
+    assert_eq!(
+        settled.evidence.as_deref(),
+        Some("cancelled by Cairn (job stopped) before placement; no verdict")
+    );
+}
+
 /// A merge-queue lane is refused by every cancel path but the coordinator's
 /// abort, which cancels it once and leaves it settled on a second call.
 #[tokio::test]
@@ -1850,6 +1925,225 @@ async fn a_request_settles_exactly_once() {
     assert_eq!(current.state, "failed");
     assert_eq!(current.evidence.as_deref(), Some("first"));
 }
+/// What the operator or an agent does to the requester's session while its
+/// request is in flight.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SessionAct {
+    /// The operator edits a sent message: the replacement driver's stop.
+    Edit,
+    /// A message at `interrupt` urgency ends a generating turn.
+    Interrupt,
+}
+
+/// Where the request's lane stands when the act lands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LaneAt {
+    /// Offered to the machine, not yet claimed.
+    Offered,
+    /// Claimed and granted: the machine is running it.
+    Granted,
+}
+
+/// Editing a sent message or interrupting a turn changes the conversation,
+/// not the commit: a requested check filed before either act, whether its lane
+/// is still offered or already granted, is never told to cancel, runs on the
+/// machine, and settles `recorded` with its observation, told to the requester
+/// once.
+#[test]
+#[serial_test::serial(jj)]
+fn an_edit_or_an_interrupt_leaves_a_request_to_its_verdict() {
+    for act in [SessionAct::Edit, SessionAct::Interrupt] {
+        for at in [LaneAt::Offered, LaneAt::Granted] {
+            request_survives_session_act(act, at);
+        }
+    }
+}
+fn request_survives_session_act(act: SessionAct, at: LaneAt) {
+    use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
+    use crate::jj::tests::{init_project, jj_bin};
+    use cairn_common::executor_protocol::ExecutorMessage;
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let repo = project.path().to_path_buf();
+    init_project(&repo);
+    commit(
+        &repo,
+        &[(
+            ".cairn/config.yaml",
+            "checks:\n  unit:\n    command: echo ok\n    when: review\n",
+        )],
+        "declare unit",
+    );
+    crate::stack_headroom::within_budget(
+        "check request across a session act",
+        move || async move {
+            let config_dir = home.path().to_path_buf();
+            let local = Arc::new(
+                crate::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
+                    .await
+                    .unwrap(),
+            );
+            local
+            .execute_script(format!(
+                "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('ws','w',1,1);
+                 INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
+                   VALUES('p','ws','P','proj','{}','main',1,1);
+                 INSERT INTO jobs(id,project_id,branch,status,created_at,updated_at)
+                   VALUES('j','p','agent/requester','running',1,1);",
+                repo.to_string_lossy()
+            ))
+            .await
+            .unwrap();
+            crate::projects::library_trust::trust_for_test(&local, "p").await;
+            let search = Arc::new(
+                crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
+            );
+            let orch = Orchestrator::builder(
+                Arc::new(crate::db::DbState::new(local.clone(), search)),
+                Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+                config_dir.clone(),
+                crate::surface_testing::surface_ports(),
+            )
+            .fixture_compute_budgets()
+            .jj_binary_path(bin.clone())
+            .build();
+            let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+            let generation = orch.fleet.attach_announced_executor(sender);
+            seed_waiting_node(&orch).await;
+            let filed = file_check_request(&orch, spec("unit", Some("main")))
+                .await
+                .unwrap();
+            let entry_id = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    if let Some(ExecutorMessage::Offer { entry_id, .. }) = machine.recv().await {
+                        return entry_id;
+                    }
+                }
+            })
+            .await
+            .expect("the request is offered to a machine");
+            // The machine claims the offered lane and is granted it.
+            macro_rules! claim {
+                () => {{
+                    orch.fleet.handle_executor_message(
+                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        generation,
+                        ExecutorMessage::Claim {
+                            entry_id: entry_id.clone(),
+                        },
+                    );
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        loop {
+                            if let Some(ExecutorMessage::Granted {
+                                request,
+                                batch: Some(batch),
+                                ..
+                            }) = machine.recv().await
+                            {
+                                return (request, batch);
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the claimed lane is granted")
+                }};
+            }
+            let mut granted = None;
+            if at == LaneAt::Granted {
+                granted = Some(claim!());
+            }
+
+            // The act itself; whether the provider interrupt lands is not the
+            // question, so its result is not.
+            let _ = match act {
+                SessionAct::Edit => {
+                    crate::orchestrator::lifecycle::stop_session_with_confirmed_call_settlement(
+                        &orch, "j-run", None,
+                    )
+                }
+                SessionAct::Interrupt => crate::orchestrator::lifecycle::stop_session_internal(
+                    &orch,
+                    "j-run",
+                    crate::orchestrator::lifecycle::StopReason::Message,
+                ),
+            };
+            // A Stop's request cancel runs on a spawned task: give one the time
+            // to land, and read every frame the machine was sent meanwhile.
+            let mut cancels = Vec::new();
+            while let Ok(Some(frame)) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), machine.recv()).await
+            {
+                if let ExecutorMessage::Cancel { request_id, .. } = frame {
+                    cancels.push(request_id);
+                }
+            }
+            assert_eq!(
+                cancels,
+                Vec::<String>::new(),
+                "{act:?} {at:?}: the lane was cancelled"
+            );
+            let open = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+            assert!(
+                open.is_open(),
+                "{act:?} {at:?}: settled {:?}",
+                open.evidence
+            );
+            assert_eq!(open.cancel_requested_by, None, "{act:?} {at:?}");
+
+            let (request, batch) = match granted {
+                Some(granted) => granted,
+                None => claim!(),
+            };
+            orch.fleet.handle_executor_message(
+                crate::fleet::COLOCATED_EXECUTOR_ID,
+                generation,
+                ExecutorMessage::Result {
+                    request_id: request.request_id.clone(),
+                    attempt_id: request.attempt_id.clone(),
+                    outcome: passed_batch(&request, &batch.items[0].header, generation),
+                },
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while driving(&filed.id) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the request's driver returns");
+            let recorded = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+            assert_eq!(
+                recorded.state, "recorded",
+                "{act:?} {at:?}: {:?}",
+                recorded.evidence
+            );
+            assert!(
+                recorded.observation_id.is_some(),
+                "{act:?} {at:?}: its observation"
+            );
+            assert_eq!(
+                local
+                    .query_one(
+                        "SELECT COUNT(*) FROM check_result_observations WHERE check_name='unit'",
+                        (),
+                        |row| row.i64(0)
+                    )
+                    .await
+                    .unwrap(),
+                1,
+                "{act:?} {at:?}: recorded once"
+            );
+            assert_eq!(
+                settle_notices(&orch).await.len(),
+                1,
+                "{act:?} {at:?}: the requester hears once"
+            );
+        },
+    );
+}
+
 /// How the first runner ends in
 /// [`a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2636,7 +2930,12 @@ async fn a_parked_requester_is_answered_by_its_wait_and_a_subscriber_by_the_noti
     let (_root, orch) = row_fixture().await;
     seed_waiting_node(&orch).await;
     seed_watching_node(&orch).await;
-    let id = insert_request(&orch, "queued", "cadence='requested', held_count=2").await;
+    let id = insert_request(
+        &orch,
+        "queued",
+        "cadence='requested', held_count=2, held_by='declined by bgsrv-ub (full: 3 cells running)'",
+    )
+    .await;
     let uri = row(&orch, &id).await.uri("proj");
     crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &uri)
         .await
@@ -2686,11 +2985,17 @@ async fn a_parked_requester_is_answered_by_its_wait_and_a_subscriber_by_the_noti
         "{}",
         notices[0]
     );
-    assert!(
-        notices[0].contains("No machine took it: 2 refusals"),
-        "{}",
-        notices[0]
-    );
+    // Why no machine took a request that is cancelled is nothing its reader
+    // can act on: the count stands, the reasons do not.
+    for expected in [
+        "No machine had taken it: 2 refusals.",
+        "Nothing runs it again unless it is filed again.",
+    ] {
+        assert!(notices[0].contains(expected), "{}", notices[0]);
+    }
+    for absent in ["bgsrv-ub", "runs again the next time"] {
+        assert!(!notices[0].contains(absent), "{}", notices[0]);
+    }
     let requester_wakes = orch
         .db
         .local

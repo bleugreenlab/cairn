@@ -3807,19 +3807,27 @@ mod tests {
         .unwrap();
     }
 
-    /// A machine attached to the fleet with one of `job-1`'s batches claimed,
-    /// and the frames it is sent from here on.
+    /// A machine attached to the fleet with one of `job-1`'s run batches
+    /// (`req-1`) and one of its turn-end check lanes (`lane-1`) claimed, and
+    /// the frames it is sent from here on.
     fn claim_a_batch_for_job(
         orch: &Orchestrator,
     ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>
     {
         let (executor_tx, mut executor_rx) = tokio::sync::mpsc::unbounded_channel();
         let generation = orch.fleet.attach_executor(executor_tx);
-        // The receiver is dropped with the test; the claim itself is the batch.
+        // The receivers are dropped with the test; the claims themselves are
+        // the work.
         std::mem::forget(
             orch.fleet
                 .claim_job_command_for_test("req-1", "job-1", generation),
         );
+        std::mem::forget(orch.fleet.claim_job_work_for_test(
+            "lane-1",
+            "job-1",
+            generation,
+            crate::fleet::CellPriority::ReviewCheck,
+        ));
         while executor_rx.try_recv().is_ok() {}
         executor_rx
     }
@@ -4053,11 +4061,33 @@ mod tests {
         assert_eq!(head_state(&db).await, "interrupted");
         assert_eq!(cancelled_requests(&mut frames), Vec::<String>::new());
         assert!(orch.fleet.claimed_executor_of("req-1").is_some());
+        assert!(orch.fleet.claimed_executor_of("lane-1").is_some());
+    }
+
+    /// Editing a sent message cuts the conversation back, not the commit: the
+    /// edit's stop tells the machine to cancel the session's run batch and
+    /// leaves the job's check lane running.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_message_edit_cancels_the_jobs_run_batch_and_not_its_check_lane() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1", "job-1").await;
+        set_head_turn(&db, "job-1", "running", None).await;
+        let mut frames = claim_a_batch_for_job(&orch);
+
+        // The replacement driver's stop; whether the provider interrupt
+        // lands is not the question here.
+        let _ = crate::orchestrator::lifecycle::stop_session_with_confirmed_call_settlement(
+            &orch, "run-1", None,
+        );
+
+        assert_eq!(cancelled_requests(&mut frames), vec!["req-1".to_string()]);
+        assert!(orch.fleet.claimed_executor_of("lane-1").is_some());
     }
 
     /// Out of scope for tenet 1439, and asserted as it stands: the operator's
     /// Stop still answers the open call as a stop, interrupts the turn, and
-    /// tells the machine to cancel the job's batches. (Operator Compact's
+    /// tells the machine to cancel the job's batches and check lanes. (Operator Compact's
     /// cancel is asserted in `tests/main/operator_compact.rs`.)
     #[tokio::test(flavor = "current_thread")]
     async fn operator_stop_still_cancels_the_jobs_batches() {
@@ -4075,7 +4105,9 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(cancelled_requests(&mut frames), vec!["req-1".to_string()]);
+        let mut cancelled = cancelled_requests(&mut frames);
+        cancelled.sort();
+        assert_eq!(cancelled, vec!["lane-1".to_string(), "req-1".to_string()]);
         assert_eq!(head_state(&db).await, "interrupted");
         assert_eq!(
             count(

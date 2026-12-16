@@ -2664,6 +2664,24 @@ impl super::Fleet {
         job_id: &str,
         generation: u64,
     ) -> tokio::sync::oneshot::Receiver<super::CellOutcome> {
+        // An agent's run batch, as `mcp::handlers::run` submits one.
+        self.claim_job_work_for_test(
+            request_id,
+            job_id,
+            generation,
+            super::CellPriority::AgentInteractive,
+        )
+    }
+
+    /// [`Self::claim_job_command_for_test`] at `priority`: a check lane of the
+    /// job at `ReviewCheck` or `WriteCheck`.
+    pub fn claim_job_work_for_test(
+        &self,
+        request_id: &str,
+        job_id: &str,
+        generation: u64,
+        priority: super::CellPriority,
+    ) -> tokio::sync::oneshot::Receiver<super::CellOutcome> {
         let now = super::unix_time_ms();
         let request = super::CellRequest {
             request_id: request_id.into(),
@@ -2681,8 +2699,7 @@ impl super::Fleet {
             owner: None,
             cwd: String::new(),
             env: Vec::new(),
-            // An agent's run batch, as `mcp::handlers::run` submits one.
-            priority: super::CellPriority::AgentInteractive,
+            priority,
             wait_horizon_unix_ms: now + 60_000,
             waiting_since_unix_ms: 0,
             timeout_ms: 60_000,

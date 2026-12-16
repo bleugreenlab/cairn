@@ -292,12 +292,22 @@ pub(crate) async fn settled_notice(
             }
         }
     }
+    let cancelled = matches!(answer, CheckRequestAnswer::Cancelled { .. });
+    if cancelled {
+        out.push_str("\nNothing runs it again unless it is filed again.");
+    }
     let machine = result
         .and_then(|result| result.executor.as_ref())
         .map(|machine| format!("{} ({})", machine.name, machine.os))
         .or_else(|| row.executor.clone());
     match machine {
         Some(machine) => out.push_str(&format!("\nRan on {machine}.")),
+        // Why no machine took a cancelled request is no longer anything its
+        // reader can act on; the count says it was waiting.
+        None if row.held_count > 0 && cancelled => out.push_str(&format!(
+            "\nNo machine had taken it: {} refusals.",
+            row.held_count
+        )),
         None if row.held_count > 0 => {
             let reasons = row.placement_reasons();
             out.push_str(&format!(

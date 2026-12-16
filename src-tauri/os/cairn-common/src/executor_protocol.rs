@@ -12077,6 +12077,13 @@ pub struct LearnedResourceEstimate {
 /// runner reads older executors' E/P buckets in the same tier order, and an
 /// older runner still uses the highest tier for maintenance when a newer
 /// executor reports M/P. Older executors without a map still omit the buckets.
+///
+/// cairn/9383 does not move the number. The runner records a new cause
+/// (`CancelCause::MessageEdited`) for the session work a message edit ends,
+/// and no longer cancels the job's check lanes for that edit. The cause is
+/// runner state the executor never sees: a cancelled request still reaches
+/// its machine as the same `Cancel` frame, and an older executor is simply
+/// told to cancel fewer requests.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above

@@ -823,6 +823,10 @@ pub enum CancelCause {
     /// The operator compacted the job's session. Ends the session's own work
     /// only; see [`CancelCause::ends_job_work_at`].
     OperatorCompact,
+    /// The operator edited an earlier message, cutting the session back to
+    /// continue from the edit. Ends the session's own work only, as
+    /// [`CancelCause::OperatorCompact`] does.
+    MessageEdited,
     /// The operator cancelled this one request.
     OperatorRetracted,
     /// A newer request for the same answer replaced this one.
@@ -845,6 +849,7 @@ impl CancelCause {
             Self::IssueClosed => "its issue was closed".into(),
             Self::IssueDone => "its issue was resolved done".into(),
             Self::OperatorCompact => "the operator compacted the job".into(),
+            Self::MessageEdited => "the operator edited an earlier message".into(),
             Self::OperatorRetracted => "the operator cancelled this request".into(),
             Self::Superseded => "a newer request for the same answer replaced it".into(),
             Self::RunnerStopping => "Cairn's runner is stopping".into(),
@@ -866,6 +871,7 @@ impl CancelCause {
             | Self::IssueClosed
             | Self::IssueDone
             | Self::OperatorCompact
+            | Self::MessageEdited
             | Self::OperatorRetracted
             | Self::Superseded => true,
             Self::RunnerStopping | Self::Preempted(_) | Self::Unrecorded => false,
@@ -875,15 +881,17 @@ impl CancelCause {
     /// Whether a job-wide cancel for this cause ends the job's work submitted
     /// at `priority`.
     ///
-    /// A compaction resets the session, so it ends only the session's own run
-    /// batches (`AgentInteractive`). Check lanes at either cadence (turn-end
-    /// waves, write-cadence lanes, merge-gate verification, a manual `cairn
-    /// check run`) are verdicts on a sealed commit that read nothing from the
-    /// session, and every one settles through the job (its observation, and a
-    /// push addressed to the job), so they keep running for the rebuilt
-    /// session to read. Every other cause ends the whole job.
+    /// A compaction resets the session and a message edit cuts it back, so
+    /// each ends only the session's own run batches (`AgentInteractive`).
+    /// Check lanes at either cadence (turn-end waves, write-cadence lanes,
+    /// merge-gate verification, a requested check) are verdicts on a sealed
+    /// commit that read nothing from the session, and every one settles
+    /// through the job (its observation, and a push addressed to the job), so
+    /// they keep running for the continuing session to read. Every other cause
+    /// ends the whole job.
     pub(crate) fn ends_job_work_at(&self, priority: CellPriority) -> bool {
-        !matches!(self, Self::OperatorCompact) || priority == CellPriority::AgentInteractive
+        !matches!(self, Self::OperatorCompact | Self::MessageEdited)
+            || priority == CellPriority::AgentInteractive
     }
 }
 

@@ -2186,6 +2186,13 @@ pub enum StopReason {
     /// whether it continues once the job runs again is the job's goal intent,
     /// which the operator Stop entrypoints turn off.
     OperatorStop,
+    /// The operator edited a message the session already had, cutting the
+    /// conversation back to continue from the edit. The session's own work
+    /// ends as in an operator Stop (inline commands, owned waits, provider
+    /// holds, run batches, the hard-kill fallback), while the job's check
+    /// requests and lanes run on: each is a verdict on a commit and reads
+    /// nothing from the conversation.
+    Replacement,
     /// A system-owned park preserves inline siblings and warm state even when
     /// interrupt delivery fails. Only this condition may release its pause.
     Park(GoalPauseOwner),
@@ -2201,18 +2208,20 @@ pub enum StopReason {
 impl StopReason {
     fn pause_intent(&self) -> PauseIntent {
         PauseIntent::Stake(match self {
-            Self::OperatorStop | Self::Message => GoalPause::Interrupted,
+            Self::OperatorStop | Self::Replacement | Self::Message => GoalPause::Interrupted,
             Self::Park(owner) => GoalPause::Owned(owner.clone()),
         })
     }
 
-    fn is_operator_stop(&self) -> bool {
-        matches!(self, Self::OperatorStop)
+    /// Whether the stop ends the session's own work: its inline commands,
+    /// owned waits and run batches, with a hard kill when the interrupt fails.
+    fn ends_session_work(&self) -> bool {
+        matches!(self, Self::OperatorStop | Self::Replacement)
     }
 
     fn interrupt_cause(&self) -> cairn_models::interface::session::InterruptCause {
         match self {
-            Self::OperatorStop | Self::Message => {
+            Self::OperatorStop | Self::Replacement | Self::Message => {
                 cairn_models::interface::session::InterruptCause::OperatorStop
             }
             Self::Park(_) => cairn_models::interface::session::InterruptCause::DurablePark,
@@ -2285,7 +2294,7 @@ pub(crate) fn stop_session_with_confirmed_call_settlement(
             failures.push(error);
         }
     }
-    let reason = StopReason::OperatorStop;
+    let reason = StopReason::Replacement;
     if let Err(error) = stop_session_with_pause_intent(
         orch,
         run_id,
@@ -2371,7 +2380,7 @@ fn stop_session_with_pause_intent(
         }
     };
     match &reason {
-        StopReason::OperatorStop => {
+        StopReason::OperatorStop | StopReason::Replacement => {
             if let Some(job_id) = job_id_for_run(orch, run_id) {
                 cancel_provider_holds(orch, &job_id)?;
             }
@@ -2408,7 +2417,7 @@ fn stop_session_with_pause_intent(
             .capture_process_identity(run_id)
             .is_some(),
     } {
-        return if reason.is_operator_stop() {
+        return if reason.ends_session_work() {
             Err(format!(
                 "Run {run_id} changed ownership while Stop was settling tool calls; retry Stop"
             ))
@@ -2474,7 +2483,7 @@ fn stop_session_with_pause_intent(
                 "Run {} missing from process map during stop; reconciling stale DB state",
                 run_id
             );
-        } else if reason.is_operator_stop() {
+        } else if reason.ends_session_work() {
             log::warn!(
                 "Failed to send interrupt to run {}; falling back to hard termination: {}",
                 run_id,
@@ -2522,26 +2531,34 @@ fn stop_session_with_pause_intent(
 
     // Only kill foreground bash processes — background terminals survive the
     // interrupt regardless. A self-suspend leaves the inline siblings alone.
-    if reason.is_operator_stop() {
+    if reason.ends_session_work() {
         cleanup_inline_commands(orch, run_id);
         // A stop must also reach the executor. `cleanup_inline_commands` reaps
         // only host-side children, so a routed batch — including one this run
         // suspended on — would otherwise keep running with nobody to read its
         // result.
         if let Some(job_id) = job_id_for_run(orch, run_id) {
-            let cancelled = orch
-                .fleet
-                .cancel_job_requests(&job_id, crate::fleet::CancelCause::JobStopped);
+            let cause = match reason {
+                StopReason::Replacement => crate::fleet::CancelCause::MessageEdited,
+                _ => crate::fleet::CancelCause::JobStopped,
+            };
+            let cancelled = orch.fleet.cancel_job_requests(&job_id, cause);
             if cancelled > 0 {
                 log::info!("stop cancelled {cancelled} in-flight batch(es) for job {job_id}");
             }
-            // Its check requests end with it, durably, so a restart does not
-            // re-drive work the stopped node abandoned.
-            let orch = orch.clone();
-            cairn_common::task::spawn(async move {
-                crate::execution::checks::requests::cancel_requests_of_stopped_job(&orch, &job_id)
+            // A Stop ends the job's check requests with it, durably, so a
+            // restart does not re-drive work the stopped node abandoned. An
+            // edit does not: its check requests are verdicts on commits the
+            // edit leaves standing.
+            if reason == StopReason::OperatorStop {
+                let orch = orch.clone();
+                cairn_common::task::spawn(async move {
+                    crate::execution::checks::requests::cancel_requests_of_stopped_job(
+                        &orch, &job_id,
+                    )
                     .await;
-            });
+                });
+            }
         }
     }
 

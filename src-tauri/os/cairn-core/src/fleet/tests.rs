@@ -17672,12 +17672,19 @@ async fn queued_check_withdrawal_keeps_the_claim_fenced_after_the_filer_leaves()
     queued_check_withdrawal_race(QueuedWithdrawalCase::FilerLeft).await;
 }
 
-/// A compaction resets the session, not the commit: of three waits in the
-/// job on one shared answer, its job-wide cancel ends only the session's
-/// own run batch, and leaves the turn-end wave's and the write-cadence
-/// lane's to finish. Stopping the job still ends both.
+/// A compaction resets the session and a message edit cuts it back, neither
+/// the commit: of three waits in the job on one shared answer, the job-wide
+/// cancel ends only the session's own run batch, and leaves the turn-end
+/// wave's and the write-cadence lane's to finish. Stopping the job still ends
+/// both.
 #[tokio::test]
-async fn a_compaction_spares_the_jobs_review_priority_work() {
+async fn a_compaction_or_a_message_edit_spares_the_jobs_review_priority_work() {
+    for cause in [CancelCause::OperatorCompact, CancelCause::MessageEdited] {
+        session_cut_spares_review_priority_work(cause).await;
+    }
+}
+
+async fn session_cut_spares_review_priority_work(cause: CancelCause) {
     let pool = Fleet::default();
     let wave = ("wave".to_string(), "attempt-w".to_string());
     let lane = ("lane".to_string(), "attempt-l".to_string());
@@ -17708,13 +17715,13 @@ async fn a_compaction_spares_the_jobs_review_priority_work() {
     }
 
     assert_eq!(
-        pool.cancel_job_requests("job", CancelCause::OperatorCompact),
+        pool.cancel_job_requests("job", cause.clone()),
         1,
-        "only the session's own run batch is cancelled"
+        "only the session's own run batch is cancelled ({cause:?})"
     );
     assert_eq!(
         batch_rx.await.unwrap().err(),
-        Some(CoalescedWaitError::Cancelled(CancelCause::OperatorCompact))
+        Some(CoalescedWaitError::Cancelled(cause))
     );
     {
         let registry = pool.in_flight.lock().unwrap();
@@ -17741,10 +17748,21 @@ async fn a_compaction_spares_the_jobs_review_priority_work() {
     );
 }
 
-/// The same rule on the queue: a compaction sends `Cancel` for the job's
-/// claimed run batch and not for its claimed review or write check.
+/// The same rule on the queue: a compaction or a message edit sends `Cancel`
+/// for the job's claimed run batch and not for its claimed review or write
+/// check. A Stop sends it for all three.
 #[test]
-fn a_compaction_cancels_the_jobs_claimed_batch_and_not_its_review_check() {
+fn a_compaction_or_a_message_edit_cancels_the_jobs_claimed_batch_and_not_its_checks() {
+    for (cause, ended) in [
+        (CancelCause::OperatorCompact, 1),
+        (CancelCause::MessageEdited, 1),
+        (CancelCause::JobStopped, 3),
+    ] {
+        claimed_work_cancelled_by(cause, ended);
+    }
+}
+
+fn claimed_work_cancelled_by(cause: CancelCause, ended: usize) {
     let pool = Fleet::default();
     let (executor_tx, mut executor_rx) = mpsc::unbounded_channel();
     let generation = pool.attach_executor(executor_tx);
@@ -17792,8 +17810,9 @@ fn a_compaction_cancels_the_jobs_claimed_batch_and_not_its_review_check() {
     let _write_rx = claim(&write, CellPriority::WriteCheck);
 
     assert_eq!(
-        pool.cancel_job_requests("job", CancelCause::OperatorCompact),
-        1
+        pool.cancel_job_requests("job", cause.clone()),
+        ended,
+        "{cause:?}"
     );
     let mut cancelled = Vec::new();
     while let Ok(message) = executor_rx.try_recv() {
@@ -17805,7 +17824,14 @@ fn a_compaction_cancels_the_jobs_claimed_batch_and_not_its_review_check() {
             cancelled.push((request_id, attempt_id));
         }
     }
-    assert_eq!(cancelled, vec![batch]);
+    cancelled.sort();
+    let mut expected = if ended == 1 {
+        vec![batch]
+    } else {
+        vec![batch, review, write]
+    };
+    expected.sort();
+    assert_eq!(cancelled, expected, "{cause:?}");
 }
 
 /// A turn-end wave abandons its lanes by dropping the future awaiting

@@ -2070,7 +2070,10 @@ async fn settle_row(
                 answer
             }
             (Some(by), _) => cancelled_answer(row, by),
-            _ => answer,
+            _ => match fleet_cancelled(&answer) {
+                Some(cause) => cancelled_answer(row, &format!("Cairn ({cause})")),
+                None => answer,
+            },
         }
     };
     let observation_id = match &answer {
@@ -2152,6 +2155,29 @@ async fn settle_row(
     SETTLED.send_modify(|generation| *generation += 1);
     super::handoff::on_settled(orch, row, &answer).await;
     delivery::announce(orch, db, row, &answer, requester_parked).await;
+}
+
+/// The cause of a cancellation the fleet delivered as a lane result: no
+/// observation, and the no-verdict a cancelled check carries. Such a request
+/// was cancelled, so it settles `cancelled` and not as a recorded answer.
+fn fleet_cancelled(answer: &CheckRequestAnswer) -> Option<String> {
+    let CheckRequestAnswer::Complete { result } = answer else {
+        return None;
+    };
+    let no_verdict = result.no_verdict.as_ref()?;
+    if result.observation_id.is_some()
+        || no_verdict.kind != super::CheckFailureKind::Cancelled.as_str()
+    {
+        return None;
+    }
+    Some(
+        result
+            .not_recorded
+            .as_deref()
+            .and_then(|reason| reason.strip_prefix("cancelled: "))
+            .unwrap_or("cause not recorded")
+            .to_string(),
+    )
 }
 
 fn cancelled_answer(row: &CheckRequestRow, by: &str) -> CheckRequestAnswer {

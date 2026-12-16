@@ -3814,7 +3814,9 @@ pub(super) fn record_unattempted_check(
 /// Nothing is written. No observation, because nothing was evaluated; no cache
 /// row, because a cancellation says nothing about the tree or the machine, so it
 /// must not advance an infrastructure streak, claim an escalation, or replace
-/// the last real verdict on the board. The next wave for this tree runs it.
+/// the last real verdict on the board. Nothing here runs it again: a turn-end
+/// wave's lane runs at the next wave for its tree, and a requested check only
+/// when it is filed again.
 pub(super) fn record_cancelled_check(
     job_id: &str,
     check_name: &str,
@@ -3833,7 +3835,7 @@ pub(super) fn record_cancelled_check(
         failure_kind: Some(CheckFailureKind::Cancelled),
         parsed: None,
         output_tail: format!(
-            "Cairn cancelled this check before it produced a verdict: {}. No verdict was recorded; it runs again the next time checks run for this tree.",
+            "Cairn cancelled this check before it produced a verdict: {}. No verdict was recorded.",
             cause.sentence()
         ),
         cached: false,
