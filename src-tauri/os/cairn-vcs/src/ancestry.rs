@@ -39,6 +39,16 @@ impl fmt::Display for AncestryError {
     }
 }
 
+impl std::error::Error for AncestryError {
+    /// An index error renders as itself, so its own cause comes next.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotIndexed(_) => None,
+            Self::Index(error) => error.source(),
+        }
+    }
+}
+
 /// Ancestry queries that check every id against the index before asking it.
 pub(crate) trait CheckedAncestry {
     /// Whether `ancestor` is `descendant` or one of its ancestors. The

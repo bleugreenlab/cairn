@@ -30,7 +30,7 @@ use jj_lib::revset::ResolvedRevsetExpression;
 
 use cairn_common::path_suffix::ends_in_path;
 
-use crate::{best_common_ancestor, load_repo_for_history};
+use crate::{best_common_ancestor, load_repo_for_history, CoordinateResolutionError};
 
 /// Why a history query produced no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,8 +111,21 @@ impl fmt::Display for HistoryError {
 
 impl std::error::Error for HistoryError {}
 
-fn repository_error(error: impl fmt::Display) -> HistoryError {
-    HistoryError::Repository(error.to_string())
+impl crate::repo_cache::ReadError for HistoryError {
+    fn unavailable(diagnostic: String) -> Self {
+        Self::Repository(diagnostic)
+    }
+
+    fn repository_diagnostic(&self) -> Option<&str> {
+        match self {
+            Self::Repository(diagnostic) => Some(diagnostic),
+            _ => None,
+        }
+    }
+}
+
+fn repository_error(error: impl std::error::Error + 'static) -> HistoryError {
+    HistoryError::Repository(crate::error_chain(&error))
 }
 
 /// How many of an ambiguous path's matches [`HistoryError::PathAmbiguous`]
@@ -233,25 +246,37 @@ pub struct Annotation {
 }
 
 /// Run one query against the store at its operation head on a dedicated
-/// thread, so the returned future stays `Send` while jj-lib's do not.
+/// thread, so the returned future stays `Send` while jj-lib's do not. The
+/// query is cloned for each attempt, since a read that fails across a change
+/// to the store is run once more (`repo_cache::read_with_retry`).
 async fn with_repo<T, F, Fut>(repository_path: &Path, query: F) -> Result<T, HistoryError>
 where
     T: Send + 'static,
-    F: FnOnce(Box<dyn Repo>) -> Fut + Send + 'static,
+    F: FnOnce(Box<dyn Repo>) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<T, HistoryError>>,
 {
     let repository_path: PathBuf = repository_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        let (path, query) = (&repository_path, &query);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(repository_error)?
-            .block_on(async move {
-                let repo = load_repo_for_history(&repository_path)
-                    .await
-                    .map_err(|error| HistoryError::Repository(format!("{error:?}")))?;
-                query(repo).await
-            })
+            .block_on(crate::repo_cache::read_with_retry(path, move |store| {
+                let query = query.clone();
+                async move {
+                    let repo =
+                        load_repo_for_history(&store)
+                            .await
+                            .map_err(|error| match error {
+                                CoordinateResolutionError::Repository(diagnostic) => {
+                                    HistoryError::Repository(diagnostic)
+                                }
+                                error => HistoryError::Repository(format!("{error:?}")),
+                            })?;
+                    query(repo).await
+                }
+            }))
     })
     .await
     .map_err(repository_error)?

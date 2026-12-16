@@ -1539,6 +1539,37 @@ impl std::fmt::Display for CoordinateResolutionError {
 
 impl std::error::Error for CoordinateResolutionError {}
 
+impl repo_cache::ReadError for CoordinateResolutionError {
+    fn unavailable(diagnostic: String) -> Self {
+        Self::Repository(diagnostic)
+    }
+
+    fn repository_diagnostic(&self) -> Option<&str> {
+        match self {
+            Self::Repository(diagnostic) => Some(diagnostic),
+            _ => None,
+        }
+    }
+}
+
+/// `error` and each of its sources, joined by `": "`. jj's errors keep the
+/// cause out of their own message (a failed object read says only which
+/// object), so a diagnostic rendered with `Display` alone hides why. A source
+/// whose text the message already carries is skipped rather than repeated.
+pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut rendered = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !rendered.contains(&text) {
+            rendered.push_str(": ");
+            rendered.push_str(&text);
+        }
+        source = cause.source();
+    }
+    rendered
+}
+
 /// Resolve one user coordinate against the repository's current operation head.
 ///
 /// SymbolResolver implements jj's native exact local/remote bookmark and
@@ -1558,19 +1589,21 @@ pub async fn resolve_coordinate(
     let repository_path = repository_path.to_path_buf();
     let coordinate = coordinate.to_string();
     tokio::task::spawn_blocking(move || {
-        futures::executor::block_on(resolve_coordinate_inner(&repository_path, &coordinate))
+        let (path, coordinate) = (&repository_path, &coordinate);
+        futures::executor::block_on(repo_cache::read_with_retry(path, move |store| async move {
+            resolve_coordinate_inner(&store, path, coordinate).await
+        }))
     })
     .await
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
 }
 
 async fn resolve_coordinate_inner(
+    cached: &repo_cache::CachedStore,
     repository_path: &Path,
     coordinate: &str,
 ) -> Result<String, CoordinateResolutionError> {
     if let Some(id) = CommitId::try_from_hex(coordinate) {
-        let cached =
-            repo_cache::store(repository_path).map_err(CoordinateResolutionError::Repository)?;
         let store = cached.loader().store();
         if coordinate.len() == store.commit_id_length() * 2 {
             // An exact object does not depend on a bookmark or operation head.
@@ -1581,20 +1614,20 @@ async fn resolve_coordinate_inner(
                     jj_lib::backend::BackendError::ObjectNotFound { .. } => {
                         CoordinateResolutionError::Absent {
                             coordinate: coordinate.to_string(),
-                            diagnostic: error.to_string(),
+                            diagnostic: error_chain(&error),
                         }
                     }
-                    _ => CoordinateResolutionError::Repository(error.to_string()),
+                    _ => CoordinateResolutionError::Repository(error_chain(&error)),
                 });
         }
     }
     // A name the view answers needs no index, which is what keeps bookmark
     // resolution cheap on a store whose operation head moves often.
-    let settled = repo_cache::settled_view(repository_path).await?;
+    let settled = cached.settled_view(repository_path).await?;
     if let Some(answer) = resolve_from_view(&settled.view, coordinate) {
         return answer.map(|id| id.hex());
     }
-    let repo = load_repo_at_head(repository_path).await?;
+    let repo = cached.settled_repo(repository_path).await?;
     resolve_symbol_at(&repo, coordinate).map(|id| id.hex())
 }
 
@@ -1625,15 +1658,19 @@ pub async fn commit_stamp(
     let commit_id = commit_id.trim().to_string();
     let contains = contains.map(|id| id.trim().to_string());
     tokio::task::spawn_blocking(move || {
-        futures::executor::block_on(async {
-            let repo = load_repo_at_head(&repository_path).await?;
-            let id = CommitId::try_from_hex(&commit_id)
+        let (path, commit_id, contains) = (&repository_path, &commit_id, &contains);
+        futures::executor::block_on(repo_cache::read_with_retry(path, move |store| async move {
+            let repo = store.settled_repo(path).await?;
+            let id = CommitId::try_from_hex(commit_id)
                 .ok_or_else(|| CoordinateResolutionError::Invalid(commit_id.clone()))?;
-            let commit = repo.store().get_commit(&id).map_err(|error| {
-                CoordinateResolutionError::Absent {
-                    coordinate: commit_id.clone(),
-                    diagnostic: error.to_string(),
+            let commit = repo.store().get_commit(&id).map_err(|error| match error {
+                jj_lib::backend::BackendError::ReadObject { .. } => {
+                    CoordinateResolutionError::Repository(error_chain(&error))
                 }
+                _ => CoordinateResolutionError::Absent {
+                    coordinate: commit_id.clone(),
+                    diagnostic: error_chain(&error),
+                },
             })?;
             let committed_at = commit.committer().timestamp.timestamp.0.div_euclid(1000);
             let contains = match contains.as_deref().map(CommitId::try_from_hex) {
@@ -1654,7 +1691,7 @@ pub async fn commit_stamp(
                 committed_at,
                 contains,
             })
-        })
+        }))
     })
     .await
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
@@ -1699,10 +1736,11 @@ pub async fn bookmark_precheck(
     let destination = destination.trim().to_string();
     let branch = branch.to_string();
     tokio::task::spawn_blocking(move || {
-        futures::executor::block_on(async {
-            let repo = load_repo_at_head(&repository_path).await?;
-            Ok(precheck_at(&repo, &destination, &branch))
-        })
+        let (path, destination, branch) = (&repository_path, &destination, &branch);
+        futures::executor::block_on(repo_cache::read_with_retry(path, move |store| async move {
+            let repo = store.settled_repo(path).await?;
+            Ok(precheck_at(&repo, destination, branch))
+        }))
     })
     .await
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
@@ -2134,10 +2172,8 @@ async fn load_repo_at_head(
 /// No bookmark view is merged, no descendants are replayed, and no operation is
 /// written. Symbolic resolution must still use one settled operation instead.
 pub(crate) async fn load_repo_for_history(
-    repository_path: &Path,
+    store: &repo_cache::CachedStore,
 ) -> Result<Box<dyn jj_lib::repo::Repo>, CoordinateResolutionError> {
-    let store =
-        repo_cache::store(repository_path).map_err(CoordinateResolutionError::Repository)?;
     let loader = store.loader();
     let mut heads = loader
         .op_heads_store()
@@ -2326,18 +2362,22 @@ pub async fn merge_base(
     // dedicated thread; the future this function returns stays Send.
     let repository_path = repository_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        futures::executor::block_on(merge_base_inner(&repository_path, &left, &right))
+        let (path, left, right) = (&repository_path, &left, &right);
+        futures::executor::block_on(repo_cache::read_with_retry(path, move |store| async move {
+            merge_base_inner(&store, path, left, right).await
+        }))
     })
     .await
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
 }
 
 async fn merge_base_inner(
+    store: &repo_cache::CachedStore,
     repository_path: &Path,
     left: &str,
     right: &str,
 ) -> Result<MergeBase, CoordinateResolutionError> {
-    let repo = load_repo_at_head(repository_path).await?;
+    let repo = store.settled_repo(repository_path).await?;
     let left_id = resolve_symbol_at(&repo, left)?;
     let right_id = resolve_symbol_at(&repo, right)?;
     let base = best_common_ancestor(repo.as_ref(), &left_id, &right_id)
@@ -2390,6 +2430,23 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn an_error_chain_names_the_cause_a_backend_error_hides() {
+        let hash = "cd".repeat(20);
+        let error = jj_lib::backend::BackendError::ReadObject {
+            object_type: "commit".to_string(),
+            hash: hash.clone(),
+            source: Box::new(std::io::Error::other("pack slots exhausted")),
+        };
+        assert_eq!(
+            error_chain(&error),
+            format!("Error when reading object {hash} of type commit: pack slots exhausted")
+        );
+        // A wrapper that already renders its cause does not repeat it.
+        let echoed = std::io::Error::other(error_chain(&error));
+        assert_eq!(error_chain(&echoed), error_chain(&error));
     }
 
     pub(crate) fn fixture() -> (tempfile::TempDir, String, String, String) {
