@@ -639,7 +639,7 @@ pub(super) fn marker_bytes(dropped: u64) -> u64 {
     }
 }
 
-fn committed_offset(len: u64, dropped: u64) -> u64 {
+pub(super) fn committed_offset(len: u64, dropped: u64) -> u64 {
     dropped.saturating_add(len.saturating_sub(marker_bytes(dropped)))
 }
 
@@ -678,10 +678,70 @@ pub async fn read_owner(
     read_record(&CaptureRoots::configured(orch), &record, tail_bytes).map(Some)
 }
 
+/// The retained bytes of `owner` at logical offsets `from..from + max`. A
+/// `from` below the first retained byte starts at that byte instead; one past
+/// the end returns no bytes. The snapshot's `start_offset` says where the bytes
+/// begin and its `committed_offset` whether more follow them.
+pub async fn read_owner_range(
+    orch: &Orchestrator,
+    owner: &OutputOwner,
+    from: u64,
+    max: usize,
+) -> DbResult<Option<OutputSnapshot>> {
+    let db = orch.db.for_project(project(owner)).await;
+    let Some(record) = load_newest_for_uri(&db, &owner.uri()).await? else {
+        return Ok(None);
+    };
+    read_window(
+        &CaptureRoots::configured(orch),
+        &record,
+        ReadWindow::Range { from, max },
+    )
+    .map(Some)
+}
+
+/// Which retained bytes a read loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadWindow {
+    /// The last `n` bytes, or the whole capture.
+    Tail(Option<usize>),
+    /// Logical offsets `from..from + max`, clamped to what is retained.
+    Range { from: u64, max: usize },
+}
+
+impl ReadWindow {
+    /// The file span `[start, end)` this window covers, for a file of `len`
+    /// bytes whose captured bytes begin at `base` and stand for logical offset
+    /// `dropped` onward.
+    fn span(self, base: u64, len: u64, dropped: u64, whole_cap: usize) -> (u64, u64) {
+        match self {
+            Self::Tail(bytes) => {
+                let cap = bytes.unwrap_or(whole_cap).min(whole_cap) as u64;
+                (base.max(len.saturating_sub(cap)), len)
+            }
+            Self::Range { from, max } => {
+                let start = base
+                    .saturating_add(from.saturating_sub(dropped))
+                    .min(len)
+                    .max(base.min(len));
+                (start, len.min(start.saturating_add(max as u64)))
+            }
+        }
+    }
+}
+
 fn read_record(
     roots: &CaptureRoots,
     record: &OutputRecord,
     tail_bytes: Option<usize>,
+) -> DbResult<OutputSnapshot> {
+    read_window(roots, record, ReadWindow::Tail(tail_bytes))
+}
+
+fn read_window(
+    roots: &CaptureRoots,
+    record: &OutputRecord,
+    window: ReadWindow,
 ) -> DbResult<OutputSnapshot> {
     let dropped = record.dropped_bytes.max(0) as u64;
     let mut snapshot = OutputSnapshot {
@@ -728,10 +788,9 @@ fn read_record(
             } else {
                 MAX_BYTES as usize
             };
-            let cap = tail_bytes.unwrap_or(whole_cap).min(whole_cap) as u64;
-            let start = base.max(len.saturating_sub(cap));
+            let (start, end) = window.span(base, len, dropped, whole_cap);
             file.seek(SeekFrom::Start(start))?;
-            file.take(len.saturating_sub(start))
+            file.take(end.saturating_sub(start))
                 .read_to_end(&mut snapshot.bytes)?;
             snapshot.start_offset = dropped + start.saturating_sub(base);
             snapshot.committed_offset = committed_offset(len, dropped);
@@ -800,6 +859,11 @@ impl TerminalLog {
             }
         };
         log.terminal_id = record.terminal_id;
+        log.progress = Some(ProgressFeed::new(
+            record.owner_uri,
+            record.generation.to_string(),
+            orch.services.emitter.clone(),
+        ));
         Some(log)
     }
 
@@ -1893,5 +1957,20 @@ mod tests {
         assert_eq!(refresh_disk(fixture.path()).unwrap(), 10);
         drop(pending);
         assert_eq!(refresh_disk(fixture.path()).unwrap(), 6);
+    }
+
+    #[test]
+    fn a_range_maps_logical_offsets_onto_the_retained_file() {
+        // A compacted file: a 30-byte marker, then logical bytes 1000..1070.
+        let (base, len, dropped) = (30, 100, 1000);
+        let span = |from, max| ReadWindow::Range { from, max }.span(base, len, dropped, 1 << 20);
+        assert_eq!(span(1010, 20), (40, 60), "inside the retained bytes");
+        assert_eq!(span(0, 20), (30, 50), "below the first retained byte");
+        assert_eq!(span(1060, 50), (90, 100), "cut at the end of the file");
+        assert_eq!(span(5000, 10), (100, 100), "past the end reads nothing");
+        assert_eq!(
+            ReadWindow::Tail(Some(10)).span(base, len, dropped, 1 << 20),
+            (90, 100)
+        );
     }
 }

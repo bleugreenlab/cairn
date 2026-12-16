@@ -5,7 +5,9 @@
 //! captured text and nothing else, so the universal `offset`/`limit`/`grep`
 //! grammar pages and searches output alone; state, exit and capture health
 //! ride above it as segment notes. `format=json` returns one flat object for
-//! programs, and `tail=true` adds a bounded tail of text to it.
+//! programs, and `tail=true` adds a bounded tail of text to it, or
+//! `from`/`max` the text of one logical byte range, which is how a live viewer
+//! appends what arrived since its last read and pages back through the rest.
 //!
 //! Offsets are logical byte offsets into the stream the process wrote:
 //! compaction drops leading bytes but never renumbers the bytes it keeps.
@@ -21,12 +23,23 @@ use serde::Serialize;
 /// The most text a `tail=true` read carries, in bytes and in lines.
 pub(crate) const TAIL_BYTES: usize = 64 * 1024;
 pub(crate) const TAIL_LINES: usize = 400;
+/// The most bytes one `from` range read carries, and its default size.
+pub(crate) const RANGE_MAX_BYTES: usize = 1024 * 1024;
 
 /// What one read asked for, once its query parameters are validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OutputRequest {
     pub json: bool,
     pub tail: bool,
+    /// `from` and `max`: a byte range rather than the tail.
+    pub range: Option<ByteRange>,
+}
+
+/// A logical byte range: offsets `from..from + max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ByteRange {
+    pub from: u64,
+    pub max: usize,
 }
 
 /// Where a capture stands.
@@ -109,8 +122,11 @@ pub(crate) fn parse_request(
     let mut request = OutputRequest {
         json: false,
         tail: false,
+        range: None,
     };
     let mut view_key = None;
+    let mut from = None;
+    let mut max = None;
     for param in params {
         match param.key.as_str() {
             "format" => match param.value.as_str() {
@@ -130,11 +146,29 @@ pub(crate) fn parse_request(
                     ))
                 }
             },
+            "from" => match param.value.parse::<u64>() {
+                Ok(value) => from = Some(value),
+                Err(_) => {
+                    return Err(format!(
+                        "Invalid value '{}' for `from` (expected a logical byte offset, such as a previous read's endOffset).",
+                        param.value
+                    ))
+                }
+            },
+            "max" => match param.value.parse::<usize>() {
+                Ok(value) if (1..=RANGE_MAX_BYTES).contains(&value) => max = Some(value),
+                _ => {
+                    return Err(format!(
+                        "Invalid value '{}' for `max` (expected 1 to {RANGE_MAX_BYTES} bytes).",
+                        param.value
+                    ))
+                }
+            },
             key if view_keys.contains(&key) => view_key = Some(key.to_string()),
             key => {
                 return Err(format!(
                     "Unsupported query parameter `{key}` for execution output reads. Supported: \
-                     `format`, `tail`, plus the universal `offset`/`limit`/`grep` grammar."
+                     `format`, `tail`, `from`, `max`, plus the universal `offset`/`limit`/`grep` grammar."
                 ))
             }
         }
@@ -143,6 +177,22 @@ pub(crate) fn parse_request(
         return Err(
             "`tail` applies to format=json; to read the end of the text, use offset=-N.".into(),
         );
+    }
+    match (from, max) {
+        (None, Some(_)) => return Err("`max` sizes a `from` range; add from=<byte offset>.".into()),
+        (Some(_), _) if !request.json => {
+            return Err("`from` applies to format=json; to page the text, use offset/limit.".into())
+        }
+        (Some(_), _) if request.tail => {
+            return Err("`from` and `tail` each choose the text a read returns; use one.".into())
+        }
+        (Some(from), max) => {
+            request.range = Some(ByteRange {
+                from,
+                max: max.unwrap_or(RANGE_MAX_BYTES),
+            })
+        }
+        (None, None) => {}
     }
     if let (true, Some(key)) = (request.json, view_key) {
         return Err(format!(
@@ -278,21 +328,50 @@ fn rfc3339(secs: i64) -> String {
         .unwrap_or_else(|| secs.to_string())
 }
 
-/// The flat JSON object. Its tail fields appear only with `tail` and only in a
-/// state that has bytes to show; an evicted or unmounted capture carries its
-/// state and no text, never an empty text that reads as silence.
-pub(crate) fn render_json(uri: &str, view: &OutputView, tail: bool) -> String {
-    let tail = (tail && view.state.readable()).then(|| {
-        let (window, start, truncated) =
-            tail_window(&view.bytes, view.start_offset, TAIL_BYTES, TAIL_LINES);
-        let decoded = decode(window, start, view.state == OutputState::Live);
-        TailJson {
-            text: decoded.text,
-            start_offset: decoded.start,
-            end_offset: decoded.end,
-            truncated: truncated || decoded.start > 0,
+/// Which text a JSON read carries beside its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonText {
+    None,
+    /// The bounded tail; `truncated` says earlier bytes were left out.
+    Tail,
+    /// The bytes the view holds, read for a `from`/`max` range; `truncated`
+    /// says more bytes follow the range.
+    Range,
+}
+
+/// The flat JSON object. Its text fields appear only with `tail` or `from` and
+/// only in a state that has bytes to show; an evicted or unmounted capture
+/// carries its state and no text, never an empty text that reads as silence.
+pub(crate) fn render_json(uri: &str, view: &OutputView, text: JsonText) -> String {
+    let live = view.state == OutputState::Live;
+    let tail = match text {
+        _ if !view.state.readable() => None,
+        JsonText::None => None,
+        JsonText::Tail => {
+            let (window, start, truncated) =
+                tail_window(&view.bytes, view.start_offset, TAIL_BYTES, TAIL_LINES);
+            let decoded = decode(window, start, live);
+            Some(TailJson {
+                text: decoded.text,
+                start_offset: decoded.start,
+                end_offset: decoded.end,
+                truncated: truncated || decoded.start > 0,
+            })
         }
-    });
+        JsonText::Range => {
+            let window_end = view.start_offset + view.bytes.len() as u64;
+            let more = window_end < view.committed_offset;
+            // A range cut short of the end holds back a split character just
+            // as a live capture does, so the next range starts on it whole.
+            let decoded = decode(&view.bytes, view.start_offset, live || more);
+            Some(TailJson {
+                text: decoded.text,
+                start_offset: decoded.start,
+                end_offset: decoded.end,
+                truncated: decoded.end < view.committed_offset,
+            })
+        }
+    };
     let body = OutputJson {
         uri,
         state: view.state.slug(),
@@ -394,11 +473,15 @@ async fn authorize(
 async fn load(
     orch: &Orchestrator,
     owner: &OutputOwner,
-    tail_bytes: Option<usize>,
+    asked: OutputRequest,
 ) -> Result<Option<OutputView>, String> {
-    let snapshot = cairn_core::execution_outputs::read_owner(orch, owner, tail_bytes)
-        .await
-        .map_err(|error| format!("Could not read execution output: {error}"))?;
+    use cairn_core::execution_outputs::{read_owner, read_owner_range};
+    let snapshot = match asked.range {
+        Some(range) => read_owner_range(orch, owner, range.from, range.max).await,
+        // One byte past the tail cap shows whether the window opens on a line.
+        None => read_owner(orch, owner, asked.json.then_some(TAIL_BYTES + 1)).await,
+    }
+    .map_err(|error| format!("Could not read execution output: {error}"))?;
     Ok(snapshot.map(view_of))
 }
 
@@ -458,9 +541,7 @@ pub(crate) async fn produce(
         return RenderedResource::failed(error, affordance);
     }
     let uri = owner.uri();
-    // One byte past the tail cap shows whether the window opens on a line.
-    let tail_bytes = asked.json.then_some(TAIL_BYTES + 1);
-    let view = match load(orch, owner, tail_bytes).await {
+    let view = match load(orch, owner, asked).await {
         Ok(Some(view)) => view,
         Ok(None) => {
             return RenderedResource::failed(
@@ -475,7 +556,15 @@ pub(crate) async fn produce(
     if asked.json {
         return RenderedResource::line(
             BodyFormat::Text,
-            render_json(&uri, &view, asked.tail),
+            render_json(
+                &uri,
+                &view,
+                match (asked.range, asked.tail) {
+                    (Some(_), _) => JsonText::Range,
+                    (None, true) => JsonText::Tail,
+                    (None, false) => JsonText::None,
+                },
+            ),
             None,
             None,
             None,

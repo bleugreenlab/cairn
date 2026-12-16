@@ -13,8 +13,8 @@ mod files;
 mod rolling;
 pub use rolling::{
     accept_batch_attempt, append_batch, finalize_terminal, finish_batch, finish_released_terminals,
-    ownership_guard, prune, read_owner, release_batch_attempt, BatchCapture, CaptureRoots,
-    OutputSnapshot, OutputState,
+    ownership_guard, prune, read_owner, read_owner_range, release_batch_attempt, BatchCapture,
+    CaptureRoots, OutputSnapshot, OutputState,
 };
 pub(crate) use rolling::{live_batch_writers, spawn_maintenance, WriterBook};
 
@@ -94,6 +94,105 @@ pub fn emit_terminal_data(
     if let Ok(mut guard) = log.lock() {
         if let Some(terminal_log) = guard.as_mut() {
             terminal_log.append(data.as_bytes());
+            terminal_log.announce_progress();
+        }
+    }
+}
+
+/// The most often one terminal capture announces its progress.
+const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Announces `execution-output-progress` for one registered terminal capture,
+/// the same event a batch item's capture emits, so a viewer follows every
+/// owner's output through one path. A chatty process is announced at most once
+/// per [`PROGRESS_INTERVAL`], and the last chunk of a burst always gets a
+/// trailing announcement, so a viewer never stops short of what was written.
+pub struct ProgressFeed {
+    uri: String,
+    generation: String,
+    emitter: Arc<dyn crate::services::EventEmitter>,
+    state: Arc<Mutex<FeedState>>,
+}
+
+#[derive(Default)]
+struct FeedState {
+    committed: u64,
+    announced: u64,
+    last_at: Option<std::time::Instant>,
+    trailing: bool,
+}
+
+impl ProgressFeed {
+    pub fn new(
+        uri: String,
+        generation: String,
+        emitter: Arc<dyn crate::services::EventEmitter>,
+    ) -> Self {
+        Self {
+            uri,
+            generation,
+            emitter,
+            state: Arc::default(),
+        }
+    }
+
+    fn emit(
+        emitter: &dyn crate::services::EventEmitter,
+        uri: &str,
+        generation: &str,
+        committed: u64,
+    ) {
+        let _ = emitter.emit(
+            "execution-output-progress",
+            serde_json::json!({
+                "uri": uri,
+                "generation": generation,
+                "committedOffset": committed,
+            }),
+        );
+    }
+
+    /// The capture now holds `committed` logical bytes.
+    fn advance(&self, committed: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.committed = committed;
+        if committed <= state.announced {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let wait = state.last_at.map_or(std::time::Duration::ZERO, |at| {
+            PROGRESS_INTERVAL.saturating_sub(now.duration_since(at))
+        });
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        if wait.is_zero() || runtime.is_none() {
+            state.announced = committed;
+            state.last_at = Some(now);
+            drop(state);
+            Self::emit(&*self.emitter, &self.uri, &self.generation, committed);
+            return;
+        }
+        if state.trailing {
+            return;
+        }
+        state.trailing = true;
+        drop(state);
+        let (uri, generation) = (self.uri.clone(), self.generation.clone());
+        let (emitter, state) = (self.emitter.clone(), self.state.clone());
+        if let Some(runtime) = runtime {
+            cairn_common::task::spawn_on(&runtime, async move {
+                tokio::time::sleep(wait).await;
+                let committed = {
+                    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                    state.trailing = false;
+                    if state.committed <= state.announced {
+                        return;
+                    }
+                    state.announced = state.committed;
+                    state.last_at = Some(std::time::Instant::now());
+                    state.committed
+                };
+                Self::emit(&*emitter, &uri, &generation, committed);
+            });
         }
     }
 }
@@ -176,6 +275,9 @@ pub struct TerminalLog {
     /// The executor behind this capture does not report the end of its
     /// output, so the capture cannot say it is whole.
     unreported: bool,
+    /// A registered terminal capture's progress announcements; a batch
+    /// item's writer announces its own.
+    progress: Option<ProgressFeed>,
 }
 
 /// What a capture can say about itself when it ends.
@@ -217,6 +319,7 @@ impl TerminalLog {
             dropped_bytes: 0,
             failure: None,
             unreported: false,
+            progress: None,
         };
         if let Err(error) = log.reopen() {
             log.failure = Some(format!("could not open the capture: {error}"));
@@ -280,6 +383,20 @@ impl TerminalLog {
             }
             self.len += bytes.len() as u64;
         }
+    }
+
+    /// Announce the logical bytes committed so far to whoever follows this
+    /// capture, when it has a progress feed.
+    pub fn announce_progress(&self) {
+        if let Some(feed) = &self.progress {
+            feed.advance(rolling::committed_offset(self.len, self.dropped_bytes));
+        }
+    }
+
+    /// Announce this capture's progress through `feed` from now on.
+    pub fn with_progress(mut self, feed: ProgressFeed) -> Self {
+        self.progress = Some(feed);
+        self
     }
 
     pub fn flush(&mut self) {
@@ -1555,6 +1672,41 @@ mod tests {
             load(&db, &fresh).await.unwrap().unwrap().evicted_at,
             Some(deadline)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_capture_announces_progress_coalesced_with_a_trailing_event() {
+        use crate::services::testing::CapturingEmitter;
+        let emitter = Arc::new(CapturingEmitter::new());
+        let uri = "cairn://p/prj/1/1/builder/terminal/dev/output";
+        let log = TerminalLog::open(&mint_output_id()).with_progress(ProgressFeed::new(
+            uri.into(),
+            "3".into(),
+            emitter.clone(),
+        ));
+        let log = Arc::new(Mutex::new(Some(log)));
+        let buffer = Arc::new(Mutex::new(crate::services::OutputRing::default()));
+        for chunk in ["one\n", "two\n", "three\n"] {
+            emit_terminal_data(&*emitter, "sess", chunk, &buffer, &log);
+        }
+        let offsets = || {
+            emitter
+                .events_named("execution-output-progress")
+                .iter()
+                .map(|event| {
+                    assert_eq!(
+                        (event["uri"].as_str(), event["generation"].as_str()),
+                        (Some(uri), Some("3"))
+                    );
+                    event["committedOffset"].as_u64().unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        // The first chunk is announced at once; the burst behind it waits.
+        assert_eq!(offsets(), vec![4]);
+        tokio::time::sleep(PROGRESS_INTERVAL * 2).await;
+        assert_eq!(offsets(), vec![4, 14], "one trailing event for the burst");
+        assert!(emitter.events_named("pty-data").len() == 3);
     }
 
     #[test]

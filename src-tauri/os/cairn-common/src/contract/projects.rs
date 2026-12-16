@@ -577,6 +577,14 @@ pub(crate) const EXECUTION_OUTPUT_CONTRACT: ResourceContract = ResourceContract 
             key: "tail",
             values: "true (format=json only): add {text, startOffset, endOffset, truncated}, the last 64 KiB or 400 lines starting at a whole line and character",
         },
+        ProjectionSpec {
+            key: "from",
+            values: "<logical byte offset> (format=json only, not with tail): add {text, startOffset, endOffset, truncated} for the bytes at or after it, starting at the first retained byte when it was compacted away; truncated means more bytes follow. Pass a previous read's endOffset to append what arrived since",
+        },
+        ProjectionSpec {
+            key: "max",
+            values: "<bytes>, 1 to 1048576 (default 1048576): the most bytes a from read returns",
+        },
     ],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

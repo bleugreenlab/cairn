@@ -33,14 +33,16 @@ fn the_query_takes_json_with_tail_or_text_with_the_view_grammar() {
         parse(&[param("format", "json"), param("tail", "true")]),
         Ok(OutputRequest {
             json: true,
-            tail: true
+            tail: true,
+            range: None,
         })
     );
     assert_eq!(
         parse(&[param("grep", "error"), param("offset", "-20")]),
         Ok(OutputRequest {
             json: false,
-            tail: false
+            tail: false,
+            range: None,
         })
     );
     assert!(parse(&[param("tail", "true")])
@@ -54,6 +56,96 @@ fn the_query_takes_json_with_tail_or_text_with_the_view_grammar() {
     assert!(parse(&[param("output", "abc")])
         .unwrap_err()
         .starts_with("Unsupported query parameter `output`"));
+}
+
+#[test]
+fn a_range_is_json_only_bounded_and_never_beside_tail() {
+    let parse = |params: &[QueryParam]| parse_request(params, VIEW_KEYS);
+    let range = |from, max| {
+        Ok(OutputRequest {
+            json: true,
+            tail: false,
+            range: Some(ByteRange { from, max }),
+        })
+    };
+    assert_eq!(
+        parse(&[
+            param("format", "json"),
+            param("from", "120"),
+            param("max", "4096")
+        ]),
+        range(120, 4096)
+    );
+    assert_eq!(
+        parse(&[param("format", "json"), param("from", "0")]),
+        range(0, RANGE_MAX_BYTES)
+    );
+    for (params, says) in [
+        (
+            vec![
+                param("format", "json"),
+                param("from", "0"),
+                param("tail", "true"),
+            ],
+            "use one",
+        ),
+        (
+            vec![param("format", "json"), param("max", "10")],
+            "add from=",
+        ),
+        (vec![param("from", "0")], "format=json"),
+        (
+            vec![
+                param("format", "json"),
+                param("from", "0"),
+                param("max", "1048577"),
+            ],
+            "1 to 1048576",
+        ),
+        (vec![param("format", "json"), param("from", "-1")], "`from`"),
+    ] {
+        let error = parse(&params).unwrap_err();
+        assert!(error.contains(says), "{params:?}: {error}");
+    }
+}
+
+#[test]
+fn a_range_says_whether_more_follows_and_holds_back_a_cut_character() {
+    // Bytes 4..8 of a settled 13-byte capture.
+    let mut middle = view(OutputState::Settled, b"two\n");
+    middle.start_offset = 4;
+    middle.committed_offset = 13;
+    let json: serde_json::Value =
+        serde_json::from_str(&render_json(URI, &middle, JsonText::Range)).unwrap();
+    assert_eq!(json["text"], "two\n");
+    assert_eq!(
+        (json["startOffset"].as_u64(), json["endOffset"].as_u64()),
+        (Some(4), Some(8))
+    );
+    assert_eq!(json["truncated"], true);
+
+    // A range cut two bytes into "€" stops before it, even once settled, so
+    // the next range starts on the whole character.
+    let mut split = view(OutputState::Settled, &[b'a', 0xE2, 0x82]);
+    split.committed_offset = 10;
+    let json: serde_json::Value =
+        serde_json::from_str(&render_json(URI, &split, JsonText::Range)).unwrap();
+    assert_eq!(
+        (json["text"].as_str(), json["endOffset"].as_u64()),
+        (Some("a"), Some(1))
+    );
+
+    // The last range of a settled capture is not truncated.
+    let end = view(OutputState::Settled, b"done\n");
+    let json: serde_json::Value =
+        serde_json::from_str(&render_json(URI, &end, JsonText::Range)).unwrap();
+    assert_eq!(json["truncated"], false);
+
+    // An evicted capture carries no range text either.
+    let evicted = view(OutputState::Evicted { at_secs: None }, b"");
+    let json: serde_json::Value =
+        serde_json::from_str(&render_json(URI, &evicted, JsonText::Range)).unwrap();
+    assert!(json.get("text").is_none());
 }
 
 #[test]
@@ -110,7 +202,8 @@ fn json_is_one_flat_object_whose_tail_appears_only_when_asked() {
     live.committed_offset = 109;
     live.dropped_bytes = 100;
     live.start_offset = 100;
-    let bare: serde_json::Value = serde_json::from_str(&render_json(URI, &live, false)).unwrap();
+    let bare: serde_json::Value =
+        serde_json::from_str(&render_json(URI, &live, JsonText::None)).unwrap();
     assert_eq!(
         bare,
         serde_json::json!({
@@ -120,7 +213,8 @@ fn json_is_one_flat_object_whose_tail_appears_only_when_asked() {
             "capture": "capturing", "captureNote": null,
         })
     );
-    let tailed: serde_json::Value = serde_json::from_str(&render_json(URI, &live, true)).unwrap();
+    let tailed: serde_json::Value =
+        serde_json::from_str(&render_json(URI, &live, JsonText::Tail)).unwrap();
     assert_eq!(tailed["text"], "building\n");
     assert_eq!(
         (tailed["startOffset"].as_u64(), tailed["endOffset"].as_u64()),
@@ -133,8 +227,12 @@ fn json_is_one_flat_object_whose_tail_appears_only_when_asked() {
 
     // An empty pending capture still carries a tail: there is nothing yet,
     // and that is a fact about the process, not a failed read.
-    let pending: serde_json::Value =
-        serde_json::from_str(&render_json(URI, &view(OutputState::Pending, b""), true)).unwrap();
+    let pending: serde_json::Value = serde_json::from_str(&render_json(
+        URI,
+        &view(OutputState::Pending, b""),
+        JsonText::Tail,
+    ))
+    .unwrap();
     assert_eq!(
         (pending["state"].as_str(), pending["text"].as_str()),
         (Some("pending"), Some(""))
@@ -153,7 +251,8 @@ fn evicted_and_unmounted_captures_report_their_state_and_no_text() {
     evicted.committed_offset = 4096;
     evicted.exit_code = Some(0);
     evicted.capture = "complete".into();
-    let json: serde_json::Value = serde_json::from_str(&render_json(URI, &evicted, true)).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&render_json(URI, &evicted, JsonText::Tail)).unwrap();
     assert_eq!(json["state"], "evicted");
     assert_eq!(json["evictedAt"], "2025-12-15T12:00:00Z");
     assert_eq!(json["retainedBytes"], 0);
@@ -165,7 +264,8 @@ fn evicted_and_unmounted_captures_report_their_state_and_no_text() {
 
     // A file found missing without a recorded eviction names no time.
     let gap = view(OutputState::Evicted { at_secs: None }, b"");
-    let json: serde_json::Value = serde_json::from_str(&render_json(URI, &gap, false)).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&render_json(URI, &gap, JsonText::None)).unwrap();
     assert_eq!(json["state"], "evicted");
     assert!(json.get("evictedAt").is_none());
 
@@ -176,7 +276,7 @@ fn evicted_and_unmounted_captures_report_their_state_and_no_text() {
         b"",
     );
     let json: serde_json::Value =
-        serde_json::from_str(&render_json(URI, &unmounted, true)).unwrap();
+        serde_json::from_str(&render_json(URI, &unmounted, JsonText::Tail)).unwrap();
     assert_eq!(json["state"], "volumeUnavailable");
     assert_eq!(json["root"], "/Volumes/CairnBuild/execution-outputs");
     assert!(json.get("text").is_none());
@@ -352,6 +452,32 @@ mod through_the_store {
         assert_eq!(settled["exitCode"], 1);
         assert_eq!(settled["capture"], "incomplete");
         assert!(settled["text"].as_str().unwrap().contains("error: boom"));
+    }
+
+    #[tokio::test]
+    async fn a_range_read_appends_from_a_previous_end_offset() {
+        let orch = live_capture().await;
+        let range = |query: &str| {
+            let orch = orch.clone();
+            let uri = format!("{ITEM}?format=json&{query}");
+            async move {
+                let rendered = produce_cairn_resource(&orch, &desktop(), &uri).await;
+                assert!(!rendered.failed, "{uri}: {}", rendered.content);
+                serde_json::from_str::<serde_json::Value>(&rendered.content).unwrap()
+            }
+        };
+        let first = range("from=0&max=10").await;
+        assert_eq!(first["text"], "compiling\n");
+        assert_eq!(
+            (first["endOffset"].as_u64(), first["truncated"].as_bool()),
+            (Some(10), Some(true))
+        );
+        let next = range("from=10&max=12").await;
+        assert_eq!(next["text"], "error: boom\n");
+        let past = range(&format!("from={}", BYTES.len() + 50)).await;
+        assert_eq!(past["text"], "");
+        assert_eq!(past["startOffset"].as_u64(), Some(BYTES.len() as u64));
+        assert_eq!(past["truncated"], false);
     }
 
     #[tokio::test]

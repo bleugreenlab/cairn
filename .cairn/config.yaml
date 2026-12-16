@@ -1655,6 +1655,19 @@ checks:
     - src-tauri/**/Cargo.toml
     - src-tauri/source-audits/Cargo.lock
     - src/lib/tauri/**
+    - src/**/*.ts
+    - src/**/*.tsx
+    - src/**/*.css
+    - src/**/*.json
+    - packages/**/*.ts
+    - packages/**/*.tsx
+    - packages/**/*.css
+    - packages/**/*.json
+    - web/src/**/*.ts
+    - web/src/**/*.tsx
+    - web/src/**/*.css
+    - web/src/**/*.json
+    - web/package.json
     - rust-toolchain*
     - scripts/check-source-audits.ts
     - scripts/lib/source-audits.ts
