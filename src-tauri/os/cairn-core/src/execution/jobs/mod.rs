@@ -43,7 +43,7 @@ mod inputs;
 pub mod lifecycle;
 pub mod liveness;
 pub(crate) mod node_selection;
-pub(crate) use node_selection::{pinned, probe_launch_supply};
+pub(crate) use node_selection::{pinned, probe_launch};
 mod ordinary_admission;
 pub mod persistence;
 mod private_lane;

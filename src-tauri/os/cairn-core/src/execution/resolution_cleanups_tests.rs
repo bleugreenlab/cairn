@@ -973,7 +973,7 @@ const SITES: &[Site] = &[
     },
     Site {
         file: "cairn-core/src/orchestrator/wakes/provider_limits.rs",
-        function: "settle_supply_held_start",
+        function: "record_supply_held_start_conn",
         noted: Noted::Never(CRASHED_RUN),
     },
 ];

@@ -1088,74 +1088,7 @@ pub async fn settle_supply_held_start(
         .write(move |conn| {
             let (job, error, hold_id) = (job.clone(), error.clone(), hold_id.clone());
             Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT id FROM runs WHERE job_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                        (job.as_str(),),
-                    )
-                    .await?;
-                let latest = rows.next().await?.map(|row| row.text(0)).transpose()?;
-                drop(rows);
-                let run_id = match latest {
-                    Some(run_id) => {
-                        conn.execute(
-                            "UPDATE runs SET status='crashed', exit_reason=?2, error_message=?3,
-                               exited_at=COALESCE(exited_at, ?4), updated_at=?4
-                             WHERE id=?1 AND status IN ('starting', 'live', 'crashed')",
-                            params![run_id.as_str(), SUPPLY_HELD_EXIT_REASON, error.as_str(), now],
-                        )
-                        .await?;
-                        run_id
-                    }
-                    None => {
-                        let run_id = ids::mint_child(&job);
-                        conn.execute(
-                            "INSERT INTO runs (id, job_id, status, error_message, exit_reason, created_at, updated_at, start_mode)
-                             VALUES (?1, ?2, 'crashed', ?3, ?4, ?5, ?5, 'fresh')",
-                            params![run_id.as_str(), job.as_str(), error.as_str(), SUPPLY_HELD_EXIT_REASON, now],
-                        )
-                        .await?;
-                        run_id
-                    }
-                };
-                let mut cancelled = conn
-                    .query(
-                        "UPDATE turns SET state='cancelled', end_reason='launch_refused', failure_reason=?3,
-                                ended_at=?2, updated_at=?2
-                         WHERE id=(SELECT current_turn_id FROM jobs WHERE id=?1)
-                           AND (state='pending' OR (state='running' AND start_reason='retry'))
-                         RETURNING id",
-                        params![job.as_str(), now, error.as_str()],
-                    )
-                    .await?;
-                let cancelled_turn = match cancelled.next().await? {
-                    Some(row) => Some(row.text(0)?),
-                    None => None,
-                };
-                drop(cancelled);
-                // `id=current_turn_id`: a cancelled turn here is the head.
-                if let Some(turn_id) = cancelled_turn {
-                    let _ = cairn_db::stored_status::notifications::turn_state_written(
-                        conn,
-                        &turn_id,
-                        cairn_db::stored_status::notifications::FailureOwner::Operator,
-                    )
-                    .await?;
-                    let _ = cairn_db::stored_status::jobs::set_head_turn(
-                        conn,
-                        &job,
-                        cairn_db::stored_status::jobs::HeadTurn::Idle,
-                        now,
-                    )
-                    .await?;
-                }
-                conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                conn.execute(
-                    "UPDATE provider_limit_holds SET run_id=COALESCE(run_id, ?2) WHERE id=?1",
-                    params![hold_id.as_str(), run_id.as_str()],
-                )
-                .await?;
-                Ok(run_id)
+                record_supply_held_start_conn(conn, &job, None, &hold_id, &error, now).await
             })
         })
         .await
@@ -1171,6 +1104,133 @@ pub async fn settle_supply_held_start(
     let change = crate::notify::job_db_change_for_id(db, job_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
     Ok(true)
+}
+
+/// The exact run and turn a refused launch prepared, when its caller knows
+/// them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RefusedLaunch<'a> {
+    pub run_id: &'a str,
+    pub turn_id: &'a str,
+}
+
+/// [`settle_supply_held_start`]'s record, inside the caller's own write, and
+/// returns the run's id. The caller recomputes the job once the write commits.
+///
+/// With the exact `launch`, its run ends `crashed` with
+/// [`SUPPLY_HELD_EXIT_REASON`] only while no other pending or running turn
+/// owns it, and its turn is cancelled as `launch_refused` only while that turn
+/// is still undelivered on that run: a replacement's newer run or a reattached
+/// turn is left alone. Without it (a refusal before preparation), the job's
+/// latest run takes the record (one is inserted when none exists) and its head
+/// turn is the one cancelled. Hold `hold_id` records the run.
+pub(crate) async fn record_supply_held_start_conn(
+    conn: &crate::storage::TrackedConnection,
+    job: &str,
+    launch: Option<RefusedLaunch<'_>>,
+    hold_id: &str,
+    error: &str,
+    now: i64,
+) -> DbResult<String> {
+    let latest = match launch {
+        Some(launch) => {
+            conn.execute(
+                "UPDATE runs SET status='crashed', exit_reason=?2, error_message=?3,
+                   exited_at=COALESCE(exited_at, ?4), updated_at=?4
+                 WHERE id=?1 AND status IN ('starting', 'live')
+                   AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?1 AND id<>?5
+                                     AND state IN ('pending', 'running'))",
+                params![
+                    launch.run_id,
+                    SUPPLY_HELD_EXIT_REASON,
+                    error,
+                    now,
+                    launch.turn_id
+                ],
+            )
+            .await?;
+            None
+        }
+        None => {
+            let mut rows = conn
+                .query(
+                    "SELECT id FROM runs WHERE job_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    (job,),
+                )
+                .await?;
+            let latest = rows.next().await?.map(|row| row.text(0)).transpose()?;
+            drop(rows);
+            Some(latest)
+        }
+    };
+    let run_id = match (launch, latest) {
+        (Some(launch), _) => launch.run_id.to_string(),
+        (None, Some(Some(run_id))) => {
+            conn.execute(
+                "UPDATE runs SET status='crashed', exit_reason=?2, error_message=?3,
+                   exited_at=COALESCE(exited_at, ?4), updated_at=?4
+                 WHERE id=?1 AND status IN ('starting', 'live', 'crashed')",
+                params![run_id.as_str(), SUPPLY_HELD_EXIT_REASON, error, now],
+            )
+            .await?;
+            run_id
+        }
+        (None, _) => {
+            let run_id = ids::mint_child(job);
+            conn.execute(
+                "INSERT INTO runs (id, job_id, status, error_message, exit_reason, created_at, updated_at, start_mode)
+                 VALUES (?1, ?2, 'crashed', ?3, ?4, ?5, ?5, 'fresh')",
+                params![run_id.as_str(), job, error, SUPPLY_HELD_EXIT_REASON, now],
+            )
+            .await?;
+            run_id
+        }
+    };
+    let mut cancelled = conn
+        .query(
+            "UPDATE turns SET state='cancelled', end_reason='launch_refused', failure_reason=?3,
+                    ended_at=?2, updated_at=?2
+             WHERE job_id=?1
+               AND (state='pending' OR (state='running' AND start_reason='retry'))
+               AND CASE WHEN ?4 IS NULL THEN id=(SELECT current_turn_id FROM jobs WHERE id=?1)
+                        ELSE id=?4 AND run_id=?5 END
+             RETURNING id",
+            params![
+                job,
+                now,
+                error,
+                launch.map(|launch| launch.turn_id),
+                launch.map(|launch| launch.run_id)
+            ],
+        )
+        .await?;
+    let cancelled_turn = match cancelled.next().await? {
+        Some(row) => Some(row.text(0)?),
+        None => None,
+    };
+    drop(cancelled);
+    if let Some(turn_id) = cancelled_turn {
+        let _ = cairn_db::stored_status::notifications::turn_state_written(
+            conn,
+            &turn_id,
+            cairn_db::stored_status::notifications::FailureOwner::Operator,
+        )
+        .await?;
+        let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+            conn,
+            &turn_id,
+            cairn_db::stored_status::jobs::HeadTurn::Idle,
+            now,
+        )
+        .await?;
+    }
+    conn.on_commit(cairn_db::admission_hint::evidence_changed);
+    conn.execute(
+        "UPDATE provider_limit_holds SET run_id=COALESCE(run_id, ?2) WHERE id=?1",
+        params![hold_id, run_id.as_str()],
+    )
+    .await?;
+    Ok(run_id)
 }
 
 /// An active `provider_limit_holds` row that no longer owns what it was armed
@@ -2088,12 +2148,12 @@ async fn hold_can_launch(
     if hold.kind == HoldKind::Launch {
         let probe_orch = orch.clone();
         let job = hold.job_id.clone();
-        let refusal = tokio::task::spawn_blocking(move || {
-            crate::execution::jobs::probe_launch_supply(&probe_orch, &job)
+        let probe = tokio::task::spawn_blocking(move || {
+            crate::execution::jobs::probe_launch(&probe_orch, &job)
         })
         .await
         .map_err(|error| format!("supply probe for hold {} failed: {error}", hold.id))??;
-        return match refusal {
+        return match probe.supply {
             None => Ok(true),
             Some(refusal) => {
                 rearm(

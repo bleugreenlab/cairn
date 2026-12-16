@@ -51,13 +51,23 @@ enum Choice {
     Selected(SelectionRecord),
 }
 
-/// Why `job_id`'s launch would wait for supply if it launched now, or `None`
-/// when it would launch (or fail, which is its launch's to report). Nothing is
-/// stored: this is how a held launch asks whether its time has come.
-pub(crate) fn probe_launch_supply(
-    orch: &Orchestrator,
-    job_id: &str,
-) -> Result<Option<CapacityRefusal>, String> {
+/// What `job_id`'s launch would run on and whether it would wait, asked
+/// without storing anything.
+#[derive(Debug, Default)]
+pub(crate) struct LaunchProbe {
+    /// The backend the launch runs on: its stored selection's, else the one
+    /// selection would choose now. `None` when neither answers.
+    pub backend: Option<String>,
+    /// Why the launch would wait for supply, or `None` when it would launch
+    /// (or fail, which is its launch's to report).
+    pub supply: Option<CapacityRefusal>,
+}
+
+/// Ask what `job_id`'s launch would run on and whether it would wait for
+/// supply if it launched now. Nothing is stored: this is how a held launch
+/// asks whether its time has come, and how pacing learns which backend a
+/// launch that has not selected yet would draw on.
+pub(crate) fn probe_launch(orch: &Orchestrator, job_id: &str) -> Result<LaunchProbe, String> {
     let owning_db = run_db({
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
@@ -72,10 +82,25 @@ pub(crate) fn probe_launch_supply(
         job_id.to_string(),
         "Job not found",
     ))?;
-    match choose_job_model(orch, &owning_db, &job) {
-        Err(SelectionRefusal::NoSupply(refusal)) => Ok(Some(refusal)),
-        Ok(_) | Err(SelectionRefusal::Misconfigured { .. }) => Ok(None),
+    // A stored selection is the job's answer for life, and `choose_job_model`
+    // answers nothing for it.
+    if let Some(record) = orch.job_selection(job_id)? {
+        return Ok(LaunchProbe {
+            backend: Some(record.chosen.backend.as_str().to_string()),
+            supply: None,
+        });
     }
+    Ok(match choose_job_model(orch, &owning_db, &job) {
+        Ok(Some(Choice::Pinned(record) | Choice::Selected(record))) => LaunchProbe {
+            backend: Some(record.chosen.backend.as_str().to_string()),
+            supply: None,
+        },
+        Err(SelectionRefusal::NoSupply(refusal)) => LaunchProbe {
+            backend: None,
+            supply: Some(refusal),
+        },
+        Ok(None) | Err(SelectionRefusal::Misconfigured { .. }) => LaunchProbe::default(),
+    })
 }
 
 fn choose_job_model(

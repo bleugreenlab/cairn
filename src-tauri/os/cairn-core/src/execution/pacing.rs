@@ -12,11 +12,16 @@
 //!   action, PR, checkpoint, condition or decision node. The agent's own tasks
 //!   share its grant; no other execution or node does.
 //! - **Which account**: the one the work runs on, the root job's session pin
-//!   or else the account its job's selection named. A settle may grant an
-//!   execution whose launch has no account yet, unbound, so its held launch
-//!   re-drives; the launch gate binds it, and the pin point in ordinary
-//!   admission ([`confirm_pin`]) revalidates it before any provider work. A
-//!   grant never moves work to another account.
+//!   or else the account its job's selection named. Only work whose backend
+//!   draws on a subscription (`RoutedProvider`) is ever granted; the backend
+//!   is the stored selection's, else the session's, else what the same
+//!   no-store probe a held launch asks would choose now
+//!   ([`crate::execution::jobs::probe_launch`]). Work on any other backend,
+//!   or whose backend nothing can answer yet, waits for a seat. A settle may
+//!   grant subscription work whose launch has no account yet, unbound, so its
+//!   held launch re-drives; the launch gate binds it, and the pin point in
+//!   ordinary admission ([`confirm_pin`]) revalidates it before any provider
+//!   work. A grant never moves work to another account.
 //! - **Behind pace** ([`pace`]): a subscription account whose weekly usage was
 //!   measured at most [`SAMPLE_MAX_AGE_SECS`] ago, debited by the candidate's
 //!   fixed allowance, still projects strictly more than
@@ -362,20 +367,37 @@ async fn quota_holds(orch: &Orchestrator) -> Result<Vec<(Option<String>, String)
     Ok(holds)
 }
 
-/// The account and model a job's launch runs on, as far as is known before
-/// it starts: its session's pin, else the account its selection named.
+/// The account, model and backend a job's launch runs on, as far as is known
+/// before it starts: its session's pin, else the account its selection named.
 #[derive(Debug, Clone, Default)]
 struct Planned {
     execution_id: Option<String>,
     task: bool,
     account_id: Option<String>,
     model: Option<String>,
+    /// The selection's backend, else the session's.
+    backend: Option<String>,
+}
+
+impl Planned {
+    /// Why this launch is never paced whatever its account: its backend is
+    /// known and draws on no subscription. `None` for a subscription backend
+    /// or one not known yet.
+    fn unrouted(&self) -> Option<String> {
+        let backend = self.backend.as_deref()?;
+        crate::credentials::RoutedProvider::for_backend(backend)
+            .is_none()
+            .then(|| {
+                format!("the work runs on {backend}, which has no subscription account to pace")
+            })
+    }
 }
 
 async fn planned(db: &LocalDb, job_id: &str) -> Result<Option<Planned>, String> {
     let row = db
         .query_opt(
-            "SELECT j.parent_job_id IS NOT NULL, j.model, s.account_id, j.selection, j.execution_id
+            "SELECT j.parent_job_id IS NOT NULL, j.model, s.account_id, j.selection, j.execution_id,
+                    s.backend
                FROM jobs j LEFT JOIN sessions s ON s.id = j.current_session_id
               WHERE j.id = ?1",
             (job_id.to_string(),),
@@ -386,17 +408,22 @@ async fn planned(db: &LocalDb, job_id: &str) -> Result<Option<Planned>, String> 
                     row.opt_text(2)?,
                     row.opt_text(3)?,
                     row.opt_text(4)?,
+                    row.opt_text(5)?,
                 ))
             },
         )
         .await
         .map_err(|error| error.to_string())?;
-    let Some((task, model, pinned, selection, execution_id)) = row else {
+    let Some((task, model, pinned, selection, execution_id, session_backend)) = row else {
         return Ok(None);
     };
     let selection: Option<serde_json::Value> =
         selection.and_then(|json| serde_json::from_str(&json).ok());
     let chosen = selection.as_ref().map(|value| &value["chosen"]);
+    let backend = chosen
+        .and_then(|chosen| chosen["backend"].as_str())
+        .map(str::to_string)
+        .or(session_backend);
     let routed = chosen
         .and_then(|chosen| chosen["backend"].as_str())
         .and_then(crate::credentials::RoutedProvider::for_backend)
@@ -415,7 +442,58 @@ async fn planned(db: &LocalDb, job_id: &str) -> Result<Option<Planned>, String> 
                 .and_then(|chosen| chosen["model"].as_str())
                 .map(str::to_string)
         }),
+        backend,
     }))
+}
+
+/// The backend `job_id`'s launch would run on when nothing stored says: the
+/// same no-store probe a held launch asks. `None` when selection cannot
+/// answer now (misconfigured, or held for supply).
+async fn probe_backend(orch: &Orchestrator, job_id: &str) -> Option<String> {
+    let probe_orch = orch.clone();
+    let job = job_id.to_string();
+    let probe = tokio::task::spawn_blocking(move || {
+        crate::execution::jobs::probe_launch(&probe_orch, &job)
+    })
+    .await;
+    match probe {
+        Ok(Ok(probe)) => probe.backend,
+        Ok(Err(error)) => {
+            log::warn!("pacing could not probe job {job_id}'s backend: {error}");
+            None
+        }
+        Err(error) => {
+            log::warn!("pacing's backend probe for job {job_id} failed: {error}");
+            None
+        }
+    }
+}
+
+/// The root job of `execution_id`'s `agent` and what its launch runs on:
+/// `launching`'s when the root is the launch this pass is for, else what is
+/// stored, and the backend from [`probe_backend`] when nothing stored names
+/// it. `None` while the execution has no root job.
+async fn resolve_root(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    execution_id: &str,
+    agent: &str,
+    launching: Option<(&str, &Planned)>,
+) -> Result<Option<(String, Planned)>, String> {
+    let root = match launching {
+        Some((job, planned)) => Some((job.to_string(), planned.clone())),
+        None => match root_job(db, execution_id, agent).await? {
+            Some(job) => planned(db, &job).await?.map(|planned| (job, planned)),
+            None => None,
+        },
+    };
+    let Some((job, mut planned)) = root else {
+        return Ok(None);
+    };
+    if planned.backend.is_none() {
+        planned.backend = probe_backend(orch, &job).await;
+    }
+    Ok(Some((job, planned)))
 }
 
 /// Whether a turn grant `grant_id` admitted is running or about to start.
@@ -723,8 +801,27 @@ pub(super) async fn settle_grants(
             .as_ref()
             .filter(|(launch, _)| launch.execution_id == id.as_str())
             .map(|(_, planned)| planned);
-        let judged = match (&grant.account_id, pinned) {
-            (Some(bound), Some(planned))
+        // An unbound grant is upheld only for subscription work: one stored
+        // for work that turns out to run elsewhere is released before its
+        // launch is driven onto a refusal.
+        let unrouted = match (&grant.account_id, located.get(id.as_str())) {
+            (None, Some((db, _))) => match paced_agent(db, id).await {
+                Some(agent) => {
+                    let launching = launch_root
+                        .as_ref()
+                        .filter(|(launch, _)| launch.execution_id == id.as_str())
+                        .map(|(launch, planned)| (launch.job_id, planned));
+                    resolve_root(orch, db, id, &agent, launching)
+                        .await?
+                        .and_then(|(_, planned)| planned.unrouted())
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        let judged = match (&grant.account_id, pinned, unrouted) {
+            (None, _, Some(reason)) => Err(reason),
+            (Some(bound), Some(planned), _)
                 if planned
                     .account_id
                     .as_ref()
@@ -732,7 +829,7 @@ pub(super) async fn settle_grants(
             {
                 Err("the launch would run on another account".to_string())
             }
-            (Some(bound), planned) => judge
+            (Some(bound), planned, _) => judge
                 .admit(
                     bound,
                     planned.and_then(|planned| planned.model.as_deref()),
@@ -751,6 +848,7 @@ pub(super) async fn settle_grants(
                     model,
                     ..
                 }),
+                None,
             ) => judge
                 .admit(account, model.as_deref(), kept.values(), true)
                 .map(|fresh| Grant {
@@ -758,7 +856,7 @@ pub(super) async fn settle_grants(
                     granted_at: grant.granted_at,
                     ..fresh
                 }),
-            (None, _) => Ok(grant.clone()),
+            (None, _, None) => Ok(grant.clone()),
         };
         match judged {
             Ok(judged) => {
@@ -814,36 +912,48 @@ pub(super) async fn settle_grants(
             let Some(agent) = paced_agent(db, id).await else {
                 continue;
             };
-            let planned = match launch_root
+            let launching = launch_root
                 .as_ref()
                 .filter(|(launch, _)| launch.execution_id == id.as_str())
-            {
-                Some((_, planned)) => Some(planned.clone()),
-                None => match root_job(db, id, &agent).await? {
-                    Some(job) => planned(db, &job).await?,
-                    None => None,
-                },
+                .map(|(launch, planned)| (launch.job_id, planned));
+            // No root job yet: nothing to pace, and the next pass asks again.
+            let Some((_, planned)) = resolve_root(orch, db, id, &agent, launching).await? else {
+                continue;
             };
-            let decided = match planned {
-                Some(Planned {
-                    account_id: Some(account),
-                    model,
-                    ..
-                }) => judge
+            let decided = match (planned.unrouted(), planned) {
+                (Some(reason), _) => Err(reason),
+                (
+                    None,
+                    Planned {
+                        account_id: Some(account),
+                        model,
+                        ..
+                    },
+                ) => judge
                     .admit(&account, model.as_deref(), kept.values(), true)
                     .map(|fresh| Grant {
                         id: new_grant_id(),
                         ..fresh
                     }),
-                // No account yet: grant unbound, so the held launch is driven
-                // to the point that picks one, which binds or refuses it.
-                _ => Ok(Grant {
+                // Subscription work with no account yet: grant unbound, so
+                // the held launch is driven to the point that picks one,
+                // which binds or refuses it.
+                (
+                    None,
+                    Planned {
+                        backend: Some(_), ..
+                    },
+                ) => Ok(Grant {
                     id: new_grant_id(),
                     granted_at: now,
                     account_id: None,
                     sample_at: None,
                     resets_at: None,
                 }),
+                // Nothing says what the work runs on yet (misconfigured, or
+                // held for supply): a grant would only drive its launch onto
+                // a refusal, so it waits, and the next pass asks again.
+                (None, Planned { backend: None, .. }) => continue,
             };
             match decided {
                 Ok(grant) => {
@@ -1079,13 +1189,14 @@ async fn fence_grant(
     let decided = if !within_bound(&stored, execution_id, limit) {
         Err("the paced bound no longer admits it".to_string())
     } else {
-        match (&grant.account_id, account_id) {
-            (Some(bound), Some(pinned)) if bound == pinned => {
+        match (&grant.account_id, account_id, planned.unrouted()) {
+            (Some(bound), Some(pinned), _) if bound == pinned => {
                 judge.admit(bound, model, &others, false)
             }
-            (Some(_), _) => Err("the launch pinned another account".to_string()),
-            (None, Some(pinned)) => judge.admit(pinned, model, &others, true),
-            (None, None) => Err("the launch has no subscription account".to_string()),
+            (Some(_), _, _) => Err("the launch pinned another account".to_string()),
+            (None, _, Some(reason)) => Err(reason),
+            (None, Some(pinned), None) => judge.admit(pinned, model, &others, true),
+            (None, None, None) => Err("the launch has no subscription account".to_string()),
         }
         .map(|fresh| Grant {
             id: grant.id.clone(),

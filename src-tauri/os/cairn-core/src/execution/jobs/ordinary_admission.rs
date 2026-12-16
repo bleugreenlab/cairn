@@ -1280,6 +1280,11 @@ pub(super) async fn fail_launch_turn(
 /// nothing upstream will see this error: return the turn's attention delivery
 /// and terminalize the run and job exactly as a direct start failure would, or
 /// the job stays `running` forever.
+///
+/// A launch an active hold now owns (the run queue's, or supply's) is not
+/// failed: its start is recorded as held, as
+/// [`crate::orchestrator::wakes::settle_supply_held_start`] records it, and no
+/// transcript error is written.
 #[allow(clippy::too_many_arguments)]
 fn terminalize_failed_start(
     orch: &Orchestrator,
@@ -1321,6 +1326,7 @@ fn terminalize_failed_start(
         let error = error.to_string();
         let turn_id = turn_id.to_string();
         let run_id = run_id.to_string();
+        let job_id = job_id.to_string();
         run_db(async move {
             let now = chrono::Utc::now().timestamp();
             let held = !preserve_run
@@ -1332,8 +1338,30 @@ fn terminalize_failed_start(
                 let error = error.clone();
                 let turn_id = turn_id.clone();
                 let run_id = run_id.clone();
+                let job_id = job_id.clone();
                 let event = event.clone();
                 Box::pin(async move {
+                    // The refusal armed a hold that owns the job now: record
+                    // the start as held rather than as a failure.
+                    let hold = if preserve_run || held {
+                        None
+                    } else {
+                        crate::orchestrator::wakes::active_supply_hold_conn(conn, &job_id).await?
+                    };
+                    if let Some(hold) = hold {
+                        crate::orchestrator::wakes::record_supply_held_start_conn(
+                            conn,
+                            &job_id,
+                            Some(crate::orchestrator::wakes::RefusedLaunch {
+                                run_id: &run_id,
+                                turn_id: &turn_id,
+                            }),
+                            &hold.id,
+                            &error,
+                            now,
+                        ).await?;
+                        return Ok(false);
+                    }
                     let recorded = !held && fail_launch_turn(conn, &event, &error, true, now).await?;
                     if !preserve_run {
                         conn.execute(
@@ -3719,6 +3747,137 @@ mod tests {
         crate::orchestrator::lifecycle::stop_job(&orch, "j").unwrap();
 
         assert!(delivery_returned(&orch, "j", "t").await);
+    }
+
+    /// A start refused after a hold took the job (here the run queue's) is
+    /// recorded as held: no transcript error, the run ends `supply_held`, the
+    /// turn is withdrawn as `launch_refused`, the job waits `pending` and its
+    /// wake goes back. With no hold the same refusal is a failure, Error and all.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_start_a_hold_owns_is_recorded_held_not_failed() {
+        let error =
+            "Queued: not paced, the work runs on agy, which has no subscription account to pace";
+        held_refusal_leaves_a_replacement_alone(error).await;
+        for armed in [true, false] {
+            let (orch, _, _) =
+                lifecycle_fixture(&format!("ordinary-held-refusal-{armed}.db")).await;
+            brief(&orch, "cold", "t", "j").await;
+            if armed {
+                crate::orchestrator::wakes::arm_queue_hold(
+                    &orch.db.local,
+                    "j",
+                    crate::orchestrator::wakes::HoldKind::Launch,
+                    None,
+                    1,
+                )
+                .await
+                .unwrap();
+            }
+
+            super::terminalize_failed_start(
+                &orch,
+                "cold",
+                "s",
+                "j",
+                "t",
+                error,
+                crate::orchestrator::attention_push::TurnDelivery::NeverSent,
+                None,
+                None,
+            );
+
+            assert!(delivery_returned(&orch, "j", "t").await, "armed={armed}");
+            let errors = text(
+                &orch,
+                "SELECT CAST(COUNT(*) AS TEXT) FROM events
+                  WHERE run_id='cold' AND event_type='system:error'",
+            )
+            .await;
+            let turn = text(
+                &orch,
+                "SELECT state || ':' || COALESCE(end_reason, '') FROM turns WHERE id='t'",
+            )
+            .await;
+            let run = text(
+                &orch,
+                "SELECT status || ':' || COALESCE(exit_reason, '') FROM runs WHERE id='cold'",
+            )
+            .await;
+            if armed {
+                assert_eq!(errors, "0");
+                assert_eq!(turn, "cancelled:launch_refused");
+                assert_eq!(run, "crashed:supply_held");
+                assert_eq!(
+                    text(&orch, "SELECT status FROM jobs WHERE id='j'").await,
+                    "pending"
+                );
+            } else {
+                assert_eq!(errors, "1");
+                assert_eq!(turn, "failed:");
+                assert_eq!(run, "crashed:session_start_failed");
+            }
+        }
+    }
+
+    /// A late held refusal settles only what its own launch prepared: a newer
+    /// run a replacement installed is not marked held, and its turn, reattached
+    /// to that run, is not withdrawn.
+    async fn held_refusal_leaves_a_replacement_alone(error: &str) {
+        let (orch, _, _) = lifecycle_fixture("ordinary-held-refusal-replaced.db").await;
+        crate::orchestrator::wakes::arm_queue_hold(
+            &orch.db.local,
+            "j",
+            crate::orchestrator::wakes::HoldKind::Launch,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        orch.db.local.execute_script(
+            "INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,start_mode,created_at,updated_at)
+               VALUES('newer','p','i','j','s','starting','resume',5,5);
+             UPDATE turns SET run_id='newer' WHERE id='t';",
+        ).await.unwrap();
+
+        super::terminalize_failed_start(
+            &orch,
+            "cold",
+            "s",
+            "j",
+            "t",
+            error,
+            crate::orchestrator::attention_push::TurnDelivery::NeverSent,
+            None,
+            None,
+        );
+
+        assert_eq!(
+            text(&orch, "SELECT status FROM runs WHERE id='newer'").await,
+            "starting",
+            "the replacement's run is not marked held"
+        );
+        assert_eq!(
+            text(&orch, "SELECT state FROM turns WHERE id='t'").await,
+            "pending",
+            "a turn reattached to the replacement is not withdrawn"
+        );
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT status || ':' || COALESCE(exit_reason, '') FROM runs WHERE id='cold'"
+            )
+            .await,
+            "crashed:supply_held",
+            "the refused run, which owns no turn now, is"
+        );
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE event_type='system:error'"
+            )
+            .await,
+            "0"
+        );
     }
 
     /// Settling a queued launch is a side effect of the one

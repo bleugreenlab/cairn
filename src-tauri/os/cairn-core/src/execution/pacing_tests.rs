@@ -955,3 +955,166 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
     crate::execution::queue::read(&orch).await.unwrap();
     assert!(grant_of(&orch, "report2").await.is_some());
 }
+
+async fn note_of(orch: &Orchestrator, execution: &str) -> (Option<String>, Option<i64>) {
+    orch.db
+        .local
+        .query_opt(
+            "SELECT paced_note, paced_note_at FROM run_queue WHERE execution_id = ?1",
+            (execution.to_string(),),
+            |row| Ok((row.opt_text(0)?, row.opt_i64(1)?)),
+        )
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// The fixture's report moved onto `backend`, which it selected at launch and
+/// whose session holds no account. Its Claude account stays behind pace, so a
+/// grant would be given if the backend drew on it.
+async fn report_on(orch: &Orchestrator, backend: &str) {
+    let selection = serde_json::json!({ "chosen": { "backend": backend, "model": "m" } });
+    orch.db
+        .local
+        .execute_script(format!(
+            "UPDATE sessions SET backend = '{backend}', account_id = NULL WHERE id = 's-report';
+             UPDATE jobs SET selection = '{selection}' WHERE id = 'j-report';"
+        ))
+        .await
+        .unwrap();
+}
+
+/// Work on a backend with no subscription is never paced, whatever the Claude
+/// account behind pace could take: it waits for a seat, the note says why,
+/// and the delivery fence finds no grant to refuse it on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_on_a_backend_without_a_subscription_is_never_paced() {
+    for backend in ["agy", "openrouter"] {
+        let (orch, _) = paced_fixture(10.0).await;
+        report_on(&orch, backend).await;
+        let state = crate::execution::queue::read(&orch).await.unwrap();
+        let report = state.item("report").unwrap();
+        assert!(!report.paced && !report.runs, "{backend}: {state:?}");
+        assert_eq!(state.held_label("report").as_deref(), Some("Queued 1"));
+        assert_eq!(grant_of(&orch, "report").await, None, "{backend}");
+        let (note, _) = note_of(&orch, "report").await;
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                format!("the work runs on {backend}, which has no subscription account to pace")
+                    .as_str()
+            )
+        );
+
+        // Within the cool-down a settle leaves the note as it is.
+        orch.db
+            .local
+            .execute(
+                "UPDATE run_queue SET paced_note_at = paced_note_at - 60 WHERE execution_id = 'report'",
+                (),
+            )
+            .await
+            .unwrap();
+        let (_, noted_at) = note_of(&orch, "report").await;
+        crate::execution::queue::read(&orch).await.unwrap();
+        assert_eq!(note_of(&orch, "report").await.1, noted_at, "{backend}");
+
+        assert_eq!(
+            crate::execution::queue::paced_delivery_fence(
+                &orch,
+                "report",
+                "j-report",
+                Some("t-report"),
+                None,
+            )
+            .await,
+            Ok(Admitted::Unseated),
+            "{backend}"
+        );
+    }
+}
+
+/// A cold start with nothing stored is paced on what its launch would choose:
+/// pinned to an OpenRouter model it waits for a seat, pinned to Claude it is
+/// granted unbound so its held launch reaches the point that picks an account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_start_is_paced_on_the_backend_its_launch_would_choose() {
+    let (orch, _) = paced_fixture(10.0).await;
+    let db = orch.db.local.clone();
+    db.execute_script(
+        "UPDATE jobs SET current_session_id = NULL, agent_config_id = 'reporter',
+           model = 'openai/gpt-5' WHERE id = 'j-report';",
+    )
+    .await
+    .unwrap();
+    crate::execution::queue::read(&orch).await.unwrap();
+    assert_eq!(grant_of(&orch, "report").await, None);
+    assert_eq!(
+        note_of(&orch, "report").await.0.as_deref(),
+        Some("the work runs on openrouter, which has no subscription account to pace")
+    );
+
+    db.execute_script(
+        "UPDATE jobs SET model = 'sonnet' WHERE id = 'j-report';
+         UPDATE run_queue SET paced_note = NULL, paced_note_at = NULL;",
+    )
+    .await
+    .unwrap();
+    crate::execution::queue::read(&orch).await.unwrap();
+    let grant = grant_of(&orch, "report")
+        .await
+        .expect("Claude work is granted");
+    assert_eq!(grant.account_id, None, "unbound until its launch pins one");
+}
+
+/// An unbound grant stored for work that runs on a backend with no
+/// subscription is released at the next settle, before its launch is driven
+/// onto a refusal: whether the backend is stored, or only what its cold
+/// launch would choose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_unbound_grant_for_unsubscribed_work_is_revoked() {
+    for (cold, backend) in [(false, "agy"), (true, "openrouter")] {
+        let (orch, _) = paced_fixture(10.0).await;
+        crate::execution::queue::read(&orch).await.unwrap();
+        if cold {
+            orch.db
+                .local
+                .execute_script(
+                    "UPDATE jobs SET current_session_id = NULL, agent_config_id = 'reporter',
+                       model = 'openai/gpt-5' WHERE id = 'j-report';",
+                )
+                .await
+                .unwrap();
+        } else {
+            report_on(&orch, backend).await;
+        }
+        revokes_a_stored_unbound_grant(&orch, backend).await;
+    }
+}
+
+async fn revokes_a_stored_unbound_grant(orch: &Orchestrator, backend: &str) {
+    let unbound = Grant {
+        id: "g-old".into(),
+        granted_at: orch.services.clock.now(),
+        account_id: None,
+        sample_at: None,
+        resets_at: None,
+    };
+    orch.db
+        .local
+        .execute(
+            "UPDATE run_queue SET paced_grant = ?1 WHERE execution_id = 'report'",
+            (serde_json::to_string(&unbound).unwrap(),),
+        )
+        .await
+        .unwrap();
+    let state = crate::execution::queue::read(orch).await.unwrap();
+    assert!(!state.item("report").unwrap().paced, "{backend}");
+    assert_eq!(grant_of(orch, "report").await, None, "{backend}");
+    assert_eq!(
+        note_of(orch, "report").await.0,
+        Some(format!(
+            "the work runs on {backend}, which has no subscription account to pace"
+        ))
+    );
+}
