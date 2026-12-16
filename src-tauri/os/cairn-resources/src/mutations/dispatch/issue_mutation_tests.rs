@@ -1263,6 +1263,179 @@ async fn run_status_for(orch: &Orchestrator, run_id: &str) -> Option<String> {
 }
 
 /// Seed a `CAIRN` project + issue + execution (seq 1) + agent job
+/// A REPL create and the node and task placement defaults read a named string
+/// as its object through dispatch: each previews exactly what the object does
+/// plus one shorthand note, and a name no machine answers to is refused.
+#[tokio::test]
+async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
+    let orch = seeded_orch().await;
+    // A named machine both selector forms can reach.
+    let _link = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+    let (number, _job, run_id) = seed_running_node(&orch).await;
+    exec_sql(
+        &orch,
+        "INSERT INTO jobs(id, parent_job_id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment) \
+         SELECT 'job-sub', id, execution_id, issue_id, project_id, 'Explore', 'running', 2, 2, 'sub' FROM jobs WHERE id = 'job-stop'"
+            .to_string(),
+    )
+    .await;
+    let request = McpCallbackRequest {
+        answer_bound_ms: None,
+        thread_id: None,
+        cwd: "/tmp".to_string(),
+        run_id: Some(run_id),
+        tool: "change".to_string(),
+        payload: serde_json::json!({}),
+        tool_use_id: None,
+        origin: None,
+        callback_id: None,
+    };
+    let node = format!("cairn://p/cairn/{number}/1/builder");
+    for (target, mode, base) in [
+        (
+            format!("{node}/repl/probe"),
+            ChangeMode::Create,
+            serde_json::json!({ "interpreter": "python" }),
+        ),
+        (node.clone(), ChangeMode::Patch, serde_json::json!({})),
+        (
+            format!("{node}/task/sub"),
+            ChangeMode::Patch,
+            serde_json::json!({}),
+        ),
+    ] {
+        let preview = |executor: serde_json::Value| {
+            let mut payload = base.clone();
+            payload["executor"] = executor;
+            change_item(&target, mode, Some(payload))
+        };
+        let mut summaries = Vec::new();
+        for executor in [
+            serde_json::json!("exec-a"),
+            serde_json::json!({ "name": "exec-a" }),
+        ] {
+            summaries.push(
+                dispatch_resource_change(&orch, &request, 0, &preview(executor), true)
+                    .await
+                    .unwrap_or_else(|failure| panic!("{target}: {}", failure.error))
+                    .summary,
+            );
+        }
+        let [string, object] = summaries.as_slice() else {
+            unreachable!()
+        };
+        assert!(!object.contains("Adjusted:"), "{target}: {object}");
+        assert_eq!(string.matches("Adjusted:").count(), 1, "{target}: {string}");
+        assert!(
+            string.contains("\"exec-a\" \u{2192} {\"name\":\"exec-a\"}"),
+            "{target}: {string}"
+        );
+        assert_eq!(string.lines().next(), object.lines().next(), "{target}");
+        let refused = dispatch_resource_change(
+            &orch,
+            &request,
+            0,
+            &preview(serde_json::json!("nowhere")),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.error.contains("`payload.executor` \"nowhere\""),
+            "{target}: {}",
+            refused.error
+        );
+    }
+
+    // Applied, a node or task default stores the canonical selector, the same
+    // one its object form stores.
+    use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
+    for (target, job) in [
+        (node.clone(), "job-stop"),
+        (format!("{node}/task/sub"), "job-sub"),
+    ] {
+        let mut stored = Vec::new();
+        for executor in [
+            serde_json::json!("exec-a"),
+            serde_json::json!({ "name": "exec-a" }),
+        ] {
+            let applied = dispatch_resource_change(
+                &orch,
+                &request,
+                0,
+                &change_item(
+                    &target,
+                    ChangeMode::Patch,
+                    Some(serde_json::json!({ "executor": executor.clone() })),
+                ),
+                false,
+            )
+            .await
+            .unwrap_or_else(|failure| panic!("{target}: {}", failure.error))
+            .summary;
+            assert_eq!(
+                applied.matches("Adjusted:").count(),
+                usize::from(executor.is_string()),
+                "{target}: {applied}"
+            );
+            let default = load(&orch.db.local, &DefaultOwner::Job(job.into()))
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{target} stored no default"));
+            stored.push(default.selector);
+            dispatch_resource_change(
+                &orch,
+                &request,
+                0,
+                &change_item(
+                    &target,
+                    ChangeMode::Patch,
+                    Some(serde_json::json!({ "executor": null })),
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(stored[0], stored[1], "{target}");
+        assert_eq!(stored[0].name.as_deref(), Some("exec-a"), "{target}");
+    }
+
+    // Applied, a REPL create hands `create_repl` the selector its object gives,
+    // and both spellings meet the same refusal there. This fixture's node has
+    // no committed head, so that refusal is the environment acquisition's,
+    // which comes after the selector is parsed and before resident placement.
+    let mut refusals = Vec::new();
+    for executor in [
+        serde_json::json!("windows"),
+        serde_json::json!({ "os": "windows" }),
+    ] {
+        let create = change_item(
+            &format!("{node}/repl/probe"),
+            ChangeMode::Create,
+            Some(serde_json::json!({ "interpreter": "python", "executor": executor })),
+        );
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            dispatch_resource_change(&orch, &request, 0, &create, false),
+        )
+        .await
+        .expect("resident placement answers a platform no machine has");
+        refusals.push(
+            outcome
+                .err()
+                .unwrap_or_else(|| panic!("a windows REPL was placed here"))
+                .error,
+        );
+    }
+    assert_eq!(refusals[0], refusals[1]);
+    assert!(
+        refusals[0].contains("does not resolve to a committed head"),
+        "{}",
+        refusals[0]
+    );
+}
+
 /// (uri_segment `builder`) + a `live` run. Returns (issue number, job id,
 /// run id).
 pub(super) async fn seed_running_node(orch: &Orchestrator) -> (i32, String, String) {

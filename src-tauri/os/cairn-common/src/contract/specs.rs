@@ -146,14 +146,14 @@ pub(crate) const REPL_DEPS: KeySpec = KeySpec::new(
 pub(crate) const RESIDENT_EXECUTOR: KeySpec = KeySpec::new(
     "executor",
     KeyType::Object,
-    "{name} for one machine as cairn://executors lists it, or {os} for any machine on that platform, optionally with requiredToolchains (the selector run takes). Started there or refused naming what prevents it, such as a live terminal or REPL holding this job's environment on another machine; an idle environment on another machine moves, losing its uncommitted files. Omit to join the job's environment wherever it is. The reply and the page name the machine",
+    "{name} for one machine as cairn://executors lists it, or {os} for any machine on that platform, optionally with requiredToolchains (the selector run takes); a string naming exactly one platform or machine (\"linux\") means that object. Started there or refused naming what prevents it, such as a live terminal or REPL holding this job's environment on another machine; an idle environment on another machine moves, losing its uncommitted files. Omit to join the job's environment wherever it is. The reply and the page name the machine",
 );
 /// A home's placement default (cairn/5920), on the node, task and thread
 /// patches alike, so one sentence says what it is wherever it is advertised.
 pub(crate) const PLACEMENT_DEFAULT_EXECUTOR: KeySpec = KeySpec::new(
     "executor",
     KeyType::Object,
-    "this home's placement default: {name} for one machine as cairn://executors lists it, or {os} for any machine on that platform, optionally with requiredToolchains (the selector run takes); null clears it. Its own run batches, terminals and REPLs created without an `executor` go there, the result says `(node default)`, and a machine that cannot serve refuses the work by name. A call-level `executor` overrides it; sub-agent tasks and check lanes never inherit it",
+    "this home's placement default: {name} for one machine as cairn://executors lists it, or {os} for any machine on that platform, optionally with requiredToolchains (the selector run takes), or a string naming exactly one platform or machine (\"linux\"); null clears it. Its own run batches, terminals and REPLs created without an `executor` go there, the result says `(node default)`, and a machine that cannot serve refuses the work by name. A call-level `executor` overrides it; sub-agent tasks and check lanes never inherit it",
 );
 /// Whether recovery may run a terminal's command again (cairn/7082). Chosen at
 /// creation only; there is no patch.

@@ -76,6 +76,17 @@ pub fn with_summary(summary: String, adjustments: &[Adjustment]) -> String {
     }
 }
 
+/// `summary` with already-rendered `Adjusted:` lines after it, for an answer
+/// given by something that carried the lines rather than the adjustments, or
+/// `summary` unchanged when there are none.
+pub fn with_rendered(summary: String, lines: &[String]) -> String {
+    if lines.is_empty() {
+        summary
+    } else {
+        format!("{summary}\n{}", lines.join("\n"))
+    }
+}
+
 /// The valid key the caller most plausibly meant: the same key in another case
 /// convention (`commitMsg` for `commit_msg`), or one within two edits of a key
 /// of at least four characters. A suggestion further away than that teaches

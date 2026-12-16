@@ -96,7 +96,7 @@ mod thread_mutation_tests;
 mod thread_opening_tests;
 
 use super::{build_failure, mode_name, target_resource_for_request};
-use cairn_common::contract::{contract_for, MutationSpec};
+use cairn_common::contract::{contract_for, KeyType, MutationSpec};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::payload_keys::{
@@ -470,6 +470,55 @@ pub(crate) async fn normalize_resource_payloads(
     (adjustments, failures)
 }
 
+/// A string `payload.executor` (`"linux"`, `"bginf-studio"`) on a mutation
+/// whose contract declares a selector object there, read against this runner's
+/// fleet as the selector it names: the item to dispatch in its place, with the
+/// adjustment its summary reports. `None` leaves the item as sent, including
+/// an object or `null` and every `executor` declared as something else (a
+/// fenced command's machine name). A string that names no one platform or
+/// machine refuses this item alone, where an invalid selector object would.
+fn executor_shorthand(
+    orch: &Orchestrator,
+    index: usize,
+    item: &ChangeItem,
+    resource: &CairnResource,
+) -> ResourceMutationResult<Option<(ChangeItem, Adjustment)>> {
+    let declares_selector = declares_selector(resource.kind(), item.mode);
+    let Some(value) = item
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get("executor"))
+        .filter(|value| declares_selector && value.is_string())
+    else {
+        return Ok(None);
+    };
+    let names = orch.fleet.placement_names();
+    match cairn_common::executor_shorthand::normalize_executor_shorthand(
+        "payload.executor",
+        value,
+        cairn_common::executor_shorthand::ShorthandScope::Fleet(&names),
+    ) {
+        Ok(Some((canonical, adjustment))) => {
+            let mut rewritten = item.clone();
+            if let Some(payload) = rewritten.payload.as_mut() {
+                payload["executor"] = canonical;
+            }
+            Ok(Some((rewritten, adjustment)))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(build_failure(index, item, error)),
+    }
+}
+
+/// Whether `kind`'s `mode` writes take a placement selector object under
+/// `executor`, which is what a string there is read as.
+fn declares_selector(kind: ResourceKind, mode: ChangeMode) -> bool {
+    candidate_specs(kind, mode)
+        .iter()
+        .flat_map(|spec| spec.required.iter().chain(spec.optional.iter()))
+        .any(|key| key.key == "executor" && matches!(key.ty, KeyType::Object))
+}
+
 /// Every resource whose writes choose a model through `models`, the allotment.
 const ALLOTMENT_KINDS: &[ResourceKind] = &[
     ResourceKind::NodeTasks,
@@ -575,6 +624,8 @@ pub async fn dispatch_resource_change_under_store(
         return Err(build_failure(index, item, refusal));
     }
     gate_resource_change(index, item, &resource)?;
+    let shorthand = executor_shorthand(orch, index, item, &resource)?;
+    let item = shorthand.as_ref().map_or(item, |(item, _)| item);
     if !dry_run {
         super::library_plan::refuse_direct(orch, request, &resource, item)
             .await
@@ -915,10 +966,11 @@ pub async fn dispatch_resource_change_under_store(
     } else {
         summary
     };
-    let summary = match readdressed {
-        Some(note) => cairn_common::adjustment::with_summary(summary, &[note]),
-        None => summary,
-    };
+    let notes: Vec<Adjustment> = readdressed
+        .into_iter()
+        .chain(shorthand.as_ref().map(|(_, note)| note.clone()))
+        .collect();
+    let summary = cairn_common::adjustment::with_summary(summary, &notes);
 
     if !dry_run {
         let resource_uri = resource.to_uri();

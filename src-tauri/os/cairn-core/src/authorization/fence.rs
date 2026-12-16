@@ -198,6 +198,11 @@ pub struct Crossing {
     offer: Option<RequestOffer>,
     /// The stream of the exact denied run item, not the enclosing batch.
     item_stream_id: Option<String>,
+    /// The `Adjusted:` lines the denied item's `run` call carries. The stored
+    /// request is the call as already read, so its replay reports none of
+    /// them, and the batch's own answer was only the suspension marker: the
+    /// approved replay's reply carries these.
+    call_notes: Vec<String>,
 }
 
 /// What a refused `run` crossing needs to offer the operator request.
@@ -225,6 +230,7 @@ impl Crossing {
             unapprovable: None,
             offer: None,
             item_stream_id: None,
+            call_notes: Vec::new(),
         }
     }
 
@@ -240,6 +246,7 @@ impl Crossing {
             unapprovable: None,
             offer: None,
             item_stream_id: None,
+            call_notes: Vec::new(),
         }
     }
 
@@ -265,6 +272,7 @@ impl Crossing {
             unapprovable: None,
             offer: None,
             item_stream_id: None,
+            call_notes: Vec::new(),
         }
     }
 
@@ -285,6 +293,7 @@ impl Crossing {
             unapprovable: None,
             offer: None,
             item_stream_id: None,
+            call_notes: Vec::new(),
         }
     }
 
@@ -343,6 +352,7 @@ impl Crossing {
             unapprovable: Some(NO_PATH_RECOVERED.to_string()),
             offer: None,
             item_stream_id: None,
+            call_notes: Vec::new(),
         }
     }
 
@@ -351,6 +361,27 @@ impl Crossing {
             item_stream_id,
             ..self
         }
+    }
+
+    /// This crossing, carrying how its `run` call was read.
+    pub fn with_call_notes(self, call_notes: Vec<String>) -> Self {
+        Self { call_notes, ..self }
+    }
+
+    /// What a raised crossing stores as its permission's `tool_input`.
+    fn stored_tool_input(&self, summary: &str, request: &McpCallbackRequest) -> serde_json::Value {
+        let mut stored = serde_json::json!({
+            "kind": self.kind.tag(),
+            "verb": self.verb,
+            "descriptor": self.descriptor,
+            "summary": summary,
+            "request": request,
+            "item_stream_id": self.item_stream_id,
+        });
+        if !self.call_notes.is_empty() {
+            stored["call_notes"] = serde_json::json!(self.call_notes);
+        }
+        stored
     }
 
     /// This crossing, offering a `fenced_command` request for its exact
@@ -421,12 +452,10 @@ impl Crossing {
     /// that no longer occurs.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn stored_tool_input_for_test(&self) -> String {
-        serde_json::json!({
-            "kind": self.kind.tag(),
-            "verb": self.verb,
-            "descriptor": self.descriptor,
-            "summary": self.summary,
-            "request": McpCallbackRequest { answer_bound_ms: None,
+        self.stored_tool_input(
+            &self.summary,
+            &McpCallbackRequest {
+                answer_bound_ms: None,
                 thread_id: None,
                 cwd: "/wt".to_string(),
                 run_id: Some("run-1".to_string()),
@@ -436,7 +465,7 @@ impl Crossing {
                 origin: None,
                 callback_id: None,
             },
-        })
+        )
         .to_string()
     }
 
@@ -601,14 +630,7 @@ pub(crate) async fn raise_fence_with_handoff(
             summary.push_str(&note);
         }
     }
-    let tool_input = serde_json::json!({
-        "kind": crossing.kind.tag(),
-        "verb": crossing.verb,
-        "descriptor": crossing.descriptor,
-        "summary": summary,
-        "request": embedded,
-        "item_stream_id": crossing.item_stream_id,
-    });
+    let tool_input = crossing.stored_tool_input(&summary, &embedded);
 
     match await_permission_decision(
         orch,

@@ -258,10 +258,20 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
                 serde_json::json!({
                     "suites": ["incompatible", "unit"],
                     "revision": "main",
-                    "executor": { "os": os }
+                    // The string an agent writes means the platform object,
+                    // and the reply says so.
+                    "executor": os.to_uppercase()
                 }),
             )
             .await;
+            // The reply is the write's JSON, so the line's quotes are escaped.
+            assert!(
+                reply.contains(&format!(
+                    r#"Adjusted: `payload.executor` \"{}\" → {{\"os\":\"{os}\"}}"#,
+                    os.to_uppercase()
+                )),
+                "{reply}"
+            );
             assert!(reply.contains("Refused: incompatible"), "{reply}");
             assert!(
                 reply.contains(&format!("verdictPlatforms [{other}]")),
@@ -299,8 +309,54 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
             let recorded = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
             assert_eq!(recorded.state, "recorded", "{:?}", recorded.evidence);
             assert!(recorded.observation_id.is_some(), "its ledger observation");
+
+            // A string that names nothing refuses its own item, where an
+            // invalid selector object would: an atomic batch skips the sibling
+            // after it, and a non-atomic one still applies that sibling.
+            for atomic in [true, false] {
+                let reply = changes_write(
+                    &orch,
+                    THREAD_RUN,
+                    serde_json::json!([
+                        {"target": "cairn:~", "mode": "patch", "payload": {"executor": "nowhere"}},
+                        {"target": "cairn:~", "mode": "patch", "payload": {"executor": "local"}}
+                    ]),
+                    atomic,
+                )
+                .await;
+                assert!(
+                    reply.contains(r#"`payload.executor` \"nowhere\""#),
+                    "{reply}"
+                );
+                assert_eq!(
+                    reply.contains(r#"→ {\"name\":\"local\"}"#),
+                    !atomic,
+                    "atomic {atomic}: {reply}"
+                );
+            }
         },
     );
+}
+
+/// A whole `write` batch as `run_id`, through the write handler.
+async fn changes_write(
+    orch: &Orchestrator,
+    run_id: &str,
+    changes: serde_json::Value,
+    atomic: bool,
+) -> String {
+    let request = cairn_core::internal::callback::types::McpCallbackRequest {
+        answer_bound_ms: None,
+        thread_id: None,
+        cwd: String::new(),
+        run_id: Some(run_id.into()),
+        tool: "write".into(),
+        payload: serde_json::json!({ "changes": changes, "atomic": atomic }),
+        tool_use_id: None,
+        origin: None,
+        callback_id: None,
+    };
+    cairn_mcp::handlers::write::handle_write(orch, &request).await
 }
 
 /// `<node>/checks/requests` reads and waits on one set: the read lists every

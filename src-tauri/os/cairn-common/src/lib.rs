@@ -26,6 +26,7 @@ pub mod executor_generation;
 pub mod executor_paths;
 pub mod executor_protocol;
 pub mod executor_protocol_ledger;
+pub mod executor_shorthand;
 pub mod git_credential;
 pub mod headlines;
 pub mod home_retention;

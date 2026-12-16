@@ -520,6 +520,16 @@ pub(crate) async fn note_on_settlement(
     .await
 }
 
+/// The `Adjusted:` lines the call of live batch `request_id` carries
+/// ([`super::BatchControl::call_notes`]), for a wait that takes that call over
+/// and so answers it; empty when there is no such batch or no line.
+pub fn call_notes(request_id: Option<&str>) -> Vec<String> {
+    request_id
+        .and_then(live_control)
+        .and_then(|control| control.call_notes.get().cloned())
+        .unwrap_or_default()
+}
+
 /// Item `index` of a live batch has started. Reached from the host item loop
 /// and from a machine's per-item report; a request with no live batch here (a
 /// check lane, a batch an earlier runner placed) is ignored.

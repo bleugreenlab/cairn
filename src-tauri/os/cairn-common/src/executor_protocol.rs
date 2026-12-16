@@ -12112,6 +12112,14 @@ pub struct LearnedResourceEstimate {
 /// on memory, and announces no transient work, so it is never judged idle;
 /// the runner sends it no marked offer and says the work waits for its update.
 /// Older executors: gated by [`PeerFeature::IdleMemoryFallback`].
+///
+/// cairn/9594 does not move the number.
+/// [`crate::executor_shorthand::normalize_executor_shorthand`]
+/// reads a string `executor` an agent writes (`"linux"`, `"bginf-studio"`)
+/// as the [`ExecutorSelector`] object it means, at the runner's agent-facing
+/// ingress, before anything is placed. Only that object ever reaches a
+/// [`CellRequest`], and its serde shape is unchanged, so an executor of any
+/// version decodes exactly what it did before. No frame or field changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -13428,20 +13436,7 @@ pub fn judged_admission_kind(kind: CellAdmissionKind, peer: PeerProtocol) -> Cel
 /// this name whatever the machine happens to be called.
 pub const LOCAL_EXECUTOR_NAME: &str = "local";
 
-/// What a public executor name is, in one sentence, for every message that has
-/// to reject one.
-pub const EXECUTOR_NAME_RULE: &str = "an executor name is hostname-like: lowercase ASCII letters, digits, and hyphens, beginning and ending with a letter or digit";
-
-/// Whether two labels address the same machine.
-pub fn executor_names_match(left: &str, right: &str) -> bool {
-    match (
-        cairn_uri::normalize_executor_name(left),
-        cairn_uri::normalize_executor_name(right),
-    ) {
-        (Some(left), Some(right)) => left == right,
-        _ => false,
-    }
-}
+pub use crate::executor_shorthand::{executor_names_match, EXECUTOR_NAME_RULE};
 
 /// Which machine a request is asking for.
 ///
@@ -13601,8 +13596,7 @@ impl ExecutorSelector {
     }
 }
 
-/// The platform names a selector's `os` may state, as executors advertise them.
-pub const EXECUTOR_PLATFORMS: [&str; 3] = ["linux", "macos", "windows"];
+pub use crate::wire_vocabulary::EXECUTOR_PLATFORMS;
 
 /// The environment variable through which a batch pinned to a machine or a
 /// platform tells the shells it starts where it was pinned. Its value is a

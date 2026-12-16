@@ -3720,7 +3720,10 @@ impl Fleet {
                     &command,
                     reported_denial.as_deref(),
                 )
-                .with_item_stream(stream_id.clone());
+                .with_item_stream(stream_id.clone())
+                .with_call_notes(crate::runs::batches::detached::call_notes(
+                    context.run_batch_request_id.as_deref(),
+                ));
                 // The binding names the executor that ran the item, so a
                 // refusal can offer running it there once by request.
                 if let Some(binding) = context.executor_binding.as_ref() {

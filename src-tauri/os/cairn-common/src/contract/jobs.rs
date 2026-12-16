@@ -60,7 +60,7 @@ const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
         KeySpec::new(
             "executor",
             KeyType::Object,
-            "{name} for one machine or {os} for a platform; explicit pins outside the suite's verdictPlatforms are refused at filing",
+            "{name} for one machine or {os} for a platform; a string naming exactly one of them (\"linux\", \"bginf-studio\") means that object. Explicit pins outside the suite's verdictPlatforms are refused at filing",
         ),
         KeySpec::new(
             "selectorSource",

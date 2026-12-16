@@ -1749,6 +1749,10 @@ struct CrossingDetail {
     /// original call has exactly one item.
     #[serde(default)]
     item_stream_id: Option<String>,
+    /// How the denied item's `run` call was read, which its approved replay's
+    /// reply reports ([`crate::authorization::fence::Crossing::with_call_notes`]).
+    #[serde(default)]
+    call_notes: Vec<String>,
     /// Origin marker for background terminal fence prompts, which should not
     /// resume/re-dispatch an agent turn when answered.
     #[serde(default)]
@@ -3310,15 +3314,19 @@ async fn resume_suspended_permission(
     }
 
     let (content, is_error) = match crossing {
-        Some(detail) => match decision {
-            PermissionDecision::Deny => (denial_text(&detail.summary, response_json), true),
-            PermissionDecision::Allow => {
-                let selected = if detail.is_batch() {
-                    let Some(selected) = super::fence::fenced_item_selection(
-                        &detail.request,
-                        detail.item_stream_id.as_deref(),
-                    ) else {
-                        return finish_resume(
+        // Every answer to a `run` crossing ends its call, whose own answer was
+        // only the suspension marker, so each carries how the call was read.
+        Some(detail) => {
+            let notes = detail.call_notes.clone();
+            let (text, is_error) = match decision {
+                PermissionDecision::Deny => (denial_text(&detail.summary, response_json), true),
+                PermissionDecision::Allow => {
+                    let selected = if detail.is_batch() {
+                        let Some(selected) = super::fence::fenced_item_selection(
+                            &detail.request,
+                            detail.item_stream_id.as_deref(),
+                        ) else {
+                            return finish_resume(
                             orch,
                             owning_db,
                             record,
@@ -3326,70 +3334,79 @@ async fn resume_suspended_permission(
                             session_id,
                             job_id,
                             (
-                                "Approved, but the denied item could not be identified safely. No items were rerun. Inspect existing effects before retrying the item alone.".into(),
+                                cairn_common::adjustment::with_rendered(
+                                    "Approved, but the denied item could not be identified safely. No items were rerun. Inspect existing effects before retrying the item alone.".into(),
+                                    &detail.call_notes,
+                                ),
                                 true,
                             ),
                             Some(resolution),
                         )
                         .await;
+                        };
+                        Some(selected)
+                    } else {
+                        None
                     };
-                    Some(selected)
-                } else {
-                    None
-                };
-                // A `once` grant answers the stored call alone, and only while
-                // it is re-dispatched. A `session` grant was already recorded
-                // for this run's session by the caller, except for batch
-                // crossings, which install it only once the driver is eligible.
-                if detail.is_batch() && matches!(scope, PermissionScope::Session) {
-                    if let Some(key) = detail.session_key() {
-                        orch.containment_grants.grant_crossing(session_id, key);
-                    }
-                }
-                let approved_call = matches!(scope, PermissionScope::Once)
-                    .then(|| {
-                        detail
-                            .session_key()
-                            .zip(containment_grants::CallId::of(&detail.request))
-                    })
-                    .flatten()
-                    .map(|(key, call)| orch.containment_grants.admit_once(call, key));
-                if let Some(selected) = selected {
-                    let output = re_dispatch_output(orch, &detail.verb, &selected.request).await;
-                    drop(approved_call);
-                    match crate::runs::batches::settlement::BatchAnswer::from_envelope(output)
-                        .into_permission_reply()
-                    {
-                        Some((mut text, is_error)) => {
-                            if let Some(note) = selected.partial_note() {
-                                text.push_str("\n\n");
-                                text.push_str(&note);
-                            }
-                            (text, is_error)
+                    // A `once` grant answers the stored call alone, and only while
+                    // it is re-dispatched. A `session` grant was already recorded
+                    // for this run's session by the caller, except for batch
+                    // crossings, which install it only once the driver is eligible.
+                    if detail.is_batch() && matches!(scope, PermissionScope::Session) {
+                        if let Some(key) = detail.session_key() {
+                            orch.containment_grants.grant_crossing(session_id, key);
                         }
-                        None => return Ok(()),
                     }
-                } else {
-                    let reply = re_dispatch_verb(orch, detail).await;
-                    drop(approved_call);
-                    // If the re-dispatched verb tripped ANOTHER ungranted crossing
-                    // it durably re-suspended the run on a fresh pending request.
-                    // That request's own answer drives the next resume — do not
-                    // attach the (suspend-marker) result or continue the run here,
-                    // which would hand the agent a misleading result and race the
-                    // new request's resume.
-                    if has_pending_permission_request(owning_db, &resume.run_id)
-                        .await
-                        .map_err(|error| {
-                            format!("Could not check pending permission waits: {error}")
-                        })?
-                    {
-                        return Ok(());
+                    let approved_call = matches!(scope, PermissionScope::Once)
+                        .then(|| {
+                            detail
+                                .session_key()
+                                .zip(containment_grants::CallId::of(&detail.request))
+                        })
+                        .flatten()
+                        .map(|(key, call)| orch.containment_grants.admit_once(call, key));
+                    if let Some(selected) = selected {
+                        let output =
+                            re_dispatch_output(orch, &detail.verb, &selected.request).await;
+                        drop(approved_call);
+                        match crate::runs::batches::settlement::BatchAnswer::from_envelope(output)
+                            .into_permission_reply()
+                        {
+                            Some((mut text, is_error)) => {
+                                if let Some(note) = selected.partial_note() {
+                                    text.push_str("\n\n");
+                                    text.push_str(&note);
+                                }
+                                (text, is_error)
+                            }
+                            None => return Ok(()),
+                        }
+                    } else {
+                        let reply = re_dispatch_verb(orch, detail).await;
+                        drop(approved_call);
+                        // If the re-dispatched verb tripped ANOTHER ungranted crossing
+                        // it durably re-suspended the run on a fresh pending request.
+                        // That request's own answer drives the next resume — do not
+                        // attach the (suspend-marker) result or continue the run here,
+                        // which would hand the agent a misleading result and race the
+                        // new request's resume.
+                        if has_pending_permission_request(owning_db, &resume.run_id)
+                            .await
+                            .map_err(|error| {
+                                format!("Could not check pending permission waits: {error}")
+                            })?
+                        {
+                            return Ok(());
+                        }
+                        reply
                     }
-                    reply
                 }
-            }
-        },
+            };
+            (
+                cairn_common::adjustment::with_rendered(text, &notes),
+                is_error,
+            )
+        }
         // Legacy/Codex prompt: the decision JSON is the prompt call's result.
         None => (response_json.to_string(), false),
     };
@@ -6406,6 +6423,117 @@ pub(crate) mod tests {
 
         assert!(should_resume_permission_response(None, &resume, false));
         assert!(!should_resume_permission_response(None, &resume, true));
+    }
+    /// A fenced `run` item's crossing stores how its call was read, and the
+    /// approval's replay reply carries those lines once. The stored request is
+    /// the call as already read, so the replay reports none of them itself.
+    #[test]
+    fn a_fenced_run_crossing_carries_its_calls_notes_to_the_replay_reply() {
+        let line = "Adjusted: `executor` \"linux\" \u{2192} {\"os\":\"linux\"} (r).".to_string();
+        let crossing = crate::authorization::fence::Crossing::for_denied_item(
+            Some(std::path::Path::new("/outside")),
+            Some(&cairn_common::executor_protocol::CrossingRerun::Widened {
+                access: cairn_common::executor_protocol::CrossingAccess::Write,
+            }),
+            "sh -c",
+            "touch /outside",
+            None,
+        )
+        .with_call_notes(vec![line.clone()]);
+        let detail = parse_crossing_detail(&crossing.stored_tool_input_for_test())
+            .expect("a run crossing parses");
+        assert_eq!(detail.call_notes, [line.as_str()]);
+        let reply = cairn_common::adjustment::with_rendered("ran".into(), &detail.call_notes);
+        assert_eq!(reply, format!("ran\n{line}"));
+
+        let bare = crate::authorization::fence::Crossing::read_denied(std::path::Path::new("/x"));
+        let stored = bare.stored_tool_input_for_test();
+        assert!(!stored.contains("call_notes"), "{stored}");
+        assert!(parse_crossing_detail(&stored)
+            .unwrap()
+            .call_notes
+            .is_empty());
+    }
+    /// A denied fenced `run` crossing ends its call too, and the batch's own
+    /// answer was only the suspension marker, so the denial the agent receives
+    /// carries how its call was read, once, and stays an error.
+    #[tokio::test]
+    async fn a_denied_fenced_run_crossing_answers_with_its_calls_notes() {
+        let orch = test_orchestrator().await;
+        seed_allow_all_permission(&orch).await;
+        let line = "Adjusted: executor shorthand canary (r).".to_string();
+        let tool_input = crate::authorization::fence::Crossing::for_denied_item(
+            Some(std::path::Path::new("/outside")),
+            Some(&cairn_common::executor_protocol::CrossingRerun::Widened {
+                access: cairn_common::executor_protocol::CrossingAccess::Write,
+            }),
+            "sh -c",
+            "touch /outside",
+            None,
+        )
+        .with_call_notes(vec![line.clone()])
+        .stored_tool_input_for_test();
+        let detail = parse_crossing_detail(&tool_input).expect("a run crossing parses");
+        let record = PermissionRequestRecord {
+            id: "perm-request-1".into(),
+            run_id: "run-parent".into(),
+            tool_use_id: "tool-1".into(),
+            tool_name: "mcp__cairn__run".into(),
+            tool_input,
+            status: "denied".into(),
+            response: None,
+            created_at: 1,
+        };
+        // The lineage's one run with a session; it seeds no turns.
+        let resume = PermissionResponseResume {
+            run_id: "run-parent".to_string(),
+            session_id: Some("session-parent".to_string()),
+            issue_id: None,
+            predecessor_turn_id: None,
+            successor: None,
+            job_id: Some("job-parent".to_string()),
+            duplicate: false,
+            withdrawn_notice: None,
+        };
+        let receipt = cairn_db::models::ResolutionReceipt {
+            id: None,
+            surface: "resource_patch".into(),
+            provider: None,
+            conversation: None,
+            actor: None,
+            resolved_at: 1,
+        };
+        // With no successor turn the resume ends in an error after storing
+        // the answer; the stored answer is what this test reads.
+        let resumed = resume_suspended_permission(
+            &orch,
+            &orch.db.local,
+            &record,
+            &resume,
+            r#"{"behavior":"deny"}"#,
+            Some(&detail),
+            None,
+            None,
+            PermissionDecision::Deny,
+            PermissionScope::Once,
+            &receipt,
+        )
+        .await;
+        let data = orch
+            .db
+            .local
+            .query_one(
+                "SELECT data FROM events WHERE event_type = 'tool_result' ORDER BY rowid DESC LIMIT 1",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("no answer stored ({error:?}); resume said {resumed:?}"));
+        let event: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let reply = event["toolResult"].as_str().unwrap_or_default();
+        assert!(reply.contains("the sandbox refused a write"), "{data}");
+        assert_eq!(reply.matches(&line).count(), 1, "{data}");
+        assert_eq!(event["isError"], true, "{data}");
     }
     #[test]
     fn terminal_origin_permission_response_never_resumes_agent_turn() {

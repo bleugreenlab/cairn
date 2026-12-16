@@ -7247,6 +7247,7 @@ mod tests {
             task: None,
             next_poll_at_ms: None,
             deadline_ms: None,
+            notes: Vec::new(),
         }
     }
     async fn drive_mcp_until_terminal(

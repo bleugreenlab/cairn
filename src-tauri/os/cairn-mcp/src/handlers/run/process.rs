@@ -569,6 +569,9 @@ pub(crate) async fn run_one(
                 .offering_request(
                     cairn_core::internal::fleet::desktop_executor(),
                     declared_check,
+                )
+                .with_call_notes(
+                    cairn_core::internal::runs::batches::detached::call_notes(batch_request_id),
                 );
                 // This stream ID was generated locally from the batch namespace.
                 // A transport without a tool-use ID uses that same local namespace.
@@ -1147,7 +1150,7 @@ async fn suspend_mcp_call(
     else {
         return ItemOutcome::failed(header, "MCP continuation database is unavailable");
     };
-    let state = continuation_state(
+    let mut state = continuation_state(
         server,
         session_key,
         config,
@@ -1156,6 +1159,8 @@ async fn suspend_mcp_call(
         timeout_ms,
         outcome,
     );
+    // The continuation answers the call, so it reports how the call was read.
+    state.notes = cairn_core::internal::runs::batches::detached::call_notes(batch_request_id);
     let suspended = match batch_row(&db, batch_request_id).await {
         Some(outer) => take_over_batch_call(orch, &db, &outer, state).await,
         None => match suspend_fresh(orch, request, ctx, &db, state.clone()).await {
@@ -1204,6 +1209,7 @@ fn continuation_state(
         pending_prompt_id: None,
         task: None,
         next_poll_at_ms: None,
+        notes: Vec::new(),
         deadline_ms: Some(
             chrono::Utc::now()
                 .timestamp_millis()

@@ -578,3 +578,6 @@ pub struct CommandTeardown {
     /// attribute was left alive.
     pub tree_confirmed_gone: bool,
 }
+
+/// The platform names a selector's `os` may state, as executors advertise them.
+pub const EXECUTOR_PLATFORMS: [&str; 3] = ["linux", "macos", "windows"];

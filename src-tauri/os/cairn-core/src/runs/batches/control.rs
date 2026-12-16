@@ -186,6 +186,11 @@ pub struct BatchControl {
     pub nested: std::sync::OnceLock<NestedAnswer>,
     /// The call answered with the batch's handle, and the batch runs on.
     pub answered_detached: std::sync::atomic::AtomicBool,
+    /// The `Adjusted:` lines the call's grammar wrote. An item that suspends
+    /// into a wait of its own (an MCP continuation) answers the call from that
+    /// wait, so it carries these into its answer; the batch's own answer is
+    /// then only the suspension marker, which must stay whole.
+    pub call_notes: std::sync::OnceLock<Vec<String>>,
     /// Taken once a durable row claims the batch for a later runner process,
     /// so this runner's orderly stop leaves its remote work running.
     next_runner_hold: std::sync::Mutex<Option<crate::fleet::RunBatchHold>>,
@@ -429,6 +434,7 @@ impl BatchControl {
             steered: tokio::sync::Notify::new(),
             nested: std::sync::OnceLock::new(),
             answered_detached: std::sync::atomic::AtomicBool::new(false),
+            call_notes: std::sync::OnceLock::new(),
             next_runner_hold: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
             grant_hooks: GrantTestHooks::default(),

@@ -1620,12 +1620,10 @@ async fn refuse_retired_surface_targets(
 /// Handle run tool call - an ordered batch of synchronous shell commands and
 /// skill-script invocations. Parallel by default; `sequential` runs in order.
 pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
-    let (mut payload, mut adjustments) =
-        match cairn_common::run_grammar::normalize_run_input(&request.payload) {
-            Ok(normalized) => normalized,
-            Err(error) => return run_input_refusal(error),
-        };
-    drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
+    let (payload, mut adjustments) = match normalize_run_payload(orch, &request.payload) {
+        Ok(normalized) => normalized,
+        Err(error) => return run_input_refusal(error),
+    };
     let mut normalized = request.clone();
     normalized.payload = payload;
     let mut line = None;
@@ -1661,6 +1659,25 @@ fn with_batch_line(reply: String, handle: Option<&cairn_common::read::BatchHandl
     }
 }
 
+/// A run payload as the host carries it out: its keys repaired by the run
+/// grammar, each string `executor` confirmed against this runner's fleet (one
+/// snapshot for the whole call, so every string in it is read against the same
+/// machines), and admission classes that cannot raise dropped. The one entry
+/// for a call the host executes, whether it arrived as `run` or nested in
+/// another verb.
+fn normalize_run_payload(
+    orch: &Orchestrator,
+    raw: &serde_json::Value,
+) -> Result<(serde_json::Value, Vec<cairn_common::adjustment::Adjustment>), String> {
+    let names = orch.fleet.placement_names();
+    let (mut payload, mut adjustments) = cairn_common::run_grammar::normalize_run_input_in(
+        raw,
+        cairn_common::executor_shorthand::ShorthandScope::Fleet(&names),
+    )?;
+    drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
+    Ok((payload, adjustments))
+}
+
 /// The nested call's side of [`handle_normalized_run`]: how it answers, and
 /// the batch's handle once the call has answered with it.
 struct NestedCall {
@@ -1682,9 +1699,8 @@ pub async fn handle_nested_run(
         answer,
         detached: std::sync::OnceLock::new(),
     };
-    let reply = match cairn_common::run_grammar::normalize_run_input(&request.payload) {
-        Ok((mut payload, mut adjustments)) => {
-            drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
+    let reply = match normalize_run_payload(orch, &request.payload) {
+        Ok((payload, mut adjustments)) => {
             let mut normalized = request.clone();
             normalized.payload = payload;
             let reply =
@@ -2095,6 +2111,11 @@ async fn handle_normalized_run(
     let control = BatchControl::new(commit_present);
     if let Some(nested) = nested {
         let _ = control.nested.set(nested.answer);
+    }
+    if !adjustments.is_empty() {
+        let _ = control
+            .call_notes
+            .set(adjustments.iter().map(ToString::to_string).collect());
     }
     let execution_request = match expanded {
         Some(runs) => {

@@ -232,6 +232,45 @@ async fn several_serving_machines_and_no_selector_run_nothing() {
     assert_eq!(machines, ["kit/probe@beta", "kit/probe@beta"]);
 }
 
+/// A machine named by a string serves the batch its object would: the same
+/// resident takes every call, the string's reply carries one shorthand note,
+/// and a name no machine answers to reaches no resident.
+#[tokio::test]
+async fn a_named_string_routes_machine_service_calls_as_its_object_does() {
+    let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha", "beta"]).await;
+    // The harness's machines are a machine-service view only; in production a
+    // serving machine is a fleet executor, which is where a string selector's
+    // name is confirmed.
+    let _beta = m.h.orch.fleet.attach_reported_machine_for_test("beta", &[]);
+    let commands = json!([
+        {"target": "cairn://mcp/probe-mcp/look"},
+        {"target": "cairn://mcp/probe-mcp/click"},
+    ]);
+    let string = run_batch(&m.h, json!({"executor": "beta", "commands": commands})).await;
+    let by_string: Vec<String> = gateway.calls().into_iter().map(|call| call.0).collect();
+    assert_eq!(by_string, ["kit/probe@beta", "kit/probe@beta"], "{string}");
+    assert_eq!(
+        string
+            .matches("\"beta\" \u{2192} {\"name\":\"beta\"}")
+            .count(),
+        1,
+        "{string}"
+    );
+
+    let object = run_batch(
+        &m.h,
+        json!({"executor": {"name": "beta"}, "commands": commands}),
+    )
+    .await;
+    let all: Vec<String> = gateway.calls().into_iter().map(|call| call.0).collect();
+    assert_eq!(all[2..], ["kit/probe@beta", "kit/probe@beta"], "{object}");
+    assert!(!object.contains("Adjusted:"), "{object}");
+
+    let unknown = run_batch(&m.h, json!({"executor": "gamma", "commands": commands})).await;
+    assert_eq!(gateway.calls().len(), 4, "{unknown}");
+    assert!(unknown.contains("`executor` \"gamma\""), "{unknown}");
+}
+
 #[tokio::test]
 async fn a_selector_naming_a_machine_that_does_not_serve_is_refused_naming_those_that_do() {
     let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha"]).await;

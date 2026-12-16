@@ -891,6 +891,34 @@ mod tests {
         );
     }
 
+    /// The preflight has no fleet: it reads a string selector provisionally to
+    /// validate the call, but forwards the agent's string untouched for the
+    /// host to confirm. Only a string that can name nothing is refused here.
+    #[test]
+    fn the_preflight_accepts_a_string_selector_and_forwards_it_as_written() {
+        for shorthand in ["linux", " MacOS ", "bginf-studio", "not-yet-known"] {
+            let raw = serde_json::json!({
+                "commands": [{"command": "true"}],
+                "executor": shorthand
+            });
+            assert!(validate_raw_run_input(&raw).is_ok(), "{shorthand:?}");
+            assert_eq!(raw["executor"], shorthand, "the raw call is not rewritten");
+        }
+        let in_items = serde_json::json!({"commands": [
+            {"command": "a", "executor": "fedora"},
+            {"command": "b", "executor": {"name": "fedora"}}
+        ]});
+        assert!(validate_raw_run_input(&in_items).is_ok());
+        for nothing in ["", "  ", "---"] {
+            let raw = serde_json::json!({
+                "commands": [{"command": "true"}],
+                "executor": nothing
+            });
+            let refusal = validate_raw_run_input(&raw).unwrap_err();
+            assert!(refusal.contains("`executor`"), "{refusal}");
+        }
+    }
+
     /// `admission` is published beside `commands`, with the keys a statement
     /// takes, and a call carrying it validates over several items.
     #[test]

@@ -654,6 +654,37 @@ impl Fleet {
             })
     }
 
+    /// Every public name placement answers to right now, keyed by machine: the
+    /// runner's own executor, each attached machine's advertised name, and each
+    /// enrolled machine's name whether or not it is attached. This is the
+    /// placement inventory `unknown_executor_name` reads, never the management
+    /// resolver, which also accepts identities and host aliases. It answers only
+    /// what a name could mean, not whether that machine could take work.
+    pub fn placement_names(&self) -> cairn_common::executor_shorthand::ExecutorNameSnapshot {
+        // The enrollment lock is released before the connection one is taken,
+        // so this read never holds both.
+        let mut machines: Vec<(String, String)> = self
+            .enrolled_remotes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(executor_id, record)| (executor_id.clone(), record.name.clone()))
+            .collect();
+        let connections = self.lock_connections();
+        machines.extend(
+            connections
+                .iter()
+                .map(|(executor_id, entry)| (executor_id.clone(), executor_public_name(entry))),
+        );
+        if !connections.values().any(|entry| entry.colocated) {
+            machines.push((
+                COLOCATED_EXECUTOR_ID.to_string(),
+                LOCAL_EXECUTOR_NAME.to_string(),
+            ));
+        }
+        cairn_common::executor_shorthand::ExecutorNameSnapshot::new(machines)
+    }
+
     /// Warn about an explicit executor.name pin in this runner's fleet, independent of availability.
     pub fn unknown_executor_name_diagnostic(&self, name: &str) -> Option<String> {
         self.unknown_executor_name(name)

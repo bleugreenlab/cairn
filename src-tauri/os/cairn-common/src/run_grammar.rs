@@ -8,6 +8,7 @@
 use serde_json::{Map, Value};
 
 use crate::adjustment::{nearest, unique_nearest, Adjustment};
+use crate::executor_shorthand::{normalize_executor_shorthand, ShorthandScope};
 
 /// Keys a `run` call accepts beside `commands`.
 pub const RUN_CALL_KEYS: &[&str] = &[
@@ -59,7 +60,21 @@ const RETIRED_PLACEMENT_KEY: &str = "constraints";
 
 /// Normalize only keys with one meaning, before any execution or deserialization.
 /// All findings are returned together; no partially normalized call may execute.
+///
+/// A string `executor` is read provisionally (see [`ShorthandScope`]): this is
+/// the view for surfaces with no fleet in reach, which validate a call or
+/// compare two spellings of it but never place it.
 pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), String> {
+    normalize_run_input_in(raw, ShorthandScope::Provisional)
+}
+
+/// [`normalize_run_input`], reading each string `executor` against `scope`.
+/// The host that executes a call passes its fleet, so the machine a string
+/// names is confirmed before anything runs.
+pub fn normalize_run_input_in(
+    raw: &Value,
+    scope: ShorthandScope<'_>,
+) -> Result<(Value, Vec<Adjustment>), String> {
     let mut normalized = raw.clone();
     crate::protocol::strip_client_injected_arguments(&mut normalized);
     let Value::Object(call) = &mut normalized else {
@@ -191,6 +206,26 @@ pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), Stri
                 findings.extend(crate::adjustment::quoted_key_collisions(args, &location));
                 adjustments.extend(crate::adjustment::unquote_keys(args, &location));
             }
+        }
+    }
+
+    // Each spelling is read as its object first, so a string in one item and
+    // the object it means in another name the same selector below.
+    let call_selector = call
+        .get_mut("executor")
+        .map(|value| ("executor".to_string(), value));
+    let item_selectors = items.iter_mut().enumerate().filter_map(|(index, item)| {
+        item.get_mut("executor")
+            .map(|value| (format!("commands[{index}].executor"), value))
+    });
+    for (location, value) in call_selector.into_iter().chain(item_selectors) {
+        match normalize_executor_shorthand(&location, value, scope) {
+            Ok(Some((canonical, adjustment))) => {
+                *value = canonical;
+                adjustments.push(adjustment);
+            }
+            Ok(None) => {}
+            Err(finding) => findings.push(finding),
         }
     }
 
@@ -461,6 +496,72 @@ mod tests {
     fn the_retired_placement_key_names_its_replacement() {
         let call = json!({"commands": [{"command": "a"}], "constraints": {"os": "linux"}});
         normalize_run_input(&call).expect("mapped");
+    }
+
+    /// A string selector is read as its object before items are compared, so
+    /// both spellings of one selector hoist together, and each rewritten field
+    /// is reported once.
+    #[test]
+    fn string_selectors_are_read_as_their_objects_before_the_hoist() {
+        let shorthand = crate::executor_shorthand::EXECUTOR_SHORTHAND_REASON;
+        let call = json!({"commands": [{"command": "a"}], "executor": " Linux "});
+        let (normalized, adjustments) = normalize_run_input(&call).unwrap();
+        assert_eq!(normalized["executor"], json!({"os": "linux"}));
+        assert_eq!(adjustments.len(), 1);
+        assert_eq!(adjustments[0].location, "executor");
+        assert_eq!(adjustments[0].reason, shorthand);
+
+        let mixed = json!({"commands": [
+            {"command": "a", "executor": "fedora"},
+            {"command": "b", "executor": {"name": "fedora"}}
+        ]});
+        let (normalized, adjustments) = normalize_run_input(&mixed).unwrap();
+        assert_eq!(normalized["executor"], json!({"name": "fedora"}));
+        assert!(normalized["commands"][0].get("executor").is_none());
+        assert_eq!(
+            adjustments
+                .iter()
+                .filter(|adjustment| adjustment.reason == shorthand)
+                .map(|adjustment| adjustment.location.as_str())
+                .collect::<Vec<_>>(),
+            ["commands[0].executor"]
+        );
+
+        for refused in [
+            // Two machines in one batch.
+            json!({"commands": [
+                {"command": "a", "executor": "fedora"},
+                {"command": "b", "executor": "linux"}
+            ]}),
+            // One item pinned, one not.
+            json!({"commands": [
+                {"command": "a", "executor": "fedora"},
+                {"command": "b"}
+            ]}),
+            // An item that contradicts the call.
+            json!({"commands": [{"command": "a", "executor": "macos"}], "executor": {"os": "linux"}}),
+            json!({"commands": [{"command": "a"}], "executor": "  "}),
+        ] {
+            assert!(normalize_run_input(&refused).is_err(), "{refused}");
+        }
+
+        // The host confirms the name against its fleet and may refuse it.
+        let fleet = crate::executor_shorthand::ExecutorNameSnapshot::new([(
+            "id".to_string(),
+            "bginf-studio".to_string(),
+        )]);
+        let scope = ShorthandScope::Fleet(&fleet);
+        let unknown = json!({"commands": [{"command": "a"}], "executor": "fedora"});
+        let refusal = normalize_run_input_in(&unknown, scope).unwrap_err();
+        assert!(
+            refusal.contains("`executor` \"fedora\"") && refusal.contains("Nothing ran"),
+            "{refusal}"
+        );
+        let known = json!({"commands": [{"command": "a"}], "executor": "bginf-studio"});
+        assert_eq!(
+            normalize_run_input_in(&known, scope).unwrap().0["executor"],
+            json!({"name": "bginf-studio"})
+        );
     }
 
     /// Transport metadata stays at call level and is silently stripped from items.

@@ -426,6 +426,55 @@ async fn a_repl_ships_only_cairn_identity_to_its_executor() {
     assert!(spec.args.windows(2).any(|pair| pair == ["--with", "numpy"]));
 }
 
+/// A REPL create pinned by a string reaches resident placement with the
+/// selector its object gives. With a repository and an attached executor but
+/// no Windows machine, both `"windows"` and `{os:"windows"}` are refused by
+/// placement, in the same words, naming the platform: a selector dropped on the
+/// way, or swapped for another, would be placed or refused otherwise.
+#[tokio::test]
+async fn a_repl_pinned_by_a_string_is_placed_by_its_object() {
+    if common::skip_if_fenced("a_repl_pinned_by_a_string_is_placed_by_its_object") {
+        return;
+    }
+    let run_id = "run-repl-shorthand";
+    let (_temp, _db, orch, cwd) = setup(run_id).await;
+    let mut refusals = Vec::new();
+    for executor in [json!("windows"), json!({ "os": "windows" })] {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(60),
+            cairn_mcp::handlers::write::handle_write(
+                &orch,
+                &cairn_core::internal::callback::types::McpCallbackRequest {
+                    tool: "write".into(),
+                    cwd: cwd.clone(),
+                    run_id: Some(run_id.into()),
+                    payload: json!({ "changes": [{
+                        "target": "cairn://p/rhg/1/1/builder/repl/probe",
+                        "mode": "create",
+                        "payload": { "interpreter": "python", "executor": executor }
+                    }] }),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("placement answers a platform no machine has");
+        let value: Value = serde_json::from_str(&reply).unwrap_or_else(|_| json!({}));
+        let error = value["failures"][0]["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a windows REPL was not refused: {reply}"))
+            .to_string();
+        refusals.push(error);
+    }
+    assert_eq!(refusals[0], refusals[1]);
+    assert!(refusals[0].contains("windows"), "{}", refusals[0]);
+    assert!(
+        !refusals[0].contains("committed head"),
+        "the refusal must be placement's: {}",
+        refusals[0]
+    );
+}
+
 // A REPL answers every send even when a registered secret begins with a
 // newline.
 //
@@ -1985,6 +2034,69 @@ mod callback_surface {
             count(&db, "SELECT COUNT(*) FROM agent_waits").await,
             0,
             "a structural refusal must answer its call rather than park it"
+        );
+    }
+
+    /// A string selector reaches the host as written, and the host reads it
+    /// against its fleet: a platform runs the batch where `{os}` would, with
+    /// the conversion reported once, and a name the fleet does not know (which
+    /// the fleet-less preflight let through) is refused before anything runs.
+    #[tokio::test]
+    async fn the_host_reads_a_string_selector_against_its_fleet() {
+        if common::skip_if_fenced("the_host_reads_a_string_selector_against_its_fleet") {
+            return;
+        }
+        let (_temp, db, orch, cwd, _project_id) =
+            setup_impatient_machine("run-shorthand", u64::MAX, usize::MAX).await;
+        let os = std::env::consts::OS;
+        let ran = run_text(
+            &handle_run(
+                &orch,
+                &request(
+                    &cwd,
+                    Some("run-shorthand"),
+                    json!({
+                        "commands": [{ "command": "echo shorthand-ran" }],
+                        "executor": os.to_uppercase(),
+                    }),
+                ),
+            )
+            .await,
+        );
+        assert!(ran.contains("shorthand-ran"), "{ran}");
+        assert!(ran.contains(&format!("({os})")), "{ran}");
+        assert_eq!(
+            ran.matches(&format!("\u{2192} {{\"os\":\"{os}\"}}"))
+                .count(),
+            1,
+            "{ran}"
+        );
+
+        let refused = run_text(
+            &handle_run(
+                &orch,
+                &request(
+                    &cwd,
+                    Some("run-shorthand"),
+                    json!({
+                        "commands": [{ "command": "echo never" }],
+                        "executor": "nowhere",
+                    }),
+                ),
+            )
+            .await,
+        );
+        assert!(
+            refused.contains("`executor` \"nowhere\"")
+                && refused.contains("cairn://executors")
+                && refused.contains("Nothing ran"),
+            "{refused}"
+        );
+        assert!(!refused.contains("never\n"), "{refused}");
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM agent_waits").await,
+            0,
+            "a refused string answers its call rather than park it"
         );
     }
 

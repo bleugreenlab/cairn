@@ -496,13 +496,19 @@ async fn apply_as_operator(
     orch: &Orchestrator,
     item: &ChangeItem,
 ) -> ResourceMutationResult<String> {
-    let request = McpCallbackRequest {
-        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
-        ..request()
-    };
+    let request = operator_request();
     dispatch_resource_change(orch, &request, 0, item, false)
         .await
         .map(|change| change.summary)
+}
+
+/// A request as the verified desktop operator makes it.
+#[cfg(test)]
+fn operator_request() -> McpCallbackRequest {
+    McpCallbackRequest {
+        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+        ..request()
+    }
 }
 
 async fn seed_thread(orch: &Orchestrator) -> String {
@@ -1133,6 +1139,124 @@ async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
         .await
         .unwrap();
     assert!(!thread_overview(&orch).await.contains("Placement default"));
+}
+
+/// A string naming one platform or machine sets the default its object would,
+/// in a preview and an apply alike, and the reply names the conversion. A
+/// string naming nothing the fleet knows is refused and leaves the default as
+/// it was; `null` still clears it.
+#[tokio::test]
+async fn a_thread_placement_default_takes_a_string_naming_one_platform_or_machine() {
+    let orch = seeded_orch().await;
+    seed_thread(&orch).await;
+    let operator = operator_request();
+    let linux = patch(serde_json::json!({ "executor": " Linux " }));
+    let converted = "Adjusted: `payload.executor` \" Linux \" \u{2192} {\"os\":\"linux\"}";
+
+    let preview = dispatch_resource_change(&orch, &operator, 0, &linux, true)
+        .await
+        .unwrap()
+        .summary;
+    assert!(
+        preview.contains("Would set the placement default to os linux"),
+        "{preview}"
+    );
+    assert!(preview.contains(converted), "{preview}");
+    assert!(!thread_overview(&orch).await.contains("Placement default"));
+
+    let applied = apply_as_operator(&orch, &linux).await.unwrap();
+    assert_eq!(applied.matches("Adjusted:").count(), 1, "{applied}");
+    assert!(applied.contains(converted), "{applied}");
+    let overview = thread_overview(&orch).await;
+    assert!(
+        overview.contains("Placement default: os linux (set "),
+        "{overview}"
+    );
+
+    let refused = apply_as_operator(&orch, &patch(serde_json::json!({ "executor": "nowhere" })))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.error.contains("`payload.executor` \"nowhere\"")
+            && refused.error.contains("cairn://executors"),
+        "{}",
+        refused.error
+    );
+    assert_eq!(thread_overview(&orch).await, overview);
+
+    let object = apply_as_operator(
+        &orch,
+        &patch(serde_json::json!({ "executor": { "os": "linux" } })),
+    )
+    .await
+    .unwrap();
+    assert!(!object.contains("Adjusted:"), "{object}");
+    apply_as_operator(&orch, &patch(serde_json::json!({ "executor": null })))
+        .await
+        .unwrap();
+    assert!(!thread_overview(&orch).await.contains("Placement default"));
+}
+
+/// Every write that takes a selector object reads a string there, and only
+/// those: a fenced command's `executor` is a plain machine name and is left
+/// alone.
+#[test]
+fn every_selector_bearing_write_reads_a_string_executor() {
+    use cairn_uri::ResourceKind as K;
+    for (kind, mode) in [
+        (K::NodeChecks, ChangeMode::Append),
+        (K::TaskChecks, ChangeMode::Append),
+        (K::NodeTerminal, ChangeMode::Create),
+        (K::TaskTerminal, ChangeMode::Create),
+        (K::ProjectTerminal, ChangeMode::Create),
+        (K::NodeRepl, ChangeMode::Create),
+        (K::Node, ChangeMode::Patch),
+        (K::Task, ChangeMode::Patch),
+        (K::Thread, ChangeMode::Patch),
+    ] {
+        assert!(
+            super::declares_selector(kind, mode),
+            "{kind:?} {mode:?} takes a selector"
+        );
+    }
+    assert!(!super::declares_selector(K::Requests, ChangeMode::Append));
+    assert!(!super::declares_selector(K::Thread, ChangeMode::Delete));
+}
+
+/// A terminal create reads a named string as its object: both preview the
+/// same machine, and only the string's reply carries one shorthand note.
+#[tokio::test]
+async fn a_terminal_create_reads_a_named_string_as_its_object() {
+    let orch = seeded_orch().await;
+    let operator = operator_request();
+    let create = |executor: serde_json::Value| ChangeItem {
+        target: "cairn://p/prj/terminal/probe".into(),
+        mode: ChangeMode::Create,
+        payload: Some(serde_json::json!({ "command": "true", "executor": executor })),
+    };
+    let mut previews = Vec::new();
+    for executor in [
+        serde_json::json!("local"),
+        serde_json::json!({ "name": "local" }),
+    ] {
+        previews.push(
+            dispatch_resource_change(&orch, &operator, 0, &create(executor), true)
+                .await
+                .unwrap()
+                .summary,
+        );
+    }
+    let [string, object] = previews.as_slice() else {
+        unreachable!()
+    };
+    assert!(object.contains("on executor local"), "{object}");
+    assert!(!object.contains("Adjusted:"), "{object}");
+    assert_eq!(string.matches("Adjusted:").count(), 1, "{string}");
+    assert!(
+        string.contains("\"local\" \u{2192} {\"name\":\"local\"}"),
+        "{string}"
+    );
+    assert_eq!(string.lines().next(), object.lines().next());
 }
 
 /// The patch takes the selector rules a per-call `executor` does, and a name

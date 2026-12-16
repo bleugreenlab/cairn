@@ -140,6 +140,10 @@ pub struct McpContinuationState {
     pub next_poll_at_ms: Option<i64>,
     #[serde(default)]
     pub deadline_ms: Option<i64>,
+    /// The `Adjusted:` lines the run call's grammar wrote. This continuation
+    /// answers that call, so its final answer carries them once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl McpContinuationState {
@@ -422,15 +426,28 @@ pub(crate) async fn drive(
 ) -> DriveOutcome {
     let lock = drive_lock(&record.id).await;
     let _guard = lock.lock().await;
+    let notes = load(&db, &record.id)
+        .await
+        .ok()
+        .flatten()
+        .map(|state| state.notes)
+        .unwrap_or_default();
     match drive_inner(&orch, &db, &record).await {
         Ok(Some(result)) => DriveOutcome::Terminal(
-            serde_json::json!({"outcome":"completed","result":result.text}).to_string(),
+            serde_json::json!({"outcome":"completed","result":with_call_notes(result.text, &notes)})
+                .to_string(),
         ),
         Ok(None) => DriveOutcome::Pending,
-        Err(error) => {
-            DriveOutcome::Terminal(serde_json::json!({"outcome":"error","error":error}).to_string())
-        }
+        Err(error) => DriveOutcome::Terminal(
+            serde_json::json!({"outcome":"error","error":with_call_notes(error, &notes)})
+                .to_string(),
+        ),
     }
+}
+
+/// `text` followed by the call's `Adjusted:` lines, one per line.
+fn with_call_notes(text: String, notes: &[String]) -> String {
+    cairn_common::adjustment::with_rendered(text, notes)
 }
 
 async fn drive_inner(
@@ -799,6 +816,23 @@ mod tests {
         .json
     }
 
+    /// The continuation's answer carries the call's notes once, after the
+    /// result; a state without notes answers exactly as it did, and an older
+    /// row without the field reads as having none.
+    #[test]
+    fn the_continuation_answer_carries_the_calls_notes_once() {
+        let line = "Adjusted: `executor` \"linux\" \u{2192} {\"os\":\"linux\"} (r).".to_string();
+        assert_eq!(
+            with_call_notes("done".into(), std::slice::from_ref(&line)),
+            format!("done\n{line}")
+        );
+        assert_eq!(with_call_notes("done".into(), &[]), "done");
+        let mut noted = state();
+        noted.notes = vec![line];
+        assert_eq!(decode(&condition_json(&noted)).unwrap(), noted);
+        assert!(!condition_json(&state()).contains("notes"));
+    }
+
     fn state() -> McpContinuationState {
         McpContinuationState {
             server: "mock".into(),
@@ -816,6 +850,7 @@ mod tests {
             task: None,
             next_poll_at_ms: None,
             deadline_ms: None,
+            notes: Vec::new(),
         }
     }
 
