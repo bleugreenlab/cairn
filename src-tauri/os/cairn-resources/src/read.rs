@@ -3494,7 +3494,7 @@ async fn render_resource_body(
             } else {
                 let dbs = orch.db.all_dbs().await;
                 let upstream =
-                    crate::issue::upstream_pr_section(orch, db, &project, number).await;
+                    crate::issue::upstream_pr_section(db, &project, number).await;
                 let mut overview = off_frame(|| {
                     crate::issue::read_issue_with_sections(
                         db,

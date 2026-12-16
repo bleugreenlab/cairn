@@ -176,8 +176,8 @@ pub struct ImportedPr {
 /// `?9` both the observation and creation time.
 fn insert_imported_sql() -> String {
     format!(
-        "INSERT INTO upstream_contributions ({COLUMNS}) VALUES \
-         (?1,?2,?3,?4,?5,?6,?7,NULL,'imported',NULL,NULL,?8,?9,?10,?11,?9,NULL,?8,NULL,?9)"
+        "INSERT INTO upstream_contributions ({COLUMNS},activity_since_ms) VALUES \
+         (?1,?2,?3,?4,?5,?6,?7,NULL,'imported',NULL,NULL,?8,?9,?10,?11,?9,NULL,?8,NULL,?9,?9)"
     )
 }
 
@@ -587,7 +587,10 @@ pub async fn observe_state(
     let changed = db
         .execute(
             "UPDATE upstream_contributions SET state=?2, merged_sha=COALESCE(?3, merged_sha), \
-             settled_at=COALESCE(?5, settled_at), state_observed_at_ms=?4 \
+             settled_at=COALESCE(?5, settled_at), state_observed_at_ms=?4, \
+             final_activity_due_at_ms=CASE WHEN pr_number IS NOT NULL \
+               AND state IN ('draft','open') AND ?2 IN ('merged','closed') THEN ?4 \
+               WHEN ?2 IN ('draft','open') THEN NULL ELSE final_activity_due_at_ms END \
              WHERE id=?1 AND state<>?2 AND state_observed_at_ms<=?4",
             params![
                 id.to_string(),
@@ -771,24 +774,6 @@ pub async fn untold_settlements(
         ),
         (contribution_id.to_string(),),
         settlement_row,
-    )
-    .await
-}
-
-/// Every contribution with a settlement Cairn still owes: an intent not
-/// applied, or an applied settlement whose filer has not been told. Read by
-/// the sweep after startup recovery.
-pub async fn owed(db: &LocalDb) -> DbResult<Vec<ContributionRow>> {
-    db.query_all(
-        format!(
-            "SELECT {COLUMNS} FROM upstream_contributions c WHERE EXISTS (\
-               SELECT 1 FROM upstream_contribution_settlements s \
-                WHERE s.contribution_id = c.id \
-                  AND (s.applied_at_ms IS NULL OR s.filer_told_at_ms IS NULL)) \
-             ORDER BY c.created_at_ms, c.id"
-        ),
-        (),
-        row,
     )
     .await
 }
@@ -1211,4 +1196,236 @@ pub async fn has_done_update(db: &LocalDb, contribution_id: &str) -> DbResult<bo
         .await?
         .iter()
         .any(|act| act.act == "update" && act.outcome.as_deref() == Some("done")))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityKind {
+    Review,
+    ReviewComment,
+    IssueComment,
+}
+
+impl ActivityKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::ReviewComment => "review_comment",
+            Self::IssueComment => "issue_comment",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ActivityItem {
+    pub kind: ActivityKind,
+    pub github_id: i64,
+    pub author: String,
+    pub author_association: Option<String>,
+    pub review_state: Option<String>,
+    pub url: String,
+    pub created_at: String,
+    pub created_at_ms: i64,
+    pub excerpt: String,
+}
+
+#[derive(Debug)]
+pub struct ActivityBatch {
+    pub key: String,
+    pub recipient: Option<String>,
+    pub items: Vec<ActivityItem>,
+}
+
+/// Observe every item atomically. An existing item cannot seed a new batch key.
+pub async fn record_activity(
+    db: &LocalDb,
+    id: &str,
+    items: Vec<ActivityItem>,
+    now: i64,
+) -> DbResult<()> {
+    let id = id.to_string();
+    db.write(move |conn| {
+        let (id, items) = (id.clone(), items.clone());
+        Box::pin(async move {
+            conn.execute(
+                "UPDATE upstream_contributions SET activity_since_ms=?2
+                 WHERE id=?1 AND activity_since_ms IS NULL",
+                params![id.as_str(), now],
+            )
+            .await?;
+            let since = {
+                let mut rows = conn
+                    .query(
+                        "SELECT activity_since_ms FROM upstream_contributions WHERE id=?1",
+                        params![id.as_str()],
+                    )
+                    .await?;
+                let Some(r) = rows.next().await? else {
+                    return Ok(());
+                };
+                r.i64(0)?
+            };
+            let mut batch_key = None;
+            for item in items {
+                let baseline = item.created_at_ms < since;
+                let key = (!baseline).then(|| {
+                    batch_key.clone().unwrap_or_else(|| {
+                        format!(
+                            "upstream-activity:{id}:{}:{}",
+                            item.kind.as_str(),
+                            item.github_id
+                        )
+                    })
+                });
+                let excerpt: String = item.excerpt.chars().take(2_000).collect();
+                let inserted = conn
+                    .execute(
+                        "INSERT INTO upstream_contribution_activity
+                     (contribution_id,kind,github_id,author,author_association,review_state,
+                      url,created_at,excerpt,baseline,batch_key,observed_at_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                     ON CONFLICT(contribution_id,kind,github_id) DO NOTHING",
+                        params![
+                            id.as_str(),
+                            item.kind.as_str(),
+                            item.github_id,
+                            item.author,
+                            item.author_association,
+                            item.review_state,
+                            item.url,
+                            item.created_at,
+                            excerpt,
+                            i64::from(baseline),
+                            key.clone(),
+                            now
+                        ],
+                    )
+                    .await?;
+                if inserted != 0 && key.is_some() {
+                    batch_key = key;
+                }
+            }
+            conn.execute(
+                "UPDATE upstream_contributions SET final_activity_due_at_ms=NULL
+                 WHERE id=?1 AND final_activity_due_at_ms<=?2",
+                params![id.as_str(), now],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+pub async fn owed_activity_batches(db: &LocalDb, id: &str) -> DbResult<Vec<ActivityBatch>> {
+    let rows = db.query_all(
+        "SELECT batch_key,recipient,kind,github_id,author,author_association,review_state,url,created_at,excerpt
+         FROM upstream_contribution_activity
+         WHERE contribution_id=?1 AND delivered_at_ms IS NULL AND batch_key IS NOT NULL
+         ORDER BY batch_key,created_at,kind,github_id",
+        params![id],
+        |r| {
+            let kind = match r.text(2)?.as_str() {
+                "review" => ActivityKind::Review,
+                "review_comment" => ActivityKind::ReviewComment,
+                "issue_comment" => ActivityKind::IssueComment,
+                other => return Err(DbError::internal(format!("unknown upstream activity kind {other}"))),
+            };
+            Ok((r.text(0)?, r.opt_text(1)?, ActivityItem {
+                kind, github_id: r.i64(3)?, author: r.text(4)?, author_association: r.opt_text(5)?,
+                review_state: r.opt_text(6)?, url: r.text(7)?, created_at: r.text(8)?,
+                created_at_ms: 0, excerpt: r.text(9)?,
+            }))
+        },
+    ).await?;
+    let mut batches: Vec<ActivityBatch> = Vec::new();
+    for (key, recipient, item) in rows {
+        if let Some(batch) = batches.last_mut().filter(|batch| batch.key == key) {
+            batch.items.push(item);
+        } else {
+            batches.push(ActivityBatch {
+                key,
+                recipient,
+                items: vec![item],
+            });
+        }
+    }
+    Ok(batches)
+}
+
+/// Pin the address before the push so a replay cannot switch jobs when the
+/// contribution has settled or moved to another steward round meanwhile.
+pub async fn address_activity_batch(db: &LocalDb, key: &str, recipient: &str) -> DbResult<()> {
+    db.execute(
+        "UPDATE upstream_contribution_activity SET recipient=?2
+         WHERE batch_key=?1 AND recipient IS NULL",
+        params![key, recipient],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_batch_delivered(
+    db: &LocalDb,
+    key: &str,
+    recipient: &str,
+    now: i64,
+) -> DbResult<()> {
+    db.execute(
+        "UPDATE upstream_contribution_activity SET recipient=?2, delivered_at_ms=?3
+         WHERE batch_key=?1 AND delivered_at_ms IS NULL",
+        params![key, recipient, now],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn settled_at_ms(db: &LocalDb, id: &str) -> DbResult<Option<i64>> {
+    Ok(db
+        .query_opt(
+            "SELECT settled_at FROM upstream_contributions WHERE id=?1",
+            (id.to_string(),),
+            |r| r.opt_text(0),
+        )
+        .await?
+        .flatten()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+        .map(|at| at.timestamp_millis()))
+}
+
+pub async fn final_activity_due(db: &LocalDb, id: &str) -> DbResult<bool> {
+    db.query_opt(
+        "SELECT final_activity_due_at_ms IS NOT NULL FROM upstream_contributions WHERE id=?1",
+        (id.to_string(),),
+        |r| Ok(r.i64(0)? != 0),
+    )
+    .await
+    .map(|value| value.unwrap_or_default())
+}
+
+/// Rows requiring a GitHub read or local reconciliation. Settled source
+/// contributions still need their record marks and issue references retried.
+pub async fn pollable(db: &LocalDb) -> DbResult<Vec<ContributionRow>> {
+    use super::fork_ledger::{OWED_REFERENCE, UNMARKED};
+
+    db.query_all(
+        format!(
+            "SELECT {COLUMNS} FROM upstream_contributions c
+             WHERE (pr_number IS NOT NULL AND state IN ('draft','open'))
+                OR final_activity_due_at_ms IS NOT NULL
+                OR EXISTS (SELECT 1 FROM upstream_contribution_settlements s
+                 WHERE s.contribution_id=c.id AND (s.applied_at_ms IS NULL OR s.filer_told_at_ms IS NULL))
+                OR EXISTS (SELECT 1 FROM upstream_contribution_activity a
+                 WHERE a.contribution_id=c.id AND a.delivered_at_ms IS NULL AND a.batch_key IS NOT NULL)
+                OR (state IN ('merged','closed') AND pr_number IS NOT NULL
+                    AND opened_by_request_id IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM upstream_contribution_sources s
+                 WHERE s.contribution_id=c.id AND {OWED_REFERENCE}))
+                OR (state='merged' AND pr_number IS NOT NULL AND merged_sha IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM upstream_contribution_sources s
+                 WHERE s.contribution_id=c.id AND {UNMARKED}))
+             ORDER BY c.created_at_ms,c.id"
+        ),
+        (),
+        row,
+    ).await
 }

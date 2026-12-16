@@ -833,6 +833,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // told. Rounds are filed by hand, so a contribution holds a handful.
     // Deleted with its contribution.
     owned("upstream_contribution_settlements", "upstream_contributions"),
+    owned("upstream_contribution_activity", "upstream_contributions"),
+    owned("upstream_contribution_sources", "upstream_contributions"),
+    owned("fork_landing_upstreams", "projects"),
+    owned("upstream_ledger_cursors", "projects"),
+    owned("upstream_ledger_coverage", "projects"),
     // A handful of rows per year: one per escrow or restore act the operator
     // performs by hand on the desktop. The record of who could reach every
     // stored secret, so kept.

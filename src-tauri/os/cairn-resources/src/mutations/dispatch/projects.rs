@@ -121,7 +121,30 @@ pub(super) async fn dispatch(
             {
                 return Err(build_failure(index, item, refusal));
             }
-            apply_project_patch(orch, project, payload, dry_run)
+            let actor = if !dry_run
+                && (payload.get("markUpstreamed").is_some()
+                    || payload.get("unmarkUpstreamed").is_some())
+            {
+                let actor = cairn_core::authorization::mutation_principal(orch, request)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                if let cairn_common::identity::PrincipalRef::Agent { node, .. } = &actor {
+                    let home = cairn_uri::parse_uri(node).ok_or_else(|| {
+                        build_failure(index, item, "Invalid agent principal address.")
+                    })?;
+                    if home.project() != Some(cairn_uri::canonical_project(project).as_str()) {
+                        return Err(build_failure(
+                            index,
+                            item,
+                            "Only agents in this project can change its upstream ledger.",
+                        ));
+                    }
+                }
+                Some(actor)
+            } else {
+                None
+            };
+            apply_project_patch(orch, project, payload, dry_run, actor.as_ref())
                 .await
                 .map_err(|error| build_failure(index, item, error))?
         }

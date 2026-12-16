@@ -164,7 +164,9 @@ const COPY: &[&str] = &[
     "tool_invocations",
     "trigger_accumulator_state",
     "turns",
+    "fork_landing_upstreams",
     "upstream_contribution_settlements",
+    "upstream_contribution_sources",
     "upstream_contributions",
     "vibe_axes",
     "workspaces",
@@ -220,6 +222,9 @@ const CREDENTIAL: &[&str] = &[
 ];
 
 const OPERATIONAL: &[&str] = &[
+    "upstream_contribution_activity",
+    "upstream_ledger_cursors",
+    "upstream_ledger_coverage",
     "action_runs",
     "agent_waits",
     "app_boot_state",

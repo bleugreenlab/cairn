@@ -376,12 +376,109 @@ pub(super) async fn apply_projects_create(
     Ok(format!("Created project {key}"))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpstreamLedgerPatch {
+    commit: String,
+    upstream_sha: Option<String>,
+    reason: String,
+}
+
+impl UpstreamLedgerPatch {
+    fn parse(payload: &Value) -> Result<Option<Self>, String> {
+        let (key, value) = if let Some(value) = payload.get("markUpstreamed") {
+            ("markUpstreamed", value)
+        } else if let Some(value) = payload.get("unmarkUpstreamed") {
+            ("unmarkUpstreamed", value)
+        } else {
+            return Ok(None);
+        };
+        if payload.as_object().is_some_and(|object| object.len() != 1) {
+            return Err(format!("Send {key} as a separate project patch."));
+        }
+        let patch: Self = serde_json::from_value(value.clone())
+            .map_err(|error| format!("Invalid {key}: {error}"))?;
+        if patch.commit.trim().is_empty() || patch.reason.trim().is_empty() {
+            return Err(format!("{key} requires a commit and a non-empty reason."));
+        }
+        match (key, patch.upstream_sha.as_deref()) {
+            ("markUpstreamed", Some(sha)) if !sha.trim().is_empty() => {}
+            ("markUpstreamed", _) => return Err("markUpstreamed requires upstreamSha.".into()),
+            (_, Some(_)) => return Err("unmarkUpstreamed takes only commit and reason.".into()),
+            _ => {}
+        }
+        Ok(Some(patch))
+    }
+
+    async fn apply(
+        self,
+        orch: &Orchestrator,
+        db: &LocalDb,
+        id: &str,
+        dry_run: bool,
+        principal: Option<&PrincipalRef>,
+    ) -> Result<String, String> {
+        use cairn_core::upstream_contributions::ledger;
+        let project = crud::get_db(db, id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("Project not found.")?;
+        if project.upstream_full_name.is_none() {
+            return Err("The project records no upstream repository.".into());
+        }
+        let actor = match principal {
+            Some(principal) => {
+                serde_json::to_string(principal).map_err(|error| error.to_string())?
+            }
+            None if dry_run => String::new(),
+            None => return Err("An authenticated principal is required.".into()),
+        };
+        let commit = self.commit.trim();
+        let reason = self.reason.trim();
+        if let Some(upstream_sha) = &self.upstream_sha {
+            ledger::mark_manual(
+                orch,
+                db,
+                &project,
+                commit,
+                upstream_sha.trim(),
+                reason,
+                &actor,
+                dry_run,
+            )
+            .await?;
+            if !dry_run {
+                emit_db_change(orch, "update");
+            }
+            Ok(format!(
+                "{} {commit} upstreamed as {}",
+                if dry_run { "Would mark" } else { "Marked" },
+                upstream_sha.trim()
+            ))
+        } else {
+            ledger::unmark_manual(db, id, commit, reason, &actor, dry_run).await?;
+            if !dry_run {
+                emit_db_change(orch, "update");
+            }
+            Ok(format!(
+                "{} manual upstreamed mark for {commit}",
+                if dry_run { "Would clear" } else { "Cleared" }
+            ))
+        }
+    }
+}
+
 pub(super) async fn apply_project_patch(
     orch: &Orchestrator,
     project_key: &str,
     payload: &Value,
     dry_run: bool,
+    principal: Option<&PrincipalRef>,
 ) -> Result<String, String> {
+    if let Some(ledger_patch) = UpstreamLedgerPatch::parse(payload)? {
+        let (db, id, _, _) = resolve_project(orch, project_key).await?;
+        return ledger_patch.apply(orch, &db, &id, dry_run, principal).await;
+    }
     if let Some(action) = opt_trimmed(payload, &["action"]) {
         return apply_project_action(orch, project_key, &action, payload, dry_run).await;
     }
@@ -1317,6 +1414,21 @@ pub(super) async fn apply_project_settings_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_patches_require_evidence_and_one_operation() {
+        let invalid = [
+            json!({"markUpstreamed": {"commit": "fork", "reason": "matched"}}),
+            json!({"markUpstreamed": {"commit": "fork", "upstreamSha": "up", "reason": " "}}),
+            json!({"unmarkUpstreamed": {"commit": "fork", "reason": "wrong landing"}, "hidden": true}),
+            json!({"unmarkUpstreamed": {"commit": "fork", "upstreamSha": "up", "reason": "wrong landing"}}),
+        ];
+        for payload in invalid {
+            assert!(UpstreamLedgerPatch::parse(&payload).is_err(), "{payload}");
+        }
+        let valid = json!({"unmarkUpstreamed": {"commit": "fork", "reason": "wrong landing"}});
+        assert!(UpstreamLedgerPatch::parse(&valid).unwrap().is_some());
+    }
 
     #[tokio::test]
     async fn public_creation_selects_source_before_preflight_and_settings_publish() {

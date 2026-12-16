@@ -818,6 +818,38 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
         .as_deref()
         .ok_or("request reference lacks destination")?;
     let parsed_destination = parse_uri(destination);
+    if intent.payload.get("phase").and_then(|phase| phase.as_str()) == Some("upstream_outcome") {
+        let Some(CairnResource::Issue { project, .. }) = parsed_destination else {
+            return Err("upstream reference destination must be a canonical issue".into());
+        };
+        let state = payload_str(intent, "state")?;
+        let pr = payload_str(intent, "pr")?;
+        let sha = intent
+            .payload
+            .get("sha")
+            .and_then(|sha| sha.as_str())
+            .map(|sha| format!(" as {sha}"))
+            .unwrap_or_default();
+        let content = format!(
+            "Upstream {state} {pr}{sha}. Operator request {}.",
+            request_uri(orch, intent).await?
+        );
+        let db = orch.db.for_project(&project).await;
+        deliver_issue_notice(
+            &db,
+            destination,
+            &intent.id,
+            &content,
+            intent.created_at,
+            false,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        orch.services
+            .emitter
+            .emit("db-change", json!({"table":"messages","action":"insert"}))?;
+        return Ok(());
+    }
     let thread = parsed_destination.as_ref().and_then(cairn_uri::thread_root);
     let (db, run_id) = match (thread, parsed_destination) {
         (Some((project, home)), _) => {

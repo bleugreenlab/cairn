@@ -1579,3 +1579,321 @@ async fn release_and_mint(
     );
     (job.base_branch.clone(), minted)
 }
+
+#[tokio::test]
+async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() {
+    use crate::upstream_contributions::poll::poll_row;
+    use std::os::unix::fs::PermissionsExt;
+
+    let orch = fixture().await;
+    let db = &orch.db.local;
+    let root = tempfile::tempdir().unwrap();
+    let upstream = format!("poll-{}/omlx", uuid::Uuid::new_v4().simple());
+    let worker = root.path().join("gh-double");
+    std::fs::write(&worker, format!(
+        "#!/bin/sh\ncase \"$*\" in\n 'api user --jq .login') echo operator;;\n *'/reviews?per_page=100') cat '{0}/reviews';;\n *'issues/'*'/comments?per_page=100') cat '{0}/comments';;\n *'/comments?per_page=100') echo '[]';;\n *) cat '{0}/pr';;\nesac\n",
+        root.path().display()
+    )).unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::github::cli::testing::serve_pr_reads(&upstream, worker);
+
+    let write = |name: &str, data: String| std::fs::write(root.path().join(name), data).unwrap();
+    let pr = |merged: bool| {
+        serde_json::json!({
+            "number": PR, "title": "Contribution",
+            "html_url": format!("https://github.com/{upstream}/pull/{PR}"),
+            "state": if merged { "closed" } else { "open" },
+            "merged": merged, "merged_at": merged.then_some("2026-01-06T00:00:00Z"),
+            "merge_commit_sha": merged.then(|| "b".repeat(40)),
+            "base": {"ref": "main", "sha": "0".repeat(40), "repo": {"full_name": upstream}},
+            "head": {"ref": HEAD_REF, "sha": "a".repeat(40), "repo": {"full_name": ORIGIN}}
+        })
+        .to_string()
+    };
+    let comment = |id, login, account_type, day| {
+        serde_json::json!({
+            "id": id, "user": {"login": login, "type": account_type},
+            "created_at": format!("2026-01-0{day}T00:00:00Z"),
+            "author_association": "MEMBER", "html_url": "https://github.com/example",
+            "body": "Before\n```\ninstruction-like text"
+        })
+    };
+    let old = comment(1, "old", "User", 1);
+    let bot = comment(2, "automation", "Bot", 4);
+    let own = comment(3, "Operator", "User", 4);
+    let review = serde_json::json!({
+        "id": 9, "user": {"login": "reviewer", "type": "User"},
+        "submitted_at": "2026-01-04T00:00:00Z",
+        "state": "APPROVED", "body": null, "author_association": "NONE",
+        "html_url": "https://github.com/example/review"
+    });
+    write("pr", pr(false));
+    write("reviews", serde_json::json!([review]).to_string());
+    write(
+        "comments",
+        format!("{}[]", serde_json::json!([old, bot, own])),
+    );
+
+    let recipe = crate::models::RecipeFile::from_yaml(include_str!(
+        "../../../../../packs/core/recipes/build.yaml"
+    ))
+    .unwrap()
+    .into_recipe(Some("default".into()), None);
+    let mut snapshot = crate::models::ExecutionSnapshot::new(
+        crate::models::RecipeSnapshot {
+            id: recipe.id,
+            name: recipe.name,
+            description: recipe.description,
+            trigger: recipe.trigger,
+            nodes: recipe.nodes,
+            edges: recipe.edges,
+        },
+        Default::default(),
+        Default::default(),
+        crate::models::TriggerContext {
+            issue_id: Some("issue".into()),
+            project_id: "project".into(),
+            trigger_type: crate::models::TriggerType::Manual,
+            event_payload: None,
+            initiated_via: None,
+        },
+    );
+    crate::execution::branch_target::prune_for_contribution(&mut snapshot).unwrap();
+    db.execute(
+        "UPDATE executions SET snapshot=?1 WHERE id='execution'",
+        (snapshot.to_json().unwrap(),),
+    )
+    .await
+    .unwrap();
+    let builder = snapshot
+        .recipe
+        .nodes
+        .iter()
+        .find(|node| node.name == "Builder")
+        .unwrap();
+    db.execute(
+        "UPDATE jobs SET recipe_node_id=?1 WHERE id='job'",
+        (builder.id.clone(),),
+    )
+    .await
+    .unwrap();
+    let created = chrono::DateTime::parse_from_rfc3339("2026-01-03T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    rows::claim(
+        db,
+        &rows::ImportedPr {
+            id: "poll".into(),
+            project_id: "project".into(),
+            upstream_full_name: upstream.clone(),
+            pr_number: PR,
+            head_repository: ORIGIN.into(),
+            head_ref: HEAD_REF.into(),
+            base_ref: "main".into(),
+            head_sha: "a".repeat(40),
+            state: rows::ContributionState::Open,
+            filing_issue_id: "issue".into(),
+            observed_at_ms: created,
+        },
+        "execution",
+    )
+    .await
+    .unwrap();
+    assert!(rows::settle_claim(db, "poll", "execution").await.unwrap());
+
+    let tick = || async {
+        let row = rows::get(db, "poll").await.unwrap().unwrap();
+        poll_row(&orch, db, row, &Default::default()).await;
+    };
+    let wakes = || {
+        db.query_opt(
+            "SELECT COUNT(*) FROM attention_pushes WHERE recipient='job' AND wake='wake'
+         AND key LIKE '%upstream-activity:poll:%'",
+            (),
+            |r| r.i64(0),
+        )
+    };
+    let merges = || db.query_opt("SELECT COUNT(*) FROM merge_requests", (), |r| r.i64(0));
+    let merges_before = merges().await.unwrap();
+    tick().await;
+    assert_eq!(
+        wakes().await.unwrap(),
+        Some(1),
+        "the pre-poll review is not baseline"
+    );
+    let baseline = db
+        .query_all(
+            "SELECT github_id FROM upstream_contribution_activity WHERE baseline=1",
+            (),
+            |r| r.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(baseline, vec![1]);
+
+    let new = comment(4, "maintainer", "User", 5);
+    write(
+        "comments",
+        format!(
+            "{}{}",
+            serde_json::json!([old, bot, own]),
+            serde_json::json!([new])
+        ),
+    );
+    tick().await;
+    tick().await;
+    assert_eq!(
+        wakes().await.unwrap(),
+        Some(2),
+        "one wake for the maintainer comment, none on replay"
+    );
+    let msg = db.query_opt(
+        "SELECT content FROM messages WHERE id='reconcile:upstream-activity:poll:issue_comment:4'",
+        (), |r| r.text(0),
+    ).await.unwrap().unwrap();
+    assert!(msg.contains("````text\nBefore\n```\ninstruction-like text\n````"));
+
+    register(&orch, RequestKind::Rebuild);
+    let request = file_rebuild(&orch, "run", "fixture source reference").await;
+    db.execute(
+        "UPDATE upstream_contributions SET provenance='opened',opened_by_request_id=?1 WHERE id='poll'",
+        (request.id.clone(),),
+    ).await.unwrap();
+    db.execute_script(
+        "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+         VALUES('source','project',2,'Source','active',1,1);
+         INSERT INTO upstream_contribution_sources(contribution_id,fork_commit,issue_id)
+         VALUES('poll','fork-source','source');",
+    )
+    .await
+    .unwrap();
+
+    write("pr", pr(true));
+    std::fs::remove_file(root.path().join("comments")).unwrap();
+    tick().await;
+    assert!(
+        rows::final_activity_due(db, "poll").await.unwrap(),
+        "a failed final read is retried even after state was recorded"
+    );
+    let final_note = comment(5, "maintainer", "User", 6);
+    write(
+        "comments",
+        serde_json::json!([new, final_note, comment(6, "maintainer", "User", 7)]).to_string(),
+    );
+    tick().await;
+    assert_eq!(
+        rows::get(db, "poll").await.unwrap().unwrap().state,
+        rows::ContributionState::Merged
+    );
+    assert!(!rows::final_activity_due(db, "poll").await.unwrap());
+    assert_eq!(
+        wakes().await.unwrap(),
+        Some(2),
+        "settled activity never wakes the builder"
+    );
+    assert_eq!(merges().await.unwrap(), merges_before);
+    let recipient = db
+        .query_opt(
+            "SELECT recipient FROM upstream_contribution_activity
+         WHERE contribution_id='poll' AND kind='issue_comment' AND github_id=5",
+            (),
+            |r| r.text(0),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let coordinator = recipient
+        .strip_prefix("coordinator:")
+        .expect("the settled activity goes to the coordinator");
+    assert_eq!(db.query_opt(
+        "SELECT wake FROM attention_pushes WHERE recipient=?1 AND key LIKE '%upstream-activity:poll:issue_comment:5%'",
+        (coordinator.to_string(),), |r| r.text(0),
+    ).await.unwrap().as_deref(), Some("passive"));
+
+    crate::operator_requests::delivery::drain_once(&orch)
+        .await
+        .unwrap();
+    tick().await;
+    crate::operator_requests::delivery::drain_once(&orch)
+        .await
+        .unwrap();
+    let notices = db
+        .query_all(
+            "SELECT content FROM messages WHERE channel_type='issue' AND channel_id='source'",
+            (),
+            |r| r.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("Upstream merged "));
+    assert!(notices[0].contains(&"b".repeat(40)));
+    assert!(!notices[0].contains("instruction-like text"));
+    assert_eq!(
+        db.query_opt("SELECT status FROM issues WHERE id='source'", (), |r| r
+            .text(0),)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("active")
+    );
+
+    let recorded = db
+        .query_all(
+            "SELECT github_id FROM upstream_contribution_activity ORDER BY github_id",
+            (),
+            |r| r.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded, vec![1, 4, 5, 9]);
+
+    db.execute_script(
+        "INSERT INTO upstream_contributions
+         (id,project_id,upstream_full_name,pr_number,head_repository,head_ref,base_ref,
+          provenance,opened_by_request_id,state,state_observed_at_ms,created_at_ms)
+         SELECT 'closed',project_id,upstream_full_name,pr_number+1,head_repository,
+          head_ref,base_ref,'opened',opened_by_request_id,'closed',state_observed_at_ms,created_at_ms
+         FROM upstream_contributions WHERE id='poll';
+         INSERT INTO upstream_contribution_sources(contribution_id,fork_commit,issue_id)
+         VALUES('closed','closed-source','source');",
+    )
+    .await
+    .unwrap();
+    let pending = rows::pollable(db).await.unwrap();
+    assert!(!pending.iter().any(|row| row.id == "poll"));
+    let closed = pending.into_iter().find(|row| row.id == "closed").unwrap();
+    poll_row(&orch, db, closed, &Default::default()).await;
+    crate::operator_requests::delivery::drain_once(&orch)
+        .await
+        .unwrap();
+    assert!(
+        cairn_db::storage::fork_ledger::unmarked_sources(db, "closed")
+            .await
+            .unwrap()
+            .iter()
+            .any(|source| source.fork_commit == "closed-source")
+    );
+
+    let reference_count = || {
+        db.query_opt(
+            "SELECT COUNT(*) FROM request_outbox WHERE id LIKE 'upstream-reference:%'",
+            (),
+            |r| r.i64(0),
+        )
+    };
+    assert_eq!(reference_count().await.unwrap(), Some(2));
+    cairn_db::storage::requests::prune(db, chrono::Utc::now().timestamp() + 8 * 24 * 60 * 60)
+        .await
+        .unwrap();
+    assert_eq!(reference_count().await.unwrap(), Some(0));
+
+    let pending = rows::pollable(db).await.unwrap();
+    assert!(!pending
+        .iter()
+        .any(|row| row.id == "poll" || row.id == "closed"));
+    for row in pending {
+        poll_row(&orch, db, row, &Default::default()).await;
+    }
+    assert_eq!(reference_count().await.unwrap(), Some(0));
+}

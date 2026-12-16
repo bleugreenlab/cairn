@@ -1085,7 +1085,24 @@ pub(crate) async fn insert_system_direct_push_once_conn(
     )
     .await?;
     if !inserted {
-        return Ok((message_id, wake, false));
+        // The original process may have stopped after committing the push
+        // but before nudging the job. Recover the pending push's urgency.
+        let mut rows = conn
+            .query(
+                "SELECT wake FROM attention_pushes
+             WHERE recipient=?1 AND key=?2 AND delivered_event_id IS NULL AND retired_at IS NULL",
+                params![
+                    recipient_job_id,
+                    system_direct_once_push_key(idempotency_key)
+                ],
+            )
+            .await?;
+        let pending = match rows.next().await? {
+            Some(row) => crate::orchestrator::attention_push::Wake::from_db(&row.text(0)?)
+                .ok_or_else(|| DbError::internal("unknown system direct push wake"))?,
+            None => crate::orchestrator::attention_push::Wake::Passive,
+        };
+        return Ok((message_id, pending, false));
     }
     let content_ref = node_uri_for_job_conn(conn, recipient_job_id)
         .await?
@@ -1396,18 +1413,16 @@ fn insert_and_announce_system_direct(
         }
     })?;
 
-    if !inserted {
-        log::debug!("System direct {message_id} was already queued; skipping duplicate delivery");
-        return Ok(DirectQueueDisposition::QueuedOrPresent);
+    if inserted {
+        let _ = orch.services.emitter.emit(
+            "db-change",
+            serde_json::json!({"table": "messages", "action": "insert"}),
+        );
     }
-    let _ = orch.services.emitter.emit(
-        "db-change",
-        serde_json::json!({"table": "messages", "action": "insert"}),
-    );
 
     if effective.wakes_idle() {
-        if let Err(e) = nudge_job_for_urgency(orch, job_id, urgency) {
-            log::warn!("queue_system_direct: nudge failed for job {job_id}: {e}");
+        if let Err(error) = nudge_job_for_urgency(orch, job_id, urgency) {
+            log::warn!("queue_system_direct: nudge failed for job {job_id}: {error}");
         }
     }
 
@@ -2928,6 +2943,46 @@ mod tests {
             crate::surface_testing::surface_ports(),
         )
         .build()
+    }
+
+    #[tokio::test]
+    async fn replayed_system_direct_retains_wake_only_for_a_pending_push() {
+        use crate::orchestrator::attention_push::Wake;
+        let root = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(root.path().join("direct.db"))
+            .await
+            .unwrap();
+        seed_thread_session_run(&db).await;
+        let send = || {
+            db.write(|conn| {
+                Box::pin(async move {
+                    insert_system_direct_push_once_conn(
+                        conn,
+                        "job-thread",
+                        None,
+                        "upstream activity",
+                        DeliveryUrgency::Steer,
+                        "replay",
+                    )
+                    .await
+                })
+            })
+        };
+        let (id, wake, inserted) = send().await.unwrap();
+        assert!(inserted && wake.wakes_idle());
+        // Commit succeeded but no nudge ran. A replay calls the same nudge
+        // gate with the persisted urgency and never inserts another push.
+        assert_eq!(send().await.unwrap(), (id.clone(), wake, false));
+        assert_eq!(
+            db.execute(
+                "UPDATE attention_pushes SET delivered_event_id='event' WHERE key=?1",
+                (system_direct_once_push_key("replay"),),
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(send().await.unwrap(), (id, Wake::Passive, false));
     }
 
     /// A thread with a live session job and a run, so both the prompt path and

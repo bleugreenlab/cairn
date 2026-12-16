@@ -34,6 +34,7 @@ mod reconcile;
 mod recovery;
 mod retire;
 mod seal;
+mod store_git;
 mod three_way;
 mod workspace;
 mod worktree;
@@ -85,6 +86,7 @@ pub use retire::{
     retire_bookmark_expecting, LocalBranchState, Retirement,
 };
 pub use seal::*;
+pub use store_git::StoreGit;
 pub use three_way::*;
 pub use workspace::*;
 pub use worktree::*;

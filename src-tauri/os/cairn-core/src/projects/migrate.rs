@@ -218,6 +218,17 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
         "upstream_contribution_settlements",
         "contribution_id IN (SELECT id FROM upstream_contributions WHERE project_id = ?1)",
     ),
+    spec(
+        "upstream_contribution_activity",
+        "contribution_id IN (SELECT id FROM upstream_contributions WHERE project_id = ?1)",
+    ),
+    spec(
+        "upstream_contribution_sources",
+        "contribution_id IN (SELECT id FROM upstream_contributions WHERE project_id = ?1)",
+    ),
+    spec("fork_landing_upstreams", "project_id = ?1"),
+    spec("upstream_ledger_cursors", "project_id = ?1"),
+    spec("upstream_ledger_coverage", "project_id = ?1"),
     owned("thread_read_positions", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("headline_read_cursors", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("thread_address_aliases", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),

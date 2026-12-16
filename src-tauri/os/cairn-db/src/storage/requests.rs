@@ -374,6 +374,37 @@ async fn enqueue(
     Ok(())
 }
 
+const UPSTREAM_REFERENCE_PREFIX: &str = "upstream-reference:";
+
+/// Enqueue one passive source issue reference per request, issue and outcome.
+/// The source ledger records completion; this key deduplicates interrupted enqueue attempts.
+pub async fn enqueue_upstream_reference(
+    db: &LocalDb,
+    request: &str,
+    issue: &str,
+    issue_uri: &str,
+    state: &str,
+    pr: &str,
+    sha: Option<&str>,
+) -> DbResult<()> {
+    let receipt = format!("{UPSTREAM_REFERENCE_PREFIX}{request}:{issue}:{state}");
+    let payload = encode(&json!({"phase":"upstream_outcome","state":state,"pr":pr,"sha":sha}))?;
+    db.execute(
+        "INSERT INTO request_outbox(id,request_id,kind,destination,payload_json,created_at)
+         SELECT ?1,id,'reference',?3,?4,?5 FROM requests WHERE id=?2
+         ON CONFLICT(id) DO NOTHING",
+        params![
+            receipt,
+            request,
+            issue_uri,
+            payload,
+            chrono::Utc::now().timestamp()
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 pub const FACT_KIND_REQUEST_SETTLED: &str = "request_settled";
 pub const SETTLEMENT_FACT_KINDS: &str = r#"["request_settled"]"#;
 const WATCH_FILED: &str = "request_subscription_filed";

@@ -121,9 +121,8 @@ pub(crate) fn parse(json: &str) -> Result<UpstreamPr, String> {
     })
 }
 
-/// Read `upstream`'s pull request `number`, giving up at [`READ_DEADLINE`].
-pub(crate) async fn read_pr(upstream: &UpstreamRepo, number: i64) -> Result<UpstreamPr, ReadError> {
-    let mut command = tokio::process::Command::from(upstream.pr_read(number));
+async fn read(command: std::process::Command) -> Result<Vec<u8>, ReadError> {
+    let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
     let output = match tokio::time::timeout(READ_DEADLINE, command.output()).await {
         Err(_) => {
@@ -144,7 +143,135 @@ pub(crate) async fn read_pr(upstream: &UpstreamRepo, number: i64) -> Result<Upst
             stderr.trim().chars().take(300).collect(),
         ));
     }
-    parse(&String::from_utf8_lossy(&output.stdout)).map_err(ReadError::Unreachable)
+    Ok(output.stdout)
+}
+
+/// Read the pull request, giving up at [`READ_DEADLINE`].
+pub(crate) async fn read_pr(upstream: &UpstreamRepo, number: i64) -> Result<UpstreamPr, ReadError> {
+    let output = read(upstream.pr_read(number)).await?;
+    parse(&String::from_utf8_lossy(&output)).map_err(ReadError::Unreachable)
+}
+
+use cairn_db::storage::upstream_contributions::{ActivityItem, ActivityKind};
+
+#[derive(serde::Deserialize)]
+struct WireActivity {
+    id: i64,
+    user: Option<WireUser>,
+    author_association: Option<String>,
+    state: Option<String>,
+    body: Option<String>,
+    html_url: String,
+    created_at: Option<String>,
+    submitted_at: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireUser {
+    login: String,
+    #[serde(rename = "type")]
+    account_type: String,
+}
+
+fn activity_page_stream(
+    bytes: &[u8],
+    kind: ActivityKind,
+    login: &str,
+) -> Result<Vec<ActivityItem>, String> {
+    let mut items = Vec::new();
+    for page in serde_json::Deserializer::from_slice(bytes).into_iter::<Vec<WireActivity>>() {
+        for wire in page.map_err(|e| format!("invalid GitHub activity page: {e}"))? {
+            let Some(user) = wire.user else {
+                continue;
+            };
+            if user.account_type == "Bot" || user.login.eq_ignore_ascii_case(login) {
+                continue;
+            }
+            let excerpt = wire.body.unwrap_or_default();
+            if kind == ActivityKind::Review
+                && wire.state.as_deref() == Some("COMMENTED")
+                && excerpt.trim().is_empty()
+            {
+                continue;
+            }
+            // Pending reviews have no submission time and are not activity.
+            let Some(created_at) = wire.submitted_at.or(wire.created_at) else {
+                continue;
+            };
+            let created_at_ms = chrono::DateTime::parse_from_rfc3339(&created_at)
+                .map_err(|e| format!("invalid GitHub activity timestamp: {e}"))?
+                .timestamp_millis();
+            items.push(ActivityItem {
+                kind,
+                github_id: wire.id,
+                author: user.login,
+                author_association: wire.author_association,
+                review_state: wire.state,
+                url: wire.html_url,
+                created_at,
+                created_at_ms,
+                excerpt,
+            });
+        }
+    }
+    Ok(items)
+}
+
+async fn operator_login(upstream: &UpstreamRepo) -> Result<String, String> {
+    let output = read(upstream.operator_login())
+        .await
+        .map_err(|e| format!("could not read the GitHub operator login: {e:?}"))?;
+    let login = String::from_utf8_lossy(&output);
+    let login = login.trim();
+    if login.is_empty() {
+        return Err("GitHub did not return the operator login".into());
+    }
+    Ok(login.to_string())
+}
+
+// A successful lookup is process-wide. A failed lookup is remembered only
+// for this tick, so a logged-out host does not repeat it for each PR.
+pub(crate) type TickLogin = tokio::sync::OnceCell<Result<String, String>>;
+
+async fn cached_operator_login(upstream: &UpstreamRepo) -> Result<String, String> {
+    #[cfg(not(test))]
+    {
+        static LOGIN: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+        LOGIN
+            .get_or_try_init(|| operator_login(upstream))
+            .await
+            .cloned()
+    }
+    #[cfg(test)]
+    operator_login(upstream).await
+}
+
+pub(crate) async fn read_activity(
+    upstream: &UpstreamRepo,
+    number: i64,
+    login: &TickLogin,
+) -> Result<Vec<ActivityItem>, String> {
+    let login = login
+        .get_or_init(|| cached_operator_login(upstream))
+        .await
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let mut items = Vec::new();
+    for (kind, command) in [
+        (ActivityKind::Review, upstream.pr_reviews(number)),
+        (
+            ActivityKind::ReviewComment,
+            upstream.pr_review_comments(number),
+        ),
+        (ActivityKind::IssueComment, upstream.issue_comments(number)),
+    ] {
+        let output = read(command)
+            .await
+            .map_err(|e| format!("reading {}: {e:?}", kind.as_str()))?;
+        items.extend(activity_page_stream(&output, kind, login)?);
+    }
+    items.sort_by_key(|item| (item.created_at_ms, item.kind.as_str(), item.github_id));
+    Ok(items)
 }
 
 #[cfg(test)]

@@ -373,16 +373,9 @@ pub(super) async fn read_issue_with_sections(
 }
 
 /// The "Upstream PR" section of an issue that stewards an upstream pull
-/// request, empty for every other issue. Reading it starts a refresh of the
-/// PR's state off the read path, at most once a minute; the section renders
-/// the last observed state with its observation time and never waits on
-/// GitHub.
-pub(super) async fn upstream_pr_section(
-    orch: &cairn_core::internal::orchestrator::Orchestrator,
-    db: &LocalDb,
-    project_key: &str,
-    number: i32,
-) -> String {
+/// request, empty for every other issue. Renders the last observed state
+/// without contacting GitHub.
+pub(super) async fn upstream_pr_section(db: &LocalDb, project_key: &str, number: i32) -> String {
     use cairn_db::storage::upstream_contributions as store;
     let issue = db
         .query_opt(
@@ -398,7 +391,6 @@ pub(super) async fn upstream_pr_section(
     let Ok(Some(row)) = store::for_issue(db, &issue_id).await else {
         return String::new();
     };
-    cairn_core::upstream_contributions::refresh::spawn_refresh(orch, &row);
     let last_act = store::acts(db, &row.id)
         .await
         .ok()
@@ -546,6 +538,8 @@ mod upstream_pr_tests {
         assert!(running.contains("Last act: none yet"), "{running}");
         let merged = super::render_upstream_pr(&row(ContributionState::Merged), None, "done");
         assert!(merged.contains("is merged upstream"), "{merged}");
+        assert!(!merged.contains("cairn://requests/"), "{merged}");
+        assert!(!merged.contains("[Merge"), "{merged}");
         assert!(!section.contains("Unconfirmed"), "{section}");
         let unconfirmed = ContributionActRow {
             new_head: Some("c".repeat(40)),

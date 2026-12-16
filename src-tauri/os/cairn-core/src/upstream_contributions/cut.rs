@@ -23,6 +23,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use cairn_common::upstream_base::UpstreamBase;
+use cairn_vcs::jj::StoreGit;
 
 use crate::models::{BranchTarget, Continuity, ForkSource, UpstreamCut};
 use crate::orchestrator::Orchestrator;
@@ -316,6 +317,7 @@ pub async fn resolve(
         }
         sources.extend(landings(&db, &project, source.number).await?);
     }
+    refuse_upstreamed(&db, &project.project_id, &project.key, &sources).await?;
     let store = project.store.clone();
     let (fork_branch, upstream_branch) =
         (project.fork_branch.clone(), project.upstream_branch.clone());
@@ -333,6 +335,41 @@ pub async fn resolve(
             sources: ordered,
         },
     })
+}
+
+pub(super) async fn refuse_upstreamed(
+    db: &LocalDb,
+    project_id: &str,
+    project_key: &str,
+    sources: &[ForkSource],
+) -> Result<(), String> {
+    let commits: Vec<_> = sources.iter().map(|source| source.commit.clone()).collect();
+    let marks = cairn_db::storage::fork_ledger::live_marks(db, project_id, &commits)
+        .await
+        .map_err(|e| e.to_string())?;
+    for source in sources {
+        let Some(mark) = marks.get(&source.commit) else {
+            continue;
+        };
+        let remedy = if mark.method == "manual" {
+            let patch = serde_json::json!({
+                "unmarkUpstreamed": {"commit": source.commit, "reason": "explain why this mark is incorrect"}
+            });
+            format!(
+                " If the manual mark is incorrect, patch `cairn://p/{project_key}` with `{patch}`."
+            )
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "{}'s landing {} already has a {}. Drop {} from `cutFrom`.{remedy} {NOTHING_FILED}",
+            source.issue_ref,
+            short(&source.commit),
+            super::ledger::describe_mark(mark),
+            source.issue_ref
+        ));
+    }
+    Ok(())
 }
 
 /// Every landing of issue `number` on the fork's default branch, one source
@@ -425,13 +462,13 @@ fn order_in_fork(
     let git = StoreGit::of(store)?;
     for source in &sources {
         let landing = format!("{}'s landing {}", source.issue_ref, short(&source.commit));
-        if !git.is_ancestor(&source.commit, &fork_tip) {
+        if !git.has_commit(&source.commit)? || !git.is_ancestor(&source.commit, &fork_tip)? {
             return Err(format!(
                 "{landing} is not reachable from `{fork_branch}`: it is no longer part of the \
                  fork's history. {NOTHING_FILED}"
             ));
         }
-        if git.is_ancestor(&source.commit, &upstream_tip) {
+        if git.is_ancestor(&source.commit, &upstream_tip)? {
             return Err(format!(
                 "{landing} is already reachable from upstream's `{upstream_branch}`: upstream has \
                  it, so there is nothing to carry. Drop {} from `cutFrom`. {NOTHING_FILED}",
@@ -461,60 +498,6 @@ fn order_in_fork(
     }
     sources.sort_by_key(|source| position(&source.commit));
     Ok(sources)
-}
-
-/// `git` against the store's backing repository, which holds every commit
-/// the store does.
-struct StoreGit {
-    git_dir: PathBuf,
-}
-
-impl StoreGit {
-    fn of(store: &Path) -> Result<Self, String> {
-        Ok(Self {
-            git_dir: crate::jj::store_git_dir(store)
-                .ok_or_else(|| format!("resolve the backing repository of {}", store.display()))?,
-        })
-    }
-
-    fn command(&self, args: &[&str]) -> std::process::Command {
-        let mut command = crate::env::git();
-        command
-            .arg(format!("--git-dir={}", self.git_dir.display()))
-            .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0");
-        command
-    }
-
-    fn output(&self, args: &[&str]) -> Result<String, String> {
-        let output = self
-            .command(args)
-            .output()
-            .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
-        if !output.status.success() {
-            return Err(format!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    }
-
-    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
-        self.command(&["merge-base", "--is-ancestor", ancestor, descendant])
-            .status()
-            .is_ok_and(|status| status.success())
-    }
-
-    /// The best common ancestor of `a` and `b`, `None` when they share no
-    /// history.
-    fn merge_base(&self, a: &str, b: &str) -> Option<String> {
-        self.output(&["merge-base", a, b])
-            .ok()
-            .map(|base| base.trim().to_string())
-            .filter(|base| !base.is_empty())
-    }
 }
 
 /// Whether `recipe_id` can carry a cut: the shape stewardship needs (a
@@ -590,7 +573,11 @@ pub fn verify_fork_provenance(
     head: &str,
 ) -> Result<Vec<CommitProvenance>, ProvenanceRefusal> {
     let git = StoreGit::of(store).map_err(ProvenanceRefusal::Unreadable)?;
-    if git.merge_base(upstream_tip, head).is_none() {
+    if git
+        .merge_base(upstream_tip, head)
+        .map_err(ProvenanceRefusal::Unreadable)?
+        .is_none()
+    {
         return Err(ProvenanceRefusal::Commits(vec![format!(
             "the branch head {} shares no history with upstream's tip {}; a cut branch starts \
              on upstream's default branch.",

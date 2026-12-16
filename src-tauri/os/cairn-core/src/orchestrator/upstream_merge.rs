@@ -1543,7 +1543,11 @@ fn sync_issue_description(
          so the landing cannot carry a branch holding them onto a newer `{default}` (cairn/9039) \
          and refuses it until `{default}` is merged in.\n\n\
          When upstream advances again before this lands, Cairn adds a comment here naming the \
-         new tip and its conflicted paths; you may merge that tip in too.",
+         new tip and its conflicted paths; you may merge that tip in too.\n\n\
+         ## Upstreamed work\n\n\
+         If upstream already took a fork landing in edited form, resolve the conflict or duplicate \
+         in the merge, then patch the project with `markUpstreamed: {{commit, upstreamSha, reason}}`. \
+         Name the fork landing, the upstream commit that took its work, and why they correspond.",
         full = consent.full_name,
         branch = consent.branch,
         upstream = pair.upstream,

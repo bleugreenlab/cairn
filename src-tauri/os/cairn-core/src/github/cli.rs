@@ -13,8 +13,8 @@
 use std::path::Path;
 use std::process::Command;
 
-/// A fork project's upstream repository, for reads only. Its one command reads
-/// one pull request by number through the REST API, with the repository
+/// A fork project's upstream repository, for reads only. The REST API reads
+/// name the pull request by number, with the repository
 /// written into the path, so `gh`'s own repository resolution never decides.
 /// It runs on the host's `gh` login: the GitHub App has no installation on a
 /// third party's repository. Nothing here can create, edit or comment.
@@ -51,6 +51,40 @@ impl UpstreamRepo {
 
     /// `gh api repos/<owner>/<name>/pulls/<number>`, a GET, unable to prompt.
     pub(crate) fn pr_read(&self, number: i64) -> Command {
+        let mut command = self.read_command();
+        command.args(["api", &format!("repos/{}/pulls/{number}", self.full_name)]);
+        command
+    }
+
+    pub(crate) fn pr_reviews(&self, number: i64) -> Command {
+        self.paginated(&format!("pulls/{number}/reviews"))
+    }
+
+    pub(crate) fn pr_review_comments(&self, number: i64) -> Command {
+        self.paginated(&format!("pulls/{number}/comments"))
+    }
+
+    pub(crate) fn issue_comments(&self, number: i64) -> Command {
+        self.paginated(&format!("issues/{number}/comments"))
+    }
+
+    pub(crate) fn operator_login(&self) -> Command {
+        let mut command = self.read_command();
+        command.args(["api", "user", "--jq", ".login"]);
+        command
+    }
+
+    fn paginated(&self, path: &str) -> Command {
+        let mut command = self.read_command();
+        command.args([
+            "api",
+            "--paginate",
+            &format!("repos/{}/{path}?per_page=100", self.full_name),
+        ]);
+        command
+    }
+
+    fn read_command(&self) -> Command {
         #[cfg(any(test, feature = "test-utils"))]
         let mut command = testing::pr_read_double(&self.full_name)
             .map(Command::new)
@@ -58,7 +92,6 @@ impl UpstreamRepo {
         #[cfg(not(any(test, feature = "test-utils")))]
         let mut command = crate::env::gh();
         command
-            .args(["api", &format!("repos/{}/pulls/{number}", self.full_name)])
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
         command

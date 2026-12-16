@@ -1,11 +1,7 @@
-//! Learning a stewarded PR's state from GitHub without blocking a reader.
+//! Observe a stewarded PR's state and reconcile its steward's resolution.
 //!
-//! Reading an issue that stewards an upstream PR starts at most one refresh a
-//! minute per PR, off the read path and inside the GitHub read's deadline; the
-//! read itself renders the last observed state and its observation time and
-//! never waits. A refresh that sees the PR merged resolves the issue `done`,
-//! and one that sees it closed resolves it `closed`, through the system's own
-//! resolution door.
+//! A poll that sees the PR merged resolves the issue `done`, and one that
+//! sees it closed resolves it `closed`, through the system's resolution door.
 //!
 //! Each round's resolution is its own settlement row, keyed by the round (the
 //! execution its reservation promoted), with GitHub's observation (state,
@@ -25,7 +21,7 @@
 //! read, so three parties do both, of any round: every refresh, before
 //! anything else depends on GitHub; a filing whose claim a pending
 //! settlement refuses, which then claims once more ([`claim_for_filing`]);
-//! and a sweep once startup recovery is done ([`spawn_owed_settlements`]),
+//! and the poller's first tick once startup recovery is done,
 //! which covers every intent and notice a stopped process left. A notice is
 //! keyed by its settlement, so a repeat is never delivered twice. The store
 //! still refuses to reserve the PR while a settlement is pending, and a new
@@ -36,9 +32,8 @@
 //! sees the PR's head at an `unconfirmed` update's pushed head settles that
 //! update `done`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
 
 use cairn_db::storage::upstream_contributions::{
     self as store, ContributionRow, ContributionSettlement, ContributionState,
@@ -50,71 +45,20 @@ use crate::orchestrator::Orchestrator;
 use crate::storage::{DbResult, LocalDb, TrackedConnection};
 use crate::transitions::Resolution;
 
-/// The least time between two refreshes of one PR.
-pub const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-
-static LAST_REFRESH: LazyLock<Mutex<HashMap<String, Instant>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Whether a refresh of `contribution_id` may start at `now`, recording it
-/// when it may.
-fn due(contribution_id: &str, now: Instant) -> bool {
-    let mut last = LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-    match last.get(contribution_id) {
-        Some(at) if now.saturating_duration_since(*at) < REFRESH_INTERVAL => false,
-        _ => {
-            last.insert(contribution_id.to_string(), now);
-            true
-        }
-    }
-}
-
-/// Start a refresh of `row`'s PR unless one started within the last minute.
-/// Returns at once; the refresh runs on a counted task.
-pub fn spawn_refresh(orch: &Orchestrator, row: &ContributionRow) {
-    if row.pr_number.is_none() || !due(&row.id, Instant::now()) {
-        return;
-    }
-    let orch = orch.clone();
-    let row = row.clone();
-    cairn_common::task::spawn(async move {
-        if let Err(error) = refresh(&orch, &row).await {
-            log::warn!(
-                "upstream contribution {}#{:?} was not refreshed: {error}",
-                row.upstream_full_name,
-                row.pr_number
-            );
-        }
-    });
-}
-
-async fn owning_db(orch: &Orchestrator, row: &ContributionRow) -> std::sync::Arc<LocalDb> {
-    match row.filing_issue_id.as_deref() {
-        Some(issue_id) => crate::issues::crud::owning_db_for_issue(&orch.db, issue_id)
-            .await
-            .unwrap_or_else(|_| orch.db.local.clone()),
-        None => orch.db.local.clone(),
-    }
-}
-
-async fn refresh(orch: &Orchestrator, row: &ContributionRow) -> Result<(), String> {
-    let db = owning_db(orch, row).await;
-    // Already observed settled: only a resolution or a notice that did not
-    // land is left.
-    let observed = if row.state.is_settled() {
-        Ok(row.state)
-    } else {
-        observe(&db, row).await
-    };
-    // A pending settlement or an untold filer needs no GitHub read, so a
-    // failed read still settles them.
-    let state = observed.as_ref().copied().unwrap_or(row.state);
-    settle(&OrchSteward { orch, db: &db }, &db, row, state).await?;
-    observed.map(|_| ())
+/// Reconcile the current round and any pending settlement left by an earlier poll.
+pub(super) async fn settle_observation(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &ContributionRow,
+) -> Result<(), String> {
+    settle(&OrchSteward { orch, db }, db, row, row.state).await
 }
 
 /// Read the PR from GitHub and record what it shows.
-async fn observe(db: &LocalDb, row: &ContributionRow) -> Result<ContributionState, String> {
+pub(super) async fn observe(
+    db: &LocalDb,
+    row: &ContributionRow,
+) -> Result<ContributionState, String> {
     let number = row.pr_number.ok_or("the contribution has no PR number")?;
     let upstream = UpstreamRepo::new(&row.upstream_full_name)?;
     // Stamped before the read, so this observation is older than any a
@@ -628,42 +572,8 @@ async fn finish_then_claim<S: Steward>(
     Ok(ClaimOutcome::Claimed { claim, unfinished })
 }
 
-/// Once startup recovery is done, finish every pending settlement and tell
-/// every untold filer, of every PR on every database. Every intent and notice
-/// a stopped process left is followed by a boot, so this settles them even
-/// when no one files or reads again. No GitHub read; runs on one counted
-/// task, and an error is logged and skips only its row or database.
-pub fn spawn_owed_settlements(orch: &Orchestrator) {
-    let orch = orch.clone();
-    cairn_common::task::spawn(async move {
-        for db in orch.db.all_dbs().await {
-            let owed = match store::owed(&db).await {
-                Ok(owed) => owed,
-                Err(error) => {
-                    log::warn!(
-                        "upstream contribution settlements owed at startup were not read: {error}"
-                    );
-                    continue;
-                }
-            };
-            let steward = OrchSteward {
-                orch: &orch,
-                db: &db,
-            };
-            for row in owed {
-                if let Err(error) = settle_owed(&steward, &db, &row).await {
-                    log::warn!(
-                        "upstream contribution {}#{:?} still owes a settlement: {error}",
-                        row.upstream_full_name,
-                        row.pr_number
-                    );
-                }
-            }
-        }
-    });
-}
-
-/// Finish `row`'s pending settlements and tell its untold filers.
+/// Exercise recovery of existing intents without creating a new one.
+#[cfg(test)]
 async fn settle_owed<S: Steward>(
     steward: &S,
     db: &LocalDb,
@@ -726,15 +636,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
-
-    #[test]
-    fn a_refresh_runs_at_most_once_a_minute_per_pr() {
-        let start = Instant::now();
-        assert!(due("refresh-test-a", start));
-        assert!(!due("refresh-test-a", start + Duration::from_secs(59)));
-        assert!(due("refresh-test-b", start + Duration::from_secs(1)));
-        assert!(due("refresh-test-a", start + REFRESH_INTERVAL));
-    }
+    use crate::storage::RowExt;
 
     /// Only upstream's merge or close resolves the steward; an open PR, which
     /// is what a completed round leaves, resolves nothing.
@@ -1588,14 +1490,57 @@ mod tests {
         assert_eq!(round(&db, "execution-a").await.unwrap(), a);
     }
 
-    /// What the boot sweep visits: a PR with a pending intent or an untold
-    /// applied settlement, and not one whose settlements are all told.
+    /// Restart recovery includes a final activity read, pending intents and
+    /// untold settlements, then leaves the settled contribution alone.
     #[tokio::test]
-    async fn the_boot_sweep_visits_only_prs_owed_a_settlement() {
+    async fn polling_retries_final_activity_and_owed_settlements() {
         let (_root, db, row) = merged().await;
-        assert!(store::owed(&db).await.unwrap().is_empty());
+        assert!(store::final_activity_due(&db, &row.id).await.unwrap());
+        assert_eq!(store::pollable(&db).await.unwrap(), vec![row.clone()]);
+        // A migrated row baselines even activity newer than the contribution
+        // itself on the first successful activity read.
+        db.execute(
+            "UPDATE upstream_contributions SET activity_since_ms=NULL WHERE id='row'",
+            (),
+        )
+        .await
+        .unwrap();
+        store::record_activity(
+            &db,
+            &row.id,
+            vec![store::ActivityItem {
+                kind: store::ActivityKind::IssueComment,
+                github_id: 1,
+                author: "maintainer".into(),
+                author_association: None,
+                review_state: None,
+                url: "https://github.com/example".into(),
+                created_at: "2025-12-05T00:00:00Z".into(),
+                created_at_ms: A_SETTLED - 1,
+                excerpt: "old activity".into(),
+            }],
+            A_SETTLED,
+        )
+        .await
+        .unwrap();
+        assert!(store::owed_activity_batches(&db, &row.id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.query_opt(
+                "SELECT baseline FROM upstream_contribution_activity WHERE contribution_id='row'",
+                (),
+                |r| r.i64(0),
+            )
+            .await
+            .unwrap(),
+            Some(1)
+        );
+        assert!(!store::final_activity_due(&db, &row.id).await.unwrap());
+        assert!(store::pollable(&db).await.unwrap().is_empty());
         intended(&db, "a-stopped-daemon").await;
-        assert_eq!(store::owed(&db).await.unwrap(), vec![row.clone()]);
+        assert_eq!(store::pollable(&db).await.unwrap(), vec![row.clone()]);
 
         let fake = Fake::new(&db);
         fake.fail_tells.set(1);
@@ -1605,12 +1550,12 @@ mod tests {
             .unwrap()
             .applied_at_ms
             .is_some());
-        assert_eq!(store::owed(&db).await.unwrap().len(), 1);
+        assert_eq!(store::pollable(&db).await.unwrap().len(), 1);
 
         settle_owed(&fake, &db, &row).await.unwrap();
         assert_eq!(fake.told.borrow().len(), 1);
         assert_eq!(fake.resolved.borrow().len(), 1);
-        assert!(store::owed(&db).await.unwrap().is_empty());
+        assert!(store::pollable(&db).await.unwrap().is_empty());
     }
 
     /// A GitHub read begun before a filing read the PR reopened lands after

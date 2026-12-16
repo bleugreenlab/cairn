@@ -764,6 +764,61 @@ fn human_bytes(bytes: i64) -> String {
 // ============================================================================
 
 /// Read project overview with stats, recent activity, and terminals
+fn render_upstream_ledger(
+    project_key: &str,
+    summary: cairn_core::upstream_contributions::ledger::LedgerSummary,
+) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::new();
+    if let Some(cursor) = summary.cursor {
+        let _ = writeln!(
+            output,
+            "- Compared through `{}` on `{}@upstream`.",
+            cursor.scanned_through, cursor.upstream_branch
+        );
+    } else {
+        output.push_str("- No upstream comparison recorded.\n");
+    }
+    if summary.live_counts.is_empty() {
+        output.push_str("- No live marks.\n");
+    }
+    for (method, count) in summary.live_counts {
+        let _ = writeln!(output, "- Live marks ({method}): {count}");
+    }
+    if !summary.recent_manual.is_empty() {
+        output.push_str("\n### Recent manual marks\n\n");
+        for mark in summary.recent_manual {
+            let cleared = if mark.cleared_at_ms.is_some() {
+                " (cleared)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                output,
+                "- `{}` → `{}`{cleared}: {}",
+                mark.fork_commit,
+                mark.upstream_sha,
+                mark.evidence.lines().collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
+    output.push_str("\n### Unmarked fork landings (up to 50)\n\n");
+    if !summary.history_available {
+        output.push_str("Fork and upstream history are not available in the local store.\n");
+    } else if summary.unmarked.is_empty() {
+        output.push_str("None.\n");
+    }
+    for landing in summary.unmarked {
+        let issue = landing
+            .issue_number
+            .map(|number| format!(" ([{project_key}/{number}](cairn://p/{project_key}/{number}))"))
+            .unwrap_or_default();
+        let _ = writeln!(output, "- `{}`{issue}: {}", landing.commit, landing.title);
+    }
+    output.push('\n');
+    output
+}
+
 pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Result<String, String> {
     // Route to the project's owning database: the private DB for a local project,
     // the team replica for a shared one. PR #1953 refactored read_project to take
@@ -931,6 +986,18 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
     output.push_str(&render_held_executions(held, &canonical_key));
 
     output.push_str(&render_main_attestation(orch, &project_id));
+    if let Some(project) = cairn_core::projects::crud::get_db(db, &project_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .filter(|project| project.upstream_full_name.is_some())
+    {
+        use cairn_core::upstream_contributions::ledger;
+        output.push_str("## Upstream ledger\n\n");
+        match ledger::summary(orch, db, &project).await {
+            Ok(summary) => output.push_str(&render_upstream_ledger(&canonical_key, summary)),
+            Err(error) => output.push_str(&format!("Ledger unavailable: {error}\n\n")),
+        }
+    }
 
     output.push_str("## [Labels](cairn://labels)\n\n");
     if labels.is_empty() {
