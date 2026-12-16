@@ -81,12 +81,13 @@ mod digest;
 mod transcript;
 
 pub use digest::{
-    cleaned_tool_name, count_prefixed_diff_lines, figure_for_read_result, figure_for_run_result,
-    first_nonempty_line, first_result_line, generic_rows, json_value_to_display, line_count,
-    render_digest, render_digest_matches, render_verbatim, run_item_label, searchable_tool_input,
-    single_line_preview, summarize_scalar, summarize_tool_input, tool_call_summary,
-    truncate_with_info, turn_window, verbatim_bytes, DigestMatches, DigestOptions, DigestRow,
-    FieldMatches, RowContext, ToolRenderers, TurnWindow, ERROR_LINE_PREVIEW, ROW_LABEL_PREVIEW,
+    cleaned_tool_name, code_summary_line, count_prefixed_diff_lines, figure_for_read_result,
+    figure_for_run_result, first_nonempty_line, first_result_line, generic_rows, js_call_label,
+    json_value_to_display, line_count, render_digest, render_digest_matches, render_verbatim,
+    run_item_label, searchable_tool_input, single_line_preview, summarize_scalar,
+    summarize_tool_input, tool_call_summary, truncate_with_info, turn_window, verbatim_bytes,
+    DigestMatches, DigestOptions, DigestRow, FieldMatches, RowContext, ToolRenderers, TurnWindow,
+    ERROR_LINE_PREVIEW, ROW_LABEL_PREVIEW,
 };
 pub use transcript::{Entry, Marker, ToolCall, ToolOutcome, Transcript, TranscriptBuilder, Turn};
 

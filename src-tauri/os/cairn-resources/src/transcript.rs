@@ -6,10 +6,10 @@ use std::sync::LazyLock;
 use cairn_db::turso::params;
 use cairn_models::continuation::{
     self, cleaned_tool_name, count_prefixed_diff_lines, figure_for_read_result,
-    figure_for_run_result, first_nonempty_line, first_result_line, json_value_to_display,
-    run_item_label, single_line_preview, summarize_scalar, summarize_tool_input, DigestOptions,
-    DigestRow, Entry, Marker, RowContext, ToolCall, ToolOutcome, ToolRenderers, Transcript, Turn,
-    ERROR_LINE_PREVIEW, ROW_LABEL_PREVIEW,
+    figure_for_run_result, first_nonempty_line, first_result_line, js_call_label,
+    json_value_to_display, run_item_label, single_line_preview, summarize_scalar,
+    summarize_tool_input, DigestOptions, DigestRow, Entry, Marker, RowContext, ToolCall,
+    ToolOutcome, ToolRenderers, Transcript, Turn, ERROR_LINE_PREVIEW, ROW_LABEL_PREVIEW,
 };
 use serde::Serialize;
 
@@ -874,6 +874,22 @@ fn read_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
         .map(|r| first_result_line(&r.content));
     let obj = input.as_object();
 
+    if let Some(label) = js_call_label(input) {
+        return vec![DigestRow {
+            error: is_error,
+            text: format!(
+                "read js — {}",
+                single_line_preview(&label, ROW_LABEL_PREVIEW)
+            ),
+            metric: result
+                .filter(|r| !r.is_error)
+                .and_then(|r| figure_for_read_result(&r.content)),
+            detail: error_detail,
+            trailer: None,
+            body: None,
+        }];
+    }
+
     if let Some(paths) = obj
         .and_then(|o| o.get("paths"))
         .and_then(|value| value.as_array())
@@ -1207,6 +1223,28 @@ fn run_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
         .map(|r| cairn_common::read::failed_run_items(&r.content).unwrap_or_else(|| vec![0]))
         .unwrap_or_default();
     let first_failed = failed_items.iter().min().copied();
+
+    // A JavaScript cell or a re-run is one call with one unframed result.
+    let whole_call = js_call_label(input)
+        .map(|label| format!("js — {}", single_line_preview(&label, ROW_LABEL_PREVIEW)))
+        .or_else(|| {
+            input
+                .get("from")
+                .and_then(|value| value.as_str())
+                .map(|from| format!("from {}", shorten_target(from)))
+        });
+    if let Some(label) = whole_call {
+        return vec![DigestRow {
+            error: is_error,
+            text: format!("run {label}"),
+            metric: result
+                .filter(|r| !r.is_error)
+                .and_then(|r| figure_for_run_result(&r.content)),
+            detail: error_detail,
+            trailer: None,
+            body: None,
+        }];
+    }
 
     if let Some(commands) = input
         .as_object()
@@ -2059,6 +2097,59 @@ mod tests {
         let lost = run_rows(&call("This run's outcome is unknown: lost."), &ctx);
         let errors: Vec<bool> = lost.iter().map(|row| row.error).collect();
         assert_eq!(errors, [true, false, false]);
+    }
+
+    /// A JavaScript cell names its summary or its first line of code, and a
+    /// re-run names the batch it repeats, never `(worktree root)` or nothing.
+    #[test]
+    fn js_cells_and_reruns_name_what_they_ran() {
+        let call = |name: &str, input: serde_json::Value, content: &str, is_error: bool| ToolCall {
+            id: "t".into(),
+            name: name.into(),
+            input,
+            outcome: Some(ToolOutcome {
+                content: content.into(),
+                is_error,
+            }),
+        };
+        let ctx = RowContext {
+            inline_diffs: false,
+        };
+        let summarized = serde_json::json!({"js": "return 1;", "toolSummary": "Compute a value"});
+        let rows = read_rows(&call("read", summarized.clone(), "a\nb\nc", false), &ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "read js — Compute a value");
+        assert_eq!(rows[0].metric.as_deref(), Some("[3 lines]"));
+
+        let bare = serde_json::json!({"js": "// list files\nconst r = await cairn.read('file:');\nreturn r;"});
+        let rows = read_rows(&call("read", bare.clone(), "x", false), &ctx);
+        assert_eq!(
+            rows[0].text,
+            "read js — const r = await cairn.read('file:'); +1 line"
+        );
+
+        let failed = read_rows(
+            &call("read", bare, "TypeError: boom\n  at cell", true),
+            &ctx,
+        );
+        assert!(failed[0].error);
+        assert_eq!(failed[0].metric, None);
+        assert_eq!(failed[0].detail.as_deref(), Some("TypeError: boom"));
+
+        let rows = run_rows(&call("run", summarized, "done", false), &ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "run js — Compute a value");
+
+        let rows = run_rows(
+            &call(
+                "run",
+                serde_json::json!({"from": "cairn:~/batches/5"}),
+                "ok",
+                false,
+            ),
+            &ctx,
+        );
+        assert_eq!(rows[0].text, "run from batches/5");
     }
 
     fn param(key: &str, value: &str) -> QueryParam {

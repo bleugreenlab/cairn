@@ -885,6 +885,48 @@ pub fn run_item_label(item: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// One-line summary of inline source: the first line that is not blank, a
+/// shebang or a `#`/`//` comment, else the first non-blank line, with a
+/// ` +N line(s)` suffix counting the non-blank lines after it. The desktop's
+/// `codeSummaryLine` (`src/components/toolFormatters/jsCall.ts`) is this
+/// function's twin; keep the two in step.
+pub fn code_summary_line(code: &str) -> String {
+    let lines: Vec<&str> = code
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let shown_index = lines
+        .iter()
+        .position(|line| !(line.starts_with('#') || line.starts_with("//")))
+        .unwrap_or(0);
+    let shown = lines[shown_index];
+    match lines.len() - 1 - shown_index {
+        0 => shown.to_string(),
+        1 => format!("{shown} +1 line"),
+        remaining => format!("{shown} +{remaining} lines"),
+    }
+}
+
+/// The label of a `read({js})` or `run({js})` call: its trimmed `toolSummary`,
+/// else [`code_summary_line`] of its source. `None` when the input carries no
+/// non-blank `js` body.
+pub fn js_call_label(input: &Value) -> Option<String> {
+    let js = input
+        .get("js")
+        .and_then(Value::as_str)
+        .filter(|js| !js.trim().is_empty())?;
+    let summary = input
+        .get("toolSummary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty());
+    Some(summary.map_or_else(|| code_summary_line(js), str::to_string))
+}
+
 /// One line naming what a call acts on, for a surface that already shows the
 /// tool's name beside it. A Cairn batch verb (`read`, `write`, `run`) reads as
 /// its first item, with `+N` for the rest of the batch; any other tool reads as
@@ -903,14 +945,25 @@ pub fn tool_call_summary(tool_name: &str, input: &Value) -> String {
             .unwrap_or("")
             .to_string()
     };
-    let batch = match registry_key(tool_name).as_str() {
+    let key = registry_key(tool_name);
+    let call = match key.as_str() {
+        "read" | "run" => js_call_label(input),
+        _ => None,
+    }
+    .or_else(|| {
+        (key == "run")
+            .then(|| input.get("from").and_then(Value::as_str))
+            .flatten()
+            .map(|from| format!("from {from}"))
+    });
+    let batch = call.or_else(|| match key.as_str() {
         "read" => items("paths")
             .map(|paths| batch_summary(paths, |path| path.as_str().unwrap_or("").to_string())),
         "write" => items("changes")
             .map(|changes| batch_summary(changes, |change| string_at(change, "target"))),
         "run" => items("commands").map(|commands| batch_summary(commands, run_item_label)),
         _ => None,
-    };
+    });
     let summary = batch
         .filter(|summary| !summary.is_empty())
         .or_else(|| summarize_tool_input(tool_name, input))
@@ -1453,6 +1506,39 @@ mod tests {
         assert_eq!(next.shown, 1);
         assert_eq!(next.matches, found.matches);
         assert_ne!(next.body, found.body);
+    }
+
+    #[test]
+    fn code_summary_line_skips_comments_and_counts_what_follows() {
+        assert_eq!(code_summary_line(""), "");
+        assert_eq!(code_summary_line("return 1"), "return 1");
+        assert_eq!(
+            code_summary_line("#!/usr/bin/env bun\n\nconst a = 1;\nreturn a;"),
+            "const a = 1; +1 line"
+        );
+        assert_eq!(
+            code_summary_line("// header\n// more\nconst a = 1;\nconst b = 2;\nreturn a + b;"),
+            "const a = 1; +2 lines"
+        );
+        assert_eq!(code_summary_line("// only\n// comments"), "// only +1 line");
+    }
+
+    #[test]
+    fn tool_call_summary_names_js_cells_and_reruns() {
+        let summarized =
+            json!({ "js": "const x = 1;\nreturn x;", "toolSummary": "  Compute a value " });
+        assert_eq!(tool_call_summary("read", &summarized), "Compute a value");
+        let bare =
+            json!({ "js": "// read two files\nconst a = await cairn.read('file:a');\nreturn a;" });
+        assert_eq!(
+            tool_call_summary("mcp__cairn__run", &bare),
+            "const a = await cairn.read('file:a'); +1 line"
+        );
+        assert_eq!(
+            tool_call_summary("run", &json!({ "from": "cairn:~/batches/5" })),
+            "from cairn:~/batches/5"
+        );
+        assert_eq!(js_call_label(&json!({ "js": "  " })), None);
     }
 
     #[test]
