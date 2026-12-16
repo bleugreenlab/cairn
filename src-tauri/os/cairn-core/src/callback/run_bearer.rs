@@ -1530,6 +1530,26 @@ mod tests {
         assert_eq!(neighbour.run_id.as_deref(), Some("run-other"));
     }
 
+    /// A thread let go of stops speaking for its run at once, not when Codex
+    /// later unloads it, though the shim that served it may still be alive.
+    #[test]
+    fn a_pool_request_for_a_released_thread_is_refused() {
+        let (pools, server, _stream) = live_pooled_server();
+        let book = RunBearerBook::default();
+        use crate::backends::codex::pool::testing::attach_call;
+        let (released, _notifications) =
+            attach_call(&server, "thread-released", "run-released", None);
+        let _other = attach_call(&server, "thread-other", "run-other", None);
+
+        released.release();
+
+        let mut late = pool_thread_request("thread-released");
+        bind_request_to_pool_thread(&pools, &book, &mut late, server.id()).unwrap_err();
+        let mut neighbour = pool_thread_request("thread-other");
+        bind_request_to_pool_thread(&pools, &book, &mut neighbour, server.id()).unwrap();
+        assert_eq!(neighbour.run_id.as_deref(), Some("run-other"));
+    }
+
     #[test]
     fn bearers_appear_in_the_lease_inventory_until_revoked() {
         let book = RunBearerBook::default();

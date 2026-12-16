@@ -504,12 +504,6 @@ pub(super) fn enqueue_or_start(
 
     let request_id = format!("ordinary-admission:{}", prepared.run_id);
     let now = chrono::Utc::now().timestamp();
-    let mut runtime_capability: crate::storage::PreparedRuntimeCapability = serde_json::from_value(
-        serde_json::to_value(&capability)
-            .map_err(|error| format!("serialize ordinary runtime capability: {error}"))?,
-    )
-    .map_err(|error| format!("convert ordinary runtime capability: {error}"))?;
-    runtime_capability.provider = Some(backend_key_for(prepared));
     let session_start = match &prepared.session_start {
         crate::backends::SessionStart::New { session_id } => {
             crate::storage::PreparedSessionStart::New {
@@ -539,6 +533,7 @@ pub(super) fn enqueue_or_start(
     };
     let routed_provider =
         crate::credentials::RoutedProvider::for_backend(&backend.name().to_ascii_lowercase());
+    let mut routed_identity = None;
     if identity_override.is_none() {
         if let Some(provider) = routed_provider {
             // Account selection is part of preparation. Besides returning the
@@ -555,7 +550,7 @@ pub(super) fn enqueue_or_start(
                     .as_deref(),
             );
             match routed {
-                Ok(_) => {}
+                Ok(identity) => routed_identity = identity,
                 Err(crate::orchestrator::session::RouteRefusal::NoSupply(refusal)) => {
                     hold_unserved_launch(
                         orch,
@@ -590,6 +585,31 @@ pub(super) fn enqueue_or_start(
     // account its paced grant was judged on, checked before the durable
     // enqueue and therefore before any provider work.
     confirm_paced_launch(orch, prepared, provider_account_id.as_deref())?;
+    // Where the session runs is decided once, on the identity it was routed
+    // to, and reserved as decided: a pooled launch is charged as one more
+    // stream on its server, a dedicated one as its own process.
+    let placement = backend.ordinary_placement(
+        orch,
+        identity_override.as_ref().or(routed_identity.as_ref()),
+    );
+    let capability = match placement
+        .as_ref()
+        .and_then(|placement| placement.server_instance_key.clone())
+    {
+        Some(server_instance_key) => {
+            backend.runtime_launch_capability(&crate::backends::RuntimeLaunch {
+                is_ephemeral_call: false,
+                server_instance_key: Some(server_instance_key),
+            })?
+        }
+        None => capability,
+    };
+    let mut runtime_capability: crate::storage::PreparedRuntimeCapability = serde_json::from_value(
+        serde_json::to_value(&capability)
+            .map_err(|error| format!("serialize ordinary runtime capability: {error}"))?,
+    )
+    .map_err(|error| format!("convert ordinary runtime capability: {error}"))?;
+    runtime_capability.provider = Some(backend_key_for(prepared));
     let snapshot = crate::storage::PreparedOrdinaryLaunch {
         launch_branch: prepared.launch_branch.clone(),
         resume_json: prepared.resume_json.clone(),
@@ -684,6 +704,27 @@ pub(super) fn enqueue_or_start(
             .map_err(|error| error.to_string())
         }
     })?;
+    if let Some(placement) = placement {
+        let route = if placement.server_instance_key.is_some() {
+            "pooled"
+        } else {
+            "dedicated"
+        };
+        run_db({
+            let db = orch.db.local.clone();
+            let run_id = prepared.run_id.clone();
+            async move {
+                crate::storage::record_launch_route(
+                    &db,
+                    &run_id,
+                    route,
+                    placement.pool_ineligible_reason,
+                )
+                .await
+                .map_err(|error| error.to_string())
+            }
+        })?;
+    }
     // The in-memory launch claim covers preparation and is released only now
     // that the durable admission row exists, so the stale-run reaper always
     // sees one or the other. From here the row is the claim: the reaper treats

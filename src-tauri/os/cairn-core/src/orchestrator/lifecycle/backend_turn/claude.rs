@@ -6,7 +6,6 @@ use crate::orchestrator::lifecycle::{finalize_run, transition_to_warm_state};
 use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
 use crate::services::EventEmitter;
-use cairn_models::interface::session::InterruptCause;
 use std::sync::Arc;
 
 pub use cairn_session::agent_process::completion::ClaudeTurnContext;
@@ -39,7 +38,8 @@ pub fn apply_claude_turn_completion(
                 if crate::backends::stdin::take_answered_interrupt_cause(
                     &orch.process_state,
                     run_id,
-                ) == Some(InterruptCause::WatchdogPostTool)
+                )
+                .is_some_and(|cause| cause.is_watchdog())
                 {
                     settle_watchdog_interrupt(orch, emitter, run_id);
                     return;

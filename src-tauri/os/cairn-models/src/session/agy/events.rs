@@ -346,6 +346,12 @@ pub(crate) fn interrupt_note(cause: Option<InterruptCause>) -> String {
         Some(InterruptCause::WatchdogPostTool) => {
             "Antigravity turn interrupted by post-tool silence watchdog".to_string()
         }
+        Some(InterruptCause::WatchdogProviderSilence) => {
+            "Antigravity turn interrupted by provider silence watchdog".to_string()
+        }
+        Some(InterruptCause::WatchdogToolOutstanding) => {
+            "Antigravity turn interrupted by tool-outstanding silence watchdog".to_string()
+        }
         Some(InterruptCause::Teardown { exit_reason }) => {
             format!("Antigravity turn interrupted by teardown ({exit_reason})")
         }

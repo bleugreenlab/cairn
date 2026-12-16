@@ -758,7 +758,7 @@ fn recover_claimed_watchdog_turn(
             &orch.process_state,
             &identity.run_id,
             &identity.provider_turn_id,
-            cairn_models::interface::session::InterruptCause::WatchdogPostTool,
+            watchdog_interrupt_cause(phase),
         );
         let interrupt_returned = std::time::Instant::now();
         match interrupted {
@@ -2730,5 +2730,17 @@ fn record_lifecycle(
             .map_err(|e| e.to_string())
     }) {
         log::error!("failed to append provider watchdog recovery lifecycle: {error}");
+    }
+}
+
+/// The interrupt the watchdog sends when it ends one exact turn in `phase`.
+fn watchdog_interrupt_cause(
+    phase: WatchdogPhase,
+) -> cairn_models::interface::session::InterruptCause {
+    use cairn_models::interface::session::InterruptCause;
+    match phase {
+        WatchdogPhase::PostToolContinuation => InterruptCause::WatchdogPostTool,
+        WatchdogPhase::ProviderProgress => InterruptCause::WatchdogProviderSilence,
+        WatchdogPhase::ToolOutstanding => InterruptCause::WatchdogToolOutstanding,
     }
 }

@@ -462,9 +462,11 @@ pub(crate) fn interrupt_settlement(
     }
     match cause {
         None => InterruptSettlement::Interrupted(TurnEndReason::ProviderInterrupt),
-        Some(InterruptCause::WatchdogPostTool) => {
-            InterruptSettlement::Interrupted(TurnEndReason::WatchdogRecovery)
-        }
+        Some(
+            InterruptCause::WatchdogPostTool
+            | InterruptCause::WatchdogProviderSilence
+            | InterruptCause::WatchdogToolOutstanding,
+        ) => InterruptSettlement::Interrupted(TurnEndReason::WatchdogRecovery),
         Some(InterruptCause::ArtifactHandoff) => InterruptSettlement::Handoff,
         Some(
             InterruptCause::OperatorStop
@@ -568,6 +570,14 @@ mod tests {
             ),
             (
                 Some(InterruptCause::WatchdogPostTool),
+                InterruptSettlement::Interrupted(TurnEndReason::WatchdogRecovery),
+            ),
+            (
+                Some(InterruptCause::WatchdogProviderSilence),
+                InterruptSettlement::Interrupted(TurnEndReason::WatchdogRecovery),
+            ),
+            (
+                Some(InterruptCause::WatchdogToolOutstanding),
                 InterruptSettlement::Interrupted(TurnEndReason::WatchdogRecovery),
             ),
             (

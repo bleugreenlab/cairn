@@ -174,11 +174,6 @@ pub fn observe_callback_arrival(
     if !request.is_model_facing() || request.relayed_job_process().is_some() {
         return;
     }
-    let resolved = resolve_pooled_thread_request(orch, request);
-    if request.thread_id.is_some() && resolved.is_none() {
-        return;
-    }
-    let request = resolved.as_ref().unwrap_or(request);
     let tool = match request.tool.as_str() {
         "read" | "read_batch" => "read",
         "write" => "write",
@@ -351,16 +346,12 @@ async fn serve_tool(
         );
     }
 
-    // Pooled Codex call (CAIRN-2549): one app-server hosts N call threads sharing
-    // ONE `cairn-cmd` MCP subprocess, so the process-global `CAIRN_RUN_ID`
-    // cannot attribute a tool call to the right run. Codex injects the
-    // originating thread as `_meta.threadId`, which `cairn-cmd` forwards as
-    // `thread_id`. Resolve it back to the owning run before any handler reads
-    // `run_id`, so persistence and logical project operations use the correct
-    // authenticated coordinate. Absent `thread_id` (every non-pooled caller)
-    // leaves the request untouched.
-    let resolved = resolve_pooled_thread_request(orch, request);
-    let request = resolved.as_ref().unwrap_or(request);
+    // A pooled Codex call's run was set where its credential was accepted:
+    // only a pool-scoped credential resolves a `thread_id`, and only against
+    // its own server's bindings (`run_bearer::bind_request_to_pool_thread`).
+    // Every other credential drops the thread. Dispatch never attributes a
+    // call by its thread, so no request reaches a run through a thread its
+    // credential does not speak for.
 
     // A job's terminal or REPL speaks for its job, and its relay set no run:
     // the job's own rows decide which run it is dispatched as. Resolved before
@@ -484,25 +475,6 @@ async fn serve_tool(
         }
     }
     output
-}
-
-/// Override a pooled Codex call's `run_id` from its `thread_id` (CAIRN-2549).
-///
-/// Returns an owned request with `run_id` set to the pool-resolved run when the
-/// request carries a `thread_id` that maps to a live pooled call; returns `None`
-/// otherwise (the caller keeps the borrowed request unchanged). Fail-loud by
-/// design: a `thread_id` that resolves REPLACES any stale env `run_id`; a
-/// `thread_id` with no mapping is left as-is so the run lookup errors visibly
-/// rather than silently attributing to the pool-spawner's run.
-fn resolve_pooled_thread_request(
-    orch: &cairn_core::internal::orchestrator::Orchestrator,
-    request: &cairn_core::internal::callback::types::McpCallbackRequest,
-) -> Option<cairn_core::internal::callback::types::McpCallbackRequest> {
-    let thread_id = request.thread_id.as_deref()?;
-    let binding = orch.codex_pool().binding_for_thread(thread_id)?;
-    let mut resolved = request.clone();
-    resolved.run_id = Some(binding.run_id);
-    Some(resolved)
 }
 
 /// Resolve a job's terminal or REPL call to the run it is dispatched as.
@@ -1716,15 +1688,14 @@ mod generation_scope_tests {
         .unwrap_err();
         assert!(refusal.contains("belongs to run r-agent"), "{refusal}");
 
-        // Nor past the dispatcher, which attributes a resolvable thread to its
-        // own run before any fence: a stale unscoped `run_id` beside the
-        // generation's thread is refused as the generation's run.
-        let stale = pooled("thread-agent", "r-builder", "write", file_edit());
-        let expected = scope::refuse(&orch, &request("r-agent", "write", file_edit()))
-            .await
-            .expect("scoped");
-        let output = super::dispatch_tool(&orch, &stale).await.into_inner();
-        assert_eq!(output.content, expected);
+        // A credential that is not the pool's speaks for none of its threads:
+        // the machine credential drops the thread a call names, so the call
+        // stays run-less however live the thread it named.
+        let mut unpooled = pooled("thread-agent", "", "read_batch", serde_json::json!({}));
+        cairn_core::internal::callback::run_bearer::hold_to_machine_credential(&mut unpooled)
+            .unwrap();
+        assert_eq!(unpooled.thread_id, None);
+        assert_eq!(unpooled.run_id, None);
     }
 
     /// A process on another machine reaches the runner through its executor's

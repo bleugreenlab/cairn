@@ -1482,18 +1482,21 @@ impl CodexAppServerPool {
         PoolSnapshot { servers }
     }
 
-    /// Map a pooled thread's `threadId` (from `_meta.threadId`) to its owning
-    /// run. A `threadId` is a globally-unique Codex uuid, so a linear scan
-    /// across the (few) live servers is correct and cheap.
+    /// The run a pooled thread is bound to, on whichever server holds it.
+    /// Tests only: a call is attributed solely through its own server's
+    /// bindings ([`Self::binding_for_server_thread`]), so nothing in
+    /// production may look a thread up across servers.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn binding_for_thread(&self, thread_id: &str) -> Option<CallBinding> {
         self.servers()
             .iter()
             .find_map(|server| server.binding(thread_id))
     }
 
-    /// [`Self::binding_for_thread`], answered only from the server with id
+    /// The run the thread `thread_id` is bound to on the server with id
     /// `server_id`: a thread on any other server, or on a server that has
-    /// closed, has no binding here.
+    /// closed, has no binding here. This is the only attribution a pooled
+    /// call gets.
     pub fn binding_for_server_thread(
         &self,
         server_id: &str,

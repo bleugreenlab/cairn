@@ -11,6 +11,7 @@ pub(crate) use backend_impl::{
 };
 mod events;
 mod permissions;
+pub(crate) mod placement;
 pub mod pool;
 pub(crate) mod retention;
 pub mod runtime;

@@ -356,6 +356,40 @@ pub async fn get_prepared_ordinary_launch(
     ).await
 }
 
+/// What admission reserved for the newest prepared launch of `run_id`, or
+/// `None` when the run was never admitted as an ordinary launch.
+pub async fn prepared_launch_capability_for_run(
+    db: &LocalDb,
+    run_id: &str,
+) -> DbResult<Option<PreparedRuntimeCapability>> {
+    db.query_opt(
+        "SELECT runtime_capability_json FROM prepared_ordinary_launches WHERE run_id=?1 ORDER BY created_at DESC LIMIT 1",
+        (run_id.to_string(),),
+        |row| decode_json(&row.text(0)?, "ordinary runtime capability"),
+    )
+    .await
+}
+
+/// Record where `run_id`'s prepared launch runs: `route` is `pooled` or
+/// `dedicated`, and `pool_ineligible_reason` why it could not pool.
+pub async fn record_launch_route(
+    db: &LocalDb,
+    run_id: &str,
+    route: &str,
+    pool_ineligible_reason: Option<&str>,
+) -> DbResult<()> {
+    db.execute(
+        "UPDATE prepared_ordinary_launches SET route=?2,pool_ineligible_reason=?3 WHERE run_id=?1",
+        params![
+            run_id.to_string(),
+            route.to_string(),
+            pool_ineligible_reason.map(str::to_string)
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Requeue leases owned by a runner process which is being reconstructed after
 /// restart. The old process and heartbeat tasks are gone, so retaining an
 /// apparently unexpired generation would make recovery timing-dependent.

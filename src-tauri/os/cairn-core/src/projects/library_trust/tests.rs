@@ -352,3 +352,77 @@ async fn an_untrusted_checkouts_setup_command_and_check_run_only_once_it_is_trus
         "revocation stops both"
     );
 }
+
+/// Run `change` beside a refresh of `db` that is paused after its reads, and
+/// release that stale refresh only once `change`'s own refresh is held back
+/// behind it or `change` has finished. Without serialization the change
+/// finishes first and the stale refresh then writes last: the race under test.
+async fn race_a_stale_refresh<F: std::future::Future>(
+    dbs: &DbState,
+    change: impl FnOnce() -> F,
+) -> F::Output {
+    let source = registry_source(&dbs.local);
+    let (read, go) = refresh_pause::install(&source);
+    let driver = async {
+        read.await.unwrap();
+        let arrived = refresh_pause::arrival(&source);
+        let change = change();
+        tokio::pin!(change);
+        tokio::select! {
+            biased;
+            output = &mut change => {
+                go.send(()).unwrap();
+                return output;
+            }
+            _ = arrived => {}
+        }
+        // The change's refresh reached the lock. While the stale refresh holds
+        // it, the change waits there; otherwise nothing holds it back.
+        if REFRESH.try_lock().is_err() {
+            go.send(()).unwrap();
+            change.await
+        } else {
+            let output = change.await;
+            go.send(()).unwrap();
+            output
+        }
+    };
+    let (stale, output) = tokio::join!(refresh(dbs, None), driver);
+    stale.unwrap();
+    output
+}
+
+/// A refresh that read the trust row before a revocation must not write its
+/// view after the revocation's own refresh: that would put the revoked
+/// `.cairn/` back in force.
+#[tokio::test]
+async fn a_refresh_that_read_before_a_revoke_cannot_reinstate_the_trust() {
+    let fx = fixture().await;
+    trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
+        .await
+        .unwrap();
+    assert!(library::trust::is_trusted(&fx.repo));
+
+    let operator = operator();
+    race_a_stale_refresh(&fx.dbs, || {
+        revoke(&fx.dbs, &fx.workspace, PROJECT, &operator)
+    })
+    .await
+    .unwrap();
+
+    assert!(!library::trust::is_trusted(&fx.repo));
+    assert!(!fx.status().await.trusted);
+}
+
+/// The fixture guarantee the check tests lean on: a startup refresh that read
+/// no trust row cannot overwrite what `trust_for_test` records.
+#[tokio::test]
+async fn trust_for_test_holds_against_a_refresh_that_read_before_it() {
+    let fx = fixture().await;
+    refresh(&fx.dbs, None).await.unwrap();
+    assert!(!library::trust::is_trusted(&fx.repo));
+
+    race_a_stale_refresh(&fx.dbs, || trust_for_test(&fx.dbs.local, PROJECT)).await;
+
+    assert!(library::trust::is_trusted(&fx.repo));
+}

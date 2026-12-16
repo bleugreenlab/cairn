@@ -25,7 +25,11 @@
 //!
 //! The resolver reads trust synchronously from the in-memory registry in
 //! `cairn_config::library::trust`; [`refresh`] rebuilds that registry from the
-//! database and runs after every change here and at startup.
+//! database and runs after every change here and at startup. Refreshes are
+//! serialized from their first read to their registry write, so the registry
+//! always reflects the rows the last refresh read: one that read before a
+//! trust or revocation cannot land its stale view after the refresh that
+//! follows the change.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -245,10 +249,26 @@ fn current_path(project_id: &str, local: &BTreeMap<String, (String, String)>) ->
     local.get(project_id).map(|(_, path)| path.clone())
 }
 
+/// Held across a whole refresh, reads through registry write. The registry is
+/// process-global, so the lock is too.
+static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The registry source a refresh of `db` records its entries under.
+fn registry_source(db: &LocalDb) -> String {
+    format!("{:p}", db as *const LocalDb)
+}
+
 /// Rebuild the resolver's trust registry from the database, first clearing the
 /// trust of every project whose checkout moved or that no longer exists.
 pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), String> {
-    let db = &dbs.local;
+    refresh_local(&dbs.local, cause).await
+}
+
+async fn refresh_local(db: &LocalDb, cause: Option<&PrincipalRef>) -> Result<(), String> {
+    let source = registry_source(db);
+    #[cfg(test)]
+    refresh_pause::arrive(&source);
+    let _serialized = REFRESH.lock().await;
     let local = checkouts(db).await?;
     let mut trusted = Vec::new();
     for record in load_all(db).await? {
@@ -292,7 +312,8 @@ pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), 
             (record.project_key, ProjectTrust::Trusted),
         );
     }
-    let source = format!("{:p}", std::sync::Arc::as_ptr(&dbs.local));
+    #[cfg(test)]
+    refresh_pause::after_reads(&source).await;
     library::trust::replace_all(
         &source,
         entries
@@ -503,8 +524,9 @@ pub async fn revoke(
 
 /// Record `project_id` as trusted at the checkout its row names now, for
 /// fixtures that exercise what a project's `.cairn/` declares rather than trust
-/// itself. The stored row survives the orchestrator's startup [`refresh`],
-/// which runs on its own task, and the registry entry holds until it lands.
+/// itself. Safe beside the orchestrator's startup [`refresh`], which runs on its
+/// own task: both go through the serialized refresh, so the last one to run
+/// read this row.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn trust_for_test(db: &LocalDb, project_id: &str) {
     let (key, path) = checkouts(db)
@@ -529,7 +551,70 @@ pub async fn trust_for_test(db: &LocalDb, project_id: &str) {
     )
     .await
     .unwrap();
-    library::trust::set(Path::new(&path), &key, ProjectTrust::Trusted);
+    // Boxed so the refresh's state stays out of fixtures that bound their own
+    // future size.
+    Box::pin(refresh_local(db, None)).await.unwrap();
+}
+
+/// A pause between a refresh's reads and its registry write, so a test can
+/// hold one refresh at the point where its view of the rows may go stale, and
+/// a signal when a refresh arrives at the serialization lock.
+#[cfg(test)]
+mod refresh_pause {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use tokio::sync::oneshot;
+
+    struct Pause {
+        read: oneshot::Sender<()>,
+        go: oneshot::Receiver<()>,
+    }
+
+    fn pauses() -> &'static Mutex<HashMap<String, Pause>> {
+        static PAUSES: OnceLock<Mutex<HashMap<String, Pause>>> = OnceLock::new();
+        PAUSES.get_or_init(Default::default)
+    }
+
+    /// Pause the next refresh of `source` after its reads. The first receiver
+    /// resolves once it has read; it writes the registry once the sender fires.
+    pub(super) fn install(source: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (read_tx, read_rx) = oneshot::channel();
+        let (go_tx, go_rx) = oneshot::channel();
+        pauses().lock().unwrap().insert(
+            source.to_string(),
+            Pause {
+                read: read_tx,
+                go: go_rx,
+            },
+        );
+        (read_rx, go_tx)
+    }
+
+    fn arrivals() -> &'static Mutex<HashMap<String, oneshot::Sender<()>>> {
+        static ARRIVALS: OnceLock<Mutex<HashMap<String, oneshot::Sender<()>>>> = OnceLock::new();
+        ARRIVALS.get_or_init(Default::default)
+    }
+
+    /// Resolves when the next refresh of `source` arrives at the lock.
+    pub(super) fn arrival(source: &str) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        arrivals().lock().unwrap().insert(source.to_string(), tx);
+        rx
+    }
+
+    pub(super) fn arrive(source: &str) {
+        if let Some(tx) = arrivals().lock().unwrap().remove(source) {
+            let _ = tx.send(());
+        }
+    }
+
+    pub(super) async fn after_reads(source: &str) {
+        let pause = pauses().lock().unwrap().remove(source);
+        if let Some(pause) = pause {
+            let _ = pause.read.send(());
+            let _ = pause.go.await;
+        }
+    }
 }
 
 #[cfg(test)]

@@ -683,6 +683,16 @@ pub enum InterruptCause {
     /// The provider-silence watchdog found the turn silent after its tool
     /// results and interrupted it, leaving the provider's goal to continue.
     WatchdogPostTool,
+    /// The provider-silence watchdog found the turn making no progress, with
+    /// no tool call outstanding, and interrupted it. Only a pooled session's
+    /// watchdog ends one exact turn in this phase; a dedicated session's ends
+    /// its process instead.
+    WatchdogProviderSilence,
+    /// The provider-silence watchdog found the turn silent while a tool call
+    /// was outstanding and interrupted it. As with
+    /// [`Self::WatchdogProviderSilence`], only a pooled session's watchdog
+    /// sends this.
+    WatchdogToolOutstanding,
     /// The process serving the turn is being torn down with this exit reason.
     /// The teardown's finalization settles the turn.
     Teardown { exit_reason: String },
@@ -702,10 +712,21 @@ impl InterruptCause {
             Self::GoalDeferral => "goal_deferral",
             Self::ArtifactHandoff => "artifact_handoff",
             Self::WatchdogPostTool => "watchdog_post_tool",
+            Self::WatchdogProviderSilence => "watchdog_provider_silence",
+            Self::WatchdogToolOutstanding => "watchdog_tool_outstanding",
             Self::Teardown { .. } => "teardown",
             Self::ThreadRelease => "thread_release",
             Self::OneShotStop => "one_shot_stop",
         }
+    }
+
+    /// Whether the provider-silence watchdog sent this interrupt, in any of
+    /// its phases.
+    pub fn is_watchdog(&self) -> bool {
+        matches!(
+            self,
+            Self::WatchdogPostTool | Self::WatchdogProviderSilence | Self::WatchdogToolOutstanding
+        )
     }
 }
 

@@ -266,6 +266,17 @@ pub(crate) fn approval_mode(
     }
 }
 
+/// Where one ordinary session runs, for a backend that can host sessions on a
+/// shared server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrdinaryPlacement {
+    /// The shared server the session joins; `None` runs it in a process of
+    /// its own.
+    pub server_instance_key: Option<String>,
+    /// Why it cannot join one, as recorded on the launch; `None` when it does.
+    pub pool_ineligible_reason: Option<&'static str>,
+}
+
 pub trait AgentBackend: Send + Sync {
     /// Human-readable name (e.g. "Claude", "Codex")
     fn name(&self) -> &str;
@@ -463,6 +474,18 @@ pub trait AgentBackend: Send + Sync {
         _model: Option<&str>,
     ) -> bool {
         true
+    }
+
+    /// Where an ordinary session launched now on `identity` would run, for a
+    /// backend that can host sessions on a shared server. Admission reserves
+    /// what this says, and the launch starts what admission reserved. `None`
+    /// for a backend whose every session is a process of its own.
+    fn ordinary_placement(
+        &self,
+        _orch: &Orchestrator,
+        _identity: Option<&crate::identity::UserIdentity>,
+    ) -> Option<OrdinaryPlacement> {
+        None
     }
 
     /// Resolve provider-cost admission metadata for a concrete launch.
