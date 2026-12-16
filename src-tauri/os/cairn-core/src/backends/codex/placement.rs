@@ -200,7 +200,8 @@ mod tests {
                 server_instance_key: "codex:abc@codex-1".to_string()
             }
         );
-        let cases: [(fn(&mut PlacementFacts), PoolIneligible); 4] = [
+        type FactMutator = fn(&mut PlacementFacts);
+        let cases: [(FactMutator, PoolIneligible); 4] = [
             (|f| f.unix = false, PoolIneligible::Windows),
             (
                 |f| f.runner_resident = false,

@@ -63,7 +63,7 @@ const RECOVERY_SHAPE: &str = "SELECT {select}
      ORDER BY pr.id";
 
 enum Store {
-    Production(LocalDb),
+    Production(Box<LocalDb>),
     Default(turso::Connection),
 }
 
@@ -114,7 +114,7 @@ async fn stores() -> Vec<(String, Store, tempfile::TempDir)> {
         db.execute_batch(&script).await.unwrap();
         out.push((
             format!("mvcc, successor index {indexed}"),
-            Store::Production(db),
+            Store::Production(Box::new(db)),
             dir,
         ));
 
