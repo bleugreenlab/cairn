@@ -165,25 +165,16 @@ pub fn create_bookmark_expecting_absent(
 /// is refused rather than merged: retiring from a merged view would publish a
 /// reconciliation nobody judged.
 async fn settled_repo(store: &Path) -> Result<Arc<ReadonlyRepo>, String> {
-    let workspace = crate::load_workspace(store)?;
-    let loader = workspace.repo_loader();
-    let operation =
-        match crate::settled_head_of(workspace.repo_path(), loader, crate::AncestorHeads::Prune)
-            .await?
-        {
-            crate::OperationHeads::Settled(operation) => operation,
-            crate::OperationHeads::Split(heads) => {
-                return Err(format!(
-                    "the store has {} operation heads; a branch is retired only from one settled \
-                 operation",
-                    heads.len()
-                ));
-            }
-        };
-    loader
-        .load_at(&operation)
+    crate::repo_cache::settled_repo(store)
         .await
-        .map_err(|error| format!("load the store at its operation: {error}"))
+        .map_err(|error| match error {
+            crate::CoordinateResolutionError::Unsettled { heads } => format!(
+                "the store has {} operation heads; a branch is retired only from one settled \
+                 operation",
+                heads.len()
+            ),
+            error => format!("load the store at its operation: {error}"),
+        })
 }
 
 fn state_at(repo: &ReadonlyRepo, store: &Path, branch: &str) -> Result<LocalBranchState, String> {

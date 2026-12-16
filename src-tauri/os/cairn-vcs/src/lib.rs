@@ -12,6 +12,9 @@ pub mod git;
 pub mod history;
 pub mod jj;
 pub mod parse_gate;
+mod repo_cache;
+
+pub use repo_cache::forget_cached_store;
 
 use ancestry::CheckedAncestry as _;
 use std::collections::HashMap;
@@ -752,11 +755,11 @@ pub fn local_bookmark_targets(
     bookmark: &str,
 ) -> Result<Vec<String>, String> {
     futures::executor::block_on(async {
-        let repo = load_repo_at_head(repository_path)
+        let settled = repo_cache::settled_view(repository_path)
             .await
             .map_err(|error| error.to_string())?;
-        let mut targets = repo
-            .view()
+        let mut targets = settled
+            .view
             .get_local_bookmark(RefName::new(bookmark))
             .added_ids()
             .map(|id| id.hex())
@@ -775,12 +778,12 @@ pub fn recorded_origin_bookmark(
     branch: &str,
 ) -> Result<(Option<String>, bool), String> {
     futures::executor::block_on(async {
-        let repo = load_repo_at_head(repository_path)
+        let settled = repo_cache::settled_view(repository_path)
             .await
             .map_err(|error| error.to_string())?;
         let symbol =
             RefName::new(branch).to_remote_symbol(jj_lib::ref_name::RemoteName::new("origin"));
-        let remote = repo.view().get_remote_bookmark(symbol);
+        let remote = settled.view.get_remote_bookmark(symbol);
         let target = normal_target(&remote.target, branch)?;
         Ok((target, remote.is_tracked()))
     })
@@ -1247,13 +1250,13 @@ impl LocalBookmarkView {
 /// error, never an empty view.
 pub fn read_local_bookmark_view(repository_path: &Path) -> Result<LocalBookmarkView, String> {
     futures::executor::block_on(async {
-        let repo = load_repo_at_head(repository_path)
+        let settled = repo_cache::settled_view(repository_path)
             .await
             .map_err(|error| format!("load the store view: {error}"))?;
         Ok(LocalBookmarkView {
-            operation_id: repo.operation().id().hex(),
-            bookmarks: repo
-                .view()
+            operation_id: settled.operation.id().hex(),
+            bookmarks: settled
+                .view
                 .local_bookmarks()
                 .map(|(name, target)| (name.as_str().to_string(), BookmarkState::of(target)))
                 .collect(),
@@ -1480,15 +1483,12 @@ pub async fn resolve_coordinate(
         return Err(CoordinateResolutionError::Invalid(coordinate.to_string()));
     }
     // jj-lib futures are not Send, so the resolution runs to completion on a
-    // dedicated thread; the future this function returns stays Send.
+    // dedicated thread; the future this function returns stays Send. jj-lib's
+    // reads need no Tokio reactor, so a plain executor drives them.
     let repository_path = repository_path.to_path_buf();
     let coordinate = coordinate.to_string();
     tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
-            .block_on(resolve_coordinate_inner(&repository_path, &coordinate))
+        futures::executor::block_on(resolve_coordinate_inner(&repository_path, &coordinate))
     })
     .await
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
@@ -1499,9 +1499,9 @@ async fn resolve_coordinate_inner(
     coordinate: &str,
 ) -> Result<String, CoordinateResolutionError> {
     if let Some(id) = CommitId::try_from_hex(coordinate) {
-        let workspace =
-            load_workspace(repository_path).map_err(CoordinateResolutionError::Repository)?;
-        let store = workspace.repo_loader().store();
+        let cached =
+            repo_cache::store(repository_path).map_err(CoordinateResolutionError::Repository)?;
+        let store = cached.loader().store();
         if coordinate.len() == store.commit_id_length() * 2 {
             // An exact object does not depend on a bookmark or operation head.
             return store
@@ -1517,6 +1517,12 @@ async fn resolve_coordinate_inner(
                     _ => CoordinateResolutionError::Repository(error.to_string()),
                 });
         }
+    }
+    // A name the view answers needs no index, which is what keeps bookmark
+    // resolution cheap on a store whose operation head moves often.
+    let settled = repo_cache::settled_view(repository_path).await?;
+    if let Some(answer) = resolve_from_view(&settled.view, coordinate) {
+        return answer.map(|id| id.hex());
     }
     let repo = load_repo_at_head(repository_path).await?;
     resolve_symbol_at(&repo, coordinate).map(|id| id.hex())
@@ -1549,44 +1555,36 @@ pub async fn commit_stamp(
     let commit_id = commit_id.trim().to_string();
     let contains = contains.map(|id| id.trim().to_string());
     tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
-            .block_on(async {
-                let repo = load_repo_at_head(&repository_path).await?;
-                let id = CommitId::try_from_hex(&commit_id)
-                    .ok_or_else(|| CoordinateResolutionError::Invalid(commit_id.clone()))?;
-                let commit = repo.store().get_commit(&id).map_err(|error| {
-                    CoordinateResolutionError::Absent {
-                        coordinate: commit_id.clone(),
-                        diagnostic: error.to_string(),
-                    }
-                })?;
-                let committed_at = commit.committer().timestamp.timestamp.0.div_euclid(1000);
-                let contains = match contains.as_deref().map(CommitId::try_from_hex) {
-                    None | Some(None) => None,
-                    Some(Some(ancestor)) if ancestor == id => Some(true),
-                    // The stamped commit itself can be readable from Git yet
-                    // absent from the index (see `ancestry`): nothing is known
-                    // about what it contains until an import adds it. Once it is
-                    // indexed, so is every ancestor, so an `ancestor` the index
-                    // lacks is genuinely not contained.
-                    Some(Some(ancestor)) => {
-                        match repo.index().checked_is_ancestor(&ancestor, &id) {
-                            Ok(contains) => Some(contains),
-                            Err(ancestry::AncestryError::NotIndexed(missing)) if missing == id => {
-                                None
-                            }
-                            Err(_) => Some(false),
-                        }
-                    }
-                };
-                Ok(CommitStamp {
-                    committed_at,
-                    contains,
-                })
+        futures::executor::block_on(async {
+            let repo = load_repo_at_head(&repository_path).await?;
+            let id = CommitId::try_from_hex(&commit_id)
+                .ok_or_else(|| CoordinateResolutionError::Invalid(commit_id.clone()))?;
+            let commit = repo.store().get_commit(&id).map_err(|error| {
+                CoordinateResolutionError::Absent {
+                    coordinate: commit_id.clone(),
+                    diagnostic: error.to_string(),
+                }
+            })?;
+            let committed_at = commit.committer().timestamp.timestamp.0.div_euclid(1000);
+            let contains = match contains.as_deref().map(CommitId::try_from_hex) {
+                None | Some(None) => None,
+                Some(Some(ancestor)) if ancestor == id => Some(true),
+                // The stamped commit itself can be readable from Git yet
+                // absent from the index (see `ancestry`): nothing is known
+                // about what it contains until an import adds it. Once it is
+                // indexed, so is every ancestor, so an `ancestor` the index
+                // lacks is genuinely not contained.
+                Some(Some(ancestor)) => match repo.index().checked_is_ancestor(&ancestor, &id) {
+                    Ok(contains) => Some(contains),
+                    Err(ancestry::AncestryError::NotIndexed(missing)) if missing == id => None,
+                    Err(_) => Some(false),
+                },
+            };
+            Ok(CommitStamp {
+                committed_at,
+                contains,
             })
+        })
     })
     .await
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
@@ -1631,14 +1629,10 @@ pub async fn bookmark_precheck(
     let destination = destination.trim().to_string();
     let branch = branch.to_string();
     tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
-            .block_on(async {
-                let repo = load_repo_at_head(&repository_path).await?;
-                Ok(precheck_at(&repo, &destination, &branch))
-            })
+        futures::executor::block_on(async {
+            let repo = load_repo_at_head(&repository_path).await?;
+            Ok(precheck_at(&repo, &destination, &branch))
+        })
     })
     .await
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
@@ -1713,10 +1707,10 @@ pub enum SettledOperation {
 /// without settling a split log. The one rule for "settled" is
 /// [`settled_head_of`], which [`load_repo_at_head`] shares.
 pub fn settled_operation(repository_path: &Path) -> Result<SettledOperation, String> {
-    let workspace = load_workspace(repository_path)?;
+    let store = repo_cache::store(repository_path)?;
     let heads = futures::executor::block_on(settled_head_of(
-        workspace.repo_path(),
-        workspace.repo_loader(),
+        store.repo_path(),
+        store.loader(),
         AncestorHeads::Prune,
     ))
     .map_err(|error| {
@@ -1765,23 +1759,21 @@ pub fn operation_indexing(repository_path: &Path, commits: &[&str]) -> Result<St
         })
         .collect::<Result<Vec<_>, _>>()?;
     futures::executor::block_on(async {
-        let workspace = load_workspace(repository_path)?;
-        let loader = workspace.repo_loader();
+        let store = repo_cache::store(repository_path)?;
+        let loader = store.loader();
         let mut heads = loader
             .op_heads_store()
             .get_op_heads()
             .await
             .map_err(|error| error.to_string())?;
         heads.sort();
+        let only = heads.len() == 1;
         for head in &heads {
             let operation = loader
                 .load_operation(head)
                 .await
                 .map_err(|error| error.to_string())?;
-            let repo = loader
-                .load_at(&operation)
-                .await
-                .map_err(|error| error.to_string())?;
+            let repo = store.repo_at(&operation, only).await?;
             let mut indexes_all = true;
             for id in &ids {
                 if !repo.index().has_id(id).map_err(|error| error.to_string())? {
@@ -2054,39 +2046,18 @@ pub(crate) fn prepare_git_import_preserving_bookmarks(
     })
 }
 
-/// Load a repository at its current operation head for read-only inspection.
+/// The repository at its one settled operation, for inspection and for a
+/// transaction to start from.
 ///
-/// Read-only, but built through the same settings seam as every mutating path
-/// here so no call site in this crate loads jj's bare defaults.
+/// jj's `load_at_head` resolves concurrent operations by publishing a merged
+/// view; this instead captures one operation or refuses an unsettled store.
+/// The store, its operation and its index come from the process-wide cache
+/// ([`repo_cache`]), opened through the same settings seam as every mutating
+/// path here so no call site in this crate loads jj's bare defaults.
 async fn load_repo_at_head(
     repository_path: &Path,
 ) -> Result<Arc<ReadonlyRepo>, CoordinateResolutionError> {
-    let settings = jj_settings(None).map_err(CoordinateResolutionError::Repository)?;
-    let stores = StoreFactories::default();
-    let mut working_copies: WorkingCopyFactories = HashMap::new();
-    working_copies.insert(
-        LocalWorkingCopy::name().to_string(),
-        Box::new(LocalWorkingCopyFactory {}),
-    );
-    let workspace = Workspace::load(&settings, repository_path, &stores, &working_copies)
-        .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?;
-    let loader = workspace.repo_loader();
-    // load_at_head resolves concurrent operations by publishing a merged view.
-    // A read must instead capture one operation or refuse an unsettled store.
-    let operation = match settled_head_of(workspace.repo_path(), loader, AncestorHeads::Prune)
-        .await
-        .map_err(CoordinateResolutionError::Repository)?
-    {
-        OperationHeads::Settled(operation) => operation,
-        OperationHeads::Split(heads) => {
-            log_split(repository_path, &heads);
-            return Err(CoordinateResolutionError::Unsettled { heads });
-        }
-    };
-    loader
-        .load_at(&operation)
-        .await
-        .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))
+    repo_cache::settled_repo(repository_path).await
 }
 
 /// An index-only union for queries addressed entirely by immutable commit IDs.
@@ -2095,9 +2066,9 @@ async fn load_repo_at_head(
 pub(crate) async fn load_repo_for_history(
     repository_path: &Path,
 ) -> Result<Box<dyn jj_lib::repo::Repo>, CoordinateResolutionError> {
-    let workspace =
-        load_workspace(repository_path).map_err(CoordinateResolutionError::Repository)?;
-    let loader = workspace.repo_loader();
+    let store =
+        repo_cache::store(repository_path).map_err(CoordinateResolutionError::Repository)?;
+    let loader = store.loader();
     let mut heads = loader
         .op_heads_store()
         .get_op_heads()
@@ -2110,6 +2081,7 @@ pub(crate) async fn load_repo_for_history(
             heads.len()
         )));
     }
+    let only = heads.len() == 1;
     let mut repositories = Vec::with_capacity(heads.len());
     for head in heads {
         let operation = loader
@@ -2117,10 +2089,10 @@ pub(crate) async fn load_repo_for_history(
             .await
             .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?;
         repositories.push(
-            loader
-                .load_at(&operation)
+            store
+                .repo_at(&operation, only)
                 .await
-                .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?,
+                .map_err(CoordinateResolutionError::Repository)?,
         );
     }
     let first = repositories.remove(0);
@@ -2147,25 +2119,64 @@ fn resolve_symbol_at(
     repo: &ReadonlyRepo,
     coordinate: &str,
 ) -> Result<CommitId, CoordinateResolutionError> {
-    if let Some(conflicted) = conflicted_local_bookmark(repo, coordinate) {
-        return Err(conflicted);
+    resolve_from_view(repo.view(), coordinate)
+        .unwrap_or_else(|| resolve_with_symbol_resolver(repo, coordinate))
+}
+
+/// The part of [`resolve_symbol_at`] a bookmark view answers alone, or `None`
+/// when the answer needs the commit index or jj's own error.
+///
+/// After the conflicted-name probe and `name@remote`, a bare name goes through
+/// jj's view-only resolvers in jj's order: tag, local bookmark, then Git ref as
+/// spelled and under `refs/`. The first target present decides. A single
+/// commit is the answer jj would give; a conflicted tag or Git ref, or no
+/// target at all, is left to [`SymbolResolver`], so its errors and its commit
+/// and change-ID prefix resolution stay exactly jj's.
+fn resolve_from_view(
+    view: &jj_lib::view::View,
+    coordinate: &str,
+) -> Option<Result<CommitId, CoordinateResolutionError>> {
+    if let Some(conflicted) = conflicted_local_bookmark(view, coordinate) {
+        return Some(Err(conflicted));
     }
     if let Some((name, remote)) = coordinate.rsplit_once('@') {
         if !name.is_empty() && !remote.is_empty() {
-            let remote_ref = repo.view().get_remote_bookmark(RemoteRefSymbol {
+            let remote_ref = view.get_remote_bookmark(RemoteRefSymbol {
                 name: name.as_ref(),
                 remote: remote.as_ref(),
             });
-            return match remote_ref.target.as_resolved() {
+            return Some(match remote_ref.target.as_resolved() {
                 Some(Some(id)) => Ok(id.clone()),
                 Some(None) => Err(CoordinateResolutionError::Absent {
                     coordinate: coordinate.to_string(),
                     diagnostic: "remote bookmark is absent".to_string(),
                 }),
                 None => Err(CoordinateResolutionError::Ambiguous(coordinate.to_string())),
-            };
+            });
         }
     }
+    let qualified = format!("refs/{coordinate}");
+    let targets = [
+        view.get_local_tag(RefName::new(coordinate)),
+        view.get_local_bookmark(RefName::new(coordinate)),
+        view.get_git_ref(jj_lib::ref_name::GitRefName::new(coordinate)),
+        view.get_git_ref(jj_lib::ref_name::GitRefName::new(&qualified)),
+    ];
+    for target in targets {
+        match target.as_resolved() {
+            Some(Some(id)) => return Some(Ok(id.clone())),
+            Some(None) => continue,
+            None => return None,
+        }
+    }
+    None
+}
+
+/// jj's own [`SymbolResolver`], for what the view alone does not answer.
+fn resolve_with_symbol_resolver(
+    repo: &ReadonlyRepo,
+    coordinate: &str,
+) -> Result<CommitId, CoordinateResolutionError> {
     let extensions: &[Box<dyn SymbolResolverExtension>] = &[];
     let resolver = SymbolResolver::new(repo, extensions);
     resolver.resolve_symbol(repo, coordinate).map_err(|error| {
@@ -2188,10 +2199,10 @@ fn resolve_symbol_at(
 /// true across jj releases and cannot be confused with an unrelated failure that
 /// happens to mention the word.
 fn conflicted_local_bookmark(
-    repo: &ReadonlyRepo,
+    view: &jj_lib::view::View,
     coordinate: &str,
 ) -> Option<CoordinateResolutionError> {
-    let target = repo.view().get_local_bookmark(RefName::new(coordinate));
+    let target = view.get_local_bookmark(RefName::new(coordinate));
     if !target.has_conflict() {
         return None;
     }
@@ -2245,11 +2256,7 @@ pub async fn merge_base(
     // dedicated thread; the future this function returns stays Send.
     let repository_path = repository_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
-            .block_on(merge_base_inner(&repository_path, &left, &right))
+        futures::executor::block_on(merge_base_inner(&repository_path, &left, &right))
     })
     .await
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
@@ -2305,7 +2312,7 @@ mod tests {
     use std::io::Write as _;
     use std::process::Command;
 
-    fn command(program: &str, args: &[&str]) -> String {
+    pub(crate) fn command(program: &str, args: &[&str]) -> String {
         let output = Command::new(program).args(args).output().unwrap();
         assert!(
             output.status.success(),
@@ -2315,7 +2322,7 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
-    fn fixture() -> (tempfile::TempDir, String, String, String) {
+    pub(crate) fn fixture() -> (tempfile::TempDir, String, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
         command("git", &["-C", path, "init", "-b", "main", "-q"]);
@@ -2428,7 +2435,7 @@ mod tests {
         }
     }
 
-    fn runtime() -> tokio::runtime::Runtime {
+    pub(crate) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2478,7 +2485,7 @@ mod tests {
         })
     }
 
-    fn init_jj_store(workspace: &Path, git_repository: &Path) {
+    pub(crate) fn init_jj_store(workspace: &Path, git_repository: &Path) {
         std::fs::create_dir_all(workspace).unwrap();
         runtime().block_on(async {
             let settings = jj_settings(None).unwrap();
@@ -3255,7 +3262,8 @@ mod tests {
     /// on every jj command and so never reaches this state.
     ///
     /// Returns the temp root, the store path, and the two competing commits.
-    fn conflicted_bookmark_fixture() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    pub(crate) fn conflicted_bookmark_fixture(
+    ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         let store = dir.path().join("store");
@@ -3368,7 +3376,7 @@ mod tests {
 
     /// The operation heads as jj's own op-heads directory lists them, read
     /// independently of every function under test.
-    fn op_heads(store: &Path) -> Vec<String> {
+    pub(crate) fn op_heads(store: &Path) -> Vec<String> {
         let mut heads = std::fs::read_dir(store.join(".jj/repo/op_heads/heads"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -3403,7 +3411,7 @@ mod tests {
     /// Two concurrent operations loaded from the same settled head, each adding
     /// a commit on `parent` under its own bookmark (`left`, `right`), leaving
     /// two operation heads. Returns the two commits.
-    fn split_operations(store: &Path, parent: &str) -> (String, String) {
+    pub(crate) fn split_operations(store: &Path, parent: &str) -> (String, String) {
         runtime().block_on(async {
             let repo = load_repo_at_head(store).await.unwrap();
             let parent_id = CommitId::try_from_hex(parent).unwrap();
@@ -3948,6 +3956,117 @@ mod tests {
                 "inspection must not reconcile operation heads"
             );
         });
+    }
+
+    /// Resolution as it was before names were answered from the view: the
+    /// conflicted-name probe, `name@remote`, then jj's whole resolver.
+    fn resolve_symbol_as_jj(
+        repo: &ReadonlyRepo,
+        coordinate: &str,
+    ) -> Result<CommitId, CoordinateResolutionError> {
+        if let Some(conflicted) = conflicted_local_bookmark(repo.view(), coordinate) {
+            return Err(conflicted);
+        }
+        if let Some((name, remote)) = coordinate.rsplit_once('@') {
+            if !name.is_empty() && !remote.is_empty() {
+                let remote_ref = repo.view().get_remote_bookmark(RemoteRefSymbol {
+                    name: name.as_ref(),
+                    remote: remote.as_ref(),
+                });
+                return match remote_ref.target.as_resolved() {
+                    Some(Some(id)) => Ok(id.clone()),
+                    Some(None) => Err(CoordinateResolutionError::Absent {
+                        coordinate: coordinate.to_string(),
+                        diagnostic: "remote bookmark is absent".to_string(),
+                    }),
+                    None => Err(CoordinateResolutionError::Ambiguous(coordinate.to_string())),
+                };
+            }
+        }
+        resolve_with_symbol_resolver(repo, coordinate)
+    }
+
+    /// The view-only stage answers exactly what jj's resolver would, error
+    /// variant and diagnostic included, across every kind of name it reads
+    /// and every kind it hands back.
+    #[test]
+    fn view_resolution_agrees_with_jj_symbol_resolution() {
+        let (dir, commit, _, ambiguous) = fixture();
+        let path = dir.path().to_str().unwrap();
+        let head = command("git", &["-C", path, "rev-parse", "HEAD"]);
+        let parent = command("git", &["-C", path, "rev-parse", "HEAD~1"]);
+        let id = |hex: &str| CommitId::try_from_hex(hex).unwrap();
+        let conflicted = || RefTarget::from_legacy_form([], [id(&head), id(&parent)]);
+        runtime().block_on(async {
+            let repo = load_repo_at_head(dir.path()).await.unwrap();
+            let mut tx = repo.start_transaction();
+            let view = tx.repo_mut();
+            view.set_local_tag_target(RefName::new("v1"), RefTarget::normal(id(&parent)));
+            view.set_local_tag_target(RefName::new("ctag"), conflicted());
+            // A tag shadows a bookmark of the same name, conflicted or not.
+            view.set_local_tag_target(RefName::new("shadow"), RefTarget::normal(id(&parent)));
+            view.set_local_bookmark_target(RefName::new("shadow"), RefTarget::normal(id(&head)));
+            view.set_local_tag_target(RefName::new("cshadow"), conflicted());
+            view.set_local_bookmark_target(RefName::new("cshadow"), RefTarget::normal(id(&head)));
+            view.set_local_bookmark_target(RefName::new("cbm"), conflicted());
+            view.set_git_ref_target(
+                jj_lib::ref_name::GitRefName::new("refs/custom/x"),
+                RefTarget::normal(id(&parent)),
+            );
+            view.set_git_ref_target(jj_lib::ref_name::GitRefName::new("refs/conf"), conflicted());
+            view.set_remote_bookmark(
+                RefName::new("rb").to_remote_symbol(jj_lib::ref_name::RemoteName::new("origin")),
+                jj_lib::op_store::RemoteRef {
+                    target: conflicted(),
+                    state: jj_lib::op_store::RemoteRefState::New,
+                },
+            );
+            tx.commit("differential fixture").await.unwrap();
+        });
+        let repo = runtime().block_on(load_repo_at_head(dir.path())).unwrap();
+        let change = repo
+            .store()
+            .get_commit(&id(&commit))
+            .unwrap()
+            .change_id()
+            .reverse_hex();
+        let names = [
+            "main",
+            "feature",
+            "v1",
+            "ctag",
+            "shadow",
+            "cshadow",
+            "cbm",
+            "refs/custom/x",
+            "custom/x",
+            "refs/conf",
+            "conf",
+            "heads/main",
+            "refs/heads/main",
+            "main@origin",
+            "nope@origin",
+            "rb@origin",
+            "absent-name",
+            &commit[..12],
+            &change[..8],
+            &ambiguous,
+        ];
+        let mut answered_by_view = 0;
+        for coordinate in names {
+            if resolve_from_view(repo.view(), coordinate).is_some() {
+                answered_by_view += 1;
+            }
+            assert_eq!(
+                resolve_symbol_at(&repo, coordinate),
+                resolve_symbol_as_jj(&repo, coordinate),
+                "{coordinate}"
+            );
+        }
+        assert!(
+            answered_by_view >= 10,
+            "the view stage answered only {answered_by_view} names"
+        );
     }
 
     #[test]

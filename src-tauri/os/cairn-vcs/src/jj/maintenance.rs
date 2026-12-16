@@ -917,7 +917,11 @@ impl PreparedTruncation {
     ) -> Result<OperationLogTruncation, String> {
         let started = Instant::now();
         let deadline = deadline.min(self.first_written + PREPARED_TRUNCATION_LIFETIME);
-        self.finish_steps(deadline, phases)?;
+        let finished = self.finish_steps(deadline, phases);
+        // Whatever the head move did, the superseded operation and its index
+        // are no longer worth holding in memory.
+        crate::forget_cached_store(&self.store);
+        finished?;
         self.report.locked = started.elapsed();
         Ok(self.report.clone())
     }
@@ -1373,12 +1377,16 @@ pub fn collect_store_garbage(
         store,
         super::object_lease::RECLAMATION_PATIENCE,
     )?;
-    block_on(collect_store_garbage_inner(
+    let collected = block_on(collect_store_garbage_inner(
         store,
         op_store_newer,
         extras_newer,
         keep_refs_newer,
-    ))
+    ));
+    // The collection deletes operations and metadata a cached loader may have
+    // read; the next read reopens the store from what remains.
+    crate::forget_cached_store(store);
+    collected
 }
 
 async fn collect_store_garbage_inner(
