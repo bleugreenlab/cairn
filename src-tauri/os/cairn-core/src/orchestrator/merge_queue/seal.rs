@@ -22,10 +22,6 @@
 //! same inputs seal to the same commit ids. Sealing writes objects and moves
 //! no ref; nothing after it writes to the chain.
 
-// The merge-queue coordinator (cairn/9525) is this module's caller; until it
-// lands, only the tests reach it.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::BTreeMap;
 use std::path::Path;
 

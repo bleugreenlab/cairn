@@ -310,6 +310,7 @@ fn transition(batch: &str, generation: i64, to: BatchState) -> BatchTransition {
         reason: None,
         entries: Vec::new(),
         outbox: Vec::new(),
+        incident: None,
         now_ms: 20,
     }
 }
@@ -340,14 +341,22 @@ async fn eject(db: &LocalDb, entry_id: &str) {
 }
 
 #[tokio::test]
-async fn a_latest_ejected_entry_with_rounds_left_is_a_queue_fix() {
+async fn a_latest_ejected_entry_whose_incident_has_not_escalated_is_a_queue_fix() {
     let db = fixture().await;
     let first = check_in(&db, entry("round0", 1, 0, None)).await;
     eject(&db, &first).await;
     let second = check_in(&db, entry("round1", 2, 1, None)).await;
     eject(&db, &second).await;
-    let spent = check_in(&db, entry("spent", 3, mq::MERGE_QUEUE_FIX_ROUNDS, None)).await;
+    let spent = check_in(&db, entry("spent", 3, 2, None)).await;
     eject(&db, &spent).await;
+    // The breaker escalated the incident it was ejected under.
+    let incident = mq::open_incident(&db, "p", "[]", 3).await.unwrap();
+    mq::attach_incident(&db, std::slice::from_ref(&spent), &incident, 3)
+        .await
+        .unwrap();
+    mq::settle_incident(&db, &incident, mq::IncidentState::Escalated, 3)
+        .await
+        .unwrap();
     let old = check_in(&db, entry("reentered", 4, 0, None)).await;
     eject(&db, &old).await;
     check_in(&db, entry("reentered", 5, 1, Some(old))).await;

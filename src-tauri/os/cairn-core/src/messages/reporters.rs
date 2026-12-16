@@ -66,8 +66,17 @@ pub(crate) const UPSTREAM_SYNC: Reporter = Reporter {
     urgency_reason: "The fork's default branch is untouched and the issue already started a build, so it can wait for the thread's next turn.",
 };
 
+pub(crate) const MERGE_QUEUE: Reporter = Reporter {
+    name: "merge queue",
+    uri: "cairn://reporters/merge-queue",
+    reports: "The merge queue's operational notices to its project's `mergeQueue.noticeThread`: a head waiting on a missing platform host (renotified each `platformWait.renotify`), a head the base keeps moving under (every `staleNotify` stale requeues), a lane that cannot be placed at all, an exact-base run that cannot be filed, and recovery escalations, including the breaker's.",
+    urgency: DeliveryUrgency::Steer,
+    urgency_reason: "Each notice is a head that cannot land until someone acts.",
+};
+
 pub const ALL: &[Reporter] = &[
     MAIN_CADENCE,
+    MERGE_QUEUE,
     JJ_BRANCH_RECOVERY,
     DEFAULT_BRANCH_WATCH,
     CHILD_THREADS,

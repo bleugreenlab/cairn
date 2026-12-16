@@ -97,10 +97,18 @@ pub struct MergeQueueSettings {
     /// escalations) are sent to. Enabling the queue requires one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_thread: Option<String>,
+    /// After this many requeues of one head by stale batches, its owner is
+    /// told the base keeps moving under it.
+    #[serde(default = "default_stale_notify")]
+    pub stale_notify: u32,
 }
 
 fn default_heartbeat() -> ConfigDuration {
     ConfigDuration("1m".into())
+}
+
+fn default_stale_notify() -> u32 {
+    3
 }
 
 impl Default for MergeQueueSettings {
@@ -114,6 +122,7 @@ impl Default for MergeQueueSettings {
             coalesce_window: None,
             heartbeat: default_heartbeat(),
             notice_thread: None,
+            stale_notify: default_stale_notify(),
         }
     }
 }
@@ -263,6 +272,9 @@ impl MergeQueueSettings {
             .map_err(|error| format!("sizing: {error}"))?;
         if self.breaker.rounds == 0 {
             return Err("breaker.rounds must be at least 1".into());
+        }
+        if self.stale_notify == 0 {
+            return Err("staleNotify must be at least 1".into());
         }
         self.breaker
             .window

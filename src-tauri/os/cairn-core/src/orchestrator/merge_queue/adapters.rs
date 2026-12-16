@@ -69,6 +69,21 @@ impl MergeQueueExecution for ExecutionAdapter {
     fn room_changes(&self, orch: &Orchestrator) -> watch::Receiver<u64> {
         orch.fleet.merge_queue_room_changes()
     }
+
+    fn request_exact_base<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        project_id: &'a str,
+        base_sha: &'a str,
+        lane: &'a SealedLane,
+    ) -> BoxFuture<'a, Result<requests::ExactBaseFiling, String>> {
+        Box::pin(requests::file_merge_queue_exact_base(
+            orch,
+            project_id,
+            base_sha,
+            lane.clone(),
+        ))
+    }
 }
 
 /// Testing's promotion of landed batch observations onto main's ledger

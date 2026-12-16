@@ -13,11 +13,12 @@
 //!   transaction and immutable, or a `main_incident_fixes` row stamped by the
 //!   incident's owning thread or the operator (`issues::incident_fix`).
 //! - [`HeadOfLine::QueueFix`]: the issue's latest merge-queue entry is
-//!   `ejected` with queue-fix rounds left (tenet 1547). Check-in already
-//!   released that issue's seat, so an execution waiting on it is the repair.
-//!   This predicate is the one seam the queue-fix breaker tightens: its
-//!   escalation conjunct and the scoping to the `queue-fix` execution land in
-//!   [`queue_fix_sql`], never in a second carver.
+//!   `ejected` and the incident it was ejected under has not escalated
+//!   (tenet 1547). Check-in already released that issue's seat, so an
+//!   execution waiting on it is the repair. The bound on repairs is the
+//!   queue's breaker (`mergeQueue.breaker`), which escalates the incident; this
+//!   predicate reads only that escalation, in [`queue_fix_sql`], never a
+//!   second count.
 //!
 //! The tier is the boolean alone, so different reasons never split a band;
 //! [`HeadOfLine`] is the reason stored on the entry and shown on the queue.
@@ -26,7 +27,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
-use cairn_db::storage::merge_queue::MERGE_QUEUE_FIX_ROUNDS;
 use cairn_db::turso::Value;
 use serde::{Deserialize, Serialize};
 
@@ -184,12 +184,13 @@ pub fn stamped_sql(n: usize) -> String {
 }
 
 /// Each of `n` issues whose latest merge-queue entry was ejected with
-/// queue-fix rounds left.
+/// no escalated incident.
 pub fn queue_fix_sql(n: usize) -> String {
     format!(
         "SELECT q.issue_id, q.id, q.fix_round FROM merge_queue_entries q
           WHERE q.issue_id IN ({}) AND q.state = 'ejected'
-            AND q.fix_round < {MERGE_QUEUE_FIX_ROUNDS}
+            AND NOT EXISTS (SELECT 1 FROM merge_queue_incidents i
+                             WHERE i.id = q.incident_ref AND i.state = 'escalated')
             AND NOT EXISTS (SELECT 1 FROM merge_queue_entries n
                              WHERE n.issue_id = q.issue_id AND +n.project_id = q.project_id
                                AND (n.checked_in_at_ms > q.checked_in_at_ms

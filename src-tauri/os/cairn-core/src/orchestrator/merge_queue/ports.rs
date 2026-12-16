@@ -23,8 +23,8 @@ use super::scope::{CandidateScope, ScopedLane};
 use super::seal::CandidateRegenerator;
 use crate::config::project_settings::{MergeQueueSelection, MergeQueueSettings};
 use crate::execution::checks::requests::{
-    MergeQueueBatchSubmission, MergeQueueIsolation, MergeQueueLaneStatus, RequestedSelection,
-    SealedLane,
+    ExactBaseFiling, MergeQueueBatchSubmission, MergeQueueIsolation, MergeQueueLaneStatus,
+    RequestedSelection, SealedLane,
 };
 use crate::execution::checks_main::promotion::{
     PromotionDisposition, PromotionError, TargetReceipt,
@@ -71,12 +71,23 @@ pub trait MergeQueueExecution: Send + Sync {
 
     /// Changes whenever merge-queue room may have.
     fn room_changes(&self, orch: &Orchestrator) -> watch::Receiver<u64>;
+
+    /// File the exact base's own whole-suite run of `lane` at `base_sha`,
+    /// outside the queue's cadence, so main's exact-base evidence reads it
+    /// once it settles. Idempotent: the current attempt is joined. Answers
+    /// `Exhausted` once every bounded attempt ended without an observation.
+    fn request_exact_base<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        project_id: &'a str,
+        base_sha: &'a str,
+        lane: &'a SealedLane,
+    ) -> BoxFuture<'a, Result<ExactBaseFiling, String>>;
 }
 
 /// Records a landed batch's lane observations on main's ledger, and answers
 /// what main's own rows say at an exact base.
 pub(crate) trait MergeQueuePromotion: Send + Sync {
-    #[allow(dead_code, reason = "the queue's effect driver (2b-ii) is its caller")]
     fn promote<'a>(
         &'a self,
         orch: &'a Orchestrator,
@@ -85,7 +96,6 @@ pub(crate) trait MergeQueuePromotion: Send + Sync {
         receipt: TargetReceipt,
     ) -> BoxFuture<'a, Result<PromotionDisposition, PromotionError>>;
 
-    #[allow(dead_code, reason = "the queue's effect driver (2b-ii) is its caller")]
     fn exact_base_evidence<'a>(
         &'a self,
         orch: &'a Orchestrator,
@@ -196,7 +206,6 @@ pub trait MergeQueueOutcomeSink: Send + Sync {
 /// Builds the regenerator sealing runs a project's `landing.regenerate`
 /// rules through.
 pub(crate) trait MergeQueueRegeneration: Send + Sync {
-    #[allow(dead_code, reason = "the queue's effect driver (2b-ii) is its caller")]
     fn regenerator(
         &self,
         orch: &Orchestrator,
@@ -213,6 +222,17 @@ pub(crate) struct MergeQueuePorts {
     outcome_sink: Arc<OnceLock<Arc<dyn MergeQueueOutcomeSink>>>,
     regeneration: Arc<OnceLock<Arc<dyn MergeQueueRegeneration>>>,
     check_ins: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    base_advances: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    drivers: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+fn project_signal(signals: &Mutex<HashMap<String, Arc<Notify>>>, project_id: &str) -> Arc<Notify> {
+    signals
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(project_id.to_string())
+        .or_default()
+        .clone()
 }
 
 impl MergeQueuePorts {
@@ -238,13 +258,36 @@ impl MergeQueuePorts {
 
     /// The signal a project's driver waits on for new check-ins.
     pub(crate) fn check_in_signal(&self, project_id: &str) -> Arc<Notify> {
-        self.check_ins
+        project_signal(&self.check_ins, project_id)
+    }
+
+    /// The signal a project's driver waits on for its default branch to move.
+    pub(crate) fn base_advance_signal(&self, project_id: &str) -> Arc<Notify> {
+        project_signal(&self.base_advances, project_id)
+    }
+
+    /// Claim `project_id`'s one driver; false when one already runs.
+    pub(crate) fn begin_driver(&self, project_id: &str) -> bool {
+        self.drivers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(project_id.to_string())
-            .or_default()
-            .clone()
+            .insert(project_id.to_string())
     }
+
+    pub(crate) fn end_driver(&self, project_id: &str) {
+        self.drivers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(project_id);
+    }
+}
+
+/// Wake `project_id`'s driver: its default branch moved, so a live batch
+/// built on the old tip is stale.
+pub fn note_base_advance(orch: &Orchestrator, project_id: &str) {
+    orch.merge_queue_ports()
+        .base_advance_signal(project_id)
+        .notify_one();
 }
 
 impl Orchestrator {

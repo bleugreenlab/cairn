@@ -328,7 +328,6 @@ impl ObservationRead {
 /// What a lane's observation says, as the queue acts on it. A lane with no
 /// observation, or one whose observation does not exist, is infrastructure.
 /// The suite and platform are the observation's own.
-#[allow(dead_code, reason = "the queue's effect driver (2b-ii) is its caller")]
 pub(crate) async fn lane_verdict(
     db: &LocalDb,
     observation_id: Option<&str>,

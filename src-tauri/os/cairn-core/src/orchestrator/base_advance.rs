@@ -3202,6 +3202,8 @@ pub(crate) async fn follow_base_advance(
         );
         // A merged commit that lists live publish targets is published.
         crate::publications::note_base_advance(orch, project_id);
+        // A live merge-queue batch on the old tip is stale now.
+        crate::orchestrator::merge_queue::note_base_advance(orch, project_id);
         // The code map projects the base tree, so this merge is exactly what
         // makes the stored one describe a tree that is no longer the base.
         // A service runs its package as it stands at the base tip, so this
@@ -3577,6 +3579,9 @@ async fn reconcile_default_advance_with_budget(
         // After base synchronization recovers, the heartbeat catches a
         // missed publication.
         crate::publications::note_base_advance(orch, project_id);
+        // An advance the poll or a webhook observed stales the queue's live
+        // batches as one it landed does.
+        crate::orchestrator::merge_queue::note_base_advance(orch, project_id);
         // Search reads the default bookmark too, for the same reason.
         crate::search::sources::files::note_base_advance(
             orch,

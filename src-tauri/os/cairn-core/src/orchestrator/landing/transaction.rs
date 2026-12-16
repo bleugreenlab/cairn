@@ -890,6 +890,33 @@ pub fn pin_merge_queue_candidate(
     ))
 }
 
+/// Release batch `batch_id`'s candidate pin once the batch is settled: it
+/// landed (the default branch now holds the candidate), or it ended without
+/// publishing anything. Idempotent: an absent pin is already released.
+pub fn release_merge_queue_pin(repo_path: &str, batch_id: &str) -> Result<(), String> {
+    let pin = merge_queue_pin_ref(batch_id);
+    let output = crate::env::git()
+        .args(["update-ref", "-d", &pin])
+        .current_dir(repo_path)
+        .output()
+        .map_err(|error| format!("release {pin}: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let held = crate::env::git()
+        .args(["rev-parse", "--verify", "--quiet", &pin])
+        .current_dir(repo_path)
+        .output()
+        .map_err(|error| format!("read {pin}: {error}"))?;
+    if !held.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "release {pin}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
 /// Move a landing's bookmarks forward once origin accepted it, as `(bookmark,
 /// expected value, landing commit)`: only when every one of them still holds
 /// its expected value, so nothing that moved one since is overwritten. The

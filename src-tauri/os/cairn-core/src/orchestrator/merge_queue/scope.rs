@@ -169,8 +169,6 @@ impl ScopeConfig {
 
     /// The config `tree` carries: the default when it has none, `None` when
     /// it does not read.
-    // Sealing (seal.rs) is the caller; it is unwired until cairn/9525.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn in_tree(tree: &GitTree<'_>) -> Option<Self> {
         match tree.text(crate::config::project_source::CONFIG_REL_PATH) {
             Ok(None) => Some(Self::default()),
@@ -315,7 +313,6 @@ impl<'a> GitTree<'a> {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn text(&self, path: &str) -> Result<Option<String>, String> {
         self.side(None).text(path)
     }

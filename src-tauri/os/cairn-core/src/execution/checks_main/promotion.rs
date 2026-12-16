@@ -17,10 +17,6 @@
 //! immediate per-merge run of that lane ([`merge_deferred_by_receipt`]),
 //! leaving whole-suite coverage to a later trigger.
 
-// The merge-queue coordinator (cairn/9427) is this API's caller; until it
-// lands, only the readers and the tests reach it.
-#![allow(dead_code)]
-
 use super::*;
 use cairn_db::storage::check_promotions::{
     self, LedgerEntry, LedgerKind, LedgerWrite, StoredRevision,

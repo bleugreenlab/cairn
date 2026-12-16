@@ -183,10 +183,93 @@ pub fn plan_next(
     plan
 }
 
+/// Whether an admitted batch dispatches now or waits for more heads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    Now,
+    /// Hold the members until this time (ms), unless the batch fills first.
+    HoldUntil(i64),
+}
+
+/// Coalescing: an ordinary batch below `cap` waits up to `window` from its
+/// oldest member's first check-in, so a requeued head never waits twice. A
+/// solo head, a P0 unblock or recovery batch, a full batch, or no window
+/// dispatches at once.
+pub fn dispatch(
+    admission: &Admission,
+    members: &[&QueueEntry],
+    cap: u32,
+    now_ms: i64,
+    window: Option<std::time::Duration>,
+) -> Dispatch {
+    let Some(window) = window else {
+        return Dispatch::Now;
+    };
+    if admission.solo.is_some()
+        || admission.purpose != BatchPurpose::Ordinary
+        || members.len() >= cap as usize
+    {
+        return Dispatch::Now;
+    }
+    let Some(oldest) = members.iter().map(|m| m.first_checked_in_at_ms).min() else {
+        return Dispatch::Now;
+    };
+    let until = oldest.saturating_add(i64::try_from(window.as_millis()).unwrap_or(i64::MAX));
+    if now_ms >= until {
+        Dispatch::Now
+    } else {
+        Dispatch::HoldUntil(until)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::project_settings::MergeQueueLaneRole;
+
+    #[test]
+    fn a_batch_below_its_cap_holds_for_the_window_from_its_oldest_first_check_in() {
+        let window = Some(std::time::Duration::from_secs(60));
+        let mut requeued = entry("old", EntryPriority::Ordinary, 500);
+        requeued.first_checked_in_at_ms = 100;
+        let fresh = entry("new", EntryPriority::Ordinary, 200);
+        let members = [&requeued, &fresh];
+        let ordinary = Admission {
+            pool: Pool::H,
+            purpose: BatchPurpose::Ordinary,
+            members: vec!["old".into(), "new".into()],
+            solo: None,
+        };
+        assert_eq!(
+            dispatch(&ordinary, &members, 4, 1_000, window),
+            Dispatch::HoldUntil(60_100)
+        );
+        assert_eq!(
+            dispatch(&ordinary, &members, 4, 60_100, window),
+            Dispatch::Now
+        );
+        assert_eq!(
+            dispatch(&ordinary, &members, 2, 1_000, window),
+            Dispatch::Now
+        );
+        assert_eq!(dispatch(&ordinary, &members, 4, 1_000, None), Dispatch::Now);
+        let solo = Admission {
+            solo: Some(SoloReason::HighRisk),
+            ..ordinary.clone()
+        };
+        assert_eq!(dispatch(&solo, &members, 4, 1_000, window), Dispatch::Now);
+        for purpose in [
+            BatchPurpose::MainRedFix,
+            BatchPurpose::Survivor,
+            BatchPurpose::RecoveryProbe,
+        ] {
+            let other = Admission {
+                purpose,
+                ..ordinary.clone()
+            };
+            assert_eq!(dispatch(&other, &members, 4, 1_000, window), Dispatch::Now);
+        }
+    }
 
     fn entry(id: &str, priority: EntryPriority, at: i64) -> QueueEntry {
         QueueEntry {
@@ -217,6 +300,8 @@ mod tests {
             wait: None,
             wait_since_ms: None,
             wait_notified_ms: None,
+            incident_ref: None,
+            wait_base_sha: None,
         }
     }
 

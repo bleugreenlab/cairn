@@ -64,7 +64,6 @@ pub(crate) async fn read_gate(db: &LocalDb, project_id: &str) -> PolicyGate {
 /// The gate, and on a refusal every active entry stands policy-blocked: none
 /// is withdrawn, and each keeps its frozen authorization for when the policy
 /// opens again.
-#[allow(dead_code, reason = "the queue's effect driver (2b-ii) is its caller")]
 pub(crate) async fn guard(db: &LocalDb, project_id: &str, now_ms: i64) -> PolicyGate {
     let gate = read_gate(db, project_id).await;
     if let PolicyGate::Refused(reason) = &gate {

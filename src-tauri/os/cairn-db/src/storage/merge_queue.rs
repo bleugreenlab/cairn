@@ -49,11 +49,6 @@ text_enum!(
     }
 );
 
-/// How many queue-fix rounds an ejected head gets before the breaker stops
-/// repairing it (tenet 1547). An ejected entry whose `fix_round` is below this
-/// still has a repair owed, which the run queue's head-of-line tier reads.
-pub const MERGE_QUEUE_FIX_ROUNDS: i64 = 2;
-
 impl EntryPriority {
     /// Lower is admitted first.
     pub fn rank(self) -> u8 {
@@ -115,6 +110,11 @@ text_enum!(
         IdentifierRules => "identifier_rules",
         /// Held for the coalescing window to gather a fuller batch.
         Coalescing => "coalescing",
+        /// Backing off after its batch lost lanes to infrastructure.
+        Infrastructure => "infrastructure",
+        /// Its batch's red is already on the base (`wait_base_sha`); it waits
+        /// for the base to move.
+        BaseRed => "base_red",
     }
 );
 
@@ -282,13 +282,18 @@ pub struct QueueEntry {
     pub wait_since_ms: Option<i64>,
     /// When the wait's owner was last told of it.
     pub wait_notified_ms: Option<i64>,
+    /// The incident the entry was ejected under, or its fix re-entry
+    /// inherited.
+    pub incident_ref: Option<String>,
+    /// The base a `base_red` wait holds the entry off.
+    pub wait_base_sha: Option<String>,
 }
 
 const ENTRY_COLUMNS: &str = "id, project_id, issue_id, branch, head_sha, authorization_ref, \
      priority, risk_tier, risk_reason, scope_json, evaluated_base_sha, quarantine_ref, \
      reentry_of, fix_round, checked_in_at_ms, first_checked_in_at_ms, state, state_reason, \
      state_since_ms, owner_batch_id, publication_id, execution_id, node_id, submission_id, \
-     wait, wait_since_ms, wait_notified_ms";
+     wait, wait_since_ms, wait_notified_ms, incident_ref, wait_base_sha";
 
 fn map_entry(row: &turso::Row) -> DbResult<QueueEntry> {
     Ok(QueueEntry {
@@ -322,6 +327,8 @@ fn map_entry(row: &turso::Row) -> DbResult<QueueEntry> {
             .transpose()?,
         wait_since_ms: row.opt_i64(25)?,
         wait_notified_ms: row.opt_i64(26)?,
+        incident_ref: row.opt_text(27)?,
+        wait_base_sha: row.opt_text(28)?,
     })
 }
 
@@ -480,8 +487,38 @@ pub struct BatchTransition {
     /// batch and currently batched.
     pub entries: Vec<(String, EntryDisposition)>,
     pub outbox: Vec<NewOutboxItem>,
+    /// The breaker bookkeeping the decision owes, committed with it.
+    pub incident: Option<IncidentUpdate>,
     pub now_ms: i64,
 }
+
+/// What a recovery decision does to its incident, applied in the transaction
+/// of the batch transition that carries the decision, so a lost or replayed
+/// decision never counts a round, escalates or attaches twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentUpdate {
+    pub incident_id: String,
+    /// Fix rounds to count, each through the breaker window.
+    pub rounds: u32,
+    pub window_ms: i64,
+    /// Settle the incident escalated.
+    pub escalate: bool,
+    /// Entries ejected under the incident, which their fix re-entries
+    /// inherit.
+    pub attach: Vec<String>,
+}
+
+const INCIDENT_ROUND_SQL: &str = "UPDATE merge_queue_incidents SET \
+     rounds = CASE WHEN window_started_ms IS NULL OR ?1 - window_started_ms > ?3 \
+                   THEN 1 ELSE rounds + 1 END, \
+     window_started_ms = CASE WHEN window_started_ms IS NULL OR ?1 - window_started_ms > ?3 \
+                   THEN ?1 ELSE window_started_ms END, \
+     updated_ms = ?1 \
+     WHERE id = ?2 AND state = 'open'";
+
+const INCIDENT_SETTLE_SQL: &str = "UPDATE merge_queue_incidents SET state = ?1, updated_ms = ?2, \
+     escalated_at_ms = CASE WHEN ?1 = 'escalated' THEN ?2 ELSE escalated_at_ms END \
+     WHERE id = ?3 AND state = 'open'";
 
 /// How a fenced write ended. Every variant but `Applied` changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -699,7 +736,7 @@ async fn set_entry_state_conn(
         .execute(
             "UPDATE merge_queue_entries SET state = ?1, owner_batch_id = ?2, state_reason = ?3, \
              state_since_ms = ?4, updated_ms = ?4, wait = NULL, wait_since_ms = NULL, \
-             wait_notified_ms = NULL \
+             wait_notified_ms = NULL, wait_base_sha = NULL \
              WHERE id = ?5 AND state = ?6 AND owner_batch_id IS ?7",
             vec![
                 text(to.as_str()),
@@ -1446,6 +1483,42 @@ pub async fn transition_batch(db: &LocalDb, transition: &BatchTransition) -> DbR
             for item in &t.outbox {
                 enqueue_outbox_conn(conn, &batch.project_id, item, t.now_ms).await?;
             }
+            if let Some(update) = &t.incident {
+                for _ in 0..update.rounds {
+                    conn.execute(
+                        INCIDENT_ROUND_SQL,
+                        vec![
+                            Value::Integer(t.now_ms),
+                            text(&update.incident_id),
+                            Value::Integer(update.window_ms),
+                        ],
+                    )
+                    .await?;
+                }
+                if update.escalate {
+                    conn.execute(
+                        INCIDENT_SETTLE_SQL,
+                        vec![
+                            text(IncidentState::Escalated.as_str()),
+                            Value::Integer(t.now_ms),
+                            text(&update.incident_id),
+                        ],
+                    )
+                    .await?;
+                }
+                for entry_id in &update.attach {
+                    conn.execute(
+                        "UPDATE merge_queue_entries SET incident_ref = ?1, updated_ms = ?2 \
+                         WHERE id = ?3",
+                        vec![
+                            text(&update.incident_id),
+                            Value::Integer(t.now_ms),
+                            text(entry_id),
+                        ],
+                    )
+                    .await?;
+                }
+            }
             Ok(Fenced::Applied { generation })
         })
     })
@@ -1765,19 +1838,22 @@ pub async fn set_batch_cap(db: &LocalDb, project_id: &str, cap: i64, now_ms: i64
     Ok(())
 }
 
-/// Put an active entry in `wait`, or take it out of any with `None`. A change
-/// starts the wait's clock, clears its last notice, and appends an entry event
-/// naming the wait; setting the wait it already stands in changes nothing.
-/// False when the entry is unknown or no longer active.
+/// Put an active entry in `wait`, or take it out of any with `None`.
+/// `base_sha` is the base a `base_red` wait holds it off, and is cleared with
+/// any other wait. A change starts the wait's clock, clears its last notice,
+/// and appends an entry event naming the wait; setting the wait (and base) it
+/// already stands in changes nothing. False when the entry is unknown or no
+/// longer active.
 pub async fn set_entry_wait(
     db: &LocalDb,
     entry_id: &str,
     wait: Option<EntryWait>,
+    base_sha: Option<&str>,
     now_ms: i64,
 ) -> DbResult<bool> {
-    let entry_id = entry_id.to_string();
+    let (entry_id, base_sha) = (entry_id.to_string(), base_sha.map(str::to_string));
     db.write(move |conn| {
-        let entry_id = entry_id.clone();
+        let (entry_id, base_sha) = (entry_id.clone(), base_sha.clone());
         Box::pin(async move {
             let Some(entry) = entry_conn(conn, &entry_id).await? else {
                 return Ok(false);
@@ -1785,7 +1861,7 @@ pub async fn set_entry_wait(
             if !entry.state.is_active() {
                 return Ok(false);
             }
-            set_entry_wait_conn(conn, &entry, wait, now_ms).await?;
+            set_entry_wait_conn(conn, &entry, wait, base_sha.as_deref(), now_ms).await?;
             Ok(true)
         })
     })
@@ -1796,19 +1872,21 @@ async fn set_entry_wait_conn(
     conn: &TrackedConnection,
     entry: &QueueEntry,
     wait: Option<EntryWait>,
+    base_sha: Option<&str>,
     now_ms: i64,
 ) -> DbResult<()> {
-    if entry.wait == wait {
+    if entry.wait == wait && entry.wait_base_sha.as_deref() == base_sha {
         return Ok(());
     }
     conn.execute(
         "UPDATE merge_queue_entries SET wait = ?1, wait_since_ms = ?2, wait_notified_ms = NULL, \
-         updated_ms = ?3 WHERE id = ?4",
+         updated_ms = ?3, wait_base_sha = ?5 WHERE id = ?4",
         vec![
             opt_text(wait.map(EntryWait::as_str)),
             wait.map_or(Value::Null, |_| Value::Integer(now_ms)),
             Value::Integer(now_ms),
             text(&entry.id),
+            opt_text(base_sha),
         ],
     )
     .await?;
@@ -1853,12 +1931,223 @@ pub async fn mark_policy_blocked(db: &LocalDb, project_id: &str, now_ms: i64) ->
             let mut moved = 0;
             for entry in entries {
                 if entry.wait != Some(EntryWait::PolicyBlocked) {
-                    set_entry_wait_conn(conn, &entry, Some(EntryWait::PolicyBlocked), now_ms)
+                    set_entry_wait_conn(conn, &entry, Some(EntryWait::PolicyBlocked), None, now_ms)
                         .await?;
                     moved += 1;
                 }
             }
             Ok(moved)
+        })
+    })
+    .await
+}
+
+/// Eject a queued entry at `expected_head` before any batch holds it, owing
+/// `outbox` (its `confirmed_ejection`) in the same transaction. A queued head
+/// is ejected only on a contrast it carries alone: its own head conflicts
+/// with the exact base, or its own commit breaks a bound-identifier rule
+/// against it. `reason` is recorded as the entry's state reason. False, with
+/// nothing written, when the entry is unknown, no longer queued or at another
+/// head.
+pub async fn eject_queued(
+    db: &LocalDb,
+    entry_id: &str,
+    expected_head: &str,
+    reason: &str,
+    outbox: &NewOutboxItem,
+    now_ms: i64,
+) -> DbResult<bool> {
+    if outbox.kind != CONFIRMED_EJECTION || outbox.subject_id != entry_id {
+        return Err(DbError::internal(format!(
+            "ejecting queued entry {entry_id} owes only its own confirmed ejection, not a {} of {}",
+            outbox.kind, outbox.subject_id
+        )));
+    }
+    let (entry_id, expected_head, reason, outbox) = (
+        entry_id.to_string(),
+        expected_head.to_string(),
+        reason.to_string(),
+        outbox.clone(),
+    );
+    db.write(move |conn| {
+        let (entry_id, expected_head, reason, outbox) = (
+            entry_id.clone(),
+            expected_head.clone(),
+            reason.clone(),
+            outbox.clone(),
+        );
+        Box::pin(async move {
+            let Some(entry) = entry_conn(conn, &entry_id).await? else {
+                return Ok(false);
+            };
+            if entry.state != EntryState::Queued || entry.head_sha != expected_head {
+                return Ok(false);
+            }
+            set_entry_state_conn(
+                conn,
+                &entry,
+                EntryState::Ejected,
+                None,
+                Some(&reason),
+                now_ms,
+            )
+            .await?;
+            enqueue_outbox_conn(conn, &entry.project_id, &outbox, now_ms).await?;
+            Ok(true)
+        })
+    })
+    .await
+}
+
+/// Record the scope a queued entry's head classified to (a
+/// `CandidateScope`'s JSON). False when the entry is unknown or not queued.
+pub async fn set_entry_scope(
+    db: &LocalDb,
+    entry_id: &str,
+    scope_json: &str,
+    now_ms: i64,
+) -> DbResult<bool> {
+    let changed = db
+        .execute(
+            "UPDATE merge_queue_entries SET scope_json = ?1, updated_ms = ?2 \
+             WHERE id = ?3 AND state = 'queued'",
+            vec![text(scope_json), Value::Integer(now_ms), text(entry_id)],
+        )
+        .await?;
+    Ok(changed == 1)
+}
+
+/// Every batch started under `parent_id`, live or finished, oldest first.
+pub async fn child_batches(db: &LocalDb, parent_id: &str) -> DbResult<Vec<QueueBatch>> {
+    db.query_all(
+        format!(
+            "SELECT {BATCH_COLUMNS} FROM merge_queue_batches WHERE parent_batch_id = ?1 \
+             ORDER BY created_at_ms, id"
+        ),
+        vec![text(parent_id)],
+        map_batch,
+    )
+    .await
+}
+
+/// `project_id`'s outbox items due at `now_ms` that may deliver now, oldest
+/// first. `phases` orders a batch's follow-ups by kind: an item whose kind
+/// has a phase is held back while an undelivered item of a lower phase names
+/// the same `batchId`. Both filters apply before `limit`, so another
+/// project's backlog or held-back follow-ups never fill the page.
+pub async fn due_outbox_for(
+    db: &LocalDb,
+    project_id: &str,
+    now_ms: i64,
+    limit: usize,
+    phases: &[(&str, i64)],
+) -> DbResult<Vec<OutboxItem>> {
+    let mut params = vec![
+        text(project_id),
+        Value::Integer(now_ms),
+        Value::Integer(super::sql_limit(Some(limit))),
+    ];
+    let phase_of = |alias: &str| {
+        if phases.is_empty() {
+            return "NULL".to_string();
+        }
+        let arms: String = (0..phases.len())
+            .map(|i| format!(" WHEN ?{} THEN ?{}", 4 + 2 * i, 5 + 2 * i))
+            .collect();
+        format!("(CASE {alias}.kind{arms} END)")
+    };
+    for (kind, phase) in phases {
+        params.push(text(kind));
+        params.push(Value::Integer(*phase));
+    }
+    db.query_all(
+        format!(
+            "SELECT o.id, o.project_id, o.dedupe_key, o.kind, o.subject_id, o.payload_json, \
+                    o.attempts \
+               FROM merge_queue_outbox o \
+              WHERE o.project_id = ?1 AND o.delivered_at_ms IS NULL AND o.next_attempt_ms <= ?2 \
+                AND NOT EXISTS (SELECT 1 FROM merge_queue_outbox e \
+                                 WHERE e.project_id = o.project_id AND e.delivered_at_ms IS NULL \
+                                   AND e.id <> o.id \
+                                   AND json_extract(e.payload_json, '$.batchId') = \
+                                       json_extract(o.payload_json, '$.batchId') \
+                                   AND {} < {}) \
+              ORDER BY o.next_attempt_ms, o.id LIMIT ?3",
+            phase_of("e"),
+            phase_of("o")
+        ),
+        params,
+        |row| {
+            Ok(OutboxItem {
+                id: row.i64(0)?,
+                project_id: row.text(1)?,
+                dedupe_key: row.text(2)?,
+                kind: row.text(3)?,
+                subject_id: row.text(4)?,
+                payload_json: row.text(5)?,
+                attempts: row.i64(6)?,
+            })
+        },
+    )
+    .await
+}
+
+/// One time a batch handed an entry back to the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requeue {
+    pub batch_id: String,
+    /// The reason the batch ended with, when it has ended.
+    pub batch_reason: Option<String>,
+    pub at_ms: i64,
+}
+
+/// Every time a batch requeued `entry_id`, oldest first, with the reason that
+/// batch ended with: the entry's `batched → queued` events, whose reason is
+/// the batch, joined to that batch's terminal event.
+pub async fn requeue_history(db: &LocalDb, entry_id: &str) -> DbResult<Vec<Requeue>> {
+    db.query_all(
+        "SELECT e.reason, \
+                (SELECT b.reason FROM merge_queue_events b \
+                  WHERE b.subject_kind = 'batch' AND b.subject_id = e.reason \
+                    AND b.to_state IN ('landed', 'ejected', 'aborted') \
+                  ORDER BY b.id DESC LIMIT 1), \
+                e.at_ms \
+           FROM merge_queue_events e \
+          WHERE e.subject_kind = 'entry' AND e.subject_id = ?1 \
+            AND e.from_state = 'batched' AND e.to_state = 'queued' AND e.reason IS NOT NULL \
+          ORDER BY e.id",
+        vec![text(entry_id)],
+        |row| {
+            Ok(Requeue {
+                batch_id: row.text(0)?,
+                batch_reason: row.opt_text(1)?,
+                at_ms: row.i64(2)?,
+            })
+        },
+    )
+    .await
+}
+
+/// Record that `entry_ids` were ejected under (or inherit) `incident_id`.
+pub async fn attach_incident(
+    db: &LocalDb,
+    entry_ids: &[String],
+    incident_id: &str,
+    now_ms: i64,
+) -> DbResult<()> {
+    let (entry_ids, incident_id) = (entry_ids.to_vec(), incident_id.to_string());
+    db.write(move |conn| {
+        let (entry_ids, incident_id) = (entry_ids.clone(), incident_id.clone());
+        Box::pin(async move {
+            for entry_id in &entry_ids {
+                conn.execute(
+                    "UPDATE merge_queue_entries SET incident_ref = ?1, updated_ms = ?2 \
+                     WHERE id = ?3",
+                    vec![text(&incident_id), Value::Integer(now_ms), text(entry_id)],
+                )
+                .await?;
+            }
+            Ok(())
         })
     })
     .await
@@ -1893,10 +2182,15 @@ pub struct QueueIncident {
     pub state: IncidentState,
     pub escalated_at_ms: Option<i64>,
     pub updated_ms: i64,
+    /// The tentative attribution: entries the red was matched to, with the
+    /// identities that matched them.
+    pub suspects_json: Option<String>,
+    /// When the breaker's current window of rounds began.
+    pub window_started_ms: Option<i64>,
 }
 
-const INCIDENT_COLUMNS: &str =
-    "id, project_id, signature_json, opened_at_ms, rounds, state, escalated_at_ms, updated_ms";
+const INCIDENT_COLUMNS: &str = "id, project_id, signature_json, opened_at_ms, rounds, state, \
+     escalated_at_ms, updated_ms, suspects_json, window_started_ms";
 
 fn map_incident(row: &turso::Row) -> DbResult<QueueIncident> {
     Ok(QueueIncident {
@@ -1908,6 +2202,8 @@ fn map_incident(row: &turso::Row) -> DbResult<QueueIncident> {
         state: IncidentState::parse(&row.text(5)?)?,
         escalated_at_ms: row.opt_i64(6)?,
         updated_ms: row.i64(7)?,
+        suspects_json: row.opt_text(8)?,
+        window_started_ms: row.opt_i64(9)?,
     })
 }
 
@@ -1955,11 +2251,35 @@ pub async fn open_incidents(db: &LocalDb, project_id: &str) -> DbResult<Vec<Queu
     .await
 }
 
+/// Rewrite an open incident's tentative attribution. False when the incident
+/// is unknown or closed.
+pub async fn set_incident_suspects(
+    db: &LocalDb,
+    incident_id: &str,
+    suspects_json: &str,
+    now_ms: i64,
+) -> DbResult<bool> {
+    let changed = db
+        .execute(
+            "UPDATE merge_queue_incidents SET suspects_json = ?1, updated_ms = ?2 \
+             WHERE id = ?3 AND state = 'open'",
+            vec![
+                text(suspects_json),
+                Value::Integer(now_ms),
+                text(incident_id),
+            ],
+        )
+        .await?;
+    Ok(changed == 1)
+}
+
 /// Count one more fix round on an open incident and return the new count, or
-/// `None` when the incident is unknown or no longer open.
+/// `None` when the incident is unknown or no longer open. A round more than
+/// `window_ms` after the current window began starts a new window, at one.
 pub async fn record_incident_round(
     db: &LocalDb,
     incident_id: &str,
+    window_ms: i64,
     now_ms: i64,
 ) -> DbResult<Option<i64>> {
     let incident_id = incident_id.to_string();
@@ -1968,9 +2288,12 @@ pub async fn record_incident_round(
         Box::pin(async move {
             let changed = conn
                 .execute(
-                    "UPDATE merge_queue_incidents SET rounds = rounds + 1, updated_ms = ?1 \
-                     WHERE id = ?2 AND state = 'open'",
-                    vec![Value::Integer(now_ms), text(&incident_id)],
+                    INCIDENT_ROUND_SQL,
+                    vec![
+                        Value::Integer(now_ms),
+                        text(&incident_id),
+                        Value::Integer(window_ms),
+                    ],
                 )
                 .await?;
             if changed != 1 {
@@ -2003,9 +2326,7 @@ pub async fn settle_incident(
     }
     let changed = db
         .execute(
-            "UPDATE merge_queue_incidents SET state = ?1, updated_ms = ?2, \
-             escalated_at_ms = CASE WHEN ?1 = 'escalated' THEN ?2 ELSE escalated_at_ms END \
-             WHERE id = ?3 AND state = 'open'",
+            INCIDENT_SETTLE_SQL,
             vec![text(to.as_str()), Value::Integer(now_ms), text(incident_id)],
         )
         .await?;
@@ -2074,6 +2395,7 @@ mod tests {
             reason: None,
             entries: Vec::new(),
             outbox: Vec::new(),
+            incident: None,
             now_ms: 20,
         }
     }
@@ -2835,13 +3157,13 @@ mod tests {
         assert_eq!(stored.submission_id.as_deref(), Some("sub-1"));
 
         assert!(
-            set_entry_wait(&db, &a, Some(EntryWait::AwaitingPlatform), 5)
+            set_entry_wait(&db, &a, Some(EntryWait::AwaitingPlatform), None, 5)
                 .await
                 .unwrap()
         );
         // The same wait again neither restarts its clock nor adds an event.
         assert!(
-            set_entry_wait(&db, &a, Some(EntryWait::AwaitingPlatform), 9)
+            set_entry_wait(&db, &a, Some(EntryWait::AwaitingPlatform), None, 9)
                 .await
                 .unwrap()
         );
@@ -2911,8 +3233,33 @@ mod tests {
         let id = open_incident(&db, "project", r#"{"test":"t"}"#, 1)
             .await
             .unwrap();
-        assert_eq!(record_incident_round(&db, &id, 2).await.unwrap(), Some(1));
-        assert_eq!(record_incident_round(&db, &id, 3).await.unwrap(), Some(2));
+        let window = 100;
+        assert_eq!(
+            record_incident_round(&db, &id, window, 2).await.unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            record_incident_round(&db, &id, window, 3).await.unwrap(),
+            Some(2)
+        );
+        // A round past the window starts a new one.
+        assert_eq!(
+            record_incident_round(&db, &id, window, 200).await.unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            record_incident_round(&db, &id, window, 201).await.unwrap(),
+            Some(2)
+        );
+        let open = get_incident(&db, &id).await.unwrap().unwrap();
+        assert_eq!(open.window_started_ms, Some(200));
+        assert!(set_incident_suspects(&db, &id, r#"[{"entry":"a"}]"#, 202)
+            .await
+            .unwrap());
+        assert_eq!(
+            get_incident(&db, &id).await.unwrap().unwrap().suspects_json,
+            Some(r#"[{"entry":"a"}]"#.to_string())
+        );
         assert_eq!(open_incidents(&db, "project").await.unwrap().len(), 1);
         assert!(settle_incident(&db, &id, IncidentState::Escalated, 4)
             .await
@@ -2920,12 +3267,272 @@ mod tests {
         assert!(!settle_incident(&db, &id, IncidentState::Resolved, 5)
             .await
             .unwrap());
-        assert_eq!(record_incident_round(&db, &id, 6).await.unwrap(), None);
+        assert_eq!(
+            record_incident_round(&db, &id, window, 6).await.unwrap(),
+            None
+        );
+        assert!(!set_incident_suspects(&db, &id, "[]", 7).await.unwrap());
         let settled = get_incident(&db, &id).await.unwrap().unwrap();
         assert_eq!(
             (settled.rounds, settled.state, settled.escalated_at_ms),
             (2, IncidentState::Escalated, Some(4))
         );
         assert!(open_incidents(&db, "project").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_queued_head_is_ejected_once_owing_only_its_own_confirmed_ejection() {
+        let db = db().await;
+        let a = inserted(&db, entry("a", "ha", 1)).await;
+        let owed = confirmed_ejection(&a);
+        let mut other = owed.clone();
+        other.kind = ABORT_BATCH.into();
+        assert!(
+            eject_queued(&db, &a, "ha", "merge_conflict:base", &other, 5)
+                .await
+                .is_err()
+        );
+        assert!(
+            !eject_queued(&db, &a, "moved", "merge_conflict:base", &owed, 5)
+                .await
+                .unwrap(),
+            "a head that moved is not the one judged"
+        );
+        assert!(eject_queued(&db, &a, "ha", "merge_conflict:base", &owed, 5)
+            .await
+            .unwrap());
+        assert!(
+            !eject_queued(&db, &a, "ha", "merge_conflict:base", &owed, 6)
+                .await
+                .unwrap()
+        );
+        let ejected = get_entry(&db, &a).await.unwrap().unwrap();
+        assert_eq!(
+            (ejected.state, ejected.state_reason.as_deref()),
+            (EntryState::Ejected, Some("merge_conflict:base"))
+        );
+        let kinds: Vec<String> = due_outbox(&db, 100, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|item| item.kind)
+            .collect();
+        assert_eq!(kinds, vec![CONFIRMED_EJECTION.to_string()]);
+
+        attach_incident(&db, std::slice::from_ref(&a), "incident-1", 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_entry(&db, &a).await.unwrap().unwrap().incident_ref,
+            Some("incident-1".to_string())
+        );
+    }
+
+    async fn wait_of(
+        db: &LocalDb,
+        entry_id: &str,
+    ) -> (Option<EntryWait>, Option<String>, Option<i64>) {
+        let entry = get_entry(db, entry_id).await.unwrap().unwrap();
+        (entry.wait, entry.wait_base_sha, entry.wait_since_ms)
+    }
+
+    #[tokio::test]
+    async fn a_base_red_wait_keeps_its_base_until_the_wait_or_state_changes() {
+        let db = db().await;
+        let a = inserted(&db, entry("a", "ha", 1)).await;
+        set_entry_wait(&db, &a, Some(EntryWait::BaseRed), Some("b1"), 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_of(&db, &a).await,
+            (Some(EntryWait::BaseRed), Some("b1".into()), Some(5))
+        );
+        set_entry_wait(&db, &a, Some(EntryWait::BaseRed), Some("b2"), 6)
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_of(&db, &a).await,
+            (Some(EntryWait::BaseRed), Some("b2".into()), Some(6))
+        );
+        set_entry_wait(&db, &a, Some(EntryWait::Infrastructure), None, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_of(&db, &a).await,
+            (Some(EntryWait::Infrastructure), None, Some(7))
+        );
+        set_entry_wait(&db, &a, Some(EntryWait::BaseRed), Some("b3"), 8)
+            .await
+            .unwrap();
+        created(&db, ordinary(vec![a.clone()])).await;
+        assert_eq!(wait_of(&db, &a).await, (None, None, None));
+    }
+
+    fn outbox(key: &str, kind: &str, batch: Option<&str>) -> NewOutboxItem {
+        NewOutboxItem {
+            dedupe_key: key.into(),
+            kind: kind.into(),
+            subject_id: key.into(),
+            payload_json: match batch {
+                Some(batch) => format!(r#"{{"batchId":"{batch}"}}"#),
+                None => "{}".into(),
+            },
+        }
+    }
+
+    /// Another project's backlog and a batch's held-back follow-ups never
+    /// fill the page: eligibility applies before the limit.
+    #[tokio::test]
+    async fn the_due_page_holds_only_this_projects_deliverable_rows() {
+        let db = db().await;
+        db.execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) \
+             VALUES ('other', 'default', 'Other', 'other', '/tmp/other', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        for i in 0..40 {
+            let item = outbox(&format!("other-{i}"), "notice", None);
+            enqueue_outbox(&db, "other", &item, 1).await.unwrap();
+        }
+        // A promotion not yet due holds back the batch's receipts.
+        let promote = outbox("promote:b", "promote", Some("b"));
+        enqueue_outbox(&db, "project", &promote, 1).await.unwrap();
+        defer_outbox(
+            &db,
+            due_outbox(&db, 2, 100)
+                .await
+                .unwrap()
+                .iter()
+                .find(|item| item.dedupe_key == "promote:b")
+                .unwrap()
+                .id,
+            "busy",
+            1_000,
+        )
+        .await
+        .unwrap();
+        for i in 0..40 {
+            let item = outbox(&format!("accepted-{i}"), "accepted_receipt", Some("b"));
+            enqueue_outbox(&db, "project", &item, 2).await.unwrap();
+        }
+        enqueue_outbox(&db, "project", &outbox("note", "notice", None), 3)
+            .await
+            .unwrap();
+        let phases = [("promote", 0), ("accepted_receipt", 2)];
+        let keys = |items: Vec<OutboxItem>| -> Vec<String> {
+            items.into_iter().map(|item| item.dedupe_key).collect()
+        };
+        assert_eq!(
+            keys(
+                due_outbox_for(&db, "project", 10, 32, &phases)
+                    .await
+                    .unwrap()
+            ),
+            vec!["note".to_string()]
+        );
+        // Once the promotion is due it is in the page, and still holds the
+        // receipts back.
+        assert_eq!(
+            keys(
+                due_outbox_for(&db, "project", 1_000, 32, &phases)
+                    .await
+                    .unwrap()
+            ),
+            vec!["note".to_string(), "promote:b".to_string()]
+        );
+        mark_outbox_delivered_by_key(&db, "project", "promote:b", 1_001)
+            .await
+            .unwrap();
+        assert_eq!(
+            due_outbox_for(&db, "project", 1_001, 32, &phases)
+                .await
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+
+    /// A decision's breaker bookkeeping commits only with its transition: a
+    /// transition that loses its fence counts, escalates and attaches nothing.
+    #[tokio::test]
+    async fn breaker_bookkeeping_commits_only_with_its_transition() {
+        let db = db().await;
+        let a = inserted(&db, entry("a", "ha", 1)).await;
+        let incident = open_incident(&db, "project", "[]", 1).await.unwrap();
+        let batch = created(&db, ordinary(vec![a.clone()])).await;
+        let generation = run(&db, &batch).await;
+        let mut eject = transition(&batch, generation, BatchState::Ejected);
+        eject.entries = vec![(a.clone(), EntryDisposition::Ejected)];
+        eject.incident = Some(IncidentUpdate {
+            incident_id: incident.clone(),
+            rounds: 2,
+            window_ms: 1_000,
+            escalate: true,
+            attach: vec![a.clone()],
+        });
+        let mut lost = eject.clone();
+        lost.expected_generation = generation - 1;
+        assert!(matches!(
+            transition_batch(&db, &lost).await.unwrap(),
+            Fenced::Lost { .. }
+        ));
+        let untouched = get_incident(&db, &incident).await.unwrap().unwrap();
+        assert_eq!(
+            (untouched.rounds, untouched.state),
+            (0, IncidentState::Open)
+        );
+        assert_eq!(
+            get_entry(&db, &a).await.unwrap().unwrap().incident_ref,
+            None
+        );
+
+        assert!(matches!(
+            transition_batch(&db, &eject).await.unwrap(),
+            Fenced::Applied { .. }
+        ));
+        let settled = get_incident(&db, &incident).await.unwrap().unwrap();
+        assert_eq!(
+            (settled.rounds, settled.state),
+            (2, IncidentState::Escalated)
+        );
+        assert_eq!(
+            get_entry(&db, &a).await.unwrap().unwrap().incident_ref,
+            Some(incident)
+        );
+    }
+
+    #[tokio::test]
+    async fn requeue_history_names_each_batch_and_the_reason_it_ended_with() {
+        let db = db().await;
+        let a = inserted(&db, entry("a", "ha", 1)).await;
+        let mut batches = Vec::new();
+        for reason in ["stale", "infrastructure:lost"] {
+            let batch = created(&db, ordinary(vec![a.clone()])).await;
+            let mut abort = transition(&batch, 0, BatchState::Aborted);
+            abort.reason = Some(reason.into());
+            abort.entries = vec![(a.clone(), EntryDisposition::Requeued)];
+            assert_eq!(
+                transition_batch(&db, &abort).await.unwrap(),
+                Fenced::Applied { generation: 1 }
+            );
+            batches.push(batch);
+        }
+        assert_eq!(
+            requeue_history(&db, &a).await.unwrap(),
+            vec![
+                Requeue {
+                    batch_id: batches[0].clone(),
+                    batch_reason: Some("stale".into()),
+                    at_ms: 20,
+                },
+                Requeue {
+                    batch_id: batches[1].clone(),
+                    batch_reason: Some("infrastructure:lost".into()),
+                    at_ms: 20,
+                },
+            ]
+        );
     }
 }

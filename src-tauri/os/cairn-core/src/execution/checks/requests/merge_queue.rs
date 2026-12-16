@@ -133,6 +133,12 @@ pub(crate) fn merge_queue_owner(project_id: &str) -> String {
 /// The principal a merge-queue row names as its requester.
 const REQUESTER: &str = "merge-queue";
 
+/// The prefix of the batch id an exact-base lane is filed under.
+/// Such a lane is the base's own run, so its observation is recorded as a
+/// requested (`manual`) run, which main's exact-base evidence reads, never
+/// as a `merge_queue` row, which it excludes.
+pub const EXACT_BASE_BATCH_PREFIX: &str = "base:";
+
 /// The batch's companion group: `merge-queue:{project}:{batch}`, hashed to
 /// the identity the executor compares.
 pub(crate) fn companion_group(project_id: &str, batch_id: &str) -> u64 {
@@ -253,9 +259,14 @@ async fn lane_producer(
     if let crate::fleet::seat::CheckSeat::MergeQueue { cell, .. } = &mut seat {
         cell.warm_executor = warm_executor(orch, db, project_id, &lane.lane, id).await;
     }
+    let consumer = if lane.batch_id.starts_with(EXACT_BASE_BATCH_PREFIX) {
+        CheckConsumer::Requested
+    } else {
+        CheckConsumer::MergeQueue
+    };
     crate::execution::checks::CheckRunProducer {
         identity: crate::execution::checks::CheckProducer {
-            consumer: CheckConsumer::MergeQueue,
+            consumer,
             consumer_ref: id.to_string(),
             request_id: Some(id.to_string()),
         },
@@ -408,6 +419,115 @@ pub async fn submit_merge_queue_batch(
         spawn(orch, db.clone(), id, Drive::MergeQueue);
     }
     Ok(filed)
+}
+
+/// How many times the queue files one exact base's run of one lane before
+/// it stops: a run that ends without an observation is filed again, up to
+/// this bound.
+pub const EXACT_BASE_ATTEMPTS: u32 = 3;
+
+/// What filing the exact base's own run came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExactBaseFiling {
+    /// This request is filed or running, or settled with an observation the
+    /// exact-base evidence answers from.
+    Filed(String),
+    /// Every attempt ended without an observation; nothing more is filed for
+    /// this base and lane. Its rows are the record.
+    Exhausted { attempts: u32, reason: String },
+}
+
+/// The batch an attempt of `project_id`'s exact-base run at `base_sha` is
+/// filed under, so two projects sharing a database never share one.
+fn exact_base_batch(project_id: &str, base_sha: &str, attempt: u32) -> String {
+    format!("{EXACT_BASE_BATCH_PREFIX}{project_id}:{base_sha}:{attempt}")
+}
+
+/// File the exact base's own whole-suite run of `lane` at `base_sha` for the
+/// queue, which has no job to file a requested check under. Each attempt is a
+/// merge-queue row under `base:<project>:<sha>:<attempt>` (so it is driven,
+/// re-armed and placed as a queue lane is, judged as its own base) whose
+/// observation is recorded as a requested run. Filing again returns the
+/// current attempt, re-arming it when a restart left it undriven; an attempt
+/// that ended without an observation is followed by the next, until
+/// [`EXACT_BASE_ATTEMPTS`] are spent.
+pub async fn file_merge_queue_exact_base(
+    orch: &Orchestrator,
+    project_id: &str,
+    base_sha: &str,
+    lane: SealedLane,
+) -> Result<ExactBaseFiling, String> {
+    let db = request_db(orch, project_id).await?;
+    let project = project_facts(&db, project_id).await?;
+    let mut lost = Vec::new();
+    for attempt in 1..=EXACT_BASE_ATTEMPTS {
+        let batch_id = exact_base_batch(project_id, base_sha, attempt);
+        validate_lanes(&batch_id, std::slice::from_ref(&lane))?;
+        let id = lane_request_id(&batch_id, &lane.lane_key);
+        let facts = MergeQueueRowLane {
+            batch_id: batch_id.clone(),
+            lane: lane.lane_key.clone(),
+            recovery: true,
+            isolation: MergeQueueIsolation::Shared,
+        };
+        if let Some(existing) = load_request_by_id(&db, &id).await? {
+            if existing.project_id != project_id
+                || existing.merge_queue.as_ref() != Some(&facts)
+                || existing.commit_sha.as_deref() != Some(base_sha)
+            {
+                return Err(format!("exact-base lane {id} was filed for something else"));
+            }
+            if !existing.is_open() && existing.observation_id.is_none() {
+                lost.push(format!("{id} ended {}", existing.state));
+                continue;
+            }
+            reconcile_merge_queue_batch(orch, &batch_id).await?;
+            return Ok(ExactBaseFiling::Filed(id));
+        }
+        let spec = CheckRequestSpec {
+            consumer: CheckConsumer::MergeQueue,
+            priority: cairn_common::wire_vocabulary::CellPriority::WriteCheck,
+            project_id: project_id.to_string(),
+            project_key: project.key.clone(),
+            suite: lane.suite.clone(),
+            revision: Some(base_sha.to_string()),
+            subject_job_id: merge_queue_owner(project_id),
+            placement: lane_placement(&lane)?,
+            retry: false,
+            requester_ref: REQUESTER.into(),
+            requester_job_id: None,
+            cadence: Some(CheckConsumer::MergeQueue.cadence()),
+            selection: lane.selection,
+            paced_origin: false,
+        };
+        let accepted = accept_row(
+            &db,
+            &spec,
+            &lane.suite,
+            &Coordinate::Commit(base_sha.to_string()),
+            Some(&id),
+            None,
+            false,
+            Some(&facts),
+        )
+        .await?;
+        if accepted.id != id {
+            return Err(format!("exact-base lane {id} joined a different request"));
+        }
+        if !accepted.joined {
+            spawn(orch, db.clone(), id.clone(), Drive::MergeQueue);
+        }
+        return Ok(ExactBaseFiling::Filed(id));
+    }
+    Ok(ExactBaseFiling::Exhausted {
+        attempts: EXACT_BASE_ATTEMPTS,
+        reason: format!(
+            "the base's own {} run ended without an observation {} times ({})",
+            lane.lane_key,
+            EXACT_BASE_ATTEMPTS,
+            lost.join("; ")
+        ),
+    })
 }
 
 /// The batch id readiness builds its lanes under. No row is ever filed with

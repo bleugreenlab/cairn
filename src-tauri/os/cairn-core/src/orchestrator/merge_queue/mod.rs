@@ -17,10 +17,12 @@
 
 pub mod adapters;
 pub mod check_in;
+pub mod driver;
 pub mod evidence;
 pub mod planner;
 pub mod policy;
 pub mod ports;
+pub mod recovery;
 pub mod regenerator;
 pub mod scope;
 pub mod screen;
@@ -29,3 +31,4 @@ pub mod seal;
 mod test_repo;
 
 pub use crate::config::project_settings::{BatchSizing, SizingSignal};
+pub use ports::note_base_advance;

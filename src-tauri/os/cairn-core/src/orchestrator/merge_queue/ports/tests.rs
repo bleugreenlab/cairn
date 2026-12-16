@@ -121,6 +121,16 @@ impl MergeQueueExecution for Execution {
     fn room_changes(&self, _: &Orchestrator) -> watch::Receiver<u64> {
         watch::channel(0).1
     }
+
+    fn request_exact_base<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: &'a str,
+        _: &'a SealedLane,
+    ) -> BoxFuture<'a, Result<ExactBaseFiling, String>> {
+        Box::pin(async { Ok(ExactBaseFiling::Filed("request".into())) })
+    }
 }
 
 struct Promotion {
