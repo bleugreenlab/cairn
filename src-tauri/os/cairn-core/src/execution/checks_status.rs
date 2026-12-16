@@ -2254,9 +2254,11 @@ pub(crate) async fn has_recorded_wave(orch: &Orchestrator, job_id: &str) -> bool
 
 /// The projection while a wave is in flight.
 ///
-/// While the head and live fork still match the wave, read its captured inputs.
-/// If either moved or is unknown, resolve inputs through the settled projection;
-/// keeping a wave alive never promotes its original verdict to a new coordinate.
+/// While a published plan's head and live fork still match the wave, read its
+/// captured inputs. With no plan published, or with the head or fork moved or
+/// unknown, the lanes come from the settled projection, which reads only
+/// verdicts recorded at the current head's keys; keeping a wave alive never
+/// promotes its original verdict to a new coordinate.
 async fn live_statuses(
     orch: &Orchestrator,
     job_id: &str,
@@ -2266,49 +2268,12 @@ async fn live_statuses(
     clock: &mut PhaseClock,
 ) -> Option<Vec<NodeCheckStatus>> {
     let Some(status) = orch.turn_end_check_runtime_status(job_id) else {
-        // Planning has not published yet, or only the write cadence is running.
-        // Every lane stays pending rather than showing stale rows from an
-        // earlier run of this long-lived job, which needs only the check names:
-        // the contract at the node's logical head.
-        let repository =
-            crate::jj::project_store_dir(&orch.config_dir, Path::new(&coords.repository_path));
-        let logical_head = cairn_vcs::resolve_coordinate(&repository, &coords.branch)
-            .await
-            .ok()?;
-        clock.lap("logical_head");
-        let contract = orch
-            .node_check_status_cache
-            .contract_at_commit(
-                db,
-                &orch.config_dir,
-                &coords.project_id,
-                Path::new(&coords.repository_path),
-                &logical_head,
-            )
-            .await?;
-        clock.lap("contract");
-        let handoff =
-            crate::execution::checks::handoff::handoff_lanes(db, coords, job_id, &logical_head)
-                .await;
-        let mut statuses = assemble_statuses(
-            orch,
-            job_id,
-            &contract.contract.checks,
-            LaneVerdicts {
-                handoff: Some(handoff),
-                ..LaneVerdicts::default()
-            },
-            None,
-            &orch.recent_turn_end_check_request_ids(job_id),
-            cadence,
-            None,
-        );
-        project_compile_holds(db, job_id, &logical_head, &mut statuses).await;
-        return Some(with_unsupported_lanes(
-            statuses,
-            job_id,
-            &contract.contract.unsupported,
-        ));
+        // No plan is published: planning is still running, only the write
+        // cadence is in flight, or the wave is releasing its slot. The
+        // canonical current-input lookup answers each lane with the verdict
+        // recorded at this head's keys, and a lane without one stays pending
+        // under `cadence`.
+        return settled_statuses(orch, job_id, db, coords, cadence, clock).await;
     };
     let plan = &status.plan;
     let live_range =
@@ -8513,6 +8478,60 @@ mod moved_wave_projection_tests {
         let answered = node_check_statuses(&f.orch, "job-a").await.unwrap();
         assert_eq!(lane(&answered), NodeCheckState::Passed);
         assert_eq!(crate::jj::repository_reads(&store), reads);
+    }
+
+    /// A wave holds the node before its plan is published, or while it
+    /// releases its slot after its lanes settled. A verdict already recorded
+    /// at the head's keys answers its lane throughout; the merge gate reads
+    /// this projection, so a pending lane here would refuse a ready landing.
+    #[tokio::test]
+    async fn a_recorded_verdict_shows_while_a_wave_holds_the_node_without_a_plan() {
+        for turn_end in [false, true] {
+            let Some(RangeFixture {
+                f,
+                store,
+                jj,
+                head,
+                base,
+                ..
+            }) = range_fixture(true).await
+            else {
+                return;
+            };
+            let keys = captured_keys(&f, &jj, &store, &head, &base);
+            let lane = |statuses: &[NodeCheckStatus]| {
+                statuses
+                    .iter()
+                    .find(|status| status.name == "migrations")
+                    .unwrap()
+                    .clone()
+            };
+            let slot = if turn_end {
+                Some(f.orch.try_begin_turn_end_checks("job-a", "wave-1").unwrap())
+            } else {
+                f.orch.begin_write_checks("job-a");
+                None
+            };
+            assert!(f.orch.turn_end_check_runtime_status("job-a").is_none());
+
+            let waiting = node_check_statuses(&f.orch, "job-a").await.unwrap();
+            assert_eq!(lane(&waiting).state, NodeCheckState::Pending, "{turn_end}");
+
+            f.observe(&keys, true, "migrations-pass");
+            f.orch.invalidate_project_check_results("project-a");
+            let answered = lane(&node_check_statuses(&f.orch, "job-a").await.unwrap());
+            assert_eq!(answered.state, NodeCheckState::Passed, "{turn_end}");
+            assert_eq!(
+                answered.observation_id.as_deref(),
+                Some("migrations-pass"),
+                "{turn_end}"
+            );
+
+            match slot {
+                Some(slot) => drop(slot),
+                None => f.orch.end_write_checks("job-a"),
+            }
+        }
     }
 
     /// A moved head re-derives its keys, once. A base lint finding set
