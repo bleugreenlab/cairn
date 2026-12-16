@@ -349,12 +349,10 @@ async fn settle_job_resources(
         settlement_step(issue_id, "terminal output retention", || async {
             match issue_output_jobs(db, issue_id).await {
                 Ok(output_jobs) => {
-                    retain_terminal_outputs(
+                    retain_execution_outputs(
                         orch,
                         &output_jobs,
-                        OutputRetention::Resolved {
-                            resolved_at: issue_resolved_at(db, issue_id).await,
-                        },
+                        issue_resolved_at(db, issue_id).await,
                     )
                     .await
                 }
@@ -753,7 +751,8 @@ async fn environments_pending(
     for job_id in rows_for_jobs(
         &orch.db.local,
         "SELECT job_id FROM job_terminals WHERE job_id IN ({jobs}) AND status!='exited'
-         UNION SELECT job_id FROM terminal_outputs WHERE job_id IN ({jobs}) AND capture='capturing'",
+         UNION SELECT job_id FROM execution_outputs
+          WHERE job_id IN ({jobs}) AND terminal_id IS NOT NULL AND capture='capturing'",
         job_ids,
         |row| row.text(0),
     )
@@ -1460,7 +1459,7 @@ async fn teardown_jobs(
     let (archive, cleanup_pending) = match teardown {
         Teardown::Resolved { resources_settled } => (true, !resources_settled),
         Teardown::Deleted => {
-            kill_terminals_for_jobs(orch, db, &job_ids, OutputRetention::Deleted).await;
+            kill_terminals_for_jobs(orch, db, &job_ids).await?;
             (false, false)
         }
     };
@@ -2177,15 +2176,23 @@ pub async fn cleanup_project_jobs(orch: &Orchestrator, project_id: &str) -> Resu
     for run_id in &run_ids {
         let _ = crate::orchestrator::lifecycle::kill_session(orch, run_id);
     }
-    kill_terminals_for_jobs(orch, &orch.db.local, &job_ids, OutputRetention::Deleted).await;
-    if let Err(error) = crate::terminal_output::expire_for_project(
+    crate::execution_outputs::expire_for_project(
         &orch.db.local,
         project_id,
         chrono::Utc::now().timestamp(),
     )
     .await
-    {
-        log::warn!("Teardown: failed to expire the project's retained terminal output: {error}");
+    .map_err(|error| format!("Could not file capture cleanup for project {project_id}: {error}"))?;
+    kill_terminals_for_jobs(orch, &orch.db.local, &job_ids).await?;
+    let holder = cairn_common::executor_protocol::ResidencyHolder::ProjectTerminals {
+        project_id: project_id.to_owned(),
+    };
+    if let Some(fence) = orch.fleet.residency_fence(&holder) {
+        if release_confirms_pty_shutdown(orch, fence).await {
+            crate::execution_outputs::finish_released_terminals(orch, None, Some(project_id))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
     }
     kill_repls_for_jobs(orch, &job_ids).await;
     for job_id in &job_ids {
@@ -2290,13 +2297,6 @@ async fn kill_repls_for_jobs(orch: &Orchestrator, job_ids: &[String]) {
     }
 }
 
-/// Retained output is runner-local even when the issue belongs to a team.
-#[derive(Debug, Clone, Copy)]
-enum OutputRetention {
-    Resolved { resolved_at: i64 },
-    Deleted,
-}
-
 async fn issue_resolved_at(db: &LocalDb, issue_id: &str) -> i64 {
     db.query_opt(
         "SELECT completed_at FROM issues WHERE id = ?1",
@@ -2310,27 +2310,35 @@ async fn issue_resolved_at(db: &LocalDb, issue_id: &str) -> i64 {
     .unwrap_or_else(|| chrono::Utc::now().timestamp())
 }
 
-async fn retain_terminal_outputs(
+async fn retain_execution_outputs(
     orch: &Orchestrator,
     job_ids: &[String],
-    retention: OutputRetention,
+    resolved_at: i64,
 ) -> Result<(), String> {
-    match retention {
-        OutputRetention::Resolved { resolved_at } => {
-            crate::terminal_output::record_resolution(&orch.db.local, job_ids, resolved_at)
-                .await
-                .map(|_| ())
-        }
-        OutputRetention::Deleted => {
-            crate::terminal_output::expire_for_jobs(
-                &orch.db.local,
-                job_ids,
-                chrono::Utc::now().timestamp(),
-            )
-            .await
+    crate::execution_outputs::record_resolution(&orch.db.local, job_ids, resolved_at)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+// A generic missing-residency response can come from routing, not the
+// executor. Only the release acknowledgment proves it closed the writer.
+async fn release_confirms_pty_shutdown(
+    orch: &Orchestrator,
+    fence: cairn_common::executor_protocol::ResidencyFence,
+) -> bool {
+    use cairn_common::executor_protocol::{ResidencyOperation, ResidencyResult};
+    match orch
+        .fleet
+        .operate_residency(orch, ResidencyOperation::Release { fence })
+        .await
+    {
+        ResidencyResult::Released { .. } => true,
+        outcome => {
+            log::warn!("Teardown: terminal residency shutdown was not confirmed: {outcome:?}");
+            false
         }
     }
-    .map_err(|error| error.to_string())
 }
 
 /// Destructive deletion stops PTYs and expires retained output. Normal issue
@@ -2339,11 +2347,13 @@ async fn kill_terminals_for_jobs(
     orch: &Orchestrator,
     db: &LocalDb,
     job_ids: &[String],
-    retention: OutputRetention,
-) {
+) -> Result<(), String> {
     if job_ids.is_empty() {
-        return;
+        return Ok(());
     }
+    crate::execution_outputs::expire_for_jobs(db, job_ids, chrono::Utc::now().timestamp())
+        .await
+        .map_err(|error| format!("Could not file capture cleanup for deleted jobs: {error}"))?;
 
     // Stop live executor-hosted PTYs before releasing their lease authority.
     match load_running_terminals_for_jobs(&orch.db.local, job_ids).await {
@@ -2372,14 +2382,12 @@ async fn kill_terminals_for_jobs(
             job_id: job_id.clone(),
         };
         if let Some(fence) = orch.fleet.residency_fence(&holder) {
-            if let Err(error) = crate::fleet::residency::release(orch, &fence).await {
-                log::warn!("Teardown: failed to release deleted job {job_id}: {error}");
+            if release_confirms_pty_shutdown(orch, fence).await {
+                crate::execution_outputs::finish_released_terminals(orch, Some(job_id), None)
+                    .await
+                    .map_err(|error| error.to_string())?;
             }
         }
-    }
-
-    if let Err(error) = retain_terminal_outputs(orch, job_ids, retention).await {
-        log::warn!("Teardown: failed to set retained terminal output deadlines: {error}");
     }
     if let Err(error) = delete_all_terminal_rows_for_jobs(&orch.db.local, job_ids).await {
         log::warn!("Teardown: failed to delete terminal rows: {error}");
@@ -2394,6 +2402,7 @@ async fn kill_terminals_for_jobs(
     // over the channel for the app-side drain task to destroy it, then deletes
     // the rows.
     close_browsers_for_jobs(orch, db, job_ids).await;
+    Ok(())
 }
 
 /// Close live native webviews for the given jobs and delete their browser rows.

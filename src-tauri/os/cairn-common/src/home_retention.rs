@@ -66,6 +66,9 @@ pub const FORMER_BUILD_ROOT_ENTRIES: &[&str] = &[
 /// writes it now; a former root's copy is retired with the rest.
 pub const WARM_CACHES_DIR: &str = "warm-caches";
 
+pub const EXECUTION_OUTPUTS_DIR: &str = "execution-outputs";
+pub const LEGACY_TERMINAL_OUTPUT_DIR: &str = "terminal-output";
+
 /// The S3 storage backend's local read cache: disposable, refetched from the
 /// bucket, and never the archive.
 pub const BLOB_CACHE_DIR: &str = "blob-cache";
@@ -294,6 +297,22 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
             },
         )
     },
+    dir(
+        EXECUTION_OUTPUTS_DIR,
+        "cairn-core execution output captures",
+        "execution",
+        Budget {
+            enforcer: "execution_outputs::prune (oldest settled unpinned files first)",
+        },
+    ),
+    dir(
+        LEGACY_TERMINAL_OUTPUT_DIR,
+        "retired terminal capture files",
+        "execution",
+        Legacy {
+            cleanup: "execution_outputs drains registered captures before retiring the directory",
+        },
+    ),
     dir(
         "retained-results",
         "cairn-exec result_retention::RetainedResults",

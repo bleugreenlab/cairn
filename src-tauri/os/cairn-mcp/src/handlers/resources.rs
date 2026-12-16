@@ -150,10 +150,6 @@ pub(super) async fn read_terminal_resource(
 
     let consume = parsed.new;
 
-    if let Some(output_id) = parsed.output.clone() {
-        return read_retained_output(orch, &parsed, &output_id).await;
-    }
-
     let info = match lookup_terminal_info(&orch.db.local, &parsed).await {
         Ok(Some(info)) => info,
         Ok(None) => {
@@ -181,13 +177,18 @@ pub(super) async fn read_terminal_resource(
     // retained URI, which stays readable after this terminal is replaced or
     // released. A terminal from before retained capture has its scratch log
     // instead, whose path the banner shows while it exists.
-    let record = cairn_core::terminal_output::load_for_terminal(&orch.db.local, &info.terminal_id)
-        .await
-        .ok()
-        .flatten();
+    let record =
+        cairn_core::execution_outputs::load_for_terminal(&orch.db.local, &info.terminal_id)
+            .await
+            .ok()
+            .flatten();
     let (log_path, banner_log_path) = match record.as_ref() {
+        // A capture on a volume that is not mounted has no path; the read then
+        // falls back to the row's `output_tail` as it does for a missing file.
         Some(record) => (
-            Some(cairn_core::terminal_output::output_log_path(&record.id)),
+            cairn_core::execution_outputs::CaptureRoots::configured(orch)
+                .record_path(record)
+                .ok(),
             None,
         ),
         None => {
@@ -343,7 +344,7 @@ async fn thread_without_session_reason(db: &LocalDb, parsed: &ParsedTerminalUri)
 }
 
 /// How a banner names a terminal's retained record.
-fn retained_clause(record: &cairn_core::terminal_output::OutputRecord) -> String {
+fn retained_clause(record: &cairn_core::execution_outputs::OutputRecord) -> String {
     let mut clause = format!(
         "retained output: {} ({})",
         record.retained_uri(),
@@ -353,104 +354,6 @@ fn retained_clause(record: &cairn_core::terminal_output::OutputRecord) -> String
         clause.push_str(&format!(", {disclosure}"));
     }
     clause
-}
-
-/// Whether two terminal URIs name the same terminal once normalized, so a
-/// thread terminal matches whichever of its spellings each side used.
-fn same_terminal(a: &str, b: &str) -> bool {
-    let canonical = |uri: &str| {
-        cairn_core::internal::execution::terminal_refs::terminal_resource(uri)
-            .map(|resource| resource.to_uri())
-            .unwrap_or_else(|| uri.to_string())
-    };
-    canonical(a) == canonical(b)
-}
-
-/// Read one retained capture, `<terminal URI>?output=<id>`.
-///
-/// The id answers only under the terminal it was captured for: a record whose
-/// owner is another terminal is reported as absent, exactly as an expired one
-/// is, and the read never falls back to whatever terminal holds the slug now.
-/// Nothing live is needed: no session, executor, job or scratch.
-async fn read_retained_output(
-    orch: &Orchestrator,
-    parsed: &ParsedTerminalUri,
-    output_id: &str,
-) -> String {
-    if parsed.new {
-        return terminal_error_json(
-            "`new` reads a live terminal incrementally and does not combine with `output`; \
-             read the retained output whole, with `offset`/`limit` or `grep` to narrow it."
-                .to_string(),
-        );
-    }
-    let record = match cairn_core::terminal_output::load(&orch.db.local, output_id).await {
-        Ok(record) => record,
-        Err(error) => {
-            return terminal_error_json(format!(
-                "Failed to look up retained output {output_id}: {error}"
-            ))
-        }
-    };
-    let Some(record) =
-        record.filter(|record| same_terminal(&record.terminal_uri, &parsed.anchor_uri))
-    else {
-        return terminal_error_json(format!(
-            "No retained output {output_id} for {}. Retained output is kept for 7 days after \
-             the later of its terminal's exit and its issue's resolution, so it may have \
-             expired; an id is only readable under the terminal it was captured for.",
-            parsed.anchor_uri
-        ));
-    };
-    let (output, total_bytes) = match cairn_core::terminal_output::read_capture(&record.id) {
-        Some(raw) => {
-            let text = strip_ansi_sequences(&String::from_utf8_lossy(&raw));
-            let len = text.len();
-            (text, len)
-        }
-        None => ("(no output was captured)".to_string(), 0),
-    };
-    let runtime_secs = record
-        .exited_at
-        .map(|exited| (exited - record.created_at).max(0));
-    let status = if record.is_capturing() {
-        "running"
-    } else {
-        "exited"
-    };
-    let mut parts = vec![format!("retained output {}", record.id)];
-    if record.is_capturing() {
-        parts.push("still capturing".to_string());
-    } else {
-        match (record.exit_code, record.exit_reason.as_deref()) {
-            (Some(code), _) => parts.push(format!("exited code {code}")),
-            (None, Some(reason)) => parts.push(format!("ended: {reason}")),
-            (None, None) => parts.push("exit code unknown".to_string()),
-        }
-    }
-    if let Some(runtime) = runtime_secs {
-        parts.push(format!("ran {}", fmt_duration(runtime)));
-    }
-    parts.push(record.retention_clause());
-    match (record.capture.as_str(), record.disclosure()) {
-        ("complete", None) => parts.push("capture complete".to_string()),
-        (_, Some(disclosure)) => parts.push(disclosure),
-        _ => {}
-    }
-    let banner = format!("[terminal {}: {}]", record.slug, parts.join(", "));
-    serde_json::to_string(&TerminalReadResult {
-        output: format!("{banner}\n\n{output}"),
-        status: status.to_string(),
-        exit_code: record.exit_code,
-        exit_reason: record.exit_reason.clone(),
-        new_bytes: total_bytes,
-        total_bytes,
-        runtime_secs,
-        idle_secs: None,
-        settles_at: None,
-        lost_at: None,
-    })
-    .unwrap_or_else(|_| "{}".to_string())
 }
 
 fn terminal_error_json(message: String) -> String {
@@ -716,9 +619,6 @@ struct ParsedTerminalUri {
     slug: String,
     /// `?new=true`: incremental cursor read instead of the idempotent full buffer.
     new: bool,
-    /// `?output=<id>`: read that retained capture of this terminal instead of
-    /// the terminal's current state.
-    output: Option<String>,
     annotations_suppressed: bool,
     anchor_uri: String,
 }
@@ -782,20 +682,11 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
     let split =
         split_target_query(uri).map_err(|error| format!("Malformed URI '{uri}': {error}"))?;
     let mut new = false;
-    let mut output = None;
+    let mut output_id = false;
     let mut annotations_suppressed = false;
     for param in &split.params {
         match param.key.as_str() {
-            "output" => {
-                if !cairn_core::terminal_output::is_output_id(&param.value) {
-                    return Err(format!(
-                        "Invalid value '{}' for `output` (expected the retained output id an \
-                         exit notification or a terminal read gave).",
-                        param.value
-                    ));
-                }
-                output = Some(param.value.clone());
-            }
+            "output" => output_id = true,
             "full" => match param.value.as_str() {
                 "true" | "1" | "false" | "0" | "" => {}
                 other => {
@@ -826,7 +717,7 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
             key => {
                 return Err(format!(
                     "Unsupported query parameter `{key}` for terminal reads. Supported: `new`, \
-                     `full`, `annotations`, `output`, plus the universal `offset`/`limit`/`grep` grammar."
+                     `full`, `annotations`, plus the universal `offset`/`limit`/`grep` grammar."
                 ))
             }
         }
@@ -841,6 +732,13 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
         cairn_core::internal::execution::terminal_refs::terminal_resource(&split.identity)
             .ok_or_else(|| terminal_shape_error(&split.identity))?;
     let anchor_uri = resource.to_uri();
+    // A capture is addressed by its owner, never by a private id: refuse the id
+    // rather than read whatever terminal holds the slug now.
+    if output_id {
+        return Err(format!(
+            "Terminal output is read at {anchor_uri}/output, not by an `output` id."
+        ));
+    }
     match resource {
         CairnResource::NodeTerminal {
             project,
@@ -855,7 +753,6 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
             node_id: Some(node_id),
             slug,
             new,
-            output: output.clone(),
             annotations_suppressed,
             anchor_uri,
         }),
@@ -873,7 +770,6 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
             node_id: Some(node_id),
             slug,
             new,
-            output: output.clone(),
             annotations_suppressed,
             anchor_uri,
         }),
@@ -884,7 +780,6 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
             node_id: None,
             slug,
             new,
-            output: output.clone(),
             annotations_suppressed,
             anchor_uri,
         }),
@@ -1001,7 +896,7 @@ fn render_buffer_slice(bytes: &[u8], start: usize) -> (String, usize, usize) {
 /// Handles: ANSI escape sequences, carriage return (line overwrite),
 /// backspace, and other control characters. Produces the "screen content"
 /// an interactive terminal would display, not the raw byte stream.
-fn strip_ansi_sequences(input: &str) -> String {
+pub fn strip_ansi_sequences(input: &str) -> String {
     // We emulate a simple terminal: a list of completed lines plus a current line buffer.
     let mut lines: Vec<String> = Vec::new();
     let mut line: Vec<char> = Vec::new();
@@ -1217,7 +1112,7 @@ mod tests {
     async fn plain_reads_are_idempotent_and_new_reads_consume() {
         let orch = seeded_orch().await;
         cairn_core::internal::services::testing::transcript_session_for_test(&orch, "s-idem");
-        cairn_core::terminal_output::announce_in_terminal(&orch, "s-idem", "hello\nworld\n");
+        cairn_core::execution_outputs::announce_in_terminal(&orch, "s-idem", "hello\nworld\n");
         let read = |consume| get_buffer_content(&orch, "s-idem", "running", consume, None, None);
         let (plain, ..) = read(false);
         assert_eq!(plain, "hello\nworld");
@@ -1255,7 +1150,7 @@ mod tests {
         cairn_core::internal::services::testing::transcript_session_for_test(&orch, "s-follow");
         for piece in 0..12 {
             let text = output_piece(piece, 10_000);
-            assert!(cairn_core::terminal_output::announce_in_terminal(
+            assert!(cairn_core::execution_outputs::announce_in_terminal(
                 &orch, "s-follow", &text
             ));
             let (output, new_bytes, ..) =
@@ -1273,7 +1168,7 @@ mod tests {
         let orch = seeded_orch().await;
         cairn_core::internal::services::testing::transcript_session_for_test(&orch, "s-clamp");
         let announce = |text: &str| {
-            assert!(cairn_core::terminal_output::announce_in_terminal(
+            assert!(cairn_core::execution_outputs::announce_in_terminal(
                 &orch, "s-clamp", text
             ));
         };
@@ -1302,12 +1197,16 @@ mod tests {
         let orch = seeded_orch().await;
         let terminal = cairn_core::internal::services::testing::transcript_session_for_test;
         terminal(&orch, "s-gone");
-        cairn_core::terminal_output::announce_in_terminal(&orch, "s-gone", &output_piece(0, 1_000));
+        cairn_core::execution_outputs::announce_in_terminal(
+            &orch,
+            "s-gone",
+            &output_piece(0, 1_000),
+        );
         get_buffer_content(&orch, "s-gone", "running", true, None, None);
 
         orch.pty_state.sessions.lock().unwrap().remove("s-gone");
         terminal(&orch, "s-gone");
-        cairn_core::terminal_output::announce_in_terminal(&orch, "s-gone", "restarted\n");
+        cairn_core::execution_outputs::announce_in_terminal(&orch, "s-gone", "restarted\n");
         let (output, ..) = get_buffer_content(&orch, "s-gone", "running", true, None, None);
         assert_eq!(output, "restarted");
     }
@@ -1408,140 +1307,6 @@ mod tests {
         };
         let raw = handle_read_resource(orch, &request).await;
         serde_json::from_str(&raw).unwrap()
-    }
-
-    const RETAINED_URI_OWNER: &str = "cairn://p/nt/42/2/builder/terminal/ci";
-
-    /// A capture of the parent node's `ci` terminal row `terminal_id`, holding
-    /// `content`, finalized with `exit_code` at `exited_at`.
-    async fn retained_capture(
-        orch: &Orchestrator,
-        terminal_id: &str,
-        content: &[u8],
-        exit_code: i32,
-        exited_at: i64,
-    ) -> cairn_core::terminal_output::OutputRecord {
-        use cairn_core::terminal_output as out;
-        let capture = out::NewCapture {
-            terminal_uri: RETAINED_URI_OWNER.to_string(),
-            slug: "ci".to_string(),
-            job_id: Some("parent-nt".to_string()),
-            project_id: "proj-nt".to_string(),
-            basis: out::ExpiryBasis::Resolution,
-        };
-        let id = out::attach(&orch.db.local, terminal_id, &capture)
-            .await
-            .unwrap();
-        let mut log = out::TerminalLog::open(&id);
-        log.append(content);
-        let end = out::CaptureEnd {
-            exit_code: Some(exit_code),
-            exit_reason: None,
-            summary: Some(log.summary()),
-        };
-        drop(log);
-        out::finalize(&orch.db.local, &id, end, exited_at)
-            .await
-            .unwrap()
-            .unwrap()
-    }
-
-    /// bug sink #544: a test terminal stopped by a merge must stay readable at
-    /// the URI its exit notification gave, after its row and its job's scratch
-    /// are gone, beyond the 64 KB ring, and only under the terminal it belongs
-    /// to.
-    #[tokio::test]
-    async fn retained_output_outlives_its_terminal_and_answers_only_its_owner() {
-        let orch = seeded_orch().await;
-        seed_node_and_task_terminals(&orch).await;
-        let mut content = b"EARLY_SENTINEL\n".to_vec();
-        content.extend(std::iter::repeat_n(b'.', 100_000));
-        content.extend(b"\nFINAL_SENTINEL test result: FAILED\n");
-        let record = retained_capture(&orch, "term-parent-nt", &content, 100, 1_000).await;
-
-        // Resolution, then teardown releases the rows and the scratch.
-        cairn_core::terminal_output::record_resolution(
-            &orch.db.local,
-            &["parent-nt".to_string()],
-            2_000,
-        )
-        .await
-        .unwrap();
-        exec(
-            &orch,
-            "DELETE FROM job_terminals WHERE job_id = 'parent-nt'",
-        )
-        .await;
-        cairn_core::scratch::remove_job_scratch_dir("parent-nt");
-
-        let read = read_terminal(&orch, &record.retained_uri()).await;
-        assert_eq!(read.status, "exited", "{}", read.output);
-        assert_eq!(read.exit_code, Some(100));
-        assert!(
-            read.output.contains("EARLY_SENTINEL"),
-            "{}",
-            &read.output[..200]
-        );
-        assert!(read.output.contains("FINAL_SENTINEL"));
-        assert!(read.total_bytes > 64 * 1024);
-
-        // The same id under another terminal reads nothing.
-        let foreign = read_terminal(
-            &orch,
-            &format!(
-                "cairn://p/nt/42/2/builder/task/Explore/terminal/ci?output={}",
-                record.id
-            ),
-        )
-        .await;
-        assert_eq!(foreign.status, "error");
-        assert!(!foreign.output.contains("FINAL_SENTINEL"));
-
-        let malformed = read_terminal(&orch, &format!("{RETAINED_URI_OWNER}?output=../x")).await;
-        assert_eq!(malformed.status, "error");
-    }
-
-    /// Re-creating a slug gives the new terminal its own record. The older
-    /// notification's URI keeps reading the older run, never the newer one,
-    /// and an ordinary read of the terminal links the newer record.
-    #[tokio::test]
-    async fn a_same_slug_terminal_never_answers_an_older_retained_uri() {
-        let orch = seeded_orch().await;
-        seed_node_and_task_terminals(&orch).await;
-        let older = retained_capture(&orch, "term-parent-nt", b"OLDER_RUN\n", 1, 1_000).await;
-
-        exec(
-            &orch,
-            "DELETE FROM job_terminals WHERE id = 'term-parent-nt'",
-        )
-        .await;
-        exec(
-            &orch,
-            "INSERT INTO job_terminals
-               (id, job_id, project_id, run_id, session_id, command, status, created_at, slug, output_tail)
-             VALUES ('term-parent-nt-2', 'parent-nt', NULL, NULL, 'sess-parent-nt-2', 'ci', 'exited', 2, 'ci', 'newer-tail')",
-        )
-        .await;
-        let newer = retained_capture(&orch, "term-parent-nt-2", b"NEWER_RUN\n", 0, 2_000).await;
-
-        let old_read = read_terminal(&orch, &older.retained_uri()).await;
-        assert!(old_read.output.contains("OLDER_RUN"), "{}", old_read.output);
-        assert!(
-            !old_read.output.contains("NEWER_RUN"),
-            "{}",
-            old_read.output
-        );
-        assert_eq!(old_read.exit_code, Some(1));
-
-        let current = read_terminal(&orch, RETAINED_URI_OWNER).await;
-        assert!(current.output.contains("NEWER_RUN"), "{}", current.output);
-        assert!(
-            current
-                .output
-                .contains(&format!("retained output: {}", newer.retained_uri())),
-            "{}",
-            current.output
-        );
     }
 
     async fn seed_node_and_task_terminals(orch: &Orchestrator) {

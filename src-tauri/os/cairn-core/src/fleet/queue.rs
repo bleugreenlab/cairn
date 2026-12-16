@@ -2617,6 +2617,36 @@ pub(crate) async fn expire_previous_incarnations(
         sweep.incarnations_closed += 1;
         sweep.entries_expired += expired;
     }
+    // A runner can die after registering capture rows but before making its
+    // first queue entry. Its receipt still names the runner that owned admission.
+    let receipt_only: Vec<String> = db
+        .query_all(
+            "SELECT DISTINCT r.incarnation FROM execution_outputs o
+              JOIN run_batch_requests r ON r.request_id = o.request_id
+             WHERE o.request_id IS NOT NULL AND o.capture = 'capturing' AND o.pinned = 0
+               AND o.writer_attempt IS NULL AND r.attempt_id IS NULL
+               AND r.first_process_dispatch_ms IS NULL AND r.ended_ms IS NULL
+               AND r.incarnation <> ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM execution_queue_closed_incarnations c
+                    WHERE c.runner_incarnation = r.incarnation
+               )",
+            [runner_incarnation.to_string()],
+            |row| row.text(0),
+        )
+        .await
+        .map_err(failed)?;
+    for previous in receipt_only {
+        sweep.incarnations_closed += db
+            .execute(
+                "INSERT OR IGNORE INTO execution_queue_closed_incarnations(
+                     runner_incarnation, closed_by, expired_entries, closed_at)
+                 VALUES (?1, ?2, 0, unixepoch() * 1000)",
+                (previous, runner_incarnation.to_string()),
+            )
+            .await
+            .map_err(failed)? as usize;
+    }
     Ok(sweep)
 }
 

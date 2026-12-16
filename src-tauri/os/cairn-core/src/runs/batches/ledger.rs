@@ -480,6 +480,23 @@ async fn insert(
     .map_err(|error| error.to_string())
 }
 
+/// Record the first accepted process dispatch, not offers or retry attempts.
+/// Ineligible receipts have no binding outcome and do not enter the denominator.
+pub async fn record_first_output_dispatch(
+    db: &LocalDb,
+    id: &str,
+    granted_at_unix_ms: i64,
+) -> crate::storage::DbResult<()> {
+    db.execute(
+        "UPDATE run_batch_requests SET first_process_dispatch_ms = ?2
+         WHERE request_id = ?1 AND output_binding_complete IS NOT NULL
+           AND first_process_dispatch_ms IS NULL",
+        params![id, granted_at_unix_ms],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn describe(db: &LocalDb, id: &str, description: &Description) -> Result<(), String> {
     let stated = description.stated.unwrap_or_default();
     db.execute(

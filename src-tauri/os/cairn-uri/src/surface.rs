@@ -23,6 +23,10 @@ use crate::{CairnResource, NodeAddress, ThreadHome};
 )]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Surface {
+    ExecutionOutput {
+        owner: crate::OutputOwner,
+        uri: String,
+    },
     /// The project's issue list.
     ProjectIssues {
         project: String,
@@ -334,6 +338,7 @@ impl CairnResource {
             Self::ProjectSettings { project } => Surface::Settings {
                 project: Some(project.clone()),
             },
+            Self::ExecutionOutput { owner } => Surface::ExecutionOutput { owner: owner.clone(), uri: owner.uri() },
             Self::ProjectTerminal { project, slug } => Surface::ProjectTerminal {
                 project: project.clone(),
                 slug: slug.clone(),

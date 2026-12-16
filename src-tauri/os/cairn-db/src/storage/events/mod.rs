@@ -14,6 +14,7 @@
 //! `crate::storage::events::*` / `crate::storage::*` consumer compiling
 //! unchanged.
 
+pub mod batch_output;
 pub mod columns;
 pub mod encoding;
 pub mod history;

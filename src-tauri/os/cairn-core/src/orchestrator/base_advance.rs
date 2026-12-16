@@ -2532,7 +2532,7 @@ async fn release_terminal_checkout_hold(
         short_commit(head)
     );
     for session in live_terminal_sessions(db, holder_key).await {
-        crate::terminal_output::announce_in_terminal(orch, &session, &marker);
+        crate::execution_outputs::announce_in_terminal(orch, &session, &marker);
     }
     if let Some(run_id) = latest_run_for_job(db, &hold.job_id) {
         let why = match hold.cause {
@@ -2617,7 +2617,7 @@ async fn announce_batch_moved_checkout(
                 hold.branch
             );
             for session in live_terminal_sessions(&db, &key).await {
-                crate::terminal_output::announce_in_terminal_on(
+                crate::execution_outputs::announce_in_terminal_on(
                     pty_state,
                     &*services.emitter,
                     &session,

@@ -9394,6 +9394,7 @@ mod storage_section_tests {
                     discards_bytes: 0,
                     temporary_other_bytes: 125 * GIB,
                     node_scratch_bytes: 0,
+                    execution_output_bytes: 0,
                     former_build_root_bytes: 0,
                     external_caches: ExternalCacheBreakdown::default(),
                 },

@@ -2591,20 +2591,23 @@ mod tests {
     }
     #[tokio::test]
     async fn live_terminal_ring_gap_and_transcript_views() {
+        use cairn_core::execution_outputs::announce_in_terminal;
+        use cairn_core::execution_outputs::{self, ExpiryBasis, NewCapture, TerminalLog};
         use cairn_core::internal::services::testing::transcript_session_for_test;
-        use cairn_core::terminal_output::announce_in_terminal;
-        use cairn_core::terminal_output::{self, ExpiryBasis, NewCapture, TerminalLog};
 
         const URI: &str = "cairn://p/rb/terminal/ci";
         const HEAD: &str = "first-line\nsecond-line\nthird-line\nfourth-line\nfifth-line";
         let orch = seeded_orch().await;
         seed_project_terminal(&orch).await;
         transcript_session_for_test(&orch, "sess-rb");
-        let id = terminal_output::attach(
+        let id = execution_outputs::attach(
             &orch.db.local,
             "term-rb",
             &NewCapture {
-                terminal_uri: URI.to_string(),
+                owner: cairn_uri::OutputOwner::ProjectTerminal {
+                    project: "rb".into(),
+                    slug: "ci".into(),
+                },
                 slug: "ci".to_string(),
                 job_id: None,
                 project_id: "proj-rb".to_string(),

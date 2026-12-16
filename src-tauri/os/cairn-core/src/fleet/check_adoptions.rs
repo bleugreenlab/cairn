@@ -2076,6 +2076,7 @@ mod tests {
                         runner_context_id: "issued-by-the-previous-runner".into(),
                         stream_id: "rust-tests".into(),
                         payload: "test result: ok. 412 passed".into(),
+                        frame: None,
                     },
                 )
                 .await,

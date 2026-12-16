@@ -430,6 +430,9 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
     // so its result is reported and never published.
     let late = late_report_of(&detached::handle_for(orch, &request_id).await, &result);
     for db in orch.db.all_dbs().await {
+        // A receipt-only inline call may have lost its waiter on restart.
+        // Its authenticated terminal result still settles the exact writer.
+        settle_captures(orch, &db, &request_id, &attempt_id, &result.outcome).await;
         match detached::report_late(orch, &db, &request_id, &late, &result.outcome).await {
             Ok(true) => {
                 log::info!(
@@ -691,6 +694,7 @@ async fn settle(
     let claim = read_claim(db, &row.request_id)
         .await
         .map_err(Interrupted::Retry)?;
+    settle_captures(orch, db, &row.request_id, &row.attempt_id, &outcome).await;
     let handle = detached::handle_for(orch, &row.request_id).await;
     let Some(claim) = claim else {
         // Settled by another path while this was adopted (an operator stop, a
@@ -736,6 +740,186 @@ async fn settle(
         &row.machine,
     )
     .await)
+}
+
+/// A durable never-claimed outcome can clean up only pending writers.
+pub(super) async fn settle_never_dispatched_captures(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    request_id: &str,
+) {
+    seal_unreported_captures(
+        orch,
+        db,
+        request_id,
+        CaptureProof::Pending,
+        "not_dispatched",
+        "no executor accepted this batch",
+    )
+    .await;
+}
+
+/// Seal the local relay for a request gone from inventory or whose holder
+/// is no longer enrolled. Neither case reports an exit verdict.
+pub(super) async fn settle_gone_captures(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    request_id: &str,
+    holder: Option<&str>,
+    inventoried: bool,
+) {
+    let note = if inventoried {
+        "the executor no longer lists the batch and no stream end was confirmed"
+    } else if holder.is_some() {
+        "the executor is no longer enrolled and no stream end was confirmed"
+    } else {
+        return;
+    };
+    seal_unreported_captures(
+        orch,
+        db,
+        request_id,
+        CaptureProof::Gone(holder),
+        "interrupted",
+        note,
+    )
+    .await;
+}
+
+pub(super) async fn settle_completion_captures(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    completion: &cairn_common::executor_protocol::CellCompletion,
+) {
+    seal_unreported_captures(
+        orch,
+        db,
+        &completion.request_id,
+        CaptureProof::Completion(&completion.attempt_id),
+        "batch completed; item exit unavailable",
+        "the executor retained only the batch completion, not the item stream end",
+    )
+    .await;
+}
+
+#[derive(Clone, Copy)]
+enum CaptureProof<'a> {
+    Pending,
+    Completion(&'a str),
+    // None means that every eligible executor has reported its inventory.
+    Gone(Option<&'a str>),
+}
+
+async fn seal_unreported_captures(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    request_id: &str,
+    proof: CaptureProof<'_>,
+    reason: &str,
+    note: &str,
+) {
+    use crate::execution_outputs::{finish_batch, live_batch_writers, CaptureEnd, CaptureSummary};
+
+    let rows = match live_batch_writers(db, request_id).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::warn!("could not reconcile output for gone request {request_id}: {error}");
+            return;
+        }
+    };
+    for (owner, attempt) in rows {
+        match (proof, attempt.as_deref()) {
+            (CaptureProof::Pending, Some(_)) => continue,
+            (CaptureProof::Completion(expected), found) if found != Some(expected) => continue,
+            (CaptureProof::Gone(Some(holder)), Some(attempt_id)) => {
+                // A newer placement can name a different host from an older
+                // grant that never answered. Only the recorded holder of this
+                // writer's own attempt can prove it gone.
+                let elected = orch
+                    .db
+                    .local
+                    .query_opt_text(
+                        "SELECT executor_id FROM execution_queue
+                     WHERE request_id = ?1 AND attempt_id = ?2 AND state = 'claimed'
+                       AND executor_id IS NOT NULL
+                     ORDER BY created_at DESC, sequence DESC LIMIT 1",
+                        (request_id.to_owned(), attempt_id.to_owned()),
+                    )
+                    .await;
+                if !matches!(elected, Ok(Some(executor)) if executor == holder) {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        let end = CaptureEnd {
+            exit_code: None,
+            exit_reason: Some(reason.into()),
+            summary: Some(CaptureSummary {
+                failure: Some(note.into()),
+                ..Default::default()
+            }),
+        };
+        if let Err(error) = finish_batch(orch, &owner, attempt.as_deref(), end).await {
+            log::warn!("could not reconcile output for gone request {request_id}: {error}");
+        }
+    }
+}
+
+async fn settle_captures(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    request_id: &str,
+    attempt_id: &str,
+    outcome: &CellOutcome,
+) {
+    use crate::execution_outputs::{finish_batch, live_batch_writers, CaptureEnd, CaptureSummary};
+    use cairn_common::executor_protocol::ProcessBatchItemOutcome;
+    use cairn_uri::OutputOwner;
+
+    let owners = match live_batch_writers(db, request_id).await {
+        Ok(owners) if !owners.is_empty() => owners,
+        Ok(_) => return,
+        Err(error) => {
+            log::warn!("could not find adopted output for request {request_id}: {error}");
+            return;
+        }
+    };
+    let items = match outcome {
+        CellOutcome::Completed { output, .. } => {
+            serde_json::from_str::<Vec<ProcessBatchItemOutcome>>(output).ok()
+        }
+        _ => None,
+    };
+    for (owner, writer_attempt) in owners {
+        if writer_attempt.as_deref() != Some(attempt_id) {
+            continue;
+        }
+        let index = match &owner {
+            OutputOwner::NodeBatchItem { item, .. } | OutputOwner::TaskBatchItem { item, .. } => {
+                *item as usize
+            }
+            _ => continue,
+        };
+        let end = CaptureEnd {
+            exit_code: items
+                .as_ref()
+                .and_then(|items| items.get(index))
+                .and_then(|item| item.exit_code),
+            exit_reason: Some("adopted".into()),
+            summary: Some(CaptureSummary {
+                bytes: 0,
+                dropped_bytes: 0,
+                failure: Some(
+                    "the terminal result arrived without a confirmed output stream end".into(),
+                ),
+                unreported: false,
+            }),
+        };
+        if let Err(error) = finish_batch(orch, &owner, Some(attempt_id), end).await {
+            log::warn!("could not settle adopted output {}: {error}", owner.uri());
+        }
+    }
 }
 
 /// Make an adopted outcome's sealed delta publishable from this process: its
@@ -1166,6 +1350,7 @@ pub(crate) async fn judge_unheard(orch: &Orchestrator) {
             ) {
                 RequestReport::Held { .. } => {}
                 RequestReport::Completed(completion) => {
+                    settle_completion_captures(orch, &db, &completion).await;
                     let (verdict, output) = detached::completion_result(&completion, *commits);
                     match detached::attributed_result(&db, request_id, &verdict, &output).await {
                         Ok(output) => {
@@ -1174,13 +1359,21 @@ pub(crate) async fn judge_unheard(orch: &Orchestrator) {
                         Err(error) => log::warn!("{error}"),
                     }
                 }
-                RequestReport::Gone => {
+                RequestReport::Gone { inventoried } => {
                     // The adoption that commits before its ack and the
                     // machine's next account can cross this pass; asked again
                     // here so a result already adopted is never declared lost.
                     if !matches!(has_open_adoption(&db, request_id).await, Ok(false)) {
                         continue;
                     }
+                    settle_gone_captures(
+                        orch,
+                        &db,
+                        request_id,
+                        placed_on.as_ref().map(|placed| placed.executor_id.as_str()),
+                        inventoried,
+                    )
+                    .await;
                     resolve_wait(
                         orch,
                         &db,
@@ -1254,6 +1447,73 @@ mod parked_cancel_tests {
     use super::super::{BatchControl, DurableCancel};
     pub use super::parked_cancel_testing::*;
     use super::*;
+    #[tokio::test]
+    async fn an_unenrolled_holder_seals_only_its_local_capture() {
+        use crate::execution_outputs::{
+            accept_batch_attempt, append_batch, read_owner, BatchCapture, OutputState,
+        };
+        use cairn_uri::OutputOwner;
+
+        cairn_common::scratch::testing::pin_private_root();
+        let root = tempfile::tempdir().unwrap();
+        let (orch, db) = fixture(root.path()).await;
+        let owner = OutputOwner::NodeBatchItem {
+            project: "prj".into(),
+            number: 1,
+            exec_seq: 1,
+            node_id: "builder".into(),
+            request_id: "request-unenrolled".into(),
+            item: 0,
+        };
+        let registration = BatchCapture::prepare(&orch, &owner, "p", "job-1");
+        db.write(move |conn| {
+            let registration = registration.clone();
+            Box::pin(async move { registration.register_in(conn).await })
+        })
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO execution_queue
+             (event_id,entry_id,sequence,runner_incarnation,request_id,attempt_id,project_id,
+              state,executor_id,constraints_json,scoring_json,horizon_unix_ms,created_at)
+             VALUES ('event','entry',1,'runner','request-unenrolled','attempt','p',
+                     'claimed','old-holder','{}','{}',0,1)",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(accept_batch_attempt(&orch, &owner, "attempt")
+            .await
+            .unwrap());
+        assert!(append_batch(&orch, &owner, "attempt", b"retained tail\n")
+            .await
+            .unwrap()
+            .is_some());
+
+        settle_gone_captures(
+            &orch,
+            &db,
+            "request-unenrolled",
+            Some("other-holder"),
+            false,
+        )
+        .await;
+        let live = read_owner(&orch, &owner, None).await.unwrap().unwrap();
+        assert_eq!(live.state, OutputState::Live);
+
+        settle_gone_captures(&orch, &db, "request-unenrolled", Some("old-holder"), false).await;
+        let settled = read_owner(&orch, &owner, None).await.unwrap().unwrap();
+        assert_eq!(settled.state, OutputState::Settled);
+        assert_eq!(settled.capture, "incomplete");
+        assert_eq!(settled.exit_code, None);
+        assert_eq!(settled.bytes, b"retained tail\n");
+        assert!(settled.capture_note.unwrap().contains("no longer enrolled"));
+        assert!(append_batch(&orch, &owner, "attempt", b"late")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     /// A parked call's pending wait on `request_id`, carrying `settlement`.
     async fn park(db: &LocalDb, wait_id: &str, request_id: &str, settlement: PersistedSettlement) {
         park_condition(db, wait_id, run_batch(request_id, settlement)).await;

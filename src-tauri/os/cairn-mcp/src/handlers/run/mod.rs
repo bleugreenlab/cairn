@@ -45,6 +45,7 @@ use cairn_core::internal::runs::batches::types::build_slot_command_parts;
 use cairn_core::internal::runs::batches::PersistedSettlement;
 use cairn_core::internal::runs::batches::{detached, BatchControl, PlacedOn};
 use cairn_core::operator_requests::fenced_command::direct_run::NestedRun;
+mod capture;
 mod embed;
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) mod grant_timeout_tests;
@@ -1915,6 +1916,7 @@ async fn handle_normalized_run(
         Some(_) => None,
         None => correlate_batch_call(orch, request).await,
     };
+    let inferred_tool_use = correlated.is_some();
     let request = correlated.as_ref().unwrap_or(request);
     let deadlines = CallDeadlines::for_request(arrival, request);
     if let Some(refusal) = reissue_refusal(orch, request).await {
@@ -1969,6 +1971,7 @@ async fn handle_normalized_run(
         let envelope = prepare_and_run_batch(
             &task_orch,
             &task_request,
+            inferred_tool_use,
             payload,
             service_branch,
             page_call,
@@ -2165,6 +2168,7 @@ pub async fn resolve_provisional_for_batch(
 async fn prepare_and_run_batch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
+    inferred_tool_use: bool,
     mut payload: RunPayload,
     service_branch: Option<String>,
     page_call: bool,
@@ -2888,9 +2892,13 @@ async fn prepare_and_run_batch(
                 // batch, not a precondition checked above it, which is what lets
                 // a contended acquisition wait like any other placement.
                 environment: if batch_residence == BatchResidence::Home {
-                    match (logical_resolution.as_ref(), run_context.as_ref(), run_db) {
+                    match (
+                        logical_resolution.as_ref(),
+                        run_context.as_ref(),
+                        run_db.as_ref(),
+                    ) {
                         (Some(resolution), Some(ctx), Some(db)) => Some(JobEnvironment {
-                            db,
+                            db: db.clone(),
                             job_id: ctx.job_id.clone(),
                             base_commit: resolution.commit_id.clone(),
                         }),
@@ -2931,10 +2939,26 @@ async fn prepare_and_run_batch(
                 ),
                 template,
             };
+            let output_owners = match (run_context.as_ref(), run_db.as_ref()) {
+                (Some(ctx), Some(db)) if !page_call && control.nested.get().is_none() => {
+                    capture::register(
+                        orch,
+                        db,
+                        request,
+                        ctx,
+                        &control.request_id,
+                        &resolved,
+                        inferred_tool_use,
+                    )
+                    .await
+                }
+                _ => Vec::new(),
+            };
             let item_count = resolved.len();
             let batch = ResolvedRunBatch {
                 request: request.clone(),
                 run_context: run_context.clone(),
+                output_owners,
                 resolved,
                 tool_use_id: tool_use_id.clone(),
                 stop_on_error,
@@ -3895,6 +3919,7 @@ async fn run_routed_batch(
     control: &std::sync::Arc<BatchControl>,
     deadlines: CallDeadlines,
 ) -> String {
+    let output_owners = batch.output_owners.clone();
     control.set_facts(BatchFacts {
         store_lock: settlement.store_lock.clone(),
         host: false,
@@ -3904,6 +3929,7 @@ async fn run_routed_batch(
     });
     control.set_persisted(settlement.persist(placement.residence));
     if let Err(error) = control.persist_recorded_settlement(&orch.fleet).await {
+        capture::finish_pending(orch, &output_owners).await;
         return run_envelope(error, Vec::new());
     }
     control.begin_placement("waiting to be placed".to_string());
@@ -3930,6 +3956,7 @@ async fn run_routed_batch(
             (handle.await, routed_cancel_detail(control, true))
         }
     };
+    capture::finish_pending(orch, &output_owners).await;
     control.phase_done("place+run");
     // Only an abandoned call closes this gate. A principal's cancel leaves it
     // open: the machine's own fence decided whether that cancel ended the
@@ -4392,6 +4419,7 @@ async fn place_and_run_attempts(
         if let Err(error) = control.persist_recorded_settlement(&orch.fleet).await {
             return PlacedBatch::Refused(error);
         }
+        let capture_attempt = request.attempt_id.clone();
         let executed = orch
             .fleet
             .submit_run_batch(orch, request, attempt, cancelled, Some(control.clone()))
@@ -4416,6 +4444,7 @@ async fn place_and_run_attempts(
                 None => return cancelled_batch(residence),
             }
         }
+        let lost_this_grant = executed.grant_without_result.is_some();
         if let Some(grant) = executed.grant_without_result {
             *grant_without_result = Some(grant);
         }
@@ -4428,6 +4457,9 @@ async fn place_and_run_attempts(
         }
         let outcome = executed.outcome;
         if reacquire_after_superseded(&outcome, sent_fence.as_ref(), &mut superseded_fence) {
+            if !lost_this_grant {
+                capture::release_attempt(orch, &batch.output_owners, &capture_attempt).await;
+            }
             log::info!(
                 "run batch {request_id}: its job's execution environment was replaced while it waited; acquiring the current one"
             );
@@ -4435,6 +4467,9 @@ async fn place_and_run_attempts(
         }
         if residence == BatchResidence::Home && cannot_hold.is_none() {
             if let Some(learned) = CannotHold::from_outcome(&outcome) {
+                if !lost_this_grant {
+                    capture::release_attempt(orch, &batch.output_owners, &capture_attempt).await;
+                }
                 cannot_hold = Some(learned);
                 continue;
             }
@@ -4445,6 +4480,10 @@ async fn place_and_run_attempts(
         )
         .is_capacity()
         {
+            if !lost_this_grant && !matches!(outcome, CellOutcome::Completed { .. }) {
+                capture::finish_interrupted(orch, &batch.output_owners, Some(&capture_attempt))
+                    .await;
+            }
             let detached_from = match residence {
                 BatchResidence::Detached => home_name.as_deref(),
                 BatchResidence::Home => None,
@@ -4480,6 +4519,9 @@ async fn place_and_run_attempts(
                 admission: admission_note,
             };
             return PlacedBatch::Cell(Box::new(outcome), residence, Box::new(notes));
+        }
+        if !lost_this_grant {
+            capture::release_attempt(orch, &batch.output_owners, &capture_attempt).await;
         }
         let diagnostic = match &outcome {
             CellOutcome::Unavailable { diagnostic, .. } => diagnostic.clone(),
@@ -4564,7 +4606,7 @@ async fn correlate_batch_call(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Option<McpCallbackRequest> {
-    if request.tool_use_id.is_some() {
+    if request.tool_use_id.is_some() || !request.is_model_facing() {
         return None;
     }
     let (context, db) =
@@ -9973,6 +10015,7 @@ pub(crate) mod host_batch_tests {
             batch_of(orch, ("true".into(), shell(None).1.unwrap()), true).await;
         settlement.commit_msg = Some("verify".into());
         let batch = ResolvedRunBatch {
+            output_owners: Vec::new(),
             request: settlement.request.clone(),
             run_context: settlement.run_context.clone(),
             resolved: vec![shell(None)],

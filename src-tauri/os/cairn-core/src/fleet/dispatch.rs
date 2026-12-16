@@ -328,7 +328,8 @@ pub(crate) enum RequestReport {
     Completed(Box<cairn_common::executor_protocol::CellCompletion>),
     /// Every machine that could hold it has reported, and none holds or
     /// finished it; or the machine that held it is no longer enrolled.
-    Gone,
+    /// Only the first case provides positive inventory evidence.
+    Gone { inventoried: bool },
 }
 
 pub(super) struct CoalescedSubscriberDropGuard {
@@ -1774,11 +1775,11 @@ impl Fleet {
         }
         if let Some(holder) = holder {
             return match connections.get(holder) {
-                Some(entry) if reported(entry) => RequestReport::Gone,
+                Some(entry) if reported(entry) => RequestReport::Gone { inventoried: true },
                 Some(entry) => RequestReport::Unknown {
                     awaiting: vec![executor_public_name(entry)],
                 },
-                None if !holder_enrolled => RequestReport::Gone,
+                None if !holder_enrolled => RequestReport::Gone { inventoried: false },
                 None => RequestReport::Unknown {
                     awaiting: vec![away
                         .iter()
@@ -1807,7 +1808,7 @@ impl Fleet {
         // No machine attached at all is not every machine having reported;
         // it names no one because none has said anything.
         if awaiting.is_empty() && !connections.is_empty() {
-            RequestReport::Gone
+            RequestReport::Gone { inventoried: true }
         } else {
             RequestReport::Unknown { awaiting }
         }
@@ -3203,6 +3204,13 @@ impl Fleet {
         };
         let runner_context_id = uuid::Uuid::new_v4().to_string();
         let output = output_guard::RelayedOutput::shared();
+        let capture = output_guard::BatchCapture::shared(
+            &identity.0,
+            identity.1.clone(),
+            &batch.tool_use_id,
+            &batch.output_owners,
+        );
+        output.lock().unwrap().capture = capture.clone();
         let run_context = batch.run_context.clone();
         self.runner_contexts.lock().unwrap().insert(
             runner_context_id.clone(),
@@ -3296,11 +3304,12 @@ impl Fleet {
         ) {
             Ok(batch) => batch,
             Err(diagnostic) => {
+                self.end_runner_context(&runner_context_id);
                 return CellOutcome::Unavailable {
                     reason: CellUnavailableReason::Spawn,
                     diagnostic,
                 }
-                .into()
+                .into();
             }
         };
         batch.node_scratch = node_scratch;
@@ -3335,8 +3344,11 @@ impl Fleet {
             Some(Err(outcome)) => outcome.into(),
             None => cancelled().into(),
         };
-        output_guard::flush_batch_output(orch, &output, run_context.as_ref());
         self.settle_runner_context(&runner_context_id);
+        if let Some(capture) = capture {
+            capture.lock().await.drain(orch, &executed.outcome).await;
+        }
+        output_guard::flush_batch_output(orch, &output, run_context.as_ref());
         executed
     }
 
@@ -3417,7 +3429,7 @@ impl Fleet {
     /// Publish process output without entering the serialized core task lane.
     /// A run request itself waits for the executor result on that lane, so routing
     /// output callbacks through it deadlocks the producer behind its own consumer.
-    pub fn handle_process_output(
+    fn handle_process_output(
         &self,
         orch: &Orchestrator,
         context_id: &str,
@@ -3453,14 +3465,92 @@ impl Fleet {
             .lock()
             .unwrap()
             .settle_text(stream_id, &payload);
-        self.note_operator_output(stream_id, &payload);
-        if !payload.is_empty() {
-            if let Some(board) = &context.check_status_board {
-                board.note_output(&payload);
+        self.publish_batch_output(
+            orch,
+            context.run_context.as_ref(),
+            context.check_status_board.as_ref(),
+            stream_id,
+            &payload,
+        );
+        RunnerCallbackResult::Completed
+    }
+
+    /// ProcessEvent arrives on the authenticated executor link. Correlate it
+    /// with that link's accepted batch before allowing durable capture.
+    pub async fn handle_link_process_output(
+        &self,
+        orch: &Orchestrator,
+        executor_id: &str,
+        generation: u64,
+        callback: RunnerCallback,
+    ) -> RunnerCallbackResult {
+        let RunnerCallback::ProcessEvent {
+            runner_context_id,
+            stream_id,
+            payload,
+            frame,
+        } = callback
+        else {
+            return RunnerCallbackResult::Completed;
+        };
+        let context = self
+            .runner_contexts
+            .lock()
+            .unwrap()
+            .get(&runner_context_id)
+            .map(|entry| entry.context.clone());
+        if let Some(context) = context {
+            let capture = context.output.lock().unwrap().capture.clone();
+            if let Some(capture) = capture {
+                let mut capture = capture.lock().await;
+                let attempt = self
+                    .runner_contexts
+                    .lock()
+                    .unwrap()
+                    .get(&runner_context_id)
+                    .and_then(|entry| entry.context.executor_binding.as_ref())
+                    .filter(|binding| {
+                        binding.executor_id == executor_id
+                            && binding.request_id == capture.request_id
+                            && binding.link == super::relay_authority::BatchLink::Bound(generation)
+                    })
+                    .map(|binding| binding.attempt_id.clone());
+                let Some(attempt) = attempt else {
+                    return RunnerCallbackResult::Completed;
+                };
+                if !capture.granted {
+                    return RunnerCallbackResult::Completed;
+                }
+                if capture
+                    .receive(orch, &attempt, &stream_id, &payload, frame.as_ref())
+                    .await
+                {
+                    return RunnerCallbackResult::Completed;
+                }
             }
         }
-        if let Some(run_context) = context.run_context {
-            if let Some(board) = context.check_status_board {
+        if !payload.is_empty() {
+            return self.handle_process_output(orch, &runner_context_id, &stream_id, payload);
+        }
+        RunnerCallbackResult::Completed
+    }
+
+    fn publish_batch_output(
+        &self,
+        orch: &Orchestrator,
+        run_context: Option<&crate::callback::run_context::RunContext>,
+        check_status_board: Option<&crate::execution::checks::CheckStatusBoard>,
+        stream_id: &str,
+        payload: &str,
+    ) {
+        self.note_operator_output(stream_id, payload);
+        if !payload.is_empty() {
+            if let Some(board) = check_status_board {
+                board.note_output(payload);
+            }
+        }
+        if let Some(run_context) = run_context {
+            if let Some(board) = check_status_board {
                 if let Some(index) = stream_id
                     .rsplit(":check-")
                     .next()
@@ -3483,7 +3573,6 @@ impl Fleet {
                 );
             }
         }
-        RunnerCallbackResult::Completed
     }
 
     pub async fn handle_runner_callback(
@@ -3495,6 +3584,7 @@ impl Fleet {
             runner_context_id,
             stream_id,
             payload,
+            ..
         } = callback
         {
             return self.handle_process_output(orch, &runner_context_id, &stream_id, payload);
@@ -3630,7 +3720,7 @@ impl Fleet {
                     &command,
                     reported_denial.as_deref(),
                 )
-                .with_item_stream(stream_id);
+                .with_item_stream(stream_id.clone());
                 // The binding names the executor that ran the item, so a
                 // refusal can offer running it there once by request.
                 if let Some(binding) = context.executor_binding.as_ref() {
@@ -3658,7 +3748,15 @@ impl Fleet {
                 )
                 .await
                 {
-                    FenceDecision::Allow => RunnerCallbackResult::Allowed,
+                    FenceDecision::Allow => {
+                        if let Some(stream_id) = stream_id.as_deref() {
+                            let capture = context.output.lock().unwrap().capture.clone();
+                            if let Some(capture) = capture {
+                                capture.lock().await.expect_rerun(stream_id);
+                            }
+                        }
+                        RunnerCallbackResult::Allowed
+                    }
                     FenceDecision::Deny(diagnostic) => {
                         RunnerCallbackResult::Rejected { diagnostic }
                     }
@@ -4640,6 +4738,25 @@ impl Fleet {
             }
             _ => None,
         };
+        let capture = batch
+            .as_ref()
+            .and_then(|batch| batch.runner_context_id.as_deref())
+            .and_then(|id| {
+                self.runner_contexts
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .and_then(|entry| entry.context.output.lock().unwrap().capture.clone())
+            });
+        // A fast executor can send output immediately after the grant. Hold the
+        // capture gate across the send so such a frame observes its verdict.
+        let mut capture_gate = match &capture {
+            Some(capture) => Some(capture.lock().await),
+            None => None,
+        };
+        if let Some(gate) = &mut capture_gate {
+            gate.prepare_grant(orch).await;
+        }
         let object_route =
             self.attach_object_route(orch, &admission_request, &selected, &mut message);
         let admission = self.send_new_admission(
@@ -4649,6 +4766,13 @@ impl Fleet {
             message,
         );
         let sent = admission.is_ok();
+        if let Some(gate) = &mut capture_gate {
+            gate.granted = sent;
+            if !sent {
+                gate.discard_unsent_grant(orch).await;
+            }
+        }
+        drop(capture_gate);
         if let (true, Some(route)) = (sent, object_route) {
             route.delivered(&object_plane);
         }
@@ -4667,6 +4791,17 @@ impl Fleet {
                 selected.generation,
                 granted_at_unix_ms,
             );
+            if binding.is_some()
+                && crate::runs::batches::ledger::record_first_output_dispatch(
+                    &db,
+                    &key.0,
+                    granted_at_unix_ms as i64,
+                )
+                .await
+                .is_err()
+            {
+                log::warn!("Could not record first process output dispatch");
+            }
         }
         // Retirement can still land in the instant between the gate above and
         // this send, so the delivered form remains.

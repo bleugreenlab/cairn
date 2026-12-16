@@ -12056,6 +12056,16 @@ pub struct LearnedResourceEstimate {
 /// Resident stop replies still use the existing State and Process failure
 /// variants. An older peer can read both; death certification now determines
 /// when the executor may answer, independently of exit-event publication.
+///
+/// cairn/9277 does not move the number. ProcessEvent carries additive pipe,
+/// sequence and EOF evidence. An older runner ignores the optional field and
+/// receives the same text. An older executor sends text without framing, so a
+/// newer runner can capture it but does not infer verified stream completeness.
+/// Neither peer's interpretation of the verdict or eligibility changes.
+///
+/// Execution output disk accounting adds a defaulted diagnostic byte count.
+/// An older executor omits it and an older runner ignores it; neither uses
+/// the count to decide whether to admit or reclaim a workload.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 205;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -24497,6 +24507,9 @@ pub struct DiskCategoryAccounting {
     /// Node scratch replicas: each node's `$TMPDIR` copy on this machine.
     #[serde(default)]
     pub node_scratch_bytes: u64,
+    /// Terminal and batch captures owned by the colocated runner.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub execution_output_bytes: u64,
     /// A former build root's cells and caches: the home's own `build-slots/`,
     /// `managed-objects/`, `dependency-catalog/` and `tool-cache/` while a
     /// build root is configured apart from the home. No ladder rung reaches
@@ -33711,6 +33724,27 @@ impl SandboxDenialEvidence {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum BatchOutputPipe {
+    Stdout,
+    Stderr,
+}
+
+/// Optional on the existing ProcessEvent so an older runner still receives
+/// the same text. Only explicit, contiguous EOF evidence proves completeness.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchOutputFrame {
+    pub pipe: BatchOutputPipe,
+    pub invocation: uuid::Uuid,
+    /// One-based within this invocation's pipe.
+    pub sequence: u64,
+    /// Absent for ordinary output, true at clean pipe EOF, false on read error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eof: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RunnerCallback {
@@ -33744,6 +33778,8 @@ pub enum RunnerCallback {
         runner_context_id: String,
         stream_id: String,
         payload: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<BatchOutputFrame>,
     },
     ProcessItemStarted {
         runner_context_id: String,
@@ -34450,6 +34486,64 @@ mod tests {
             serde_json::from_value::<RunnerCallback>(wire).unwrap(),
             report
         );
+    }
+
+    #[test]
+    fn batch_output_frame_preserves_legacy_process_event_shape() {
+        let legacy = serde_json::json!({
+            "kind": "processEvent",
+            "runner_context_id": "context",
+            "stream_id": "tool:0",
+            "payload": "text",
+        });
+        let callback: RunnerCallback = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            &callback,
+            RunnerCallback::ProcessEvent { frame: None, .. }
+        ));
+        assert_eq!(serde_json::to_value(callback).unwrap(), legacy);
+
+        let mut current = legacy.clone();
+        current["frame"] = serde_json::json!({
+            "pipe": "stderr",
+            "invocation": uuid::Uuid::nil(),
+            "sequence": 1,
+            "eof": true,
+        });
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase")]
+        enum LegacyCallback {
+            ProcessEvent {
+                runner_context_id: String,
+                stream_id: String,
+                payload: String,
+            },
+        }
+        let LegacyCallback::ProcessEvent {
+            runner_context_id,
+            stream_id,
+            payload,
+        } = serde_json::from_value(current.clone()).unwrap();
+        assert_eq!(
+            (
+                runner_context_id.as_str(),
+                stream_id.as_str(),
+                payload.as_str()
+            ),
+            ("context", "tool:0", "text")
+        );
+        let current: RunnerCallback = serde_json::from_value(current).unwrap();
+        assert!(matches!(
+            current,
+            RunnerCallback::ProcessEvent {
+                frame: Some(BatchOutputFrame {
+                    pipe: BatchOutputPipe::Stderr,
+                    eof: Some(true),
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -37488,6 +37582,7 @@ mod tests {
                         discards_bytes: 0,
                         temporary_other_bytes: 5,
                         node_scratch_bytes: 0,
+                        execution_output_bytes: 0,
                         former_build_root_bytes: 0,
                         external_caches: ExternalCacheBreakdown::default(),
                     },

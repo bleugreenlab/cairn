@@ -255,6 +255,16 @@ pub(crate) async fn delete_owned_jobs(
     let jobs = format!("SELECT id FROM jobs WHERE {column} = ?1");
     let runs = owner.runs(&jobs);
 
+    // Once the jobs are gone the capture locator must still be able to finish
+    // its file-first cleanup, even if the file's build volume is detached.
+    conn.execute(
+        format!(
+            "UPDATE execution_outputs SET delete_requested_at = COALESCE(delete_requested_at, unixepoch())
+              WHERE job_id IN ({jobs})"
+        ),
+        params![owner_id],
+    )
+    .await?;
     let mut rows = conn.query(&jobs, params![owner_id]).await?;
     let mut job_ids = Vec::new();
     while let Some(row) = rows.next().await? {

@@ -192,8 +192,7 @@ pub enum SinkKind {
     TerminalTail,
     /// The rotated JSONL logs and the runner's stderr file.
     ProcessLog,
-    /// A terminal's retained capture under `<cairn_home>/terminal-output`, or
-    /// a scratch log from before retained capture.
+    /// A retained execution capture, or a terminal log from an earlier layout.
     TerminalLog,
     /// `message_stream_chunks` — the accumulator a streamed message is built
     /// from. Redundant once its event exists.

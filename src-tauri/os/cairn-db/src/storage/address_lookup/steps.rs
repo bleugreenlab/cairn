@@ -162,6 +162,27 @@ pub static PERMISSION_BY_SEGMENT: KeyStep = KeyStep::point(
      AND job_id IS NOT NULL AND uri_segment IS NOT NULL",
 );
 
+macro_rules! execution_output_columns {
+    () => {
+        "id, terminal_id, job_id, project_id, slug, owner_uri, expiry_basis, \
+         capture, capture_note, dropped_bytes, bytes, exit_code, exit_reason, exited_at, resolved_at, \
+         expires_at, created_at, storage_root, root_identity, relative_path, writer_attempt, evicted_at, pinned, generation"
+    };
+}
+
+pub const EXECUTION_OUTPUT_COLUMNS: &str = execution_output_columns!();
+pub static EXECUTION_OUTPUT_HEAD: KeyStep = KeyStep {
+    name: "execution output by owner",
+    table: "execution_outputs",
+    unique_key: &["owner_uri", "generation"],
+    form: KeyForm::ChainHead,
+    sql: concat!(
+        "SELECT ",
+        execution_output_columns!(),
+        " FROM execution_outputs WHERE owner_uri = ?1 ORDER BY generation DESC LIMIT 1",
+    ),
+};
+
 pub static JOB_TERMINAL_BY_SLUG: KeyStep = KeyStep::point(
     "terminal by slug",
     "job_terminals",

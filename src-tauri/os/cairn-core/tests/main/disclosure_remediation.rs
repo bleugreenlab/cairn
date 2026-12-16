@@ -38,6 +38,7 @@ fn empty_roots(temp: &tempfile::TempDir) -> InventoryRoots {
     InventoryRoots {
         log_dir: logs,
         scratch_root: scratch,
+        build_root: None,
     }
 }
 

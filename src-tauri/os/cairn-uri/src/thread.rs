@@ -234,6 +234,17 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
     // the same shape, so the mapping reads as one line per addressable segment
     // instead of eight lines of coordinate rebuilding each.
     macro_rules! at_thread {
+        (output $variant:ident $(, $field:ident : $value:expr)* $(,)?) => {
+            CairnResource::ExecutionOutput {
+                owner: crate::OutputOwner::$variant {
+                    project: project.clone(),
+                    number: 0,
+                    exec_seq: 0,
+                    node_id: home.session_coordinate(),
+                    $($field: $value,)*
+                },
+            }
+        };
         ($variant:ident $(, $field:ident : $value:expr)* $(,)?) => {
             CairnResource::$variant {
                 project: project.clone(),
@@ -389,6 +400,11 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         // A thread agent's `run` hands back `cairn:~/batches/<id>` like any
         // node's does, so the handle has to resolve from a thread too.
         ["batches"] => at_thread!(NodeBatches),
+        ["batches", request_id, "items", item, "output"] => at_thread!(
+            output NodeBatchItem,
+            request_id: (*request_id).to_string(),
+            item: crate::parse::parse_item_index(item).ok_or_else(|| format!("Invalid batch item index: {item}"))?,
+        ),
         ["batches", request_id] => at_thread!(NodeBatch, request_id: (*request_id).to_string()),
         // A lost write's answer names `cairn:~/writes/<id>`, resolved against
         // the reader's home, so a thread agent's handle resolves here too.
@@ -416,6 +432,10 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ["pages"] => at_thread!(NodePages),
         ["pages", page] => at_thread!(NodePage, name: (*page).to_string()),
         ["pages", page, "log"] => at_thread!(NodePageLog, name: (*page).to_string()),
+        ["terminal", slug, "output"] => at_thread!(
+            output NodeTerminal,
+            slug: (*slug).to_string(),
+        ),
         ["terminal", slug] => at_thread!(NodeTerminal, slug: (*slug).to_string()),
         ["repl", slug] => at_thread!(NodeRepl, slug: (*slug).to_string()),
         ["browser"] => at_thread!(NodeBrowser, slug: DEFAULT_BROWSER_SLUG.to_string()),
@@ -470,6 +490,12 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             at_thread!(TaskCheckRequests, task_name: (*task).to_string())
         }
         ["task", task, "batches"] => at_thread!(TaskBatches, task_name: (*task).to_string()),
+        ["task", task, "batches", request_id, "items", item, "output"] => at_thread!(
+            output TaskBatchItem,
+            task_name: (*task).to_string(),
+            request_id: (*request_id).to_string(),
+            item: crate::parse::parse_item_index(item).ok_or_else(|| format!("Invalid batch item index: {item}"))?,
+        ),
         ["task", task, "batches", request_id] => at_thread!(
             TaskBatch,
             task_name: (*task).to_string(),
@@ -512,6 +538,11 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             run_seq: parse_seq("task chat run", run)?,
             event_seq: parse_seq("task chat event", event)?,
         ),
+        ["task", task, "terminal", slug, "output"] => at_thread!(
+            output TaskTerminal,
+            task_name: (*task).to_string(),
+            slug: (*slug).to_string(),
+        ),
         ["task", task, "terminal", slug] => at_thread!(
             TaskTerminal,
             task_name: (*task).to_string(),
@@ -550,6 +581,9 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             name: Some((*artifact).to_string()),
         ),
 
+        ["terminal" | "batches", _, _, ..] | ["task", _, "terminal" | "batches", _, _, ..] => {
+            return Err("Unknown terminal or batch resource".to_string());
+        }
         _ => {
             return Ok(CairnResource::Thread {
                 project,

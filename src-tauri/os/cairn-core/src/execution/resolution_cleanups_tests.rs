@@ -203,9 +203,9 @@ async fn an_enrolment_written_during_settlement_survives_it() {
     let root = tempfile::tempdir().unwrap();
     let db = fixture("cleanups-interleave.db").await;
     db.execute_script(
-        "INSERT INTO terminal_outputs(id,terminal_id,job_id,project_id,slug,terminal_uri,expiry_basis,capture,created_at,updated_at)
-           VALUES('output','gone','done-job','p','watch','cairn://p/p/2/1/builder/terminal/watch','resolution','complete',1,1);
-         CREATE TRIGGER enrol_mid_settlement AFTER UPDATE ON terminal_outputs
+        "INSERT INTO execution_outputs(id,terminal_id,job_id,project_id,slug,owner_uri,expiry_basis,capture,created_at,updated_at)
+           VALUES('output','gone','done-job','p','watch','cairn://p/p/2/1/builder/terminal/watch/output','resolution','complete',1,1);
+         CREATE TRIGGER enrol_mid_settlement AFTER UPDATE ON execution_outputs
          BEGIN
            UPDATE resolution_cleanups SET token='enrolled-during-settlement'
             WHERE kind='issue' AND subject_id='done';
@@ -857,6 +857,13 @@ async fn the_backfill_owes_what_held_evidence_and_cancelled_turns_say() {
         .expect("the backfill follows the trigger")
         .1;
     db.execute_script(backfill).await.unwrap();
+    // The historical backfill reads the pre-rename name.
+    db.execute_script(
+        "CREATE VIEW terminal_outputs AS
+           SELECT job_id, expiry_basis, resolved_at, capture FROM execution_outputs;",
+    )
+    .await
+    .unwrap();
     db.execute_script(migration_sql("resolution_cleanups_host_local"))
         .await
         .unwrap();
@@ -878,7 +885,7 @@ async fn the_backfill_owes_what_held_evidence_and_cancelled_turns_say() {
 const SETTLED_TABLES: &[&str] = &[
     "runs",
     "job_terminals",
-    "terminal_outputs",
+    "execution_outputs",
     "check_requests",
     "run_batch_detached",
 ];
@@ -921,7 +928,12 @@ const SITES: &[Site] = &[
         noted: Noted::By("spawn_terminal_session"),
     },
     Site {
-        file: "cairn-core/src/terminal_output.rs",
+        file: "cairn-core/src/execution_outputs/rolling.rs",
+        function: "register_in",
+        noted: Noted::Here,
+    },
+    Site {
+        file: "cairn-core/src/execution_outputs.rs",
         function: "attach_in",
         noted: Noted::Never(
             "a capture record is attached to a terminal row in that row's own transaction \

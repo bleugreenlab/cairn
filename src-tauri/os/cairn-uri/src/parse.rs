@@ -80,6 +80,15 @@ pub fn is_channel_provider(segment: &str) -> bool {
     matches!(segment, "app" | "discord" | "imessage" | "telegram")
 }
 
+pub(crate) fn parse_item_index(segment: &str) -> Option<u32> {
+    if !segment.bytes().all(|byte| byte.is_ascii_digit())
+        || (segment.len() > 1 && segment.starts_with('0'))
+    {
+        return None;
+    }
+    segment.parse().ok()
+}
+
 pub fn parse_uri(uri: &str) -> Option<CairnResource> {
     let uri = uri.strip_prefix("cairn://")?;
 
@@ -713,6 +722,14 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, "settings"] => Some(CairnResource::ProjectSettings {
             project: canonical_project(project),
         }),
+        [PROJECT_SCOPE, project, "terminal", slug, "output"] => {
+            Some(CairnResource::ExecutionOutput {
+                owner: crate::OutputOwner::ProjectTerminal {
+                    project: canonical_project(project),
+                    slug: (*slug).to_string(),
+                },
+            })
+        }
         [PROJECT_SCOPE, project, "terminal", slug] => Some(CairnResource::ProjectTerminal {
             project: canonical_project(project),
             slug: (*slug).to_string(),
@@ -1147,6 +1164,18 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 node_id: (*node_id).to_string(),
             })
         }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "batches", request_id, "items", item, "output"] => {
+            Some(CairnResource::ExecutionOutput {
+                owner: crate::OutputOwner::NodeBatchItem {
+                    project: canonical_project(project),
+                    number: parse_positive_i32(number)?,
+                    exec_seq: parse_positive_i32(exec_seq)?,
+                    node_id: (*node_id).to_string(),
+                    request_id: (*request_id).to_string(),
+                    item: parse_item_index(item)?,
+                },
+            })
+        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "batches", request_id] => {
             Some(CairnResource::NodeBatch {
                 project: canonical_project(project),
@@ -1262,6 +1291,17 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 task_name: Some((*task_name).to_string()),
             })
         }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "terminal", slug, "output"] => {
+            Some(CairnResource::ExecutionOutput {
+                owner: crate::OutputOwner::NodeTerminal {
+                    project: canonical_project(project),
+                    number: parse_positive_i32(number)?,
+                    exec_seq: parse_positive_i32(exec_seq)?,
+                    node_id: (*node_id).to_string(),
+                    slug: (*slug).to_string(),
+                },
+            })
+        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "terminal", slug] => {
             Some(CairnResource::NodeTerminal {
                 project: canonical_project(project),
@@ -1278,6 +1318,18 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 exec_seq: parse_positive_i32(exec_seq)?,
                 node_id: (*node_id).to_string(),
                 slug: (*slug).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "terminal", slug, "output"] => {
+            Some(CairnResource::ExecutionOutput {
+                owner: crate::OutputOwner::TaskTerminal {
+                    project: canonical_project(project),
+                    number: parse_positive_i32(number)?,
+                    exec_seq: parse_positive_i32(exec_seq)?,
+                    node_id: (*node_id).to_string(),
+                    task_name: (*task_name).to_string(),
+                    slug: (*slug).to_string(),
+                },
             })
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "terminal", slug] => {
@@ -1408,6 +1460,19 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 exec_seq: parse_positive_i32(exec_seq)?,
                 node_id: (*node_id).to_string(),
                 task_name: (*task_name).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "batches", request_id, "items", item, "output"] => {
+            Some(CairnResource::ExecutionOutput {
+                owner: crate::OutputOwner::TaskBatchItem {
+                    project: canonical_project(project),
+                    number: parse_positive_i32(number)?,
+                    exec_seq: parse_positive_i32(exec_seq)?,
+                    node_id: (*node_id).to_string(),
+                    task_name: (*task_name).to_string(),
+                    request_id: (*request_id).to_string(),
+                    item: parse_item_index(item)?,
+                },
             })
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "batches", request_id] => {

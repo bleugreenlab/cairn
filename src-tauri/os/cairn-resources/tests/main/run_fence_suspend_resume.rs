@@ -25,8 +25,9 @@ use cairn_core::internal::storage::{LocalDb, RowExt};
 // actually fenced: the command is a benign `echo` run with no confinement.
 //
 // The provider is an in-memory process recording every prompt written to it.
-// The batch's call reaches `handle_run` with no tool-use id, as every
-// MCP-hosted call does, and is bound through the turn's recorded `run` call.
+// The batch's call reaches `handle_run` stamped model-facing with no
+// tool-use id, as every MCP-hosted call does, and is bound through the turn's
+// recorded `run` call.
 //
 // The clock runs for real until the permission exists, then is paused, so the
 // relayed inline budget, the park grace and the answer are placed exactly.
@@ -211,10 +212,17 @@ async fn routed_crossing(raises: bool) -> RoutedCrossing {
 }
 
 impl RoutedCrossing {
-    /// The batch's call, as the MCP transport delivers it.
+    /// The batch's call, as the MCP transport delivers it: model-facing and
+    /// without a tool-use id. Only a model-facing call may claim the turn's
+    /// recorded `run` invocation; a program's unstamped call never does.
     fn call(&self) -> tokio::task::JoinHandle<String> {
+        let mut payload = routed_batch();
+        cairn_common::protocol::stamp_callback_origin(
+            &mut payload,
+            cairn_common::protocol::MODEL_FACING_ORIGIN,
+        );
         let request =
-            crate::mcp_run_execution_fixtures::request(&self.cwd, Some(ROUTED_RUN), routed_batch());
+            crate::mcp_run_execution_fixtures::request(&self.cwd, Some(ROUTED_RUN), payload);
         self.dispatch(request)
     }
 

@@ -13,7 +13,7 @@
 //! sample here fails to compile, naming the variant it is missing. What each
 //! sample asserts is [`RoundTrip`].
 
-use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource, ThreadHome};
+use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource, OutputOwner, ThreadHome};
 
 /// Who reads a variant's canonical URI back into the variant.
 ///
@@ -72,6 +72,106 @@ macro_rules! resource_samples {
     };
 }
 
+/// Additional execution output shapes for node, task, and thread owners.
+pub fn execution_output_variants() -> Vec<ResourceSample> {
+    [
+        (
+            OutputOwner::NodeTerminal {
+                project: project(),
+                number: 42,
+                exec_seq: 1,
+                node_id: "builder".into(),
+                slug: "smoke".into(),
+            },
+            RoundTrip::Parser,
+        ),
+        (
+            OutputOwner::TaskTerminal {
+                project: project(),
+                number: 42,
+                exec_seq: 1,
+                node_id: "builder".into(),
+                task_name: "review".into(),
+                slug: "build".into(),
+            },
+            RoundTrip::Parser,
+        ),
+        (
+            OutputOwner::NodeBatchItem {
+                project: project(),
+                number: 42,
+                exec_seq: 1,
+                node_id: "builder".into(),
+                request_id: "run-123".into(),
+                item: 0,
+            },
+            RoundTrip::Parser,
+        ),
+        (
+            OutputOwner::TaskBatchItem {
+                project: project(),
+                number: 42,
+                exec_seq: 1,
+                node_id: "builder".into(),
+                task_name: "review".into(),
+                request_id: "run-123".into(),
+                item: 0,
+            },
+            RoundTrip::Parser,
+        ),
+        (
+            OutputOwner::NodeTerminal {
+                project: project(),
+                number: 0,
+                exec_seq: 0,
+                node_id: "uri-parity".into(),
+                slug: "build".into(),
+            },
+            RoundTrip::ThreadResolver,
+        ),
+        (
+            OutputOwner::TaskTerminal {
+                project: project(),
+                number: 0,
+                exec_seq: 0,
+                node_id: "uri-parity".into(),
+                task_name: "review".into(),
+                slug: "build".into(),
+            },
+            RoundTrip::ThreadResolver,
+        ),
+        (
+            OutputOwner::NodeBatchItem {
+                project: project(),
+                number: 0,
+                exec_seq: 0,
+                node_id: "uri-parity".into(),
+                request_id: "run-123".into(),
+                item: 0,
+            },
+            RoundTrip::ThreadResolver,
+        ),
+        (
+            OutputOwner::TaskBatchItem {
+                project: project(),
+                number: 0,
+                exec_seq: 0,
+                node_id: "uri-parity".into(),
+                task_name: "review".into(),
+                request_id: "run-123".into(),
+                item: 0,
+            },
+            RoundTrip::ThreadResolver,
+        ),
+    ]
+    .into_iter()
+    .map(|(owner, round_trip)| ResourceSample {
+        resource: CairnResource::ExecutionOutput { owner },
+        round_trip,
+    })
+    .collect()
+}
+
 /// Further instances of variants whose fixed words are a closed vocabulary,
 /// one per word, so a reader that learns the grammar from samples (the
 /// refusal) knows every word at that place and not only the sample's. A pack
@@ -112,6 +212,11 @@ pub fn vocabulary_instances() -> Vec<CairnResource> {
                 task_name: Some(nested),
             },
         ])
+        .chain(
+            execution_output_variants()
+                .into_iter()
+                .map(|sample| sample.resource),
+        )
         .collect()
 }
 
@@ -169,6 +274,7 @@ resource_samples! {
     // An input address that looks a batch up by any id it was called by.
     ProjectRequest { project: project(), id: "toolu_01AbCdEfGh".to_string() } => Parser,
     ProjectTerminal { project: project(), slug: "build".to_string() } => Parser,
+    ExecutionOutput { owner: OutputOwner::ProjectTerminal { project: project(), slug: "build".into() } } => Parser,
     ProjectBrowser { project: project(), slug: "default".to_string() } => Parser,
     ProjectBrowserNetworkRequest {
         project: project(),

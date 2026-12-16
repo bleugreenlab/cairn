@@ -2637,7 +2637,7 @@ async fn terminal_exit_wake_fires_once_then_is_consumed() {
 #[test]
 fn terminal_exit_message_names_the_retained_record_and_discloses_truncation() {
     let notice = RetainedNotice {
-        uri: "cairn://p/p/1/1/builder/terminal/tests?output=0b1c".to_string(),
+        uri: "cairn://p/p/1/1/builder/terminal/tests/output".to_string(),
         retention: "kept until 2026-11-22 21:00 UTC".to_string(),
         disclosure: Some("older output was dropped (12582912 bytes)".to_string()),
     };
@@ -2652,7 +2652,7 @@ fn terminal_exit_message_names_the_retained_record_and_discloses_truncation() {
     );
     assert!(
         msg.contains(
-            "Read cairn://p/p/1/1/builder/terminal/tests?output=0b1c for its retained output, \
+            "Read cairn://p/p/1/1/builder/terminal/tests/output for its retained output, \
              kept until 2026-11-22 21:00 UTC."
         ),
         "{msg}"
@@ -2669,7 +2669,7 @@ fn terminal_exit_message_names_the_retained_record_and_discloses_truncation() {
 #[test]
 fn terminal_exit_wake_matches_the_terminal_and_details_the_record() {
     let notice = RetainedNotice {
-        uri: "cairn://p/p/1/1/builder/terminal/tests?output=0b1c".to_string(),
+        uri: "cairn://p/p/1/1/builder/terminal/tests/output".to_string(),
         retention: "kept for 7 days after its issue resolves".to_string(),
         disclosure: None,
     };

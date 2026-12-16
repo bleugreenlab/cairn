@@ -1232,6 +1232,149 @@ fn mcp_relay_authorization_binds_context_executor_generation_and_run() {
         .contains("thread identity"));
 }
 
+#[tokio::test]
+async fn executor_batch_capture_accepts_only_the_granted_link_and_registered_item() {
+    use crate::execution_outputs;
+    use cairn_common::executor_protocol::{BatchOutputFrame, BatchOutputPipe};
+
+    let dir = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(dir.path()).await;
+    let pool = &orch.fleet;
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+           VALUES('p','default','P','p','',1,1);
+         INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+           VALUES('i','p',1,'I','merged',1,1);
+         INSERT INTO jobs(id,project_id,issue_id,status,created_at,updated_at)
+           VALUES('job','p','i','complete',1,1);",
+        )
+        .await
+        .unwrap();
+    let owner = cairn_uri::OutputOwner::NodeBatchItem {
+        project: "p".into(),
+        number: 1,
+        exec_seq: 1,
+        node_id: "builder".into(),
+        request_id: "request-1".into(),
+        item: 4,
+    };
+    let registration = execution_outputs::BatchCapture::prepare(&orch, &owner, "p", "job");
+    orch.db
+        .local
+        .write(move |conn| {
+            let registration = registration.clone();
+            Box::pin(async move { registration.register_in(conn).await })
+        })
+        .await
+        .unwrap();
+    insert_bound_relay_context(pool);
+    let capture = output_guard::BatchCapture::shared(
+        "request-1",
+        "attempt-1".into(),
+        "tool-1",
+        &[Some(owner.clone())],
+    )
+    .unwrap();
+    pool.runner_contexts.lock().unwrap()["context"]
+        .context
+        .output
+        .lock()
+        .unwrap()
+        .capture = Some(capture.clone());
+    {
+        let mut capture = capture.lock().await;
+        capture.prepare_grant(&orch).await;
+        capture.granted = true;
+    }
+    let frame =
+        |stream_id: &str, pipe, sequence, eof, payload: &str| RunnerCallback::ProcessEvent {
+            runner_context_id: "context".into(),
+            stream_id: stream_id.into(),
+            payload: payload.into(),
+            frame: Some(BatchOutputFrame {
+                pipe,
+                invocation: uuid::Uuid::nil(),
+                sequence,
+                eof,
+            }),
+        };
+    for (generation, stream_id, pipe, sequence, eof, payload) in [
+        (
+            8,
+            "tool-1:0",
+            BatchOutputPipe::Stdout,
+            1,
+            None,
+            "wrong generation\n",
+        ),
+        (
+            7,
+            "another:0",
+            BatchOutputPipe::Stdout,
+            1,
+            None,
+            "wrong stream\n",
+        ),
+        (7, "tool-1:0", BatchOutputPipe::Stdout, 1, None, "stdout\n"),
+        (
+            7,
+            "tool-1:0",
+            BatchOutputPipe::Stdout,
+            1,
+            None,
+            "duplicate\n",
+        ),
+        (
+            7,
+            "tool-1:0",
+            BatchOutputPipe::Stderr,
+            1,
+            Some(true),
+            "stderr\n",
+        ),
+        (
+            7,
+            "tool-1:0",
+            BatchOutputPipe::Stdout,
+            2,
+            Some(true),
+            "final\n",
+        ),
+    ] {
+        pool.handle_link_process_output(
+            &orch,
+            "executor-1",
+            generation,
+            frame(stream_id, pipe, sequence, eof, payload),
+        )
+        .await;
+    }
+    let snapshot = execution_outputs::read_owner(&orch, &owner, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.capture, "capturing");
+    assert_eq!(snapshot.bytes, b"stdout\nstderr\nfinal\n");
+
+    let mut request = targeted_request("linux");
+    request.request_id = "request-1".into();
+    request.attempt_id = "attempt-1".into();
+    let mut outcome = completed_for(&request, "executor-1", 7);
+    if let CellOutcome::Completed { output, .. } = &mut outcome {
+        *output = r#"[{"exitCode":0}]"#.into();
+    }
+    capture.lock().await.drain(&orch, &outcome).await;
+    let sealed = execution_outputs::read_owner(&orch, &owner, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sealed.capture, "complete");
+    assert_eq!(sealed.exit_code, Some(0));
+    assert_eq!(sealed.bytes, snapshot.bytes);
+}
+
 fn announced(
     runner_context_id: &str,
     request_id: &str,
@@ -1281,6 +1424,7 @@ async fn a_link_gap_detaches_a_batch_relay_and_its_reannouncement_rebinds_it() {
                 runner_context_id: "context".into(),
                 stream_id: "tool-1:0".into(),
                 payload: "still running".into(),
+                frame: None,
             },
         )
         .await,
@@ -2359,6 +2503,7 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
     let serialize = |declared| {
         serialize_process_batch(
             ResolvedRunBatch {
+                output_owners: Vec::new(),
                 grant_widening: None,
                 request: Default::default(),
                 run_context: None,
@@ -2474,6 +2619,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     let serialize = |mode| {
         serialize_process_batch(
             ResolvedRunBatch {
+                output_owners: Vec::new(),
                 grant_widening: None,
                 request: Default::default(),
                 run_context: None,
@@ -2566,6 +2712,7 @@ fn fenced_work_waits_for_an_executor_that_withholds_the_operators_logins() {
     let serialize = |commands: &[&str]| {
         serialize_process_batch(
             ResolvedRunBatch {
+                output_owners: Vec::new(),
                 grant_widening: None,
                 request: Default::default(),
                 run_context: None,
@@ -2695,6 +2842,7 @@ fn an_operator_act_needs_no_gate_for_the_login_shell() {
 fn a_placed_shell_batch_preserves_procedure_arguments() {
     let batch = serialize_process_batch(
         ResolvedRunBatch {
+            output_owners: Vec::new(),
             grant_widening: None,
             request: Default::default(),
             run_context: None,
@@ -6300,6 +6448,7 @@ fn resolved_process_batch(
     stop_on_error: bool,
 ) -> ResolvedRunBatch {
     ResolvedRunBatch {
+        output_owners: Vec::new(),
         grant_widening: None,
         execution_residency: None,
         request: crate::callback::types::McpCallbackRequest {
@@ -12837,7 +12986,10 @@ fn a_request_report_speaks_only_once_every_machine_has_reported() {
             executor_id: executor_id.clone()
         }
     );
-    assert_eq!(pool.request_report("gone", None), RequestReport::Gone);
+    assert_eq!(
+        pool.request_report("gone", None),
+        RequestReport::Gone { inventoried: true }
+    );
 }
 
 /// cairn/6991: a request whose holder is known is judged by that machine's
@@ -12857,7 +13009,7 @@ fn a_request_report_judges_the_machine_that_claimed_it() {
 
     assert_eq!(
         pool.request_report("gone", Some(&holder)),
-        RequestReport::Gone,
+        RequestReport::Gone { inventoried: true },
         "its holder reported without it; another machine being away is irrelevant"
     );
     assert_eq!(
@@ -12875,7 +13027,7 @@ fn a_request_report_judges_the_machine_that_claimed_it() {
     );
     assert_eq!(
         pool.request_report("gone", Some("retired-machine")),
-        RequestReport::Gone,
+        RequestReport::Gone { inventoried: false },
         "a holder no longer enrolled can never report again"
     );
 

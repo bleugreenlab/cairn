@@ -553,7 +553,7 @@ pub(crate) async fn settle_owned_batches(
                     error: "waiting for its executor to report whether work has ended".into(),
                 },
                 crate::fleet::RequestReport::Completed(_) => CancelReport::AlreadySettling,
-                crate::fleet::RequestReport::Gone => {
+                crate::fleet::RequestReport::Gone { .. } => {
                     cancel_batch(orch, db, &id, by, std::time::Duration::ZERO).await
                 }
             }

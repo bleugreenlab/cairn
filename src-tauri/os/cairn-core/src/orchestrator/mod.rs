@@ -815,6 +815,7 @@ impl OrchestratorBuilder {
             project_services: Arc::new(crate::project_services::ProjectServices::default()),
             warm_gc: self.warm_gc,
             pty_state: self.pty_state,
+            execution_output_writers: Arc::default(),
             repl_state: self.repl_state,
             project_overlays: Arc::new(crate::git::overlay::ProjectOverlayRegistry::default()),
             park_slots: Arc::new(crate::orchestrator::lifecycle::ParkSlots::default()),
@@ -1560,6 +1561,7 @@ pub struct Orchestrator {
     pub warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
     /// Active PTY sessions (terminals)
     pub pty_state: Arc<PtyState>,
+    pub(crate) execution_output_writers: Arc<crate::execution_outputs::WriterBook>,
     pub repl_state: Arc<crate::execution::repl::state::ReplState>,
     /// Runner-owned immutable base tables and SHA-keyed corrections for
     /// store-native branch tree projections.
@@ -3614,18 +3616,6 @@ impl Orchestrator {
         } else {
             log::info!("retention pass: {report}");
         }
-        // Retained terminal output names files as well as rows, so its rule is
-        // pruned here rather than by the row evictor: file first, then row.
-        match crate::terminal_output::prune(&self.db.local, chrono::Utc::now().timestamp()).await {
-            Ok(pruned) if pruned.failed > 0 => {
-                log::warn!("retained terminal output prune: {pruned:?}");
-            }
-            Ok(pruned) if pruned.deleted > 0 => {
-                log::info!("retained terminal output prune: {pruned:?}");
-            }
-            Ok(_) => {}
-            Err(error) => log::warn!("retained terminal output prune failed: {error}"),
-        }
         // The pass as a row, so its figures are one query rather than a log
         // search: `runner_events` where `kind = 'retention_pass'`.
         {
@@ -3754,6 +3744,7 @@ impl Orchestrator {
     /// pass on an install with a backlog is a long catch-up that no other
     /// startup work should wait behind.
     pub fn spawn_archival_maintenance(&self) {
+        crate::execution_outputs::spawn_maintenance(self.clone());
         // The archive offload runs after each sweep, moving bytes still inline in
         // the private database into its file archive. The operator can stop it
         // without a rebuild, and the boot log says which way it went.

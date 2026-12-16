@@ -101,6 +101,7 @@ mod diff;
 mod eras;
 pub(crate) mod event_endpoints;
 pub(crate) mod events;
+mod execution_output;
 pub(crate) mod executors;
 pub(crate) mod feed;
 mod files;

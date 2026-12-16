@@ -476,9 +476,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "deleted when the scratch's owner resolves",
     ),
     owned_by(
-        "terminal_outputs",
-        "cairn-core terminal_output::prune",
-        "seven days after the later of exit and issue resolution (exit alone for project and thread terminals), with the capture file each row names; never while still capturing for a live terminal",
+        "execution_outputs",
+        "cairn-core execution_outputs::prune",
+        "files roll FIFO under each root's byte budget or expire after settlement and issue resolution; live and pinned captures are protected, and current owners keep eviction metadata",
     )
     .budget(16),
     owned_by(
@@ -3588,11 +3588,28 @@ async fn select_settled_queue_entries(
                     done = walked.len() < room;
                     for (rowid, incarnation) in walked {
                         walk.after_marker = rowid;
-                        let mut left = conn.query(QUEUE_INCARNATION_ROW, (incarnation,)).await?;
+                        let mut left = conn
+                            .query(QUEUE_INCARNATION_ROW, (incarnation.as_str(),))
+                            .await?;
                         let emptied = left.next().await?.is_none();
                         drop(left);
                         if emptied {
-                            markers.push(rowid);
+                            // A capture registered before the first queue entry
+                            // still needs this evidence to settle after restart.
+                            let mut pending = conn
+                                .query(
+                                    "SELECT 1 FROM execution_outputs o
+                                      JOIN run_batch_requests r ON r.request_id = o.request_id
+                                     WHERE o.request_id IS NOT NULL AND o.capture = 'capturing'
+                                       AND o.pinned = 0 AND o.writer_attempt IS NULL
+                                       AND r.incarnation = ?1 AND r.attempt_id IS NULL
+                                       AND r.first_process_dispatch_ms IS NULL LIMIT 1",
+                                    (incarnation.as_str(),),
+                                )
+                                .await?;
+                            if pending.next().await?.is_none() {
+                                markers.push(rowid);
+                            }
                         }
                     }
                 }

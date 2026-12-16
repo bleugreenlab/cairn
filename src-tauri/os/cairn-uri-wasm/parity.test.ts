@@ -42,10 +42,13 @@ interface Fixture {
 const fixture: Fixture = JSON.parse(readFileSync(join(dir, "samples.json"), "utf8"));
 
 describe("cairn-uri-wasm parity with the native grammar", () => {
-  test("the fixture carries one sample per resource kind", () => {
-    const kinds = new Set(fixture.samples.map((sample) => sample.kind));
-    expect(kinds.size).toBe(fixture.samples.length);
-    expect(fixture.samples.length).toBeGreaterThan(200);
+  test("the fixture covers each kind and all execution output address shapes", () => {
+    const output = fixture.samples.filter((sample) => sample.kind === "execution-output");
+    const other = fixture.samples.filter((sample) => sample.kind !== "execution-output");
+    expect(output).toHaveLength(9);
+    expect(new Set(other.map((sample) => sample.kind)).size).toBe(other.length);
+    expect(new Set(fixture.samples.map((sample) => sample.uri)).size).toBe(fixture.samples.length);
+    expect(other.length).toBeGreaterThan(200);
   });
 
   test.each(fixture.samples.map((sample) => [sample.uri, sample] as const))("%s", (uri, sample) => {

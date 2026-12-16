@@ -549,6 +549,38 @@ pub(crate) const PROJECT_PULL_REQUESTS_CONTRACT: ResourceContract = ResourceCont
     mutations: NO_MUTATIONS,
 };
 
+pub(crate) const EXECUTION_OUTPUT_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::ExecutionOutput,
+    uri_template: "cairn://p/{project}/terminal/{slug}/output",
+    name: "Execution output",
+    description: concat!(
+        "Read retained output for a terminal or one process item in a batch. ",
+        "The item is the zero-based index in the original command list. ",
+        "Node and thread-session forms (including tasks): ",
+        "`cairn://p/{project}/{number}/{exec}/{node}/terminal/{slug}/output`; ",
+        "`cairn://p/{project}/{number}/{exec}/{node}/batches/{request}/items/{item}/output`; ",
+        "`cairn://p/{project}/{number}/{exec}/{node}/task/{task}/terminal/{slug}/output`; ",
+        "`cairn://p/{project}/{number}/{exec}/{node}/task/{task}/batches/{request}/items/{item}/output`; ",
+        "`cairn://p/{project}/{thread}/terminal/{slug}/output`; ",
+        "`cairn://p/{project}/{thread}/batches/{request}/items/{item}/output`; ",
+        "`cairn://p/{project}/{thread}/task/{task}/terminal/{slug}/output`; ",
+        "`cairn://p/{project}/{thread}/task/{task}/batches/{request}/items/{item}/output`.",
+    ),
+    read_projections: &[
+        ProjectionSpec {
+            key: "format",
+            values: "json: one object {uri, state (pending|live|settled|evicted|volumeUnavailable), generation, committedOffset, droppedBytes, retainedBytes, exitCode, exitReason, capture (capturing|complete|incomplete|unreported), captureNote, evictedAt?, root?} (absent = the captured text as lines, which offset/limit/grep page and search; state rides above the body)",
+        },
+        ProjectionSpec {
+            key: "tail",
+            values: "true (format=json only): add {text, startOffset, endOffset, truncated}, the last 64 KiB or 400 lines starting at a whole line and character",
+        },
+    ],
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};
+
 pub(crate) const PROJECT_TERMINAL_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::ProjectTerminal,

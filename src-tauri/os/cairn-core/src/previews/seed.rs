@@ -425,7 +425,7 @@ const OPERATIONAL: &[&str] = &[
     "storage_census",
     "suite_memory_evidence",
     "suppressed_wakes",
-    "terminal_outputs",
+    "execution_outputs",
     "thread_services",
     "token_forecast_calibrations",
     "token_forecast_labels",

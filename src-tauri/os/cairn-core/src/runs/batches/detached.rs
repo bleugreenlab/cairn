@@ -1694,6 +1694,7 @@ pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
                 // A parked batch was never handed to any machine, so once the
                 // task that would have placed it is gone nothing ever will.
                 let finished = if batch.state == DetachedState::Parked {
+                    super::adopted::settle_never_dispatched_captures(orch, &db, id).await;
                     mark_lost(
                         orch,
                         &db,
@@ -1738,13 +1739,14 @@ pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
                     match (orch.fleet.request_report(id, holder.executor_id()), &holder) {
                         (RequestReport::Held { .. }, _) => continue,
                         (
-                            RequestReport::Unknown { .. } | RequestReport::Gone,
+                            RequestReport::Unknown { .. } | RequestReport::Gone { .. },
                             Holder::NeverClaimed {
                                 incarnation,
                                 last_state,
                                 last_ms,
                             },
                         ) => {
+                            super::adopted::settle_never_dispatched_captures(orch, &db, id).await;
                             mark_lost(
                                 orch,
                                 &db,
@@ -1755,6 +1757,8 @@ pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
                         }
                         (RequestReport::Unknown { .. }, _) => continue,
                         (RequestReport::Completed(completion), _) => {
+                            super::adopted::settle_completion_captures(orch, &db, &completion)
+                                .await;
                             let (verdict, output) = completion_result(&completion, batch.commits);
                             end(
                                 orch,
@@ -1769,7 +1773,15 @@ pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
                             )
                             .await
                         }
-                        (RequestReport::Gone, _) => {
+                        (RequestReport::Gone { inventoried }, _) => {
+                            super::adopted::settle_gone_captures(
+                                orch,
+                                &db,
+                                id,
+                                holder.executor_id(),
+                                inventoried,
+                            )
+                            .await;
                             mark_lost(orch, &db, id, &holder_gone_evidence(orch, &holder)).await
                         }
                     }

@@ -338,7 +338,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::ProjectPublish => NotIndexed(ACTION),
 
         // Transient output.
-        ResourceKind::ProjectTerminal
+        ResourceKind::ExecutionOutput
+        | ResourceKind::ProjectTerminal
         | ResourceKind::ProjectBrowser
         | ResourceKind::ProjectBrowserNetworkRequest
         | ResourceKind::ThreadServiceLog

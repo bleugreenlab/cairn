@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use cairn_core::internal::orchestrator::Orchestrator;
 
-use cairn_core::terminal_output::{announce_in_terminal, emit_terminal_data};
+use cairn_core::execution_outputs::{announce_in_terminal, emit_terminal_data};
 
 /// Why a subscribed terminal with no row at all ended. Rendered as the exit
 /// message's reason clause, so it is a lowercase clause with no full stop.
@@ -138,13 +138,15 @@ async fn retained_notice(
     orch: &Orchestrator,
     terminal_id: Option<&str>,
     terminal_uri: Option<&str>,
-) -> Option<cairn_core::terminal_output::RetainedNotice> {
+) -> Option<cairn_core::execution_outputs::RetainedNotice> {
     let db = &orch.db.local;
     let record = match (terminal_id, terminal_uri) {
         (Some(terminal_id), _) => {
-            cairn_core::terminal_output::load_for_terminal(db, terminal_id).await
+            cairn_core::execution_outputs::load_for_terminal(db, terminal_id).await
         }
-        (None, Some(uri)) => cairn_core::terminal_output::load_newest_for_uri(db, uri).await,
+        (None, Some(uri)) => {
+            cairn_core::execution_outputs::load_newest_for_terminal_uri(db, uri).await
+        }
         (None, None) => Ok(None),
     };
     match record {
@@ -361,7 +363,7 @@ async fn rollback_terminal_creation(
                     let mut rows = conn
                         .query(
                             "SELECT o.id FROM job_terminals t
-                               JOIN terminal_outputs o ON o.terminal_id = t.id
+                               JOIN execution_outputs o ON o.terminal_id = t.id
                               WHERE t.session_id = ?1",
                             (session_id.as_str(),),
                         )
@@ -373,7 +375,10 @@ async fn rollback_terminal_creation(
                     drop(rows);
                     for output_id in &outputs {
                         conn.execute(
-                            "DELETE FROM terminal_outputs WHERE id = ?1",
+                            "UPDATE execution_outputs
+                                SET delete_requested_at = unixepoch(), capture = 'incomplete',
+                                    capture_note = 'terminal creation was rolled back'
+                              WHERE id = ?1",
                             (output_id.as_str(),),
                         )
                         .await?;
@@ -388,11 +393,7 @@ async fn rollback_terminal_creation(
             })
             .await
         {
-            Ok(outputs) => {
-                for output_id in outputs {
-                    cairn_core::terminal_output::remove_capture_file(&output_id);
-                }
-            }
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(%session_id, %error, "failed to remove terminal row during creation rollback");
             }
@@ -656,23 +657,20 @@ async fn settle_terminal_as_lost(
 /// delivered before the loss stays readable. A capture the ordinary finalizer
 /// already ended is left as it is.
 async fn finalize_lost_capture(orch: &Orchestrator, terminal_id: &str, reason: &str) {
-    let db = &orch.db.local;
-    let record = match cairn_core::terminal_output::load_for_terminal(db, terminal_id).await {
-        Ok(Some(record)) => record,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(%terminal_id, %error, "could not load a lost terminal's capture");
-            return;
-        }
-    };
-    let end = cairn_core::terminal_output::CaptureEnd {
+    let end = cairn_core::execution_outputs::CaptureEnd {
         exit_code: None,
         exit_reason: Some(reason.to_string()),
         summary: None,
     };
-    if let Err(error) =
-        cairn_core::terminal_output::finalize(db, &record.id, end, chrono::Utc::now().timestamp())
-            .await
+    if let Err(error) = cairn_core::execution_outputs::finalize_terminal(
+        &orch.db.local,
+        &cairn_core::execution_outputs::CaptureRoots::configured(orch),
+        terminal_id,
+        None,
+        end,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
     {
         tracing::warn!(%terminal_id, %error, "could not finalize a lost terminal's capture");
     }
@@ -1242,14 +1240,14 @@ async fn readopt_terminal_process(
     }
     // The same terminal continues, so its capture does too, with the gap the
     // runner's absence may have left stated on the record.
-    let output_id = match cairn_core::terminal_output::load_for_terminal(&orch.db.local, &row.id)
+    let output_id = match cairn_core::execution_outputs::load_for_terminal(&orch.db.local, &row.id)
         .await
     {
         Ok(Some(record)) => {
-            if let Err(error) = cairn_core::terminal_output::note_gap(
+            if let Err(error) = cairn_core::execution_outputs::note_gap(
                 &orch.db.local,
                 &record.id,
-                cairn_core::terminal_output::READOPT_GAP_NOTE,
+                cairn_core::execution_outputs::READOPT_GAP_NOTE,
             )
             .await
             {
@@ -1259,11 +1257,18 @@ async fn readopt_terminal_process(
         }
         Ok(None) => {
             let capture = new_capture(&resource, &target);
-            match cairn_core::terminal_output::attach(&orch.db.local, &row.id, &capture).await {
+            match cairn_core::execution_outputs::attach_with_roots(
+                &orch.db.local,
+                &row.id,
+                &capture,
+                cairn_core::execution_outputs::CaptureRoots::configured(orch),
+            )
+            .await
+            {
                 Ok(output_id) => {
                     if let Some(job_id) = target.job_id.as_deref() {
-                        cairn_core::terminal_output::adopt_legacy_capture(
-                            &orch.db.local,
+                        cairn_core::execution_outputs::adopt_legacy_capture(
+                            orch,
                             job_id,
                             &target.slug,
                             &output_id,
@@ -1283,14 +1288,12 @@ async fn readopt_terminal_process(
             None
         }
     };
+    let output_log = match output_id.as_deref() {
+        Some(id) => cairn_core::execution_outputs::TerminalLog::open_registered(orch, id).await,
+        None => None,
+    };
     ensure_lifetime_subscription(orch);
-    let parts = TerminalSessionParts::new(
-        &target,
-        &fence,
-        &session_id,
-        generation,
-        output_id.as_deref(),
-    );
+    let parts = TerminalSessionParts::new(&target, &fence, &session_id, generation, output_log);
     insert_terminal_session(orch, &session_id, &parts)?;
     spawn_terminal_heartbeat(orch, &session_id, &fence);
     install_terminal_event_handler(
@@ -1301,7 +1304,7 @@ async fn readopt_terminal_process(
         &fence,
         &parts,
         &row.command,
-        cairn_core::terminal_output::StreamLedger::mid_stream(),
+        cairn_core::execution_outputs::StreamLedger::mid_stream(),
     )
     .await?;
     announce_in_terminal(orch, &session_id, READOPTED_NOTICE);
@@ -2565,13 +2568,14 @@ async fn ensure_terminal_slug_available(
 fn new_capture(
     resource: &CairnResource,
     target: &TerminalResourceTarget,
-) -> cairn_core::terminal_output::NewCapture {
-    cairn_core::terminal_output::NewCapture {
-        terminal_uri: resource.to_uri(),
+) -> cairn_core::execution_outputs::NewCapture {
+    cairn_core::execution_outputs::NewCapture {
+        owner: cairn_uri::OutputOwner::for_terminal(resource)
+            .expect("terminal capture has a terminal owner"),
         slug: target.slug.clone(),
         job_id: target.job_id.clone(),
         project_id: target.project_id.clone(),
-        basis: cairn_core::terminal_output::ExpiryBasis::for_resource(resource),
+        basis: cairn_core::execution_outputs::ExpiryBasis::for_resource(resource),
     }
 }
 
@@ -2582,11 +2586,13 @@ async fn insert_terminal_resource(
     target: &TerminalResourceTarget,
     session_id: &str,
     command: &str,
-    title: Option<&str>,
-    description: Option<&str>,
-    capture: &cairn_core::terminal_output::NewCapture,
+    display: (Option<&str>, Option<&str>),
+    capture: &cairn_core::execution_outputs::NewCapture,
+    roots: cairn_core::execution_outputs::CaptureRoots,
 ) -> DbResult<String> {
+    let _guard = cairn_core::execution_outputs::ownership_guard(&capture.owner.uri()).await;
     let capture = capture.clone();
+    let (title, description) = display;
     let title = title.map(ToOwned::to_owned);
     let job_id = target.job_id.clone();
     let project_id = target.project_id.clone();
@@ -2604,6 +2610,7 @@ async fn insert_terminal_resource(
     let restart_policy = target.restart_policy.as_str();
 
     db.write(|conn| {
+        let roots = roots.clone();
         let created_by_run_id = created_by_run_id.clone();
         let replaces = replaces.clone();
         let job_id = job_id.clone();
@@ -2690,11 +2697,12 @@ async fn insert_terminal_resource(
                 ],
             )
             .await?;
-            cairn_core::terminal_output::attach_in(
+            cairn_core::execution_outputs::attach_in(
                 conn,
                 id.as_str(),
                 replaces.as_deref(),
                 &capture,
+                &roots,
                 i64::from(now),
             )
             .await
@@ -3337,6 +3345,7 @@ fn finalize_terminal_session(
     // is told to read it.
     let record = match block_on_background_db(finalize_session_capture(
         orch.db.local.clone(),
+        cairn_core::execution_outputs::CaptureRoots::configured(orch),
         session_id.to_string(),
         live_capture(orch, session_id),
         exit_code,
@@ -3398,7 +3407,7 @@ fn finalize_terminal_session(
         .map(|created| (chrono::Utc::now().timestamp() - created).max(0));
     let retained = record
         .as_ref()
-        .map(cairn_core::terminal_output::RetainedNotice::from);
+        .map(cairn_core::execution_outputs::RetainedNotice::from);
 
     if let Err(error) = cairn_core::internal::orchestrator::wakes::route_terminal_exit(
         orch,
@@ -3430,12 +3439,15 @@ fn finalize_terminal_session(
     true
 }
 
-/// The live capture of `session_id`: its record id and what it holds, flushed.
-/// `None` when the session or its capture is not attached to this runner.
-fn live_capture(
-    orch: &Orchestrator,
-    session_id: &str,
-) -> Option<(String, cairn_core::terminal_output::CaptureSummary)> {
+struct LiveCapture {
+    terminal_id: String,
+    id: String,
+    summary: cairn_core::execution_outputs::CaptureSummary,
+}
+
+/// Use the ownership recorded when the writer opened, even after the
+/// terminal row has been removed or a successor has taken over the capture.
+fn live_capture(orch: &Orchestrator, session_id: &str) -> Option<LiveCapture> {
     let session = orch
         .pty_state
         .sessions
@@ -3447,7 +3459,11 @@ fn live_capture(
     let mut guard = log.lock().ok()?;
     let log = guard.as_mut()?;
     log.flush();
-    Some((log.output_id().to_string(), log.summary()))
+    Some(LiveCapture {
+        terminal_id: log.terminal_id()?.to_owned(),
+        id: log.output_id().to_owned(),
+        summary: log.summary(),
+    })
 }
 
 /// Finalize the record `session_id` captures into: from its live capture when
@@ -3472,7 +3488,7 @@ pub async fn finalize_exited_terminal_capture(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Terminal {session_id} has no confirmed exit"))?;
     let Some(mut record) =
-        cairn_core::terminal_output::load_for_session(&orch.db.local, session_id)
+        cairn_core::execution_outputs::load_for_session(&orch.db.local, session_id)
             .await
             .map_err(|error| error.to_string())?
     else {
@@ -3480,12 +3496,17 @@ pub async fn finalize_exited_terminal_capture(
     };
     if record.is_capturing() {
         let summary = live_capture(orch, session_id)
-            .filter(|(id, _)| *id == record.id)
-            .map(|(_, summary)| summary);
-        if let Some(finalized) = cairn_core::terminal_output::finalize(
+            .filter(|live| live.id == record.id)
+            .map(|live| live.summary);
+        if let Some(finalized) = cairn_core::execution_outputs::finalize_terminal(
             &orch.db.local,
-            &record.id,
-            cairn_core::terminal_output::CaptureEnd {
+            &cairn_core::execution_outputs::CaptureRoots::configured(orch),
+            record
+                .terminal_id
+                .as_deref()
+                .expect("capture loaded by terminal session"),
+            Some(&record.id),
+            cairn_core::execution_outputs::CaptureEnd {
                 exit_code: exit.0.map(|code| code as i32),
                 exit_reason: exit.1,
                 summary,
@@ -3497,7 +3518,7 @@ pub async fn finalize_exited_terminal_capture(
         {
             record = finalized;
         } else {
-            record = cairn_core::terminal_output::load(&orch.db.local, &record.id)
+            record = cairn_core::execution_outputs::load(&orch.db.local, &record.id)
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| {
@@ -3516,17 +3537,24 @@ pub async fn finalize_exited_terminal_capture(
 
 async fn finalize_session_capture(
     db: Arc<LocalDb>,
+    roots: cairn_core::execution_outputs::CaptureRoots,
     session_id: String,
-    live: Option<(String, cairn_core::terminal_output::CaptureSummary)>,
+    live: Option<LiveCapture>,
     exit_code: Option<i32>,
     exit_reason: Option<String>,
-) -> DbResult<Option<cairn_core::terminal_output::OutputRecord>> {
-    let (output_id, summary) = match live {
-        Some((output_id, summary)) => (output_id, Some(summary)),
-        None => match cairn_core::terminal_output::load_for_session(&db, &session_id).await? {
-            Some(record) => (record.id, None),
-            None => return Ok(None),
-        },
+) -> DbResult<Option<cairn_core::execution_outputs::OutputRecord>> {
+    let (terminal_id, id, summary) = if let Some(live) = live {
+        (live.terminal_id, live.id, Some(live.summary))
+    } else {
+        let Some(record) =
+            cairn_core::execution_outputs::load_for_session(&db, &session_id).await?
+        else {
+            return Ok(None);
+        };
+        let Some(terminal_id) = record.terminal_id else {
+            return Ok(None);
+        };
+        (terminal_id, record.id, None)
     };
     let exit_reason = db
         .query_opt(
@@ -3537,13 +3565,20 @@ async fn finalize_session_capture(
         .await?
         .flatten()
         .or(exit_reason);
-    let end = cairn_core::terminal_output::CaptureEnd {
+    let end = cairn_core::execution_outputs::CaptureEnd {
         exit_code,
         exit_reason,
         summary,
     };
-    cairn_core::terminal_output::finalize(&db, &output_id, end, chrono::Utc::now().timestamp())
-        .await
+    cairn_core::execution_outputs::finalize_terminal(
+        &db,
+        &roots,
+        &terminal_id,
+        Some(&id),
+        end,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
 }
 
 /// Settle a running terminal whose process Cairn has proven gone although its
@@ -3889,7 +3924,7 @@ struct TerminalSessionParts {
     output_buffer: Arc<Mutex<OutputRing>>,
     last_output_at: Arc<Mutex<SystemTime>>,
     output_watchers: Arc<Mutex<Vec<cairn_core::internal::services::TerminalOutputWatcher>>>,
-    terminal_log: Arc<Mutex<Option<cairn_core::terminal_output::TerminalLog>>>,
+    terminal_log: Arc<Mutex<Option<cairn_core::execution_outputs::TerminalLog>>>,
 }
 
 impl TerminalSessionParts {
@@ -3900,14 +3935,12 @@ impl TerminalSessionParts {
         fence: &ResidencyFence,
         session_id: &str,
         process_generation: u64,
-        output_id: Option<&str>,
+        output_log: Option<cairn_core::execution_outputs::TerminalLog>,
     ) -> Self {
         let output_buffer = Arc::new(Mutex::new(OutputRing::default()));
         let last_output_at = Arc::new(Mutex::new(SystemTime::now()));
         let output_watchers = Arc::new(Mutex::new(Vec::new()));
-        let terminal_log = Arc::new(Mutex::new(
-            output_id.map(cairn_core::terminal_output::TerminalLog::open),
-        ));
+        let terminal_log = Arc::new(Mutex::new(output_log));
         let session = Arc::new(Mutex::new(PtySession {
             master: None,
             writer: None,
@@ -4005,7 +4038,7 @@ async fn install_terminal_event_handler(
     fence: &ResidencyFence,
     parts: &TerminalSessionParts,
     command: &str,
-    stream: cairn_core::terminal_output::StreamLedger,
+    stream: cairn_core::execution_outputs::StreamLedger,
 ) -> Result<(), String> {
     let detail_uri = resource.to_uri();
     if let Ok(persisted) = cairn_core::internal::orchestrator::wakes::list_terminal_output_watchers(
@@ -4252,9 +4285,9 @@ async fn install_terminal_event_handler(
                 still_open,
             } => {
                 let end = if still_open {
-                    cairn_core::terminal_output::StreamEnd::StillOpen
+                    cairn_core::execution_outputs::StreamEnd::StillOpen
                 } else {
-                    cairn_core::terminal_output::StreamEnd::Closed
+                    cairn_core::execution_outputs::StreamEnd::Closed
                 };
                 if let Ok(mut stream) = event_stream.lock() {
                     stream.end(sequence, end);
@@ -4347,9 +4380,9 @@ async fn spawn_terminal_session(
         &target,
         &session_id,
         &command,
-        title.as_deref(),
-        description.as_deref(),
+        (title.as_deref(), description.as_deref()),
         &capture,
+        cairn_core::execution_outputs::CaptureRoots::configured(orch),
     )
     .await
     {
@@ -4365,19 +4398,16 @@ async fn spawn_terminal_session(
     // A recovery restart of a terminal from before retained capture takes its
     // scratch log along, since it is the same terminal continuing.
     if let (Some(_), Some(job_id)) = (target.replaces.as_ref(), target.job_id.as_deref()) {
-        cairn_core::terminal_output::adopt_legacy_capture(
-            &orch.db.local,
-            job_id,
-            &target.slug,
-            &output_id,
-        )
-        .await;
+        cairn_core::execution_outputs::adopt_legacy_capture(orch, job_id, &target.slug, &output_id)
+            .await;
     }
     // The capture opens only once its record exists, so a start refused before
     // this point leaves no file behind. No event reaches the session before the
     // handler below is installed, so nothing delivered goes uncaptured.
+    let output_log =
+        cairn_core::execution_outputs::TerminalLog::open_registered(orch, &output_id).await;
     if let Ok(mut log) = parts.terminal_log.lock() {
-        *log = Some(cairn_core::terminal_output::TerminalLog::open(&output_id));
+        *log = output_log;
     }
     spawn_terminal_heartbeat(orch, &session_id, &fence);
     if let Err(error) = install_terminal_event_handler(
@@ -4388,7 +4418,7 @@ async fn spawn_terminal_session(
         &fence,
         &parts,
         &command,
-        cairn_core::terminal_output::StreamLedger::from_first_chunk(),
+        cairn_core::execution_outputs::StreamLedger::from_first_chunk(),
     )
     .await
     {
@@ -5626,13 +5656,20 @@ mod terminal_finalize_tests {
             .await
             .unwrap();
             db.execute_script(
-                "INSERT INTO terminal_outputs(id,terminal_id,job_id,project_id,slug,terminal_uri,expiry_basis,created_at,updated_at)
-                 VALUES('output','t','j','p','run-1','cairn://p/p/7/2/builder/terminal/run-1','resolution',1,1);"
+                "INSERT INTO execution_outputs(id,terminal_id,job_id,project_id,slug,owner_uri,expiry_basis,created_at,updated_at)
+                 VALUES('output','t','j','p','run-1','cairn://p/p/7/2/builder/terminal/run-1/output','resolution',1,1);"
             ).await.unwrap();
-            let record = finalize_session_capture(db, "s1".into(), None, Some(143), None)
-                .await
-                .unwrap()
-                .unwrap();
+            let record = finalize_session_capture(
+                db,
+                cairn_core::execution_outputs::CaptureRoots::home_only(),
+                "s1".into(),
+                None,
+                Some(143),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(record.exit_reason.as_deref(), Some(reason));
             assert_eq!(record.exit_code, Some(143));
             assert_eq!(
@@ -8055,9 +8092,9 @@ mod terminal_finalize_tests {
                             target_ref,
                             &session,
                             "sleep 100",
-                            None,
-                            None,
+                            (None, None),
                             capture_ref,
+                            cairn_core::execution_outputs::CaptureRoots::home_only(),
                         ))
                         .map(|_| session)
                     }
@@ -8751,11 +8788,11 @@ mod terminal_finalize_tests {
     fn emit_terminal_data_tees_into_the_log() {
         use cairn_core::internal::services::testing::CapturingEmitter;
 
-        let output_id = cairn_core::terminal_output::mint_output_id();
+        let output_id = cairn_core::execution_outputs::mint_output_id();
         let emitter = CapturingEmitter::new();
         let buffer = Arc::new(Mutex::new(OutputRing::default()));
         let log = Arc::new(Mutex::new(Some(
-            cairn_core::terminal_output::TerminalLog::open(&output_id),
+            cairn_core::execution_outputs::TerminalLog::open(&output_id),
         )));
 
         let denial = "\r\nDenied by agent fence policy (fence: deny): touch /etc/x\r\n";
@@ -8770,12 +8807,12 @@ mod terminal_finalize_tests {
         let buffered: Vec<u8> = buffer.lock().unwrap().iter().copied().collect();
         assert!(String::from_utf8_lossy(&buffered).contains("Denied by agent fence policy"));
         // ...and in the retained capture, so a post-exit read still shows it.
-        let logged = cairn_core::terminal_output::read_capture(&output_id).unwrap();
+        let logged = cairn_core::execution_outputs::read_capture(&output_id).unwrap();
         assert!(
             String::from_utf8_lossy(&logged).contains("Denied by agent fence policy"),
             "synthetic fence message must persist to the capture"
         );
-        cairn_core::terminal_output::remove_capture_file(&output_id);
+        cairn_core::execution_outputs::remove_capture_file(&output_id);
     }
 
     /// The disposition of an involuntarily stopped terminal, stated as one rule.
@@ -9687,7 +9724,7 @@ mod terminal_finalize_tests {
         );
         // Its last output is kept in its retained record, which says the
         // capture is incomplete: the process was lost, not seen to exit.
-        let record = cairn_core::terminal_output::load_newest_for_uri(
+        let record = cairn_core::execution_outputs::load_newest_for_terminal_uri(
             &orch.db.local,
             &cairn_uri::build_node_terminal_uri("p", 7, 2, "builder", "proof-7082"),
         )
@@ -9697,7 +9734,7 @@ mod terminal_finalize_tests {
         assert_eq!(record.capture, "incomplete");
         assert_eq!(record.exit_reason.as_deref(), proof.exit_reason.as_deref());
         let logged = String::from_utf8(
-            cairn_core::terminal_output::read_capture(&record.id).unwrap_or_default(),
+            cairn_core::execution_outputs::read_capture(&record.id).unwrap_or_default(),
         )
         .unwrap();
         assert!(
@@ -9776,15 +9813,17 @@ mod terminal_finalize_tests {
             "the capture transitioned although its row is gone"
         );
 
-        let record = cairn_core::terminal_output::load_newest_for_uri(&orch.db.local, &uri)
-            .await
-            .unwrap()
-            .expect("the record outlives the row");
+        let record =
+            cairn_core::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, &uri)
+                .await
+                .unwrap()
+                .expect("the record outlives the row");
         assert_eq!(record.capture, "complete");
         assert_eq!(record.exit_code, Some(100));
-        let captured =
-            String::from_utf8(cairn_core::terminal_output::read_capture(&record.id).unwrap())
-                .unwrap();
+        let path = cairn_core::execution_outputs::CaptureRoots::configured(&orch)
+            .record_path(&record)
+            .unwrap();
+        let captured = std::fs::read_to_string(path).unwrap();
         assert!(captured.contains("test result: FAILED"), "{captured:?}");
         executor.task.abort();
     }
@@ -9851,10 +9890,10 @@ mod terminal_finalize_tests {
     async fn settled_capture(
         orch: &Orchestrator,
         uri: &str,
-    ) -> cairn_core::terminal_output::OutputRecord {
+    ) -> cairn_core::execution_outputs::OutputRecord {
         for _ in 0..100 {
             if let Some(record) =
-                cairn_core::terminal_output::load_newest_for_uri(&orch.db.local, uri)
+                cairn_core::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, uri)
                     .await
                     .unwrap()
             {
@@ -9867,26 +9906,20 @@ mod terminal_finalize_tests {
         panic!("the capture under {uri} never settled");
     }
 
-    fn captured_text(record: &cairn_core::terminal_output::OutputRecord) -> String {
-        String::from_utf8_lossy(&cairn_core::terminal_output::read_capture(&record.id).unwrap())
+    fn captured_text(record: &cairn_core::execution_outputs::OutputRecord) -> String {
+        String::from_utf8_lossy(&cairn_core::execution_outputs::read_capture(&record.id).unwrap())
             .into_owned()
     }
 
-    /// What an agent reads at `uri`, as JSON.
-    async fn read_as_agent(orch: &Orchestrator, uri: &str) -> serde_json::Value {
-        let request = cairn_core::internal::callback::types::McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: "/tmp".to_string(),
-            run_id: None,
-            tool: "read_resource".to_string(),
-            payload: serde_json::json!({ "uri": uri }),
-            tool_use_id: None,
-            origin: None,
-            callback_id: None,
+    async fn captured_text_at(orch: &Orchestrator, uri: &str) -> String {
+        let Some(CairnResource::ExecutionOutput { owner }) = cairn_uri::parse_uri(uri) else {
+            panic!("expected an execution output address: {uri}");
         };
-        let raw = crate::handlers::resources::handle_read_resource(orch, &request).await;
-        serde_json::from_str(&raw).unwrap()
+        let capture = cairn_core::execution_outputs::read_owner(orch, &owner, None)
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8(capture.bytes).unwrap()
     }
 
     /// An exit that reaches the runner without the stream's end may have
@@ -10101,10 +10134,11 @@ mod terminal_finalize_tests {
             rows > 0,
             "teardown retains the terminal until exit is proven"
         );
-        let capturing = cairn_core::terminal_output::load_newest_for_uri(&orch.db.local, &uri)
-            .await
-            .unwrap()
-            .expect("the pending output is retained");
+        let capturing =
+            cairn_core::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, &uri)
+                .await
+                .unwrap()
+                .expect("the pending output is retained");
         assert_eq!(capturing.capture, "capturing");
 
         deliver(
@@ -10125,7 +10159,7 @@ mod terminal_finalize_tests {
         let exited_at = record.exited_at.unwrap();
         assert_eq!(
             record.expires_at,
-            Some(exited_at.max(1000) + cairn_core::terminal_output::RETENTION_SECS)
+            Some(exited_at.max(1000) + cairn_core::execution_outputs::RETENTION_SECS)
         );
 
         let notices: Vec<String> = orch
@@ -10145,8 +10179,7 @@ mod terminal_finalize_tests {
         let retained = record.retained_uri();
         assert!(notice.contains(&retained), "{notice}");
 
-        let read = read_as_agent(&orch, &retained).await;
-        let output = read["output"].as_str().unwrap();
+        let output = captured_text_at(&orch, &retained).await;
         assert!(output.contains("EARLY_SENTINEL"), "{output}");
         assert!(output.contains("FINAL_SENTINEL"), "{output}");
     }
@@ -10243,7 +10276,7 @@ mod terminal_finalize_tests {
 
         assert_eq!(record.capture, "complete", "{:?}", record.capture_note);
         assert_eq!(captured_text(&record).matches("ONCE_SENTINEL").count(), 1);
-        let after = cairn_core::terminal_output::load(&orch.db.local, &record.id)
+        let after = cairn_core::execution_outputs::load(&orch.db.local, &record.id)
             .await
             .unwrap()
             .unwrap();
@@ -10272,8 +10305,14 @@ mod terminal_finalize_tests {
 
         // The capture's file becomes a directory, so reopening it fails the way
         // a full or read-only volume would.
-        let (output_id, _) = live_capture(&orch, &session).unwrap();
-        let path = cairn_core::terminal_output::output_log_path(&output_id);
+        let output_id = live_capture(&orch, &session).unwrap().id;
+        let record = cairn_core::execution_outputs::load(&orch.db.local, &output_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let path = cairn_core::execution_outputs::CaptureRoots::configured(&orch)
+            .record_path(&record)
+            .unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir_all(&path).unwrap();
         let log = orch.pty_state.sessions.lock().unwrap()[&session]
@@ -10282,7 +10321,7 @@ mod terminal_finalize_tests {
             .output_log
             .clone()
             .unwrap();
-        *log.lock().unwrap() = Some(cairn_core::terminal_output::TerminalLog::open(&output_id));
+        *log.lock().unwrap() = Some(cairn_core::execution_outputs::TerminalLog::open(&output_id));
 
         deliver(
             &orch,
@@ -10326,10 +10365,11 @@ mod terminal_finalize_tests {
             generation,
             pty_chunk(1, "BEFORE_RESTART\r\n"),
         );
-        let before = cairn_core::terminal_output::load_newest_for_uri(&orch.db.local, &uri)
-            .await
-            .unwrap()
-            .unwrap();
+        let before =
+            cairn_core::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, &uri)
+                .await
+                .unwrap()
+                .unwrap();
 
         restart_the_runner(&orch).await;
         assert_eq!(
@@ -10357,8 +10397,7 @@ mod terminal_finalize_tests {
         assert_eq!(record.id, before.id, "one record across the restart");
         assert_eq!(record.exit_code, Some(3));
         assert_eq!(record.capture, "incomplete");
-        let read = read_as_agent(&orch, &before.retained_uri()).await;
-        let output = read["output"].as_str().unwrap();
+        let output = captured_text_at(&orch, &before.retained_uri()).await;
         assert!(output.contains("BEFORE_RESTART"), "{output}");
         assert!(output.contains("FINAL_SENTINEL"), "{output}");
     }

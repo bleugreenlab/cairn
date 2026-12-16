@@ -223,6 +223,19 @@ async fn insert_event_at_conn(
     } else {
         None
     };
+    let turn_id = event.turn_id.as_deref().or(shutdown_turn.as_deref());
+    let projected_data = match (event.event_type.as_str(), turn_id) {
+        ("assistant", Some(turn_id)) => {
+            cairn_db::storage::events::batch_output::project(
+                conn,
+                &event.run_id,
+                turn_id,
+                &event.data,
+            )
+            .await?
+        }
+        _ => None,
+    };
     let count = conn
         .execute(
             &format!(
@@ -242,7 +255,7 @@ async fn insert_event_at_conn(
                 sequence,
                 event.timestamp,
                 event.event_type.as_str(),
-                event.data.as_str(),
+                projected_data.as_deref().unwrap_or(&event.data),
                 event.parent_tool_use_id.as_deref(),
                 event.created_at,
                 event.input_tokens,
@@ -250,7 +263,7 @@ async fn insert_event_at_conn(
                 event.cache_create_tokens,
                 event.output_tokens,
                 event.thinking_tokens,
-                event.turn_id.as_deref().or(shutdown_turn.as_deref()),
+                turn_id,
                 event.cost_usd,
                 reported_model.as_deref(),
                 i64::from(stamps_account),
@@ -1405,6 +1418,50 @@ pub mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+
+    #[tokio::test]
+    async fn a_receipt_first_binding_projects_only_onto_its_exact_assistant_invocation() {
+        let (_temp, db) = test_db().await;
+        insert_run(&db, "run-1").await;
+        db.execute(
+            "INSERT INTO turns (id, session_id, run_id, sequence, created_at, updated_at)
+             VALUES ('turn-1', 'session-1', 'run-1', 1, 0, 0)",
+            (),
+        )
+        .await
+        .unwrap();
+        let uri = "cairn://p/p/1/1/builder/batches/run-123/items/2/output";
+        db.execute(
+            "INSERT INTO run_batch_requests
+             (request_id, tool_use_id, job_id, run_id, turn_id, project_id, received_ms, output_uris_json)
+             VALUES ('run-123', 'call-b', 'job-1', 'run-1', 'turn-1', 'project-1', 0, ?1)",
+            (serde_json::json!({"2": uri}).to_string(),),
+        )
+        .await
+        .unwrap();
+        let body = serde_json::json!({"toolUses": [
+            {"name": "run", "id": "call-a", "input": {"commands": [{"command": "true"}]}},
+            {"name": "run", "id": "call-b", "input": {"commands": [{"command": "true"}]}}
+        ]});
+        let mut event = test_event("assistant-after-binding", "run-1");
+        event.turn_id = Some("turn-1".into());
+        event.data = body.to_string();
+        assert!(insert_event(db.clone(), event).unwrap());
+        let stored = db
+            .query_one(
+                "SELECT data FROM events WHERE id = 'assistant-after-binding'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        let mut expected = body;
+        expected["toolUses"][1]["outputUris"] = serde_json::json!({"2": uri});
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+            expected
+        );
+    }
 
     #[tokio::test]
     async fn init_reports_are_durable_without_becoming_billing_events() {

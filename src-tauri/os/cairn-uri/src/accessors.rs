@@ -2,7 +2,7 @@
 //! number, and node id, plus [`QuestionAddress`], the one projection of a
 //! question at either a node or a task beneath it.
 
-use super::types::{CairnResource, QuestionAddress};
+use super::types::{CairnResource, OutputOwner, QuestionAddress};
 
 impl CairnResource {
     /// The project key this resource is scoped to, if any.
@@ -15,6 +15,13 @@ impl CairnResource {
     pub fn project_key(&self) -> Option<&str> {
         use CairnResource::*;
         match self {
+            Self::ExecutionOutput { owner } => match owner {
+                OutputOwner::ProjectTerminal { project, .. }
+                | OutputOwner::NodeTerminal { project, .. }
+                | OutputOwner::TaskTerminal { project, .. }
+                | OutputOwner::NodeBatchItem { project, .. }
+                | OutputOwner::TaskBatchItem { project, .. } => Some(project),
+            },
             Project { project, .. }
             | ProjectImage { project, .. }
             | ProjectImages { project, .. }
@@ -154,6 +161,13 @@ impl CairnResource {
 
     pub fn project(&self) -> Option<&str> {
         match self {
+            Self::ExecutionOutput { owner } => match owner {
+                OutputOwner::ProjectTerminal { project, .. }
+                | OutputOwner::NodeTerminal { project, .. }
+                | OutputOwner::TaskTerminal { project, .. }
+                | OutputOwner::NodeBatchItem { project, .. }
+                | OutputOwner::TaskBatchItem { project, .. } => Some(project),
+            },
             Self::ProjectSettings { project } => Some(project),
             Self::Settings | Self::Projects => None,
             Self::Project { project }
@@ -411,6 +425,13 @@ impl CairnResource {
 
     pub fn issue_number(&self) -> Option<i32> {
         match self {
+            Self::ExecutionOutput { owner } => match owner {
+                OutputOwner::ProjectTerminal { .. } => None,
+                OutputOwner::NodeTerminal { number, .. }
+                | OutputOwner::TaskTerminal { number, .. }
+                | OutputOwner::NodeBatchItem { number, .. }
+                | OutputOwner::TaskBatchItem { number, .. } => Some(*number),
+            },
             Self::Settings | Self::Projects | Self::ProjectSettings { .. } => None,
             Self::Issue { number, .. }
             | Self::Node { number, .. }
@@ -667,6 +688,13 @@ impl CairnResource {
 
     pub fn node_id(&self) -> Option<&str> {
         match self {
+            Self::ExecutionOutput { owner } => match owner {
+                OutputOwner::ProjectTerminal { .. } => None,
+                OutputOwner::NodeTerminal { node_id, .. }
+                | OutputOwner::TaskTerminal { node_id, .. }
+                | OutputOwner::NodeBatchItem { node_id, .. }
+                | OutputOwner::TaskBatchItem { node_id, .. } => Some(node_id),
+            },
             Self::Node { node_id, .. }
             | Self::NodeChat { node_id, .. }
             | Self::NodeChatRaw { node_id, .. }

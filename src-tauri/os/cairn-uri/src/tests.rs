@@ -1448,6 +1448,78 @@ fn no_canonical_address_renders_a_storage_id() {
     assert!(uuid.split('/').any(is_storage_id_segment));
 }
 
+#[test]
+fn execution_output_samples_match_their_canonical_paths() {
+    let expected = [
+        "cairn://p/cairn/42/1/builder/terminal/smoke/output",
+        "cairn://p/cairn/42/1/builder/task/review/terminal/build/output",
+        "cairn://p/cairn/42/1/builder/batches/run-123/items/0/output",
+        "cairn://p/cairn/42/1/builder/task/review/batches/run-123/items/0/output",
+        "cairn://p/cairn/uri-parity/terminal/build/output",
+        "cairn://p/cairn/uri-parity/task/review/terminal/build/output",
+        "cairn://p/cairn/uri-parity/batches/run-123/items/0/output",
+        "cairn://p/cairn/uri-parity/task/review/batches/run-123/items/0/output",
+    ];
+    let samples = samples::execution_output_variants();
+    assert_eq!(samples.len(), expected.len());
+    for (sample, uri) in samples.into_iter().zip(expected) {
+        assert_eq!(sample.resource.to_uri(), uri);
+        assert_eq!(
+            delegate_thread_descendant(parse_uri(uri).unwrap()).unwrap(),
+            sample.resource
+        );
+    }
+}
+
+#[test]
+fn execution_output_item_index_is_canonical_and_not_a_query() {
+    for home in [
+        "42/1/builder",
+        "42/1/builder/task/review/task/probe",
+        "uri-parity",
+        "uri-parity/task/review/task/probe",
+    ] {
+        let home_uri = format!("cairn://p/cairn/{home}");
+        let home = parse_uri(&home_uri).unwrap();
+        let terminal = format!("{home_uri}/terminal/build");
+        let terminal_resource = delegate_thread_descendant(parse_uri(&terminal).unwrap()).unwrap();
+        let terminal_owner = OutputOwner::for_terminal(&terminal_resource).unwrap();
+        let output = format!("{terminal}/output");
+        assert_eq!(terminal_owner.uri(), output);
+        assert_eq!(
+            delegate_thread_descendant(parse_uri(&output).unwrap()).unwrap(),
+            CairnResource::ExecutionOutput {
+                owner: terminal_owner
+            },
+        );
+        let bad_tail = format!("{terminal}/log");
+        assert!(parse_uri(&bad_tail)
+            .and_then(|r| delegate_thread_descendant(r).ok())
+            .is_none());
+
+        let batch = format!("{home_uri}/batches/run-123");
+        let resolve = |path: &str| {
+            parse_uri(&format!("{batch}/{path}")).and_then(|r| delegate_thread_descendant(r).ok())
+        };
+        for item in [0, 12, u32::MAX] {
+            let path = format!("items/{item}/output");
+            let owner = OutputOwner::for_batch_item(&home, "run-123".into(), item).unwrap();
+            assert_eq!(owner.uri(), format!("{batch}/{path}"));
+            assert_eq!(
+                resolve(&path),
+                Some(CairnResource::ExecutionOutput { owner })
+            );
+        }
+        for invalid in ["", "00", "01", "+1", "-1", "4294967296", "%31"] {
+            assert_eq!(resolve(&format!("items/{invalid}/output")), None);
+        }
+        assert_eq!(resolve("items/0/output/extra"), None);
+        assert_eq!(resolve("items/0/x"), None);
+        assert_eq!(resolve("items/0"), None);
+        assert_eq!(resolve("items/output?item=0"), None);
+    }
+}
+
 /// Every `CairnResource` variant survives its own canonical URI.
 ///
 /// Driven by [`samples::every_resource_variant`], which is exhaustive over the

@@ -668,6 +668,8 @@ mod tests {
 
 #[derive(Clone)]
 pub struct ResolvedRunBatch {
+    /// Preregistered output owners, aligned with `resolved`; the owner retains the original item index.
+    pub output_owners: Vec<Option<cairn_uri::OutputOwner>>,
     pub request: crate::callback::types::McpCallbackRequest,
     pub run_context: Option<crate::callback::run_context::RunContext>,
     pub resolved: Vec<(String, Result<RunSpec, String>)>,

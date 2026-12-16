@@ -247,6 +247,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::Task
         | K::NodeBatch
         | K::TaskBatch
+        | K::ExecutionOutput
         | K::NodeQuestion
         | K::NodePermission
         | K::TaskPermission

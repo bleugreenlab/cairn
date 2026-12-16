@@ -1,6 +1,6 @@
+pub use crate::execution_outputs::RetainedNotice;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-pub use crate::terminal_output::RetainedNotice;
 
 use super::routing::{route_wake, route_wake_sync};
 use super::types::*;

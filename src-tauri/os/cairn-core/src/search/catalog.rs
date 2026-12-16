@@ -288,9 +288,9 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         ],
     ),
     never(
-        "Terminal output",
+        "Execution output",
         Reason::Noise,
-        &["job_terminals", "terminal_outputs"],
+        &["job_terminals", "execution_outputs"],
     ),
     never(
         "Service logs and workflow records",

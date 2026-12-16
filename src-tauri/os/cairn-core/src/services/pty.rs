@@ -175,7 +175,7 @@ pub struct PtySession {
     /// session's own event handler, so anything holding the session can say
     /// something in this terminal's transcript and have it persist too, and so
     /// the finalizer can state what the capture holds.
-    pub output_log: Option<Arc<Mutex<Option<crate::terminal_output::TerminalLog>>>>,
+    pub output_log: Option<Arc<Mutex<Option<crate::execution_outputs::TerminalLog>>>>,
 }
 
 /// Manages all active PTY sessions

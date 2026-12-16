@@ -252,8 +252,8 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
         "a node scratch's authority row describes a Git store on this runner and replicas on this runner's executors; neither travels with an export, and the scratch ends with its node",
     ),
     (
-        "terminal_outputs",
-        "a retained terminal capture's record names a file in this runner's Cairn home that an export does not carry, and it expires seven days after its terminal exits and its issue resolves; deleting the project expires it at once",
+        "execution_outputs",
+        "execution capture locators and eviction metadata belong to this runner; exports do not carry the files",
     ),
     (
         "operator_notification_dismissals",

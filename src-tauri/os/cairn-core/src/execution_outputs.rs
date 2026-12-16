@@ -1,45 +1,4 @@
-//! Retained terminal output: the one capture stream a terminal tees into, kept
-//! in runner-owned storage outside disposable scratch and addressed by an opaque
-//! output id.
-//!
-//! # Why it lives outside scratch
-//!
-//! A terminal's transcript used to sit in its job's scratch directory, keyed by
-//! slug. Resolving the issue removed that directory and deleted the terminal
-//! rows in one teardown, so an exit notification that arrived afterwards pointed
-//! at nothing (bug sink #544: two test terminals stopped by a merge reported
-//! exits 100 and 1, and their summaries were unrecoverable minutes later). The
-//! bytes now live under `<cairn_home>/terminal-output/<id>.log` and outlive the
-//! terminal row, the job's scratch, the live session and the executor.
-//!
-//! # One record per capture
-//!
-//! A `terminal_outputs` row describes one capture: who owns it (the canonical
-//! terminal URI it was created under), whether capture is still running or
-//! ended complete or incomplete, how many older bytes compaction dropped, the
-//! exit, the resolution time and the retention deadline. `terminal_id` points at
-//! the `job_terminals` row currently capturing into it. A recovery restart
-//! re-points the same record at its replacement row, so a terminal Cairn starts
-//! again keeps one transcript. A deliberate same-slug create mints a fresh
-//! record; the previous one keeps its own id, bytes and deadline, and its
-//! `terminal_id` is left naming a row that no longer exists. There is no
-//! incarnation history beyond that: the current terminal is still found by
-//! `job_terminals`' own uniqueness rules, and a record is reached only by its id.
-//!
-//! # Retention
-//!
-//! An issue node's or task's output is kept for [`RETENTION_SECS`] after the
-//! later of its exit and its issue's resolution; until the issue resolves the
-//! deadline is open. Project and thread terminals have no resolution, so theirs
-//! is seven days after exit. A deadline only ever moves later ([`extend`]).
-//! [`prune`] deletes expired records a bounded page at a time, file first and
-//! row second, so an interrupted pass leaves a row whose file is already gone
-//! and the next pass finishes it. A record still capturing for a live terminal
-//! row is never deleted, whatever its deadline.
-//!
-//! Deleting an issue or a project is destructive and outside this policy: its
-//! records are expired at once ([`expire_for_jobs`], [`expire_for_project`])
-//! and go at the next prune.
+//! Disk-backed output captures for terminal and process batch owners.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -49,6 +8,15 @@ use std::sync::{Arc, Mutex};
 use cairn_db::turso::params;
 
 use crate::storage::{DbResult, LocalDb, RowExt};
+
+mod files;
+mod rolling;
+pub use rolling::{
+    accept_batch_attempt, append_batch, finalize_terminal, finish_batch, finish_released_terminals,
+    ownership_guard, prune, read_owner, release_batch_attempt, BatchCapture, CaptureRoots,
+    OutputSnapshot, OutputState,
+};
+pub(crate) use rolling::{live_batch_writers, spawn_maintenance, WriterBook};
 
 /// PTY data event payload (mirrors Tauri-side PtyDataPayload)
 #[derive(Debug, Clone, serde::Serialize)]
@@ -136,9 +104,9 @@ pub const RETENTION_SECS: i64 = 7 * 86_400;
 /// Compaction cap for a capture. When the file grows past this it is rewritten
 /// down to its trailing [`KEEP_BYTES`]: for a long-running process (a dev
 /// server) the tail is the valuable part.
-const MAX_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes kept when a capture is compacted.
-const KEEP_BYTES: u64 = 12 * 1024 * 1024;
+const KEEP_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The first line of a compacted capture. It carries the running total of
 /// dropped bytes, so the file states its own truncation even when the runner
@@ -152,9 +120,9 @@ const PRUNE_PAGE_ROWS: i64 = 64;
 /// Pages one prune pass walks at most.
 const PRUNE_PAGES: usize = 16;
 
-const OUTPUT_DIR: &str = "terminal-output";
+const OUTPUT_DIR: &str = cairn_common::home_retention::EXECUTION_OUTPUTS_DIR;
 
-/// Where retained captures live: `<cairn_home>/terminal-output`.
+/// Where retained captures live: `<cairn_home>/execution-outputs`.
 ///
 /// Derived from the scratch root's parent, which is the Cairn home in
 /// production and the per-process private home a test pins, so a test never
@@ -188,13 +156,6 @@ pub fn output_log_path(output_id: &str) -> PathBuf {
     output_root().join(format!("{name}.log"))
 }
 
-/// The address of one retained capture: the owning terminal's canonical URI
-/// with the record's id. Reading it never resolves to whichever terminal holds
-/// the slug now.
-pub fn retained_uri(terminal_uri: &str, output_id: &str) -> String {
-    format!("{terminal_uri}?output={output_id}")
-}
-
 /// The append handle a terminal tees every chunk into.
 ///
 /// File writes are unbuffered, so what was delivered is on disk on every
@@ -203,8 +164,11 @@ pub fn retained_uri(terminal_uri: &str, output_id: &str) -> String {
 /// the terminal, and the record says its capture is incomplete.
 pub struct TerminalLog {
     output_id: String,
+    terminal_id: Option<String>,
     path: PathBuf,
     file: Option<File>,
+    build_root: Option<cairn_common::executor_paths::BuildRootDeclaration>,
+    budget: u64,
     /// Tracked length, so the cap check is a comparison rather than a `stat`.
     len: u64,
     dropped_bytes: u64,
@@ -229,43 +193,53 @@ impl TerminalLog {
     /// same terminal) writes a separator first, so the two processes' output
     /// stays distinguishable.
     pub fn open(output_id: &str) -> Self {
-        let path = output_log_path(output_id);
+        Self::open_path(output_id, output_log_path(output_id), true, None)
+    }
+
+    fn open_path(
+        output_id: &str,
+        path: PathBuf,
+        separator: bool,
+        build_root: Option<cairn_common::executor_paths::BuildRootDeclaration>,
+    ) -> Self {
         let mut log = Self {
             output_id: output_id.to_string(),
-            path: path.clone(),
+            terminal_id: None,
+            path,
             file: None,
+            budget: if build_root.is_some() {
+                rolling::BUILD_BUDGET
+            } else {
+                rolling::HOME_BUDGET
+            },
+            build_root,
             len: 0,
             dropped_bytes: 0,
             failure: None,
             unreported: false,
         };
-        if let Some(parent) = path.parent() {
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                log.failure = Some(format!("could not create {}: {error}", parent.display()));
-                return log;
-            }
+        if let Err(error) = log.reopen() {
+            log.failure = Some(format!("could not open the capture: {error}"));
+            return log;
         }
-        let existing_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        log.dropped_bytes = read_dropped_bytes(&path);
-        let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(file) => file,
-            Err(error) => {
-                log.failure = Some(format!("could not open {}: {error}", path.display()));
-                return log;
-            }
-        };
-        log.len = existing_len;
-        if existing_len > 0 {
+        if separator && log.len > 0 {
             let marker = format!(
                 "\n=== session restarted {} ===\n",
                 chrono::Utc::now().to_rfc3339()
             );
-            if file.write_all(marker.as_bytes()).is_ok() {
-                log.len += marker.len() as u64;
-            }
+            log.append(marker.as_bytes());
         }
-        log.file = Some(file);
         log
+    }
+
+    fn reopen(&mut self) -> std::io::Result<()> {
+        let (path, name) = files::split_path(&self.path)?;
+        let dir = files::Directory::open(path, self.build_root.as_ref(), true)?;
+        let file = dir.append(name)?;
+        self.len = file.metadata()?.len();
+        self.dropped_bytes = dir.read(name).ok().map_or(0, dropped_from_file);
+        self.file = Some(file);
+        Ok(())
     }
 
     pub fn output_id(&self) -> &str {
@@ -274,21 +248,37 @@ impl TerminalLog {
 
     /// Append one delivered chunk, compacting past the cap.
     pub fn append(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let Some(file) = self.file.as_mut() else {
-            return;
-        };
-        if let Err(error) = file.write_all(bytes) {
-            self.failure.get_or_insert_with(|| {
-                format!("a write to {} failed: {error}", self.path.display())
+        for bytes in bytes.chunks((KEEP_BYTES - 96) as usize) {
+            if self.file.is_none() {
+                if let Err(error) = self.reopen() {
+                    self.failure.get_or_insert_with(|| error.to_string());
+                    return;
+                }
+            }
+            if self.len.saturating_add(bytes.len() as u64) > MAX_BYTES {
+                self.compact();
+                if self.len.saturating_add(bytes.len() as u64) > MAX_BYTES {
+                    self.failure.get_or_insert_with(|| {
+                        "output capture could not compact within its byte limit".to_owned()
+                    });
+                    return;
+                }
+            }
+            let Some(file) = self.file.as_mut() else {
+                return;
+            };
+            let result = rolling::verify(self.build_root.as_ref()).and_then(|()| {
+                rolling::with_growth(&self.path, self.budget, bytes.len() as u64, || {
+                    file.write_all(bytes)
+                })
             });
-            return;
-        }
-        self.len += bytes.len() as u64;
-        if self.len > MAX_BYTES {
-            self.compact();
+            if let Err(error) = result {
+                self.failure.get_or_insert_with(|| error.to_string());
+                self.len = file.metadata().map_or(self.len, |meta| meta.len());
+                self.file = None;
+                return;
+            }
+            self.len += bytes.len() as u64;
         }
     }
 
@@ -329,8 +319,17 @@ impl TerminalLog {
     /// swap, then reopen the append handle. Any failure leaves the oversized
     /// file as it was.
     fn compact(&mut self) {
+        if rolling::verify(self.build_root.as_ref()).is_err() {
+            return;
+        }
         self.flush();
-        let Ok(mut src) = File::open(&self.path) else {
+        let Ok((dir, name)) = files::split_path(&self.path) else {
+            return;
+        };
+        let Ok(dir) = files::Directory::open(dir, self.build_root.as_ref(), false) else {
+            return;
+        };
+        let Ok(mut src) = dir.read(name) else {
             return;
         };
         let file_len = src.metadata().map(|m| m.len()).unwrap_or(0);
@@ -344,26 +343,41 @@ impl TerminalLog {
             return;
         }
         drop(src);
-        // The previous marker (if any) sits at the head of what is dropped, so
-        // its bytes count as dropped too; the new marker carries the total.
-        let dropped = self.dropped_bytes + start;
+        // The marker belongs to the file format, not the producer's stream.
+        let dropped =
+            self.dropped_bytes + start.saturating_sub(rolling::marker_bytes(self.dropped_bytes));
         let marker = format!("{COMPACTED_PREFIX}{dropped}{COMPACTED_SUFFIX}");
         let tmp = self.path.with_extension("log.compacting");
-        let written = (|| -> std::io::Result<()> {
-            let mut out = File::create(&tmp)?;
-            out.write_all(marker.as_bytes())?;
-            out.write_all(&tail)?;
-            out.flush()
-        })();
-        if written.is_err() || std::fs::rename(&tmp, &self.path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        let Some(tmp) = tmp.file_name() else {
+            return;
+        };
+        let written =
+            rolling::with_growth(&self.path, self.budget, marker.len() as u64 + keep, || {
+                rolling::verify(self.build_root.as_ref())?;
+                let result = (|| {
+                    match dir.unlink(tmp) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                    let mut out = dir.create(tmp)?;
+                    out.write_all(marker.as_bytes())?;
+                    out.write_all(&tail)?;
+                    out.flush()?;
+                    rolling::verify(self.build_root.as_ref())?;
+                    dir.rename(tmp, name)
+                })();
+                if result.is_err() {
+                    let _ = dir.unlink(tmp);
+                }
+                result
+            });
+        if written.is_err() {
             return;
         }
-        if let Ok(file) = OpenOptions::new().append(true).open(&self.path) {
-            self.len = marker.len() as u64 + tail.len() as u64;
-            self.dropped_bytes = dropped;
-            self.file = Some(file);
-        }
+        self.len = marker.len() as u64 + tail.len() as u64;
+        self.dropped_bytes = dropped;
+        self.file = dir.append(name).ok();
     }
 }
 
@@ -505,21 +519,22 @@ impl StreamLedger {
 }
 
 fn read_dropped_bytes(path: &std::path::Path) -> u64 {
-    let Ok(mut file) = File::open(path) else {
-        return 0;
-    };
+    File::open(path).ok().map_or(0, dropped_from_file)
+}
+
+fn dropped_from_file(mut file: File) -> u64 {
     let mut head = [0u8; 96];
     let read = file.read(&mut head).unwrap_or(0);
     parse_compacted_marker(&head[..read]).unwrap_or(0)
 }
 
 fn parse_compacted_marker(head: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(head)
+    let line_end = head.iter().position(|byte| *byte == b'\n')?;
+    let line = std::str::from_utf8(&head[..=line_end]).ok()?;
+    line.strip_prefix(COMPACTED_PREFIX)?
+        .strip_suffix(COMPACTED_SUFFIX)?
+        .parse()
         .ok()
-        .or_else(|| std::str::from_utf8(&head[..head.len().min(64)]).ok())?;
-    let rest = text.strip_prefix(COMPACTED_PREFIX)?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
 }
 
 /// Read a capture whole. `None` when the file is gone or empty.
@@ -610,7 +625,7 @@ pub struct OutputRecord {
     pub job_id: Option<String>,
     pub project_id: String,
     pub slug: String,
-    pub terminal_uri: String,
+    pub owner_uri: String,
     pub basis: ExpiryBasis,
     /// `capturing`, `complete`, or `incomplete`.
     pub capture: String,
@@ -623,12 +638,16 @@ pub struct OutputRecord {
     pub resolved_at: Option<i64>,
     pub expires_at: Option<i64>,
     pub created_at: i64,
+    location: rolling::Location,
+    writer_attempt: Option<String>,
+    evicted_at: Option<i64>,
+    pinned: bool,
+    generation: i64,
 }
 
-const RECORD_COLUMNS: &str =
-    "id, terminal_id, job_id, project_id, slug, terminal_uri, expiry_basis, \
-     capture, capture_note, dropped_bytes, bytes, exit_code, exit_reason, exited_at, resolved_at, \
-     expires_at, created_at";
+use cairn_db::storage::address_lookup::{
+    EXECUTION_OUTPUT_COLUMNS as RECORD_COLUMNS, EXECUTION_OUTPUT_HEAD,
+};
 
 fn record_from_row(row: &cairn_db::turso::Row) -> DbResult<OutputRecord> {
     Ok(OutputRecord {
@@ -637,7 +656,7 @@ fn record_from_row(row: &cairn_db::turso::Row) -> DbResult<OutputRecord> {
         job_id: row.opt_text(2)?,
         project_id: row.text(3)?,
         slug: row.text(4)?,
-        terminal_uri: row.text(5)?,
+        owner_uri: row.text(5)?,
         basis: ExpiryBasis::parse(&row.text(6)?),
         capture: row.text(7)?,
         capture_note: row.opt_text(8)?,
@@ -649,27 +668,40 @@ fn record_from_row(row: &cairn_db::turso::Row) -> DbResult<OutputRecord> {
         resolved_at: row.opt_i64(14)?,
         expires_at: row.opt_i64(15)?,
         created_at: row.i64(16)?,
+        location: rolling::Location {
+            root: row.text(17)?,
+            identity: row.opt_text(18)?,
+            relative_path: row.opt_text(19)?,
+        },
+        writer_attempt: row.opt_text(20)?,
+        evicted_at: row.opt_i64(21)?,
+        pinned: row.i64(22)? != 0,
+        generation: row.i64(23)?,
     })
 }
 
 impl OutputRecord {
     pub fn retained_uri(&self) -> String {
-        retained_uri(&self.terminal_uri, &self.id)
+        self.owner_uri.clone()
     }
 
     pub fn is_capturing(&self) -> bool {
         self.capture == "capturing"
     }
 
-    /// When the record is kept until, or what will set that.
+    /// The age deadline is independent of earlier disk-budget eviction.
     pub fn retention_clause(&self) -> String {
-        match (self.expires_at, self.basis) {
-            (Some(at), _) => format!("kept until {}", describe_deadline(at)),
-            (None, ExpiryBasis::Resolution) => {
-                "kept for 7 days after its issue resolves".to_string()
-            }
-            (None, ExpiryBasis::Exit) => "kept for 7 days after it exits".to_string(),
+        if let Some(at) = self.evicted_at {
+            return format!("evicted at {}", describe_deadline(at));
         }
+        let deadline = match (self.expires_at, self.basis) {
+            (Some(at), _) => format!("expires {}", describe_deadline(at)),
+            (None, ExpiryBasis::Resolution) => {
+                "expires 7 days after its issue resolves".to_string()
+            }
+            (None, ExpiryBasis::Exit) => "expires 7 days after it exits".to_string(),
+        };
+        format!("{deadline} or earlier under the output storage limit")
     }
 
     /// What a reader must know about the capture's completeness, or `None`
@@ -678,7 +710,7 @@ impl OutputRecord {
         let mut parts = Vec::new();
         if self.dropped_bytes > 0 {
             parts.push(format!(
-                "older output was dropped ({} bytes) to keep the capture under 24 MiB",
+                "older output was dropped ({} bytes) to keep the capture under 16 MiB",
                 self.dropped_bytes
             ));
         }
@@ -723,7 +755,7 @@ impl From<&OutputRecord> for RetainedNotice {
 /// The record `output_id` names.
 pub async fn load(db: &LocalDb, output_id: &str) -> DbResult<Option<OutputRecord>> {
     db.query_opt(
-        format!("SELECT {RECORD_COLUMNS} FROM terminal_outputs WHERE id = ?1"),
+        format!("SELECT {RECORD_COLUMNS} FROM execution_outputs WHERE id = ?1"),
         params![output_id.to_string()],
         record_from_row,
     )
@@ -733,7 +765,7 @@ pub async fn load(db: &LocalDb, output_id: &str) -> DbResult<Option<OutputRecord
 /// The record the terminal row `terminal_id` captures into.
 pub async fn load_for_terminal(db: &LocalDb, terminal_id: &str) -> DbResult<Option<OutputRecord>> {
     db.query_opt(
-        format!("SELECT {RECORD_COLUMNS} FROM terminal_outputs WHERE terminal_id = ?1 LIMIT 1"),
+        format!("SELECT {RECORD_COLUMNS} FROM execution_outputs WHERE terminal_id = ?1 LIMIT 1"),
         params![terminal_id.to_string()],
         record_from_row,
     )
@@ -744,7 +776,7 @@ pub async fn load_for_terminal(db: &LocalDb, terminal_id: &str) -> DbResult<Opti
 pub async fn load_for_session(db: &LocalDb, session_id: &str) -> DbResult<Option<OutputRecord>> {
     let id = db
         .query_opt(
-            "SELECT o.id FROM job_terminals t JOIN terminal_outputs o ON o.terminal_id = t.id
+            "SELECT o.id FROM job_terminals t JOIN execution_outputs o ON o.terminal_id = t.id
               WHERE t.session_id = ?1 LIMIT 1",
             params![session_id.to_string()],
             |row| row.text(0),
@@ -756,27 +788,42 @@ pub async fn load_for_session(db: &LocalDb, session_id: &str) -> DbResult<Option
     }
 }
 
-/// The newest record created under `terminal_uri`: what a subscriber of a
-/// terminal whose row is already gone is owed.
-pub async fn load_newest_for_uri(
+/// The newest capture registered at the canonical output address.
+async fn load_newest_for_uri(db: &LocalDb, owner_uri: &str) -> DbResult<Option<OutputRecord>> {
+    let key = owner_uri.to_owned();
+    db.read(move |conn| {
+        let key = key.clone();
+        Box::pin(async move {
+            EXECUTION_OUTPUT_HEAD
+                .fetch_one(conn, params![key])
+                .await?
+                .as_ref()
+                .map(record_from_row)
+                .transpose()
+        })
+    })
+    .await
+}
+
+/// Look up a capture from a terminal lifecycle reference, rather than an
+/// already typed output owner.
+pub async fn load_newest_for_terminal_uri(
     db: &LocalDb,
     terminal_uri: &str,
 ) -> DbResult<Option<OutputRecord>> {
-    db.query_opt(
-        format!(
-            "SELECT {RECORD_COLUMNS} FROM terminal_outputs WHERE terminal_uri = ?1
-              ORDER BY created_at DESC, rowid DESC LIMIT 1"
-        ),
-        params![terminal_uri.to_string()],
-        record_from_row,
-    )
-    .await
+    let Some(owner) = cairn_uri::parse_uri(terminal_uri)
+        .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
+        .and_then(|resource| cairn_uri::OutputOwner::for_terminal(&resource))
+    else {
+        return Ok(None);
+    };
+    load_newest_for_uri(db, &owner.uri()).await
 }
 
 /// What a new terminal row captures into.
 #[derive(Debug, Clone)]
 pub struct NewCapture {
-    pub terminal_uri: String,
+    pub owner: cairn_uri::OutputOwner,
     pub slug: String,
     pub job_id: Option<String>,
     pub project_id: String,
@@ -801,20 +848,23 @@ pub async fn attach_in(
     terminal_id: &str,
     replaces: Option<&str>,
     capture: &NewCapture,
+    roots: &CaptureRoots,
     now: i64,
 ) -> DbResult<String> {
+    let owner_uri = capture.owner.uri();
     if let Some(replaces) = replaces {
         let mut rows = conn
             .query(
-                "SELECT id FROM terminal_outputs WHERE terminal_id = ?1 LIMIT 1",
-                params![replaces],
+                "SELECT id FROM execution_outputs
+                  WHERE terminal_id = ?1 AND owner_uri = ?2 AND evicted_at IS NULL LIMIT 1",
+                params![replaces, owner_uri.as_str()],
             )
             .await?;
         let carried = rows.next().await?.map(|row| row.text(0)).transpose()?;
         drop(rows);
         if let Some(id) = carried {
             conn.execute(
-                "UPDATE terminal_outputs
+                "UPDATE execution_outputs
                     SET terminal_id = ?2, capture = 'capturing',
                         capture_note = COALESCE(capture_note, ?3), updated_at = ?4
                   WHERE id = ?1",
@@ -825,20 +875,25 @@ pub async fn attach_in(
         }
     }
     let id = mint_output_id();
+    let location = roots.select(&id);
     conn.execute(
-        "INSERT INTO terminal_outputs (
-             id, terminal_id, job_id, project_id, slug, terminal_uri, expiry_basis,
-             capture, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'capturing', ?8, ?8)",
+        "INSERT INTO execution_outputs (
+             id, terminal_id, job_id, project_id, slug, owner_uri, expiry_basis,
+             capture, created_at, updated_at, storage_root, root_identity, relative_path, generation
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'capturing', ?8, ?8, ?9, ?10, ?11,
+                   1 + COALESCE((SELECT MAX(generation) FROM execution_outputs WHERE owner_uri = ?6), 0))",
         params![
             id.as_str(),
             terminal_id,
             capture.job_id.as_deref(),
             capture.project_id.as_str(),
             capture.slug.as_str(),
-            capture.terminal_uri.as_str(),
+            owner_uri.as_str(),
             capture.basis.as_str(),
-            now
+            now,
+            location.root.as_str(),
+            location.identity.as_deref(),
+            location.relative_path.as_deref()
         ],
     )
     .await?;
@@ -848,17 +903,29 @@ pub async fn attach_in(
 /// [`attach_in`] in its own transaction, for a terminal row that exists
 /// without a record: one re-adopted from before retained capture.
 pub async fn attach(db: &LocalDb, terminal_id: &str, capture: &NewCapture) -> DbResult<String> {
+    attach_with_roots(db, terminal_id, capture, CaptureRoots::home_only()).await
+}
+
+pub async fn attach_with_roots(
+    db: &LocalDb,
+    terminal_id: &str,
+    capture: &NewCapture,
+    roots: CaptureRoots,
+) -> DbResult<String> {
+    let _guard = ownership_guard(&capture.owner.uri()).await;
     let terminal_id = terminal_id.to_string();
     let capture = capture.clone();
     db.write(move |conn| {
         let terminal_id = terminal_id.clone();
         let capture = capture.clone();
+        let roots = roots.clone();
         Box::pin(async move {
             attach_in(
                 conn,
                 &terminal_id,
                 None,
                 &capture,
+                &roots,
                 chrono::Utc::now().timestamp(),
             )
             .await
@@ -876,16 +943,52 @@ const LEGACY_NOTE: &str =
 /// for the same terminal continuing (a recovery restart or a re-adoption),
 /// never for a new same-slug terminal, and only into a record with no capture
 /// yet. The record notes that the adopted capture may be partial.
-pub async fn adopt_legacy_capture(db: &LocalDb, job_id: &str, slug: &str, output_id: &str) {
+pub async fn adopt_legacy_capture(
+    orch: &crate::orchestrator::Orchestrator,
+    job_id: &str,
+    slug: &str,
+    output_id: &str,
+) {
+    let db = &orch.db.local;
+    let roots = CaptureRoots::configured(orch);
+    let Ok(Some(record)) = load(db, output_id).await else {
+        return;
+    };
+    let Ok(target) = roots.record_path(&record) else {
+        return;
+    };
     let legacy = crate::scratch::legacy_terminal_log_path(job_id, slug);
-    let target = output_log_path(output_id);
     if target.exists() || !legacy.exists() {
         return;
     }
-    if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(error) = std::fs::rename(&legacy, &target) {
+    let Some(parent) = target.parent() else {
+        return;
+    };
+    let build = roots.build_for(&record.location);
+    let move_log = || -> std::io::Result<()> {
+        rolling::ensure_dir(parent, build.as_ref())?;
+        let len = legacy.metadata()?.len();
+        let cap = if build.is_some() {
+            rolling::BUILD_BUDGET
+        } else {
+            rolling::HOME_BUDGET
+        };
+        rolling::with_growth(&target, cap, len, || {
+            rolling::verify(build.as_ref())?;
+            if build.is_some() {
+                let mut log = File::open(&legacy)?;
+                let mut target = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&target)?;
+                std::io::copy(&mut log, &mut target)?;
+                target.flush()
+            } else {
+                std::fs::rename(&legacy, &target)
+            }
+        })
+    };
+    if let Err(error) = move_log() {
         log::warn!(
             "terminal output {output_id}: could not adopt {}: {error}",
             legacy.display()
@@ -901,20 +1004,9 @@ pub async fn adopt_legacy_capture(db: &LocalDb, job_id: &str, slug: &str, output
 /// runner restart.
 pub async fn note_gap(db: &LocalDb, output_id: &str, note: &str) -> DbResult<()> {
     db.execute(
-        "UPDATE terminal_outputs SET capture_note = COALESCE(capture_note, ?2), updated_at = ?3
+        "UPDATE execution_outputs SET capture_note = COALESCE(capture_note, ?2), updated_at = ?3
           WHERE id = ?1",
         params![output_id, note, chrono::Utc::now().timestamp()],
-    )
-    .await?;
-    Ok(())
-}
-
-/// Delete a record and its file: a start that failed before anything ran.
-pub async fn discard(db: &LocalDb, output_id: &str) -> DbResult<()> {
-    remove_capture_file(output_id);
-    db.execute(
-        "DELETE FROM terminal_outputs WHERE id = ?1",
-        params![output_id],
     )
     .await?;
     Ok(())
@@ -952,7 +1044,7 @@ pub async fn finalize(
             let mut rows = conn
                 .query(
                     format!(
-                        "SELECT {RECORD_COLUMNS} FROM terminal_outputs
+                        "SELECT {RECORD_COLUMNS} FROM execution_outputs
                           WHERE id = ?1 AND capture = 'capturing'"
                     ),
                     params![output_id.as_str()],
@@ -998,7 +1090,7 @@ pub async fn finalize(
                 deadline(record.basis, record.exited_at, record.resolved_at),
             );
             conn.execute(
-                "UPDATE terminal_outputs
+                "UPDATE execution_outputs
                     SET capture = ?2, capture_note = ?3, dropped_bytes = ?4, bytes = ?5,
                         exit_code = ?6, exit_reason = ?7, exited_at = ?8, expires_at = ?9,
                         updated_at = ?8
@@ -1049,7 +1141,7 @@ pub async fn record_resolution(
                 let mut rows = conn
                     .query(
                         format!(
-                            "SELECT {RECORD_COLUMNS} FROM terminal_outputs
+                            "SELECT {RECORD_COLUMNS} FROM execution_outputs
                               WHERE job_id IN ({}) AND expiry_basis = 'resolution'",
                             cairn_db::sql::placeholders(chunk.len())
                         ),
@@ -1071,7 +1163,7 @@ pub async fn record_resolution(
                     continue;
                 }
                 conn.execute(
-                    "UPDATE terminal_outputs SET resolved_at = ?2, expires_at = ?3,
+                    "UPDATE execution_outputs SET resolved_at = ?2, expires_at = ?3,
                             updated_at = ?4
                       WHERE id = ?1",
                     params![record.id.as_str(), resolved, expires, resolved_at],
@@ -1089,7 +1181,7 @@ pub async fn record_resolution(
 pub async fn expire_for_jobs(db: &LocalDb, job_ids: &[String], now: i64) -> DbResult<()> {
     for job_id in job_ids {
         db.execute(
-            "UPDATE terminal_outputs SET expires_at = ?2, updated_at = ?2 WHERE job_id = ?1",
+            "UPDATE execution_outputs SET delete_requested_at = ?2, expires_at = ?2, updated_at = ?2 WHERE job_id = ?1",
             params![job_id.as_str(), now],
         )
         .await?;
@@ -1100,7 +1192,7 @@ pub async fn expire_for_jobs(db: &LocalDb, job_ids: &[String], now: i64) -> DbRe
 /// Expire every record of `project_id` now: the project is being deleted.
 pub async fn expire_for_project(db: &LocalDb, project_id: &str, now: i64) -> DbResult<()> {
     db.execute(
-        "UPDATE terminal_outputs SET expires_at = ?2, updated_at = ?2 WHERE project_id = ?1",
+        "UPDATE execution_outputs SET delete_requested_at = ?2, expires_at = ?2, updated_at = ?2 WHERE project_id = ?1",
         params![project_id, now],
     )
     .await?;
@@ -1123,81 +1215,12 @@ pub fn remove_capture_file(output_id: &str) -> bool {
 pub struct PruneReport {
     pub pages: usize,
     pub deleted: usize,
+    pub evicted: usize,
     pub bytes: u64,
     /// Expired records kept because their terminal is still capturing.
     pub live: usize,
     /// Expired records whose file could not be removed, retried next pass.
     pub failed: usize,
-}
-
-/// Delete expired records, at most [`PRUNE_PAGES`] pages of
-/// [`PRUNE_PAGE_ROWS`].
-///
-/// The walk is keyed on `(expires_at, id)`, so a page of records it keeps
-/// (still capturing for a live terminal row, or a file it could not remove)
-/// never stalls it. Each record's file goes before its row: a pass interrupted
-/// between the two leaves a row whose file is already gone, which the next
-/// pass deletes.
-pub async fn prune(db: &LocalDb, now: i64) -> DbResult<PruneReport> {
-    let mut report = PruneReport::default();
-    let mut after: (i64, String) = (i64::MIN, String::new());
-    for _ in 0..PRUNE_PAGES {
-        let (after_at, after_id) = after.clone();
-        let page: Vec<(i64, String, i64, bool)> = db
-            .query_all(
-                "SELECT o.expires_at, o.id, o.bytes,
-                        o.capture = 'capturing' AND EXISTS (
-                            SELECT 1 FROM job_terminals t WHERE t.id = o.terminal_id
-                        )
-                   FROM terminal_outputs o
-                  WHERE o.expires_at IS NOT NULL AND o.expires_at <= ?1
-                    AND (o.expires_at > ?2 OR (o.expires_at = ?2 AND o.id > ?3))
-                  ORDER BY o.expires_at, o.id
-                  LIMIT ?4",
-                params![now, after_at, after_id, PRUNE_PAGE_ROWS],
-                |row| Ok((row.i64(0)?, row.text(1)?, row.i64(2)?, row.i64(3)? != 0)),
-            )
-            .await?;
-        let Some(last) = page.last() else {
-            break;
-        };
-        after = (last.0, last.1.clone());
-        let full = page.len() as i64 == PRUNE_PAGE_ROWS;
-        report.pages += 1;
-        let mut deletable = Vec::new();
-        for (_, id, bytes, live) in page {
-            if live {
-                report.live += 1;
-            } else if remove_capture_file(&id) {
-                report.bytes += bytes.max(0) as u64;
-                deletable.push(id);
-            } else {
-                report.failed += 1;
-            }
-        }
-        if !deletable.is_empty() {
-            let count = deletable.len();
-            db.write(move |conn| {
-                let deletable = deletable.clone();
-                Box::pin(async move {
-                    for id in &deletable {
-                        conn.execute(
-                            "DELETE FROM terminal_outputs WHERE id = ?1",
-                            params![id.as_str()],
-                        )
-                        .await?;
-                    }
-                    Ok(())
-                })
-            })
-            .await?;
-            report.deleted += count;
-        }
-        if !full {
-            break;
-        }
-    }
-    Ok(report)
 }
 
 #[cfg(test)]
@@ -1312,7 +1335,10 @@ mod tests {
 
     fn capture(slug: &str, job_id: Option<&str>, basis: ExpiryBasis) -> NewCapture {
         NewCapture {
-            terminal_uri: format!("cairn://p/k/terminal/{slug}"),
+            owner: cairn_uri::OutputOwner::ProjectTerminal {
+                project: "k".into(),
+                slug: slug.into(),
+            },
             slug: slug.to_string(),
             job_id: job_id.map(str::to_string),
             project_id: "proj".to_string(),
@@ -1444,17 +1470,13 @@ mod tests {
             "{record:?}"
         );
         let notice = RetainedNotice::from(&record);
-        assert_eq!(
-            notice.uri,
-            format!("cairn://p/k/terminal/b?output={truncated}")
-        );
+        assert_eq!(notice.uri, "cairn://p/k/terminal/b/output");
     }
 
-    /// Prune deletes exactly the expired, finalized captures, file and row,
-    /// across more than one page; keeps one still capturing for a live terminal
-    /// row whatever its deadline; and keeps everything one second early.
+    /// Age expiry unlinks expired files across pages without deleting current
+    /// owner metadata or touching a live capture.
     #[tokio::test]
-    async fn prune_deletes_expired_captures_across_pages_and_keeps_a_live_one() {
+    async fn expiry_retains_tombstones_across_pages_and_keeps_a_live_file() {
         let db = crate::storage::migrated_test_db("terminal_output_prune.db").await;
         db.execute_script(
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('ws', 'WS', 1, 1);
@@ -1481,7 +1503,7 @@ mod tests {
             .await
             .unwrap();
         db.execute(
-            "UPDATE terminal_outputs SET expires_at = 50 WHERE id = ?1",
+            "UPDATE execution_outputs SET expires_at = 50 WHERE id = ?1",
             params![live.as_str()],
         )
         .await
@@ -1495,15 +1517,22 @@ mod tests {
             .unwrap();
 
         let deadline = 100 + RETENTION_SECS;
-        let early = prune(&db, deadline - 1).await.unwrap();
+        let early = rolling::prune_with_roots(&db, &CaptureRoots::home_only(), deadline - 1)
+            .await
+            .unwrap();
         assert_eq!((early.deleted, early.live), (0, 1), "{early:?}");
 
-        let report = prune(&db, deadline).await.unwrap();
-        assert_eq!(report.deleted, expired.len(), "{report:?}");
+        let report = rolling::prune_with_roots(&db, &CaptureRoots::home_only(), deadline)
+            .await
+            .unwrap();
+        assert_eq!(report.evicted, expired.len(), "{report:?}");
         assert_eq!(report.live, 1, "{report:?}");
         assert!(report.pages >= 2, "{report:?}");
         for id in &expired {
-            assert!(load(&db, id).await.unwrap().is_none());
+            assert_eq!(
+                load(&db, id).await.unwrap().unwrap().evicted_at,
+                Some(deadline)
+            );
             assert!(!output_log_path(id).exists());
         }
         assert!(load(&db, &live).await.unwrap().is_some());
@@ -1512,15 +1541,20 @@ mod tests {
         // An interrupted pass that removed a file but not its row is finished
         // by the next one.
         db.execute(
-            "UPDATE terminal_outputs SET expires_at = 1 WHERE id = ?1",
+            "UPDATE execution_outputs SET expires_at = 1 WHERE id = ?1",
             params![fresh.as_str()],
         )
         .await
         .unwrap();
         remove_capture_file(&fresh);
-        let resumed = prune(&db, deadline).await.unwrap();
-        assert_eq!(resumed.deleted, 1, "{resumed:?}");
-        assert!(load(&db, &fresh).await.unwrap().is_none());
+        let resumed = rolling::prune_with_roots(&db, &CaptureRoots::home_only(), deadline)
+            .await
+            .unwrap();
+        assert_eq!(resumed.evicted, 1, "{resumed:?}");
+        assert_eq!(
+            load(&db, &fresh).await.unwrap().unwrap().evicted_at,
+            Some(deadline)
+        );
     }
 
     #[test]

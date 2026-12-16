@@ -335,7 +335,7 @@ pub(crate) async fn deliver_owner_notice(
     };
     let (message, transcript) = notice_text(notice, owner.uri.as_deref());
     if let (Some(session), Some(line)) = (&owner.session_id, &transcript) {
-        crate::terminal_output::announce_in_terminal(orch, session, line);
+        crate::execution_outputs::announce_in_terminal(orch, session, line);
     }
     let run = match &owner.job_id {
         Some(job) => {

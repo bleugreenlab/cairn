@@ -12,7 +12,7 @@
 //! `bun run test:uri-wasm` writes this to the build directory and runs
 //! `parity.test.ts` against the module built from the same commit.
 
-use cairn_uri::samples::every_resource_variant;
+use cairn_uri::samples::{every_resource_variant, execution_output_variants};
 use cairn_uri_wasm::{
     canonical, label_with, parse, parse_query_with, resolve, surface, thread_uri_with,
 };
@@ -35,6 +35,7 @@ const NAMED: &str = r#"{"nodeLabel":"Builder","taskLabel":"Review"}"#;
 fn main() {
     let samples: Vec<_> = every_resource_variant()
         .into_iter()
+        .chain(execution_output_variants())
         .map(|sample| {
             let uri = sample.resource.to_uri();
             assert_eq!(

@@ -84,6 +84,7 @@ pub fn lookup(kind: K) -> Lookup {
         K::TaskQuestion => task_then!(QUESTION_BY_SEGMENT),
         K::NodePermission => node_then!(PERMISSION_BY_SEGMENT),
         K::TaskPermission => task_then!(PERMISSION_BY_SEGMENT),
+        K::ExecutionOutput => rec!(EXECUTION_OUTPUT_HEAD),
         K::NodeTerminal => node_then!(JOB_TERMINAL_BY_SLUG),
         K::TaskTerminal => task_then!(JOB_TERMINAL_BY_SLUG),
         K::NodeRepl => node_then!(JOB_REPL_BY_SLUG),

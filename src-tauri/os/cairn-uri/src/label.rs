@@ -393,6 +393,13 @@ impl CairnResource {
             Self::ProjectVcsAncestry { project } => in_project(project, "vcs ancestry"),
             Self::ProjectVcsLog { project } => in_project(project, "vcs log"),
             Self::ProjectVcsBlame { project } => in_project(project, "vcs blame"),
+            Self::ExecutionOutput { owner } => {
+                let parent = owner.parent().label(ctx);
+                match owner.item() {
+                    Some(item) => format!("{parent} / item {item} output"),
+                    None => format!("{parent} output"),
+                }
+            }
             // A project terminal is named by its slug alone.
             Self::ProjectTerminal { project, slug } => in_project(project, slug),
             Self::ProjectBrowser { project, slug } => {

@@ -331,6 +331,233 @@ impl ThreadHome {
     }
 }
 
+/// The typed owner of one retained execution output. Batch item numbers refer
+/// to the original command list, including commands that do not start a process.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(tag = "kind", rename_all = "kebab-case")
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum OutputOwner {
+    ProjectTerminal {
+        project: String,
+        slug: String,
+    },
+    NodeTerminal {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        slug: String,
+    },
+    TaskTerminal {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        task_name: String,
+        slug: String,
+    },
+    NodeBatchItem {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        request_id: String,
+        // The TypeScript schema emits a number; the Rust URI parser checks the u32 range.
+        #[cfg_attr(feature = "schema", schemars(with = "i64"))]
+        item: u32,
+    },
+    TaskBatchItem {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        task_name: String,
+        request_id: String,
+        // The TypeScript schema emits a number; the Rust URI parser checks the u32 range.
+        #[cfg_attr(feature = "schema", schemars(with = "i64"))]
+        item: u32,
+    },
+}
+
+impl OutputOwner {
+    pub fn for_terminal(terminal: &CairnResource) -> Option<Self> {
+        match terminal {
+            CairnResource::ProjectTerminal { project, slug } => Some(Self::ProjectTerminal {
+                project: project.clone(),
+                slug: slug.clone(),
+            }),
+            CairnResource::NodeTerminal {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                slug,
+            } => Some(Self::NodeTerminal {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                slug: slug.clone(),
+            }),
+            CairnResource::TaskTerminal {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                slug,
+            } => Some(Self::TaskTerminal {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                task_name: task_name.clone(),
+                slug: slug.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn for_batch_item(
+        owner_home: &CairnResource,
+        request_id: String,
+        item: u32,
+    ) -> Option<Self> {
+        match owner_home {
+            CairnResource::Node {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => Some(Self::NodeBatchItem {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                request_id,
+                item,
+            }),
+            CairnResource::Task {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+            } => Some(Self::TaskBatchItem {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                task_name: task_name.clone(),
+                request_id,
+                item,
+            }),
+            CairnResource::Thread {
+                project,
+                home,
+                path,
+            } if path.is_empty() => Some(Self::NodeBatchItem {
+                project: project.clone(),
+                number: 0,
+                exec_seq: 0,
+                node_id: home.session_coordinate(),
+                request_id,
+                item,
+            }),
+            CairnResource::Thread { .. } => Self::for_batch_item(
+                &crate::delegate_thread_descendant(owner_home.clone())
+                    .ok()
+                    .filter(|resource| match resource {
+                        CairnResource::Task { .. } => true,
+                        CairnResource::Thread { path, .. } => path.is_empty(),
+                        _ => false,
+                    })?,
+                request_id,
+                item,
+            ),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn parent(&self) -> CairnResource {
+        match self {
+            Self::ProjectTerminal { project, slug } => CairnResource::ProjectTerminal {
+                project: project.clone(),
+                slug: slug.clone(),
+            },
+            Self::NodeTerminal {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                slug,
+            } => CairnResource::NodeTerminal {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                slug: slug.clone(),
+            },
+            Self::TaskTerminal {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                slug,
+            } => CairnResource::TaskTerminal {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                task_name: task_name.clone(),
+                slug: slug.clone(),
+            },
+            Self::NodeBatchItem {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                request_id,
+                ..
+            } => CairnResource::NodeBatch {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                request_id: request_id.clone(),
+            },
+            Self::TaskBatchItem {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                request_id,
+                ..
+            } => CairnResource::TaskBatch {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                task_name: task_name.clone(),
+                request_id: request_id.clone(),
+            },
+        }
+    }
+
+    pub(crate) fn item(&self) -> Option<u32> {
+        match self {
+            Self::NodeBatchItem { item, .. } | Self::TaskBatchItem { item, .. } => Some(*item),
+            _ => None,
+        }
+    }
+}
+
 /// With the `serde` feature, a resource is the object
 /// `{"kind": <ResourceKind slug>, ...fields}`: serde's kebab-case of a variant
 /// name is exactly [`crate::ResourceKind::slug`], which `cairn-uri-wasm` pins.
@@ -342,6 +569,9 @@ impl ThreadHome {
 )]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum CairnResource {
+    ExecutionOutput {
+        owner: OutputOwner,
+    },
     Project {
         project: String,
     },
@@ -1707,6 +1937,7 @@ impl CairnResource {
             Self::ProjectAttachments { .. } => ResourceKind::ProjectAttachments,
             Self::ProjectMessages { .. } => ResourceKind::ProjectMessages,
             Self::ProjectMessage { .. } => ResourceKind::ProjectMessage,
+            Self::ExecutionOutput { .. } => ResourceKind::ExecutionOutput,
             Self::ProjectTerminal { .. } => ResourceKind::ProjectTerminal,
             Self::ProjectBrowser { .. } => ResourceKind::ProjectBrowser,
             Self::ProjectBrowserNetworkRequest { .. } => ResourceKind::ProjectBrowserNetworkRequest,

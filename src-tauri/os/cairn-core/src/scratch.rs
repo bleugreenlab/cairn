@@ -14,7 +14,7 @@
 //! Under [`cairn_common::scratch::scratch_root`] — `<cairn_home>/scratch` — in a
 //! directory named for the job's canonical node URI, so a whole path reads as
 //! `~/.cairn/scratch/CAIRN.2695.1.builder/report.pdf`. Terminal output is not
-//! kept here: it outlives the job, so it lives in `crate::terminal_output`. That matters
+//! kept here: it outlives the job, so it lives in `crate::execution_outputs`. That matters
 //! because these paths are advertised to people and to agents (a terminal log
 //! line, a chat attachment, the residence a command runs in) and then retyped;
 //! the platform temp root this tree used to sit under contributed an opaque
@@ -280,7 +280,7 @@ fn sanitize_slug(slug: &str) -> String {
 }
 
 /// Where a job terminal's output log lived before retained capture moved it out
-/// of scratch (`crate::terminal_output`): `{job_scratch_dir}/terminals/{slug}.log`.
+/// of scratch (`crate::execution_outputs`): `{job_scratch_dir}/terminals/{slug}.log`.
 /// Nothing writes here any more. A terminal that began before the move is read
 /// from it, and adopts it into its retained record when Cairn restarts or
 /// re-adopts that same terminal.

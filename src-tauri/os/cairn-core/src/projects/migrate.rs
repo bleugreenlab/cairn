@@ -484,7 +484,7 @@ const SWEEP_EXCLUDED: &[(&str, &str)] = &[
     ("check_lane_adoptions", "this runner's claim on a remote check attempt, settled by the granting runner at boot"),
     ("check_lane_adoption_waiters", "waiters on one of this runner's adoption claims, deleted with the claim"),
     ("node_scratches", "closed with the project's nodes by execution teardown (node_scratch::lifecycle::close_for_project) before the sweep runs"),
-    ("terminal_outputs", "expired by execution teardown (terminal_output::expire_for_project) before the sweep runs, which deletes the capture file before the row; a row deleted here would leak the file"),
+    ("execution_outputs", "execution teardown marks captures for removal; execution_outputs keeps the locator until the file can be unlinked, including while its volume is detached"),
     ("ci_logs_cache", "its run_id is a GitHub Actions run, not a Cairn run"),
     ("inference_verifications", "its run_id is an inference run, not a Cairn run; install hardware"),
     ("inference_runs", "this install's inference machines and deployments"),
@@ -618,6 +618,12 @@ async fn sweep_project_rows(
     project_id: &str,
 ) -> Result<(), DbError> {
     let _ = cairn_db::stored_status::notifications::project_deleted(conn, project_id).await?;
+    conn.execute(
+        "UPDATE execution_outputs SET delete_requested_at = COALESCE(delete_requested_at, unixepoch())
+          WHERE project_id = ?1",
+        (project_id,),
+    )
+    .await?;
     conn.execute("UPDATE jobs SET current_turn_id = NULL, resume_session_id = NULL, turn_end_check_attempt_id = NULL WHERE project_id = ?1", (project_id,)).await?;
     conn.execute("UPDATE turns SET predecessor_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)", (project_id,)).await?;
     conn.execute("UPDATE sessions SET replaced_by_id = NULL, parent_session_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1)", (project_id,)).await?;

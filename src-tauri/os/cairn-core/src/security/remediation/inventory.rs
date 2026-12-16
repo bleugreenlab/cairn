@@ -153,6 +153,8 @@ pub struct InventoryRoots {
     /// The scratch root whose per-job `terminals/` directories hold persisted
     /// scrollback.
     pub scratch_root: PathBuf,
+    /// The configured build root is scanned only while its marker matches.
+    pub build_root: Option<cairn_common::executor_paths::BuildRootDeclaration>,
 }
 
 impl InventoryRoots {
@@ -161,6 +163,8 @@ impl InventoryRoots {
         Self {
             log_dir: cairn_common::paths::cairn_log_dir(),
             scratch_root: cairn_common::scratch::scratch_root(),
+            build_root: crate::config::settings::load_fleet(&cairn_common::paths::cairn_home())
+                .colocated_build_root,
         }
     }
 }
@@ -203,7 +207,7 @@ pub async fn take_inventory_in(
         records.extend(scan_text_column(db, snapshot, secret, *spec).await?);
     }
     records.extend(scan_process_logs(snapshot, secret, &roots.log_dir));
-    records.extend(scan_terminal_logs(snapshot, secret, &roots.scratch_root));
+    records.extend(scan_execution_logs(snapshot, secret, roots));
 
     let manual = ALL_SINKS
         .iter()
@@ -671,19 +675,26 @@ pub fn scan_process_logs(
     out
 }
 
-/// Scan every persisted terminal scrollback: the retained captures beside the
-/// scratch root (`<cairn_home>/terminal-output`, see `crate::terminal_output`)
-/// and any scratch log a terminal from before retained capture left behind.
-pub fn scan_terminal_logs(
+/// Scan persisted execution captures and terminal logs from earlier layouts.
+fn scan_execution_logs(
     snapshot: &Arc<RegistrySnapshot>,
     secret: &SecretId,
-    scratch_root: &Path,
+    roots: &InventoryRoots,
 ) -> Vec<AffectedRecord> {
+    use cairn_common::home_retention::{EXECUTION_OUTPUTS_DIR, LEGACY_TERMINAL_OUTPUT_DIR};
     let mut dirs = Vec::new();
-    if let Some(home) = scratch_root.parent() {
-        dirs.push(home.join("terminal-output"));
+    if let Some(home) = roots.scratch_root.parent() {
+        dirs.push(home.join(EXECUTION_OUTPUTS_DIR));
+        dirs.push(home.join(LEGACY_TERMINAL_OUTPUT_DIR));
     }
-    if let Ok(jobs) = std::fs::read_dir(scratch_root) {
+    if let Some(build) = &roots.build_root {
+        if cairn_common::executor_paths::read_build_root_marker(&build.path)
+            .is_ok_and(|id| id == build.id)
+        {
+            dirs.push(build.path.join(EXECUTION_OUTPUTS_DIR));
+        }
+    }
+    if let Ok(jobs) = std::fs::read_dir(&roots.scratch_root) {
         dirs.extend(jobs.flatten().map(|job| job.path().join("terminals")));
     }
     let mut out = Vec::new();
@@ -798,6 +809,7 @@ pub mod testing {
         InventoryRoots {
             log_dir: tempfile::tempdir().unwrap().keep(),
             scratch_root: tempfile::tempdir().unwrap().keep(),
+            build_root: None,
         }
     }
 }
@@ -922,6 +934,7 @@ mod tests {
         let roots = InventoryRoots {
             log_dir: tempfile::tempdir().unwrap().keep(),
             scratch_root: tempfile::tempdir().unwrap().keep(),
+            build_root: None,
         };
         let found = take_inventory_in(&db, &snapshot, &secret, &roots)
             .await

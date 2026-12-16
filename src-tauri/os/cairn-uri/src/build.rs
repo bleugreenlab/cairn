@@ -2,6 +2,16 @@
 
 use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource, ThreadHome, PROJECT_SCOPE};
 
+impl crate::OutputOwner {
+    pub fn uri(&self) -> String {
+        let parent = self.parent().to_uri();
+        match self.item() {
+            Some(item) => format!("{parent}/items/{item}/output"),
+            None => format!("{parent}/output"),
+        }
+    }
+}
+
 pub fn canonical_project(project: impl AsRef<str>) -> String {
     project.as_ref().to_lowercase()
 }
@@ -1989,6 +1999,7 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => build_node_metrics_uri(project, *number, *exec_seq, node_id),
+            Self::ExecutionOutput { owner } => owner.uri(),
             Self::ProjectTerminal { project, slug } => build_project_terminal_uri(project, slug),
             Self::ProjectBrowser { project, slug } => build_project_browser_uri(project, slug),
             Self::ProjectBrowserNetworkRequest {

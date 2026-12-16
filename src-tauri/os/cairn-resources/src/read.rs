@@ -1773,6 +1773,27 @@ pub async fn produce_cairn_resource(
         }
     }
 
+    // Execution output owns its query: the capture is the whole body, so the
+    // universal window and grep project captured text alone while state rides
+    // above it as notes, and `format=json` is one unwindowed object.
+    if let CairnResource::ExecutionOutput { owner } = &resource {
+        let mut view_keys = GREP_FAMILY_KEYS.to_vec();
+        view_keys.push("char_offset");
+        let params = &split.params;
+        return off_frame(|| {
+            super::execution_output::produce(
+                orch,
+                request,
+                owner,
+                params,
+                &view_keys,
+                affordance,
+                |body| window_captured_text(request, params, body),
+            )
+        })
+        .await;
+    }
+
     // Universal view-window params, consumed centrally.
     let view_offset = find_query_value(&split.params, "offset").and_then(|v| v.parse::<i64>().ok());
     let view_limit = find_query_value(&split.params, "limit").and_then(|v| v.parse::<usize>().ok());
@@ -2162,6 +2183,41 @@ pub async fn produce_cairn_resource(
             view_limit
         },
     )
+}
+
+/// The universal grep or line window over a body the producer materialized in
+/// full, where `offset`/`limit` always count lines.
+fn window_captured_text(
+    request: &McpCallbackRequest,
+    params: &[QueryParam],
+    body: String,
+) -> Result<RenderedResource, String> {
+    if let Some(payload) =
+        cairn_mcp::handlers::search::body_grep_payload_with(params, false, false)?
+    {
+        let payload = payload.for_reader(request);
+        let window = cairn_mcp::handlers::search::grep_materialized_body(&body, &payload)?;
+        return Ok(RenderedResource::grep(window, None));
+    }
+    let offset = find_query_value(params, "offset").and_then(|v| v.parse::<i64>().ok());
+    let limit = find_query_value(params, "limit").and_then(|v| v.parse::<usize>().ok());
+    let mut content = body;
+    if let Some(char_offset) =
+        find_query_value(params, "char_offset").and_then(|v| v.parse::<usize>().ok())
+    {
+        let line_offset = match offset.unwrap_or(0) {
+            raw if raw < 0 => paging::tail_start(raw.unsigned_abs(), content.lines().count()),
+            raw => raw as usize,
+        };
+        content = apply_line_char_offset(&content, line_offset, char_offset);
+    }
+    Ok(RenderedResource::line(
+        BodyFormat::Text,
+        content,
+        None,
+        offset,
+        limit,
+    ))
 }
 
 /// Lines [`with_migrated_annotation`] puts ahead of a body.
@@ -4574,6 +4630,9 @@ async fn render_resource_body(
         }
         CairnResource::Reporters | CairnResource::Reporter { .. } => {
             unreachable!("reporter bodies are materialized before grep and window projections")
+        }
+        CairnResource::ExecutionOutput { .. } => {
+            unreachable!("execution output is materialized with its own body and metadata")
         }
         CairnResource::Routes => off_frame(|| async move {super::routes::collection(orch, request, None, &params).await}).await?,
         CairnResource::Route { route_id } => off_frame(|| async move {

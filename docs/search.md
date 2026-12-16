@@ -236,7 +236,7 @@ address given.
 | Wake subscriptions | `.../NODE/wakes` | Never: machine state. |
 | Todos | `.../NODE/todos` | Never: working lists written through tool calls, readable in the transcript. |
 | Metrics | `cairn://p/P/metrics/NAME` | Never: definitions, readings, alert transitions and issue criteria are structured data, queryable in `cairn://db`. |
-| Terminal output | `.../NODE/terminal/SLUG` | Never: machine output, pruned a week after exit. |
+| Execution output | `.../terminal/SLUG/output`, `.../batches/REQUEST/items/N/output` | Never: bounded machine output, searchable by grep in the direct read. |
 | Service logs and workflow records | `cairn://p/P/services/S/log` | Never: machine log lines. |
 | PR title and body | the node's `create-pr` artifact | Never: the same text is indexed as the artifact. |
 | Task and launch prompts | the task's chat | Never: a full prompt per launch, the same text as the task chat's seed. |

@@ -220,7 +220,7 @@ pub(crate) async fn reconcile_terminal_lifecycle_with(
         .local
         .query_all(
             "SELECT DISTINCT t.session_id FROM job_terminals t
-         JOIN terminal_outputs o ON o.terminal_id=t.id
+         JOIN execution_outputs o ON o.terminal_id=t.id
          WHERE t.status='exited' AND o.capture='capturing'",
             (),
             |row| row.text(0),
@@ -1170,13 +1170,13 @@ mod tests {
                VALUES('producer','e','p','i','builder','complete',1,1);
              INSERT INTO job_terminals(id,job_id,project_id,session_id,command,status,created_at,slug)
                VALUES('terminal','producer','p','session','sleep 100','running',1,'watch');
-             INSERT INTO terminal_outputs(id,terminal_id,job_id,project_id,slug,terminal_uri,expiry_basis,created_at,updated_at)
+             INSERT INTO execution_outputs(id,terminal_id,job_id,project_id,slug,owner_uri,expiry_basis,created_at,updated_at)
                VALUES('output','terminal','producer','p','watch',
-                      'cairn://p/p/1/1/builder/terminal/watch','resolution',1,1);
+                      'cairn://p/p/1/1/builder/terminal/watch/output','resolution',1,1);
              INSERT INTO run_batch_detached(request_id,job_id,run_id,commits,holds_branch,state,reason,created_ms)
                VALUES('mutating','producer','run',1,1,'running','detached',1),
                      ('verdict-only','producer','run',0,0,'running','detached',1);
-             CREATE TRIGGER retention_unavailable BEFORE UPDATE ON terminal_outputs
+             CREATE TRIGGER retention_unavailable BEFORE UPDATE ON execution_outputs
                BEGIN SELECT RAISE(ABORT,'retention unavailable'); END;"
         ).await.unwrap();
         let search = std::sync::Arc::new(
@@ -1269,7 +1269,7 @@ mod tests {
             .await
             .unwrap();
         cairn_core::execution::teardown::reconcile_resolved_resources(&orch).await;
-        let output = cairn_core::terminal_output::load(&orch.db.local, "output")
+        let output = cairn_core::execution_outputs::load(&orch.db.local, "output")
             .await
             .unwrap()
             .unwrap();
@@ -1291,7 +1291,7 @@ mod tests {
         orch.db
             .local
             .execute_script(
-                "CREATE TRIGGER capture_unavailable BEFORE UPDATE ON terminal_outputs
+                "CREATE TRIGGER capture_unavailable BEFORE UPDATE ON execution_outputs
              WHEN NEW.capture != OLD.capture
              BEGIN SELECT RAISE(ABORT,'capture unavailable'); END;",
             )
@@ -1314,11 +1314,13 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("capture unavailable"));
-        assert!(cairn_core::terminal_output::load(&orch.db.local, "output")
-            .await
-            .unwrap()
-            .unwrap()
-            .is_capturing());
+        assert!(
+            cairn_core::execution_outputs::load(&orch.db.local, "output")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_capturing()
+        );
         orch.db
             .local
             .execute_script("DROP TRIGGER capture_unavailable;")
@@ -1352,7 +1354,7 @@ mod tests {
                 .as_deref(),
             Some("active")
         );
-        let capture = cairn_core::terminal_output::load(&orch.db.local, "output")
+        let capture = cairn_core::execution_outputs::load(&orch.db.local, "output")
             .await
             .unwrap()
             .unwrap();
@@ -1366,7 +1368,7 @@ mod tests {
             .await
             .expect("capture finalization is idempotent");
         assert_eq!(
-            cairn_core::terminal_output::load(&orch.db.local, "output")
+            cairn_core::execution_outputs::load(&orch.db.local, "output")
                 .await
                 .unwrap()
                 .unwrap()

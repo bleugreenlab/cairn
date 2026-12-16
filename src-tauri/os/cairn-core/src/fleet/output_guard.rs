@@ -32,13 +32,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use cairn_common::executor_protocol::{ResidentProcessStream, ResidentStreamFraming};
+use cairn_common::executor_protocol::{
+    BatchOutputFrame, BatchOutputPipe, ResidentProcessStream, ResidentStreamFraming,
+};
+use cairn_uri::OutputOwner;
+
+use crate::execution_outputs::{self, CaptureEnd, CaptureSummary};
+use crate::orchestrator::Orchestrator;
 
 use crate::security::StreamingScrubber;
 
 /// Streaming scrubbers for relayed output, one per live stream.
 #[derive(Default)]
 pub(crate) struct RelayedOutput {
+    pub(super) capture: Option<SharedBatchCapture>,
     streams: HashMap<String, StreamingScrubber>,
     /// Resident processes whose start declared line-framed stdout, keyed by
     /// [`resident_process_key`], with the generation that start became once its
@@ -57,6 +64,294 @@ pub(crate) struct RelayedOutput {
 /// link, or by the result arriving before the submitting future returns — still
 /// gets flushed by the code that knows the batch is over.
 pub(crate) type SharedRelayedOutput = Arc<Mutex<RelayedOutput>>;
+
+pub(super) type SharedBatchCapture = Arc<tokio::sync::Mutex<BatchCapture>>;
+
+pub(super) struct BatchCapture {
+    pub(super) request_id: String,
+    attempt: String,
+    pub(super) granted: bool,
+    items: HashMap<String, ItemCapture>,
+}
+
+struct ItemCapture {
+    owner: OutputOwner,
+    index: usize,
+    accepted: bool,
+    failed: bool,
+    expected_invocations: usize,
+    legacy: Option<StreamingScrubber>,
+    /// The persisted file interleaves the individually scrubbed pipes. Scrub
+    /// that joined byte sequence too, including words split across pipes.
+    merged: Option<StreamingScrubber>,
+    pipes: HashMap<(uuid::Uuid, BatchOutputPipe), PipeCapture>,
+}
+
+#[derive(Default)]
+struct PipeCapture {
+    scrubber: StreamingScrubber,
+    sequence: u64,
+    eof: Option<bool>,
+    gap: bool,
+}
+
+impl PipeCapture {
+    fn receive(&mut self, frame: &BatchOutputFrame, payload: &str) -> Vec<u8> {
+        if self.eof.is_some() || frame.sequence <= self.sequence {
+            return Vec::new();
+        }
+        if frame.sequence != self.sequence + 1 {
+            self.gap = true;
+        }
+        self.sequence = frame.sequence;
+        self.eof = frame.eof;
+        if self.gap {
+            // A later frame cannot restore the missing input to the scrubber.
+            return Vec::new();
+        }
+        let mut settled = self.scrubber.push(payload.as_bytes());
+        if frame.eof.is_some() {
+            settled.extend(self.scrubber.flush());
+        }
+        settled
+    }
+}
+
+impl BatchCapture {
+    pub(super) fn shared(
+        request_id: &str,
+        attempt: String,
+        tool_use_id: &str,
+        owners: &[Option<OutputOwner>],
+    ) -> Option<SharedBatchCapture> {
+        let items: HashMap<_, _> = owners
+            .iter()
+            .enumerate()
+            .filter_map(|(index, owner)| {
+                let owner = owner.as_ref()?;
+                match owner {
+                    OutputOwner::NodeBatchItem { request_id: id, .. }
+                    | OutputOwner::TaskBatchItem { request_id: id, .. }
+                        if id == request_id => {}
+                    _ => return None,
+                }
+                Some((
+                    crate::runs::batches::checks::run_item_stream_id(tool_use_id, index),
+                    ItemCapture {
+                        owner: owner.clone(),
+                        index,
+                        accepted: false,
+                        failed: false,
+                        expected_invocations: 1,
+                        legacy: None,
+                        merged: None,
+                        pipes: HashMap::new(),
+                    },
+                ))
+            })
+            .collect();
+        (!items.is_empty()).then(|| {
+            Arc::new(tokio::sync::Mutex::new(Self {
+                request_id: request_id.to_owned(),
+                attempt,
+                granted: false,
+                items,
+            }))
+        })
+    }
+
+    /// Bind even quiet items before sending the grant. The caller holds this
+    /// capture gate until it knows whether the send succeeded.
+    pub(super) async fn prepare_grant(&mut self, orch: &Orchestrator) {
+        for item in self.items.values_mut() {
+            item.accepted =
+                match execution_outputs::accept_batch_attempt(orch, &item.owner, &self.attempt)
+                    .await
+                {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        log::warn!("Could not register executor batch output writer at grant");
+                        false
+                    }
+                };
+        }
+    }
+
+    pub(super) async fn discard_unsent_grant(&mut self, orch: &Orchestrator) {
+        for item in self.items.values_mut().filter(|item| item.accepted) {
+            if execution_outputs::release_batch_attempt(orch, &item.owner, &self.attempt)
+                .await
+                .is_err()
+            {
+                log::warn!("Could not release executor batch output writer for an unsent grant");
+            }
+            item.accepted = false;
+        }
+    }
+
+    /// An allowed in-place rerun may lose its entire relay. The earlier
+    /// invocation's two EOFs cannot prove that later invocation's output.
+    pub(super) fn expect_rerun(&mut self, stream_id: &str) {
+        if self.granted {
+            if let Some(item) = self.items.get_mut(stream_id) {
+                item.expected_invocations = item.expected_invocations.saturating_add(1);
+            }
+        }
+    }
+
+    /// Returns whether this frame belongs to a registered item in the grant.
+    pub(super) async fn receive(
+        &mut self,
+        orch: &Orchestrator,
+        attempt: &str,
+        stream_id: &str,
+        payload: &str,
+        frame: Option<&BatchOutputFrame>,
+    ) -> bool {
+        if !self.granted || self.attempt != attempt {
+            return false;
+        }
+        let Some(item) = self.items.get_mut(stream_id) else {
+            return false;
+        };
+        let settled = if let Some(frame) = frame {
+            item.pipes
+                .entry((frame.invocation, frame.pipe))
+                .or_default()
+                .receive(frame, payload)
+        } else {
+            let scrubber = item.legacy.get_or_insert_with(StreamingScrubber::default);
+            scrubber.push(payload.as_bytes())
+        };
+        item.append(orch, attempt, &settled).await;
+        true
+    }
+
+    /// Close the in-memory relay before the batch settles. Only a real batch
+    /// result can seal every item here; other outcomes may be retried or adopted.
+    pub(super) async fn drain(
+        &mut self,
+        orch: &Orchestrator,
+        outcome: &cairn_common::executor_protocol::CellOutcome,
+    ) {
+        if !std::mem::take(&mut self.granted) {
+            return;
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ItemExit {
+            exit_code: Option<i32>,
+        }
+
+        let completed = match outcome {
+            cairn_common::executor_protocol::CellOutcome::Completed { output, .. } => {
+                Some(serde_json::from_str::<Vec<ItemExit>>(output).ok())
+            }
+            _ => None,
+        };
+        let framing_observed = self.items.values().any(|item| !item.pipes.is_empty());
+        for mut item in std::mem::take(&mut self.items).into_values() {
+            let mut pending = Vec::new();
+            if let Some(legacy) = item.legacy.as_mut() {
+                pending.extend(legacy.flush());
+            }
+            for state in item.pipes.values_mut() {
+                pending.extend(state.scrubber.flush());
+            }
+            item.append(orch, &self.attempt, &pending).await;
+            if let Some(mut merged) = item.merged.take() {
+                item.commit(orch, &self.attempt, &merged.flush()).await;
+            }
+            if let Some(exits) = completed.as_ref() {
+                if !item.accepted {
+                    continue;
+                }
+                let exit = exits.as_ref().and_then(|exits| exits.get(item.index));
+                let skipped = exits
+                    .as_ref()
+                    .is_some_and(|exits| item.index >= exits.len());
+                let summary = item.summary(framing_observed, skipped);
+                if execution_outputs::finish_batch(
+                    orch,
+                    &item.owner,
+                    Some(&self.attempt),
+                    CaptureEnd {
+                        exit_code: exit.and_then(|exit| exit.exit_code),
+                        exit_reason: skipped.then(|| "item did not run".into()),
+                        summary: Some(summary),
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    log::warn!("Could not finalize executor batch output capture");
+                }
+            }
+        }
+    }
+}
+
+impl ItemCapture {
+    fn summary(&self, framing_observed: bool, skipped: bool) -> CaptureSummary {
+        let verified = self.legacy.is_none()
+            && self.pipes.len() == self.expected_invocations.saturating_mul(2)
+            && self.pipes.iter().all(|((invocation, pipe), state)| {
+                let other = match pipe {
+                    BatchOutputPipe::Stdout => BatchOutputPipe::Stderr,
+                    BatchOutputPipe::Stderr => BatchOutputPipe::Stdout,
+                };
+                !state.gap
+                    && state.eof == Some(true)
+                    && self.pipes.contains_key(&(*invocation, other))
+            });
+        let failure = if self.failed {
+            Some("could not commit all executor output".to_owned())
+        } else if framing_observed && !skipped && !verified {
+            Some("executor output ended without proof of complete pipe output".to_owned())
+        } else {
+            None
+        };
+        CaptureSummary {
+            unreported: !skipped && !framing_observed && failure.is_none(),
+            failure,
+            ..CaptureSummary::default()
+        }
+    }
+
+    async fn append(&mut self, orch: &Orchestrator, attempt: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let merged = self
+            .merged
+            .get_or_insert_with(StreamingScrubber::default)
+            .push(bytes);
+        self.commit(orch, attempt, &merged).await;
+    }
+
+    async fn commit(&mut self, orch: &Orchestrator, attempt: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if !self.accepted {
+            self.failed = true;
+            return;
+        }
+        match execution_outputs::append_batch(orch, &self.owner, attempt, bytes).await {
+            Ok(Some((generation, committed_offset))) => {
+                let _ = orch.services.emitter.emit(
+                    "execution-output-progress",
+                    serde_json::json!({
+                        "uri": self.owner.uri(),
+                        "generation": generation,
+                        "committedOffset": committed_offset,
+                    }),
+                );
+            }
+            _ => self.failed = true,
+        }
+    }
+}
 
 /// Separator for composite stream keys. A unit separator cannot occur in an
 /// executor id, a process key, or a stream name, so no two streams can collide
@@ -333,6 +628,25 @@ mod tests {
     use super::*;
     use crate::security::{registry, SecretCategory, SecretGuard, SecretId, SecretMaterial};
     use base64::Engine;
+
+    #[test]
+    fn batch_pipe_deduplicates_frames_and_cannot_prove_end_after_a_gap() {
+        let mut pipe = PipeCapture::default();
+        let mut frame = BatchOutputFrame {
+            pipe: BatchOutputPipe::Stdout,
+            invocation: uuid::Uuid::nil(),
+            sequence: 1,
+            eof: None,
+        };
+        let mut first = pipe.receive(&frame, "first\n");
+        assert!(pipe.receive(&frame, "duplicate\n").is_empty());
+        frame.sequence = 3;
+        frame.eof = Some(true);
+        assert!(pipe.receive(&frame, "untrusted continuation\n").is_empty());
+        assert!(pipe.gap);
+        first.extend(pipe.scrubber.flush());
+        assert_eq!(first, b"first\n");
+    }
 
     /// Two credentials with the SHORTER one earlier in the stream. This is the
     /// shape that defeats a scan which takes whichever needle matches first:
