@@ -135,9 +135,13 @@ fn count_line(offset: usize, shown: usize, total: usize) -> String {
     }
 }
 
-/// Append one line per message to `out`, returning where each ends (a
-/// message's content may span lines).
-fn push_messages(out: &mut String, messages: &[cairn_core::models::Message]) -> Vec<usize> {
+/// Append one line per message to `out`, each with its citable address,
+/// returning where each ends (a message's content may span lines).
+fn push_messages(
+    out: &mut String,
+    messages: &[cairn_core::models::Message],
+    project_key: &str,
+) -> Vec<usize> {
     if messages.is_empty() {
         out.push_str("(no messages)");
         return Vec::new();
@@ -147,10 +151,96 @@ fn push_messages(out: &mut String, messages: &[cairn_core::models::Message]) -> 
     for msg in messages {
         let ts = cairn_core::internal::clock::stamp_with_seconds(msg.created_at)
             .unwrap_or_else(|| msg.created_at.to_string());
-        out.push_str(&format!("[{}] {}: {}\n", ts, msg.sender_name, msg.content));
+        out.push_str(&format!(
+            "[{ts} \u{b7} {}] {}: {}\n",
+            cite_uri(msg, project_key),
+            msg.sender_name,
+            msg.content
+        ));
         ends.push(record_end(out));
     }
     ends
+}
+
+/// The storage id a `before`/`after` cursor names. A cursor is what a page
+/// prints: the message number or its address (any prefix up to the last
+/// `/messages/` is dropped), or a storage id. One that names no message is
+/// refused rather than read as no cursor.
+async fn resolve_cursor(db: &LocalDb, cursor: Option<&str>) -> Result<Option<String>, String> {
+    use cairn_db::storage::address_numbers::{resolve, Numbered};
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    let segment = cursor
+        .rfind("/messages/")
+        .map_or(cursor, |at| &cursor[at + "/messages/".len()..]);
+    match resolve(db, Numbered::Message, None, segment).await {
+        Ok(Some(resolved)) => Ok(Some(resolved.id)),
+        Ok(None) => Err(format!("Message cursor '{cursor}' not found")),
+        Err(error) => Err(format!(
+            "Failed to resolve message cursor '{cursor}': {error}"
+        )),
+    }
+}
+
+/// One channel page for `query`: the newest messages unless the query reads
+/// forward from `after`, `since` or `offset`.
+async fn read_channel_page(
+    db: &LocalDb,
+    channel_type: &cairn_core::models::ChannelType,
+    channel_id: &str,
+    query: &MessageQuery,
+    limit: Option<i64>,
+) -> Result<cairn_core::messages::db::ChannelPage, String> {
+    let before = resolve_cursor(db, query.before.as_deref()).await?;
+    let after = resolve_cursor(db, query.after.as_deref()).await?;
+    cairn_core::messages::db::query_channel(
+        db,
+        channel_type,
+        channel_id,
+        before.as_deref(),
+        after.as_deref(),
+        query.since,
+        query.until,
+        query.offset,
+        limit,
+    )
+    .map_err(|e| format!("Failed to query messages: {}", e))
+}
+
+/// The line that ends a newest or `before` page with earlier messages, naming
+/// the read of the page before it. A forward page (`after`, `since`, `offset`)
+/// gets none: its view footer pages it, and a `before` read would drop its
+/// lower bound. `base` is the channel's resource address.
+fn earlier_line(
+    base: &str,
+    page: &cairn_core::messages::db::ChannelPage,
+    query: &MessageQuery,
+    limit: Option<i64>,
+) -> String {
+    let Some(first) = page
+        .messages
+        .first()
+        .filter(|_| page.newest && page.offset > 0)
+    else {
+        return String::new();
+    };
+    let mut read = format!("{base}?before={}", first.number);
+    if let Some(limit) = limit {
+        read.push_str(&format!("&limit={limit}"));
+    }
+    if let Some(since) = query.since {
+        read.push_str(&format!("&since={since}"));
+    }
+    if let Some(until) = query.until {
+        read.push_str(&format!("&until={until}"));
+    }
+    format!(
+        "\n[messages {}\u{2013}{} of {} \u{2014} earlier: {read}]\n",
+        page.offset + 1,
+        page.offset + page.messages.len(),
+        page.total
+    )
 }
 
 /// The references block for what a page of messages cites, after the page.
@@ -204,25 +294,26 @@ pub(super) async fn project_messages_page(
 
     let query = parse_message_query(params, true)?;
     let limit = query.limit(limits);
-    let offset = query.offset.unwrap_or(0);
-    let (messages, total) = cairn_core::messages::db::query_channel(
+    let page = read_channel_page(
         db,
         &cairn_core::models::ChannelType::Project,
         &project_ctx.project_key,
-        query.before.as_deref(),
-        query.after.as_deref(),
-        query.since,
-        query.until,
-        offset,
+        &query,
         limit,
     )
-    .map_err(|e| format!("Failed to query messages: {}", e))?;
+    .await?;
     let mut out = format!("# Messages — {}\n\n", project_ctx.project_key);
     out.push_str(&project_board_purpose(&project_ctx.project_key));
-    out.push_str(&count_line(offset, messages.len(), total));
-    let ends = push_messages(&mut out, &messages);
-    out.push_str(&references_after(orch, &messages).await);
-    Ok(message_page(out, ends, offset, limit, total))
+    out.push_str(&count_line(page.offset, page.messages.len(), page.total));
+    let ends = push_messages(&mut out, &page.messages, &project_ctx.project_key);
+    out.push_str(&references_after(orch, &page.messages).await);
+    out.push_str(&earlier_line(
+        &cairn_uri::build_project_messages_uri(&project_ctx.project_key),
+        &page,
+        &query,
+        limit,
+    ));
+    Ok(message_page(out, ends, page.offset, limit, page.total))
 }
 
 /// What the project board is for, said on the board itself. Nothing routes a
@@ -535,29 +626,33 @@ pub(super) async fn issue_messages_page(
 
     let query = parse_message_query(params, true)?;
     let limit = query.limit(limits);
-    let offset = query.offset.unwrap_or(0);
-    let (messages, total) = cairn_core::messages::db::query_channel(
+    let page = read_channel_page(
         db,
         &cairn_core::models::ChannelType::Issue,
         &issue_key,
-        query.before.as_deref(),
-        query.after.as_deref(),
-        query.since,
-        query.until,
-        offset,
+        &query,
         limit,
     )
-    .map_err(|e| format!("Failed to query messages: {}", e))?;
+    .await?;
     let mut out = format!("# Messages — {}/{}\n\n", project_key, number);
-    out.push_str(&count_line(offset, messages.len(), total));
-    let ends = push_messages(&mut out, &messages);
-    out.push_str(&references_after(orch, &messages).await);
-    Ok(message_page(out, ends, offset, limit, total))
+    out.push_str(&count_line(page.offset, page.messages.len(), page.total));
+    let ends = push_messages(&mut out, &page.messages, project_key);
+    out.push_str(&references_after(orch, &page.messages).await);
+    out.push_str(&earlier_line(
+        &cairn_uri::build_issue_messages_uri(project_key, number),
+        &page,
+        &query,
+        limit,
+    ));
+    Ok(message_page(out, ends, page.offset, limit, page.total))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{node_messages_page, read_node_messages, ReadLimits, MAX_MESSAGE_LIMIT};
+    use super::{
+        issue_messages_page, node_messages_page, project_messages_page, read_node_messages,
+        ReadLimits, MAX_MESSAGE_LIMIT,
+    };
 
     #[tokio::test(flavor = "current_thread")]
     async fn message_time_bounds_filter_before_counting_and_paging() {
@@ -615,7 +710,7 @@ mod tests {
                 assert_eq!((query.since, query.until), (Some(start), Some(end)));
             }
             let query = super::parse_message_query(&params, true).unwrap();
-            let (messages, total) = cairn_core::messages::db::query_channel(
+            let page = cairn_core::messages::db::query_channel(
                 &db,
                 &cairn_core::models::ChannelType::Project,
                 "p",
@@ -623,13 +718,13 @@ mod tests {
                 None,
                 query.since,
                 query.until,
-                1,
+                Some(1),
                 Some(1),
             )
             .unwrap();
-            assert_eq!(total, 2);
-            assert_eq!(messages.len(), 1);
-            assert_eq!(messages[0].content, "last");
+            assert_eq!(page.total, 2);
+            assert_eq!(page.messages.len(), 1);
+            assert_eq!(page.messages[0].content, "last");
         }
         for key in ["since", "until"] {
             let refusal = super::parse_message_query(
@@ -799,5 +894,226 @@ mod tests {
         assert_eq!(oldest.unit_ends.as_deref().map(<[usize]>::len), Some(3));
         assert!(oldest.body.contains("history 02"), "{}", oldest.body);
         assert!(!oldest.body.contains("history 03"), "{}", oldest.body);
+    }
+
+    /// A project board and an issue channel of sixty messages each, written
+    /// in order a second apart.
+    async fn channels_of_sixty() -> cairn_core::internal::orchestrator::Orchestrator {
+        let db = cairn_core::internal::storage::migrated_test_db("channel-pages.db").await;
+        let mut script = String::from(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);",
+        );
+        for i in 1..=60 {
+            for (kind, channel) in [("project", "p"), ("issue", "p/7")] {
+                script.push_str(&format!(
+                    "INSERT INTO messages(id,channel_type,channel_id,sender_name,content,created_at) \
+                     VALUES('{kind}-{i}','{kind}','{channel}','peer','{kind} line {i:02}',{at});",
+                    at = 1000 + i
+                ));
+            }
+        }
+        db.execute_script(&script).await.unwrap();
+        crate::test_support::test_orchestrator(db)
+    }
+
+    fn query(pairs: &[(&str, &str)]) -> Vec<cairn_common::query::QueryParam> {
+        pairs
+            .iter()
+            .map(|(key, value)| cairn_common::query::QueryParam {
+                key: (*key).into(),
+                value: (*value).into(),
+            })
+            .collect()
+    }
+
+    /// The `<kind> line NN` contents of a page's message lines, in page order.
+    fn lines_of(body: &str, kind: &str) -> Vec<String> {
+        body.lines()
+            .filter(|line| line.starts_with('[') && line.contains(&format!(": {kind} line ")))
+            .map(|line| line.rsplit(": ").next().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_project_board_reads_its_newest_page_with_addresses_and_the_earlier_read() {
+        let orch = channels_of_sixty().await;
+        let db = &orch.db.local;
+        let page = project_messages_page(&orch, db, "p", &[], ReadLimits::Paged)
+            .await
+            .unwrap();
+        assert_eq!((page.offset, page.shown, page.total), (10, 50, Some(60)));
+        let lines = lines_of(&page.body, "project");
+        assert_eq!(lines.first().unwrap(), "project line 11");
+        assert_eq!(lines.last().unwrap(), "project line 60");
+        assert!(
+            page.body.contains(" \u{b7} cairn://p/p/messages/"),
+            "{}",
+            page.body
+        );
+        // Message numbers are database-wide, so the cursor is the number the
+        // page's first line prints.
+        let first = page
+            .body
+            .split(" \u{b7} cairn://p/p/messages/")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .unwrap();
+        assert!(
+            page.body.trim_end().ends_with(&format!(
+                "[messages 11\u{2013}60 of 60 \u{2014} earlier: cairn://p/p/messages?before={first}&limit=50]"
+            )),
+            "{}",
+            page.body
+        );
+
+        // A page holding the whole channel names no earlier read.
+        let whole = project_messages_page(
+            &orch,
+            db,
+            "p",
+            &query(&[("limit", "200")]),
+            ReadLimits::Paged,
+        )
+        .await
+        .unwrap();
+        assert!(!whole.body.contains("earlier:"), "{}", whole.body);
+
+        // A forward page names no earlier read even past its first message:
+        // a `before` read would drop its `since`, `after` or `offset`.
+        let cursor = "project-5";
+        for params in [
+            query(&[("since", "1001"), ("offset", "40"), ("limit", "10")]),
+            query(&[("after", cursor), ("offset", "20"), ("limit", "10")]),
+            query(&[("offset", "30"), ("limit", "10")]),
+        ] {
+            let forward = project_messages_page(&orch, db, "p", &params, ReadLimits::Paged)
+                .await
+                .unwrap();
+            assert!(forward.offset > 0, "{}", forward.body);
+            assert!(!forward.body.contains("earlier:"), "{}", forward.body);
+        }
+        let since = project_messages_page(
+            &orch,
+            db,
+            "p",
+            &query(&[("since", "1001"), ("offset", "40"), ("limit", "10")]),
+            ReadLimits::Paged,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            lines_of(&since.body, "project").first().map(String::as_str),
+            Some("project line 41"),
+            "{}",
+            since.body
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn following_the_earlier_reads_reaches_the_oldest_message_once_each() {
+        let orch = channels_of_sixty().await;
+        let db = &orch.db.local;
+        for (kind, issue) in [("project", false), ("issue", true)] {
+            let mut params = query(&[("limit", "20")]);
+            let mut pages = Vec::new();
+            loop {
+                let body = if issue {
+                    issue_messages_page(&orch, db, "p", 7, &params, ReadLimits::Paged)
+                        .await
+                        .unwrap()
+                        .body
+                } else {
+                    project_messages_page(&orch, db, "p", &params, ReadLimits::Paged)
+                        .await
+                        .unwrap()
+                        .body
+                };
+                pages.push(lines_of(&body, kind));
+                let Some(read) = body
+                    .lines()
+                    .find_map(|line| line.split("earlier: ").nth(1))
+                    .map(|rest| rest.trim_end_matches(']').to_string())
+                else {
+                    break;
+                };
+                let (base, args) = read.split_once('?').unwrap();
+                assert!(base.ends_with("/messages"), "{base}");
+                params = args
+                    .split('&')
+                    .map(|pair| pair.split_once('=').unwrap())
+                    .map(|(key, value)| cairn_common::query::QueryParam {
+                        key: key.into(),
+                        value: value.into(),
+                    })
+                    .collect();
+            }
+            let all: Vec<String> = pages.into_iter().rev().flatten().collect();
+            let expected: Vec<String> = (1..=60).map(|i| format!("{kind} line {i:02}")).collect();
+            assert_eq!(all, expected, "{kind}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cursors_take_a_number_an_address_or_a_storage_id_and_unknown_ones_are_refused() {
+        let orch = channels_of_sixty().await;
+        let db = &orch.db.local;
+        let number =
+            project_messages_page(&orch, db, "p", &query(&[("limit", "1")]), ReadLimits::Paged)
+                .await
+                .unwrap()
+                .body
+                .split("cairn://p/p/messages/")
+                .nth(1)
+                .unwrap()
+                .split(']')
+                .next()
+                .unwrap()
+                .to_string();
+        let address = format!("cairn://p/p/messages/{number}");
+        for cursor in [number.as_str(), address.as_str(), "project-60"] {
+            let before = project_messages_page(
+                &orch,
+                db,
+                "p",
+                &query(&[("before", cursor), ("limit", "2")]),
+                ReadLimits::Paged,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                lines_of(&before.body, "project"),
+                ["project line 58", "project line 59"],
+                "before={cursor}"
+            );
+            let after = project_messages_page(
+                &orch,
+                db,
+                "p",
+                &query(&[("after", cursor), ("limit", "2")]),
+                ReadLimits::Paged,
+            )
+            .await
+            .unwrap();
+            assert!(
+                lines_of(&after.body, "project").is_empty(),
+                "{}",
+                after.body
+            );
+        }
+        for key in ["before", "after"] {
+            let refusal = project_messages_page(
+                &orch,
+                db,
+                "p",
+                &query(&[(key, "cairn://p/p/messages/9999")]),
+                ReadLimits::Paged,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(refusal.contains("Message cursor"), "{refusal}");
+            assert!(refusal.contains("not found"), "{refusal}");
+        }
     }
 }

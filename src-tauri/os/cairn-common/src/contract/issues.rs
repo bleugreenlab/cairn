@@ -557,11 +557,11 @@ pub(crate) const ISSUE_MESSAGES_CONTRACT: ResourceContract =
         read_projections: &[
             ProjectionSpec {
                 key: "before",
-                values: "CURSOR",
+                values: "message number or address (the page before it)",
             },
             ProjectionSpec {
                 key: "after",
-                values: "CURSOR",
+                values: "message number or address (the page after it)",
             },
             ProjectionSpec {
                 key: "since",
@@ -573,7 +573,7 @@ pub(crate) const ISSUE_MESSAGES_CONTRACT: ResourceContract =
             },
             ProjectionSpec {
                 key: "offset",
-                values: "N messages skipped, oldest first; -N reads the last N (a page's footer names the next page)",
+                values: "N messages skipped, oldest first; -N reads the last N (a page's footer names the next page); without offset, since, or after the page is the newest messages",
             },
             ProjectionSpec {
                 key: "limit",

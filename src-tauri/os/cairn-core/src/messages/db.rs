@@ -127,6 +127,16 @@ async fn cursor_position(
         .transpose()
 }
 
+/// A cursor's position, or the refusal naming the cursor when it is no message.
+async fn known_cursor(
+    conn: &cairn_db::storage::TrackedConnection,
+    id: &str,
+) -> DbResult<(i64, i64)> {
+    cursor_position(conn, id)
+        .await?
+        .ok_or_else(|| DbError::Row(format!("Message cursor '{id}' not found")))
+}
+
 /// Drain a result set into messages, then fill the directs' recipients.
 async fn collect_messages(
     conn: &cairn_db::storage::TrackedConnection,
@@ -540,9 +550,16 @@ pub async fn insert_external_reply(
 /// - `offset`: messages matching the above skipped, oldest first
 /// - `limit`: max results, or every message when absent
 ///
+/// `before` and `after` are storage ids; an id that names no message is
+/// refused. Without `after`, `since` or `offset` the page is the newest
+/// `limit` messages the other bounds admit (a `before` cursor makes it the page
+/// immediately before that message); any other read starts at the oldest
+/// admitted message and skips `offset` of them.
+///
 /// Returns messages in chronological order (oldest first); messages written in
-/// the same second keep the order they were written in. The count is of every
-/// message the cursors and `since` admit, before `offset` and `limit`.
+/// the same second keep the order they were written in. `total` is the count of
+/// every message the cursors, `since` and `until` admit, and the page's
+/// `offset` is how many of them precede it.
 #[allow(clippy::too_many_arguments)]
 pub fn query_channel(
     db: &LocalDb,
@@ -552,9 +569,9 @@ pub fn query_channel(
     after: Option<&str>,
     since: Option<i64>,
     until: Option<i64>,
-    offset: usize,
+    offset: Option<usize>,
     limit: Option<i64>,
-) -> Result<(Vec<Message>, usize), String> {
+) -> Result<ChannelPage, String> {
     let channel_type = channel_type.clone();
     let channel_id = channel_id.to_string();
     let before = before.map(str::to_string);
@@ -587,16 +604,33 @@ const CHANNEL_WHERE: &str = "channel_type = ?1 AND channel_id = ?2
 /// One page of a channel. `idx_messages_channel` holds a channel in
 /// `(created_at, rowid)` order, so the page walks its one channel in order and
 /// stops at the limit; same-second ties break by rowid for the same reason, so
-/// no sorter is needed. The index is named because, with the channel bound as
-/// parameters, Turso prefers `idx_messages_channel_created` and reads every
-/// message of the channel's type.
-fn channel_page_sql() -> String {
+/// no sorter is needed. The newest page (`tail`) walks the same index
+/// backward. The index is named because, with the channel bound as parameters,
+/// Turso prefers `idx_messages_channel_created` and reads every message of the
+/// channel's type.
+fn channel_page_sql(tail: bool) -> String {
+    let order = if tail {
+        "created_at DESC, rowid DESC"
+    } else {
+        "created_at ASC, rowid ASC"
+    };
     format!(
         "SELECT {MESSAGE_COLUMNS} FROM messages INDEXED BY idx_messages_channel
           WHERE {CHANNEL_WHERE}
-          ORDER BY created_at ASC, rowid ASC
+          ORDER BY {order}
           LIMIT ?9 OFFSET ?10"
     )
+}
+
+/// One page of a channel, oldest first: `offset` of the `total` admitted
+/// messages precede it. `newest` marks a page read back from the newest
+/// admitted message (no `after`, `since` or `offset`), the only kind whose
+/// earlier page a `before` cursor at its first message reaches.
+pub struct ChannelPage {
+    pub messages: Vec<Message>,
+    pub offset: usize,
+    pub total: usize,
+    pub newest: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -608,11 +642,12 @@ async fn query_channel_async(
     after: Option<&str>,
     since: Option<i64>,
     until: Option<i64>,
-    offset: usize,
+    offset: Option<usize>,
     limit: Option<i64>,
-) -> Result<(Vec<Message>, usize), String> {
+) -> Result<ChannelPage, String> {
     let limit = limit.unwrap_or(-1);
-    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    let tail = after.is_none() && since.is_none() && offset.is_none();
+    let skip = i64::try_from(offset.unwrap_or(0)).unwrap_or(i64::MAX);
     let channel_type = channel_type.to_string();
     let channel_id = channel_id.to_string();
     let before = before.map(str::to_string);
@@ -625,11 +660,11 @@ async fn query_channel_async(
         let after = after.clone();
         Box::pin(async move {
             let before = match before.as_deref() {
-                Some(id) => cursor_position(conn, id).await?,
+                Some(id) => Some(known_cursor(conn, id).await?),
                 None => None,
             };
             let after = match after.as_deref() {
-                Some(id) => cursor_position(conn, id).await?,
+                Some(id) => Some(known_cursor(conn, id).await?),
                 None => None,
             };
 
@@ -659,7 +694,7 @@ async fn query_channel_async(
 
             let rows = conn
                 .query(
-                    &channel_page_sql(),
+                    &channel_page_sql(tail),
                     params![
                         channel_type.as_str(),
                         channel_id.as_str(),
@@ -670,12 +705,24 @@ async fn query_channel_async(
                         since,
                         until,
                         limit,
-                        offset
+                        skip
                     ],
                 )
                 .await?;
 
-            Ok((collect_messages(conn, rows).await?, total))
+            let mut messages = collect_messages(conn, rows).await?;
+            let offset = if tail {
+                messages.reverse();
+                total.saturating_sub(messages.len())
+            } else {
+                offset.unwrap_or(0)
+            };
+            Ok(ChannelPage {
+                messages,
+                offset,
+                total,
+                newest: tail,
+            })
         })
     })
     .await
@@ -995,7 +1042,7 @@ mod tests {
         assert_eq!(msg.content, "taking src/api/");
         assert!(matches!(msg.channel_type, ChannelType::Project));
 
-        let (results, total) = query_channel_async(
+        let page = query_channel_async(
             &db,
             &ChannelType::Project,
             "proj-1",
@@ -1003,14 +1050,14 @@ mod tests {
             None,
             None,
             None,
-            0,
+            None,
             None,
         )
         .await
         .unwrap();
-        assert_eq!(total, 1);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].id, msg.id);
+        assert_eq!((page.offset, page.total), (0, 1));
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, msg.id);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1060,12 +1107,12 @@ mod tests {
             Some(&msg1.id),
             None,
             None,
-            0,
+            None,
             None,
         )
         .await
         .unwrap()
-        .0;
+        .messages;
         assert_eq!(after_first.len(), 2);
         assert_eq!(after_first[1].content, "third");
 
@@ -1078,18 +1125,36 @@ mod tests {
             None,
             None,
             None,
-            0,
+            None,
             None,
         )
         .await
         .unwrap()
-        .0;
+        .messages;
         assert_eq!(before_last.len(), 2);
         assert_eq!(before_last[0].content, "first");
 
+        // A `before` page is the one immediately before the cursor, not the
+        // channel's oldest.
+        let adjacent = query_channel_async(
+            &db,
+            &ChannelType::Issue,
+            "CRN/1",
+            Some(&msg3.id),
+            None,
+            None,
+            None,
+            None,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!((adjacent.offset, adjacent.total), (1, 2));
+        assert_eq!(adjacent.messages[0].content, "second");
+
         // An offset pages past what the cursors admit, and the count is of
         // every admitted message, so a page can say how many it left out.
-        let (rest, total) = query_channel_async(
+        let rest = query_channel_async(
             &db,
             &ChannelType::Issue,
             "CRN/1",
@@ -1097,14 +1162,51 @@ mod tests {
             None,
             None,
             None,
-            1,
+            Some(1),
             Some(1),
         )
         .await
         .unwrap();
-        assert_eq!(total, 3);
-        assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0].content, "second");
+        assert_eq!((rest.offset, rest.total), (1, 3));
+        assert_eq!(rest.messages.len(), 1);
+        assert_eq!(rest.messages[0].content, "second");
+
+        // With no `after`, `since` or `offset` the page is the newest.
+        let newest = query_channel_async(
+            &db,
+            &ChannelType::Issue,
+            "CRN/1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!((newest.offset, newest.total), (1, 3));
+        let contents: Vec<_> = newest.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, ["second", "third"]);
+
+        // A cursor that names no message is refused, never read as no cursor.
+        for (before, after) in [(Some("nope"), None), (None, Some("nope"))] {
+            let error = query_channel_async(
+                &db,
+                &ChannelType::Issue,
+                "CRN/1",
+                before,
+                after,
+                None,
+                None,
+                None,
+                Some(2),
+            )
+            .await
+            .err()
+            .expect("an unknown cursor is refused");
+            assert!(error.contains("Message cursor 'nope' not found"), "{error}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1220,31 +1322,35 @@ mod tests {
         )
         .await
         .unwrap();
-        let page = |after: Option<&'static str>| {
-            let db = &db;
-            async move {
-                query_channel_async(
-                    db,
-                    &ChannelType::Issue,
-                    "CRN/1",
-                    None,
-                    after,
-                    None,
-                    None,
-                    0,
-                    None,
-                )
-                .await
-                .unwrap()
-                .0
-                .into_iter()
-                .map(|message| message.content)
-                .collect::<Vec<_>>()
-            }
-        };
+        let page =
+            |before: Option<&'static str>, after: Option<&'static str>, limit: Option<i64>| {
+                let db = &db;
+                async move {
+                    query_channel_async(
+                        db,
+                        &ChannelType::Issue,
+                        "CRN/1",
+                        before,
+                        after,
+                        None,
+                        None,
+                        None,
+                        limit,
+                    )
+                    .await
+                    .unwrap()
+                    .messages
+                    .into_iter()
+                    .map(|message| message.content)
+                    .collect::<Vec<_>>()
+                }
+            };
 
-        assert_eq!(page(None).await, ["first", "second", "third"]);
-        assert_eq!(page(Some("c")).await, ["second", "third"]);
+        assert_eq!(page(None, None, None).await, ["first", "second", "third"]);
+        assert_eq!(page(None, Some("c"), None).await, ["second", "third"]);
+        // The newest page reads the index backward and keeps write order.
+        assert_eq!(page(None, None, Some(2)).await, ["second", "third"]);
+        assert_eq!(page(Some("b"), None, Some(1)).await, ["second"]);
     }
 
     /// A job's direct stream is what it was sent or any of its runs sent, each
@@ -1350,14 +1456,17 @@ mod tests {
             Value::Integer(50),
             Value::Integer(0),
         ]);
-        let plan = crate::storage::query_plan(&db, &channel_page_sql(), binds).await;
+        for tail in [false, true] {
+            let plan =
+                crate::storage::query_plan(&db, &channel_page_sql(tail), binds.clone()).await;
 
-        assert!(
-            plan.contains("idx_messages_channel (channel_type=? AND channel_id=?)"),
-            "the page must seek its one channel:\n{plan}"
-        );
-        assert!(!crate::storage::plan_has_sort(&plan), "{plan}");
-        assert!(!plan.contains("SCAN messages"), "{plan}");
+            assert!(
+                plan.contains("idx_messages_channel (channel_type=? AND channel_id=?)"),
+                "the page must seek its one channel (tail {tail}):\n{plan}"
+            );
+            assert!(!crate::storage::plan_has_sort(&plan), "{plan}");
+            assert!(!plan.contains("SCAN messages"), "{plan}");
+        }
     }
 
     /// The received side walks the job's own recipient rows in index order and
