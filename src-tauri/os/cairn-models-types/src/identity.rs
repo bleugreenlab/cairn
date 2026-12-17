@@ -1,66 +1,40 @@
-//! Canonical model identity: one id per model, whichever provider offers it
-//! and whichever leaderboard published a result for it.
-//!
-//! The data lives in `data/identity/`. `models.json` lists every canonical id
-//! with the lab that trained it. `aliases/<source>.json` maps each public
-//! benchmark source's published names (`<scaffold>:<published name>`) onto
-//! those ids; the bench's loaders read the same files, so a benchmark result
-//! and a ladder rung name a model by one id. `offers.json` maps the provider
-//! offers whose native id the catalog's rule cannot reach. `lines.json` lists
-//! the releases of each product line in release order, which the benchmark
-//! placements keep ([`crate::benchmarks`]).
-//!
-//! Antigravity effort slugs resolve through the catalog to their family before
-//! canonical lookup; effort changes the launch setting, not the weights.
-//! An offer otherwise resolves by equality only ([`Identity::for_offer`]): nothing is
-//! matched by stripping a date or by rewriting hyphens as dots, because two
-//! names that differ that way can be two releases. The Claude CLI's aliases
-//! (`opus`, `sonnet`) resolve to nothing: the CLI, not Cairn, decides which
-//! version they mean.
-
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-/// One canonical model.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CanonicalModel {
-    /// Lower case, no vendor prefix, dots for versions: `claude-opus-4.7`.
     pub id: String,
-    /// The lab that trained it, spelled as OpenRouter spells labs. `None` for a
-    /// fine-tune, merge or private checkpoint, whose lab is not its base
-    /// model's, and for a lab Cairn has no spelling for.
     pub maker: Option<String>,
 }
 
-/// What a published leaderboard name stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AliasTarget {
-    /// The canonical id.
     pub model: String,
-    /// The reasoning setting the name fixes (`high`, `reasoner`), when it
-    /// fixes one.
     #[serde(default)]
     pub configuration: Option<String>,
 }
 
-/// The parsed identity tables.
 #[derive(Debug)]
 pub struct Identity {
     models: BTreeMap<String, CanonicalModel>,
     aliases: BTreeMap<String, AliasTarget>,
     offers: BTreeMap<String, String>,
     lines: BTreeMap<String, Vec<String>>,
-    /// Each listed release's line and its place in it, oldest at 0.
-    release: BTreeMap<String, (String, usize)>,
+    release: BTreeMap<String, Release>,
+}
+
+#[derive(Debug)]
+struct Release {
+    line: String,
+    rank: usize,
 }
 
 const MODELS: &str = include_str!("../data/identity/models.json");
 const OFFERS: &str = include_str!("../data/identity/offers.json");
 const LINES: &str = include_str!("../data/identity/lines.json");
 
-/// Every alias table, by source. A file added to `data/identity/aliases/`
-/// must be listed here; a test holds the two together.
+// WHY: the benchmark loaders in `bench/` read these same files.
 const ALIASES: &[(&str, &str)] = &[
     ("aims", include_str!("../data/identity/aliases/aims.json")),
     (
@@ -153,10 +127,6 @@ struct LinesFile {
 }
 
 impl Identity {
-    /// Parses the shipped tables, refusing an id listed twice, an alias or
-    /// offer naming an id `models.json` does not list, an alias two sources
-    /// map to different models, and a line that is not at least two releases
-    /// of one maker, none of them in another line.
     pub fn load() -> Result<Identity, String> {
         let parsed: ModelsFile =
             serde_json::from_str(MODELS).map_err(|e| format!("identity/models.json: {e}"))?;
@@ -226,7 +196,11 @@ impl Identity {
                 }
             }
             for (at, id) in members.iter().enumerate() {
-                if release.insert(id.clone(), (line.clone(), at)).is_some() {
+                let placed = Release {
+                    line: line.clone(),
+                    rank: at,
+                };
+                if release.insert(id.clone(), placed).is_some() {
                     return Err(format!("identity/lines.json lists {id} in two places"));
                 }
             }
@@ -240,45 +214,36 @@ impl Identity {
         })
     }
 
-    /// Every product line by name, each listing its releases oldest first.
     pub fn lines(&self) -> impl Iterator<Item = (&str, &[String])> {
         self.lines
             .iter()
             .map(|(name, members)| (name.as_str(), members.as_slice()))
     }
 
-    /// The line the canonical model `id` is a release of, and its place in
-    /// that line, oldest at 0.
     pub fn release(&self, id: &str) -> Option<(&str, usize)> {
-        self.release.get(id).map(|(line, at)| (line.as_str(), *at))
+        self.release
+            .get(id)
+            .map(|release| (release.line.as_str(), release.rank))
     }
 
-    /// The releases of `line`, oldest first.
     pub fn line(&self, line: &str) -> Option<&[String]> {
         self.lines.get(line).map(Vec::as_slice)
     }
 
-    /// The canonical model `id`, when it is one.
     pub fn canonical(&self, id: &str) -> Option<&CanonicalModel> {
         self.models.get(id)
     }
 
-    /// Every canonical model, in id order.
     pub fn models(&self) -> impl Iterator<Item = &CanonicalModel> {
         self.models.values()
     }
 
-    /// What a leaderboard's published name stands for: `scaffold` is the
-    /// harness the source ran (`terminus-2`, `epoch-bash-agent`), `published`
-    /// the name exactly as the source spells it.
     pub fn resolve(&self, scaffold: &str, published: &str) -> Option<&AliasTarget> {
         self.aliases.get(&format!("{scaffold}:{published}"))
     }
 
-    /// The canonical id of `native` on `provider`, whose discovery reported
-    /// `canonical_slug`: an explicit `offers.json` entry first; otherwise the
-    /// slug, then the native id, when (with a leading `~` and a `maker/`
-    /// prefix removed) it equals a canonical id whose maker is that prefix.
+    // WHY: the Claude CLI decides which version its aliases mean, so an alias
+    // (`opus`) resolves to no canonical model.
     pub fn for_offer(
         &self,
         provider: &str,
@@ -288,7 +253,6 @@ impl Identity {
         if let Some(id) = self.offers.get(&format!("{provider}/{native}")) {
             return Some(id);
         }
-        // Effort changes an Antigravity launch, not the model's weights.
         if provider == crate::catalog::AGY_BACKEND_KEY {
             if let Some((spec, _)) = crate::catalog::split_agy_slug(native) {
                 return self.by_rule(spec.id);
@@ -319,27 +283,21 @@ impl Identity {
     }
 }
 
-/// The shipped identity tables, parsed once.
 pub fn identity() -> &'static Identity {
     static IDENTITY: OnceLock<Identity> = OnceLock::new();
     IDENTITY.get_or_init(|| {
-        // The tables are compiled in and checked by this module's tests, so a
-        // failure here is a build that skipped them.
-        Identity::load().expect("the shipped identity tables parse")
+        Identity::load().expect("the shipped identity tables parse; this module's tests check them")
     })
 }
 
-/// [`Identity::canonical`] on the shipped tables.
 pub fn canonical(id: &str) -> Option<&'static CanonicalModel> {
     identity().canonical(id)
 }
 
-/// [`Identity::resolve`] on the shipped tables.
 pub fn resolve(scaffold: &str, published: &str) -> Option<&'static AliasTarget> {
     identity().resolve(scaffold, published)
 }
 
-/// [`Identity::for_offer`] on the shipped tables.
 pub fn for_offer(
     provider: &str,
     native: &str,
@@ -398,8 +356,6 @@ mod tests {
 
     #[test]
     fn the_identity_makers_agree_with_the_providers_own() {
-        // A provider that serves one lab's models names that lab; its models
-        // in the table must carry the same spelling.
         for (provider, model) in [("claude", "claude-opus-4.7"), ("codex", "gpt-5.5")] {
             let descriptor = PROVIDER_CATALOG
                 .iter()
@@ -441,7 +397,6 @@ mod tests {
             resolve("mini-swe-agent", "kimi-k2-5-high").and_then(|t| t.configuration.as_deref()),
             Some("high")
         );
-        // A private checkpoint is its own model, never its base's.
         assert_eq!(at("terminus-2", "glm-5"), Some("glm-5-private-checkpoint"));
         assert_eq!(at("terminus-2", "no-such-model"), None);
     }
@@ -532,7 +487,6 @@ mod tests {
                 Some(expected),
                 "{native}"
             );
-            // An approved native-id mapping takes precedence over a dated discovery slug.
             assert_eq!(
                 for_offer("openrouter", native, Some("unrecognized/snapshot")),
                 Some(expected),
@@ -592,22 +546,17 @@ mod tests {
             offer("openrouter", "deepseek/deepseek-v4-flash-vision-exp", None),
             Some("deepseek-v4-flash-vision-exp")
         );
-        // The CLI decides which version an alias means.
         assert_eq!(offer("claude", "opus", None), None);
-        // A prefix that is not the model's maker is not that model.
         assert_eq!(offer("openrouter", "someone/claude-opus-4.6", None), None);
-        // Dates and hyphens are never rewritten.
         assert_eq!(offer("openrouter", "anthropic/claude-opus-4-6", None), None);
         assert_eq!(
             offer("openrouter", "anthropic/claude-opus-4.6-20260205", None),
             None
         );
-        // An explicit entry reaches what the rule cannot.
         assert_eq!(
             offer("openrouter", "google/gemini-3-pro-preview", None),
             Some("gemini-3-pro")
         );
-        // A model with no known maker never matches a prefixed slug.
         assert_eq!(
             offer("openrouter", "z-ai/glm-5-private-checkpoint", None),
             None

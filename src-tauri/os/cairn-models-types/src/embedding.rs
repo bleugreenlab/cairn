@@ -1,70 +1,42 @@
-//! What an embedding offer can do: the capability payload of
-//! [`crate::catalog::Verb::Embed`].
-//!
-//! A vector is only comparable with vectors from the same model at the same
-//! width, so the facts that decide which widths an offer can return, and how
-//! it tells a document from a query, are declared here and checked on every
-//! request and reply. Nothing in this module is a float: capabilities are
-//! catalog values and compare exactly.
-
 use serde::{Deserialize, Serialize};
 
-/// The id the Cairn gateway's one embedding model is offered and stored under.
 pub const CAIRN_GATEWAY_EMBED_MODEL: &str = "cohere-embed-v4";
 
-/// The provider key the Cairn gateway is offered under.
 pub const CAIRN_GATEWAY_KEY: &str = "cairn";
 
-/// Which widths an offer can return. Every width is in dimensions.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EmbeddingWidths {
-    /// Only the native width; any other request is refused.
     #[default]
     NativeOnly,
-    /// These widths and the native one (Cohere v4's 256, 512, 1024, 1536).
     Choices(Vec<u32>),
-    /// Matryoshka: any width from `min` up to the native width, sent as
-    /// `dimensions`.
-    UpTo { min: u32 },
+    UpTo {
+        min: u32,
+    },
 }
 
-/// How the model wants a document told apart from a query. The facet applies
-/// it, so a consumer only ever states the purpose.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PurposeHandling {
-    /// A request field carries it (the gateway's `input_type`).
     Native,
-    /// An instruction prefix on each text; either side may be empty.
     Prefix { document: String, query: String },
-    /// The model makes no distinction.
     Ignored,
 }
 
-/// How much one request may carry. The facet splits a larger request into
-/// consecutive requests within these limits rather than refusing it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_texts: Option<u32>,
-    /// Characters summed over one request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<u32>,
-    /// Tokens per text. The facet does not tokenize, so it fits each text by
-    /// bytes: an estimate before sending, then a length that cannot exceed
-    /// the limit once a server refuses one as too long (`cairn_models::embed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<u32>,
 }
 
-/// Everything an embedding offer declares.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbeddingCapabilities {
-    /// `None`: the provider did not say. Then only a native-width request is
-    /// admitted, and the result reports the width measured on the reply.
     #[serde(default)]
     pub native_dims: Option<u32>,
     #[serde(default)]
@@ -75,16 +47,8 @@ pub struct EmbeddingCapabilities {
 }
 
 impl EmbeddingCapabilities {
-    /// The Cairn gateway's `/embed` (Cohere Embed v4 on Bedrock).
-    ///
-    /// Fixed at 1536 and native-only: the gateway accepts a `dims` field but
-    /// never reads it, and always asks Bedrock for 1536 (`api/src/routes/embed.ts`,
-    /// `api/src/lib/bedrock.ts`). Honouring other widths needs a new request
-    /// field on the server, because installed clients already send `dims` and
-    /// store whatever width comes back. At most 96 texts per request, Cohere's
-    /// cap, which the gateway's own batcher flushes at, and 48,000 characters:
-    /// measured 10-18, 47 KB requests succeeded while 62 KB ones failed
-    /// intermittently.
+    // WHY: the gateway ignores `dims` and always embeds at 1536, and clients store
+    // the width returned, so widths stay native-only. 96 is Cohere's per-request cap.
     pub fn cairn_gateway() -> Self {
         Self {
             native_dims: Some(1536),
@@ -98,9 +62,6 @@ impl EmbeddingCapabilities {
         }
     }
 
-    /// Whether these capabilities are self-consistent: an offer that does not
-    /// know its native width can only be native-only, a Matryoshka floor lies
-    /// at or under the native width, and a choice list names something.
     pub fn validate(&self) -> Result<(), String> {
         if self.native_dims == Some(0) {
             return Err("an embedding width must be greater than zero".to_string());
@@ -126,8 +87,6 @@ impl EmbeddingCapabilities {
         }
     }
 
-    /// One line a catalog shows: `2560 · native width only · query prefix ·
-    /// ≤32 texts`.
     pub fn summary(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         parts.push(match self.native_dims {

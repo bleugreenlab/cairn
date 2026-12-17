@@ -1,17 +1,3 @@
-//! One provider's capacity, pooled across every account signed into it.
-//!
-//! Every account's segment of every window family sits beside the family's
-//! pooled total, so one snapshot answers both "how much of this provider is
-//! left" and "how much does this account have". This module is pure
-//! aggregation over per-account measurements, with no knowledge of where those
-//! measurements came from.
-//!
-//! Two invariants carry the weight here. Missing data is *unknown* and never
-//! silently becomes capacity. And exhaustion is computed per window family with
-//! its own reach, never collapsed into one provider-wide verdict, because a
-//! spent model-scoped window stops that model while leaving every other model
-//! perfectly launchable.
-
 use serde::{Deserialize, Serialize};
 
 use crate::usage::{
@@ -19,73 +5,45 @@ use crate::usage::{
     ProviderUsageFamily, ProviderUsageResetCredits, ProviderUsageScope, ProviderUsageWindow,
 };
 
-/// One provider's pooled capacity as the settings surface renders it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPoolSnapshot {
     pub backend: String,
-    /// Every account in the pool, in the order settings lists them.
     pub accounts: Vec<ProviderPoolAccount>,
-    /// The families this provider's display policy shows, one section each.
     pub families: Vec<ProviderPoolFamily>,
-    /// Every family the pool is currently exhausted on, each carrying how far
-    /// its exhaustion actually reaches.
     pub constraints: Vec<ProviderPoolConstraint>,
     pub credits: Option<ProviderCreditsSnapshot>,
     pub model_breakdown: Option<Vec<ProviderModelUsageRow>>,
     pub unsupported_reason: Option<String>,
-    /// The OLDEST contributing capture, so "Updated" never overstates freshness.
     pub captured_at: Option<i64>,
-    /// Every job held on this provider, whichever account (if any) it ran on,
-    /// one entry per kind of hold. Each job's chat shows its own hold from the
-    /// same rows (see [`JobProviderHold`]).
     #[serde(default)]
     pub provider_holds: Vec<ProviderHold>,
 }
 
-/// Why work on a whole provider is held.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderHoldReason {
-    /// The provider's CLI is signed out; the operator signs in themselves.
     AuthenticationRequired,
-    /// The provider reported a usage limit.
     UsageLimit,
-    /// Held for the operator to check before resuming (a tool call was still
-    /// unanswered), whatever the provider said.
     OperatorCheck,
 }
 
-/// One job's active hold on its provider: the state its chat shows until the
-/// hold resolves.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct JobProviderHold {
     pub backend: String,
     pub reason: ProviderHoldReason,
-    /// The reset the provider printed, when the hold resumes on it.
     pub resumes_at: Option<i64>,
-    /// When a hold with no printed reset next asks by itself whether its work
-    /// can run. `None` when it resumes on `resumes_at` or waits for the
-    /// operator.
     pub rechecks_at: Option<i64>,
-    /// The label of the account the provider refused, when the work ran on one.
     pub account_label: Option<String>,
-    /// The refusal that holds that account out of rotation until its operator
-    /// acts, when one does and no printed reset ends the wait: what the
-    /// operator does to resume the work.
     pub account_hold: Option<AccountHold>,
 }
 
-/// The held work of one [`ProviderHoldReason`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderHold {
     pub reason: ProviderHoldReason,
-    /// How many jobs wait on it.
     pub jobs: u32,
-    /// The earliest reset the provider printed, when every hold of this kind
-    /// has one; `None` means one waits for the operator.
     pub resumes_at: Option<i64>,
 }
 
@@ -95,22 +53,13 @@ pub struct ProviderPoolAccount {
     pub account_id: String,
     pub label: String,
     pub state: ProviderPoolAccountState,
-    /// Which measurement produced this account's numbers, or None when they
-    /// came from persisted health rather than a live snapshot. The card uses it
-    /// to decide whether the provider is still worth asking on open.
     pub source: Option<String>,
     pub captured_at: Option<i64>,
-    /// When a block still in force lifts. None under a hold, which no clock
-    /// lifts.
     pub blocked_until: Option<i64>,
-    /// Why the provider refuses this account until its operator acts. Present
-    /// means the account is blocked, whatever its windows still report.
     #[serde(default)]
     pub held: Option<AccountHold>,
     pub error: Option<String>,
     pub error_kind: Option<ProviderUsageErrorKind>,
-    /// The usage resets this account holds, for a provider that has them.
-    /// A reset is spent from one account, so the account is where it lives.
     pub reset_credits: Option<ProviderPoolAccountResets>,
 }
 
@@ -118,8 +67,6 @@ pub struct ProviderPoolAccount {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPoolAccountResets {
     pub available_count: i64,
-    /// The soonest expiry among the account's credits, or None when no credit
-    /// reports one.
     pub soonest_expires_at: Option<i64>,
 }
 
@@ -137,19 +84,13 @@ pub enum ProviderPoolAccountState {
 pub struct ProviderPoolFamily {
     pub key: String,
     pub label: String,
-    /// The short name a row or column under the provider uses: `Session`,
-    /// `Week`, `Fable`, `5-hour`.
     pub name: String,
     pub scope: ProviderUsageScope,
     pub scope_target: Option<String>,
-    /// 100 x pool size. The denominator the UI renders.
     pub capacity_percent: f64,
-    /// Sum of measured segments only. Unknown adds nothing.
     pub remaining_percent: f64,
     pub unknown_count: i64,
-    /// One per pool account, in the same order as `accounts`.
     pub segments: Vec<ProviderPoolSegment>,
-    /// Soonest reset among measured segments, and whether they disagree.
     pub next_reset_at: Option<i64>,
     pub resets_differ: bool,
 }
@@ -158,7 +99,6 @@ pub struct ProviderPoolFamily {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPoolSegment {
     pub account_id: String,
-    /// None means unknown. NEVER defaulted to 100.
     pub remaining_percent: Option<f64>,
     pub state: ProviderPoolSegmentState,
     pub resets_at: Option<i64>,
@@ -169,12 +109,7 @@ pub struct ProviderPoolSegment {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderPoolSegmentState {
     Measured,
-    /// Blocked accounts contribute 0, not unknown: the provider told us the
-    /// allowance cannot be drawn right now, which is a measurement.
     Blocked,
-    /// No snapshot, or the account's window for this family has rolled over
-    /// since it was measured. A rolled-over window is history, and the new
-    /// allowance has not been observed.
     Unknown,
     Error,
 }
@@ -182,12 +117,9 @@ pub enum ProviderPoolSegmentState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPoolConstraint {
-    /// The exhausted family, or None when every account is blocked outright
-    /// and no single window is at fault.
     pub family_key: Option<String>,
     pub family_label: Option<String>,
     pub reach: ProviderPoolConstraintReach,
-    /// Some("Fable") for a model-scoped family; None for a global one.
     pub scope_target: Option<String>,
     pub next_reset_at: Option<i64>,
 }
@@ -195,14 +127,10 @@ pub struct ProviderPoolConstraint {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderPoolConstraintReach {
-    /// No `scope_target`: this family constrains every model on the provider.
     Provider,
-    /// Constrains only models matching `scope_target`. An exhausted Fable
-    /// window must not disqualify Opus.
     Model,
 }
 
-/// One account's contribution to the pool, as the caller resolved it.
 #[derive(Debug, Clone, Default)]
 pub struct PoolAccountInput {
     pub account_id: String,
@@ -231,16 +159,12 @@ impl PoolAccountInput {
             })
     }
 
-    /// Whether the provider has said this account cannot be drawn from now:
-    /// the same test routing applies, so the pool never offers capacity no
-    /// launch can use. A hold blocks even beside windows full of headroom.
+    // WHY: a provider can refuse an account whose windows still report headroom
+    // (terms acceptance), so the hold decides, not the windows.
     fn is_blocked(&self, now: i64) -> bool {
         self.held.is_some() || self.blocked_until.is_some_and(|until| until > now)
     }
 
-    /// When the block on this account lifts by itself, or None when nothing
-    /// blocks it or a hold does. A hold has no end time, and a timed block
-    /// beneath one is not when the account returns, so none is reported.
     fn block_end(&self, now: i64) -> Option<i64> {
         if self.held.is_some() {
             return None;
@@ -267,22 +191,7 @@ impl PoolAccountInput {
         }
     }
 
-    /// This account's segment of one family.
-    ///
-    /// Every account contributes exactly one segment to every family the pool
-    /// knows about. An account with nothing to say about a family says
-    /// `Unknown` rather than dropping out of it, because a missing segment and
-    /// a full one are indistinguishable once the bar is drawn.
-    ///
-    /// A segment answers what is known about this account's capacity, which is
-    /// not the same question the account's own `state` answers. An account
-    /// whose last probe failed can still hold windows a previous probe
-    /// measured, and reporting those as unknown would fabricate ignorance the
-    /// same way an implied full segment fabricates capacity. The failure is
-    /// reported once, on the account.
     fn segment_for(&self, family: &ProviderUsageFamily, now: i64) -> ProviderPoolSegment {
-        // A block is the provider's own statement that this account cannot be
-        // drawn from, so it outranks both a stale window and a failed probe.
         if self.is_blocked(now) {
             return ProviderPoolSegment {
                 account_id: self.account_id.clone(),
@@ -317,15 +226,6 @@ impl PoolAccountInput {
     }
 }
 
-/// Aggregate per-account measurements into one provider pool.
-///
-/// Every family any account reports live is in the pool, Codex's five-hour
-/// window included: each account's line and the usage table show every
-/// window the provider measures, so none is filtered here.
-// The provider-level passthroughs (credits, breakdown, unsupported reason) are
-// separate measurements a backend may report beside its windows, not facets of
-// one object; bundling them purely to shorten this signature would make callers
-// build a bag whose fields have no relationship to each other.
 pub fn build_provider_pool(
     backend: &str,
     inputs: Vec<PoolAccountInput>,
@@ -350,9 +250,6 @@ pub fn build_provider_pool(
         })
         .collect();
 
-    // A family exists in the pool if any account reports it live. Discovery
-    // preserves first-seen order so Claude's session/weekly/scoped sections keep
-    // the order the provider itself reported them in.
     let mut discovered: Vec<ProviderUsageFamily> = Vec::new();
     for input in &inputs {
         for window in input.live_windows(now) {
@@ -386,10 +283,6 @@ pub fn build_provider_pool(
         measured_resets.sort_unstable();
         measured_resets.dedup();
 
-        // The same predicate routing applies: an account is out of this family
-        // when it is blocked, or when its live window for the family measures
-        // zero. An Unknown or Error segment defeats the claim, because routing
-        // would still try that account and might well succeed.
         let exhausted = !segments.is_empty()
             && segments.iter().all(|segment| match segment.state {
                 ProviderPoolSegmentState::Blocked => true,
@@ -398,8 +291,6 @@ pub fn build_provider_pool(
                 }
                 ProviderPoolSegmentState::Unknown | ProviderPoolSegmentState::Error => false,
             });
-        // When every account is blocked no single window is at fault, so the
-        // pool speaks once below rather than blaming each family in turn.
         if exhausted && !all_blocked {
             constraints.push(ProviderPoolConstraint {
                 family_key: Some(family.key.clone()),
@@ -434,8 +325,6 @@ pub fn build_provider_pool(
             family_label: None,
             reach: ProviderPoolConstraintReach::Provider,
             scope_target: None,
-            // The pool returns when its first timed block lifts; a held
-            // account returns only when its operator acts.
             next_reset_at: inputs.iter().filter_map(|input| input.block_end(now)).min(),
         });
     }
@@ -449,8 +338,6 @@ pub fn build_provider_pool(
         credits,
         model_breakdown,
         unsupported_reason,
-        // An account still measuring on stale data is what "Updated" has to
-        // speak for, so the oldest capture wins over the newest.
         captured_at: inputs
             .iter()
             .filter_map(|input| input.windows_captured_at)
@@ -487,7 +374,6 @@ mod tests {
         }
     }
 
-    /// The three windows Claude reports, with a per-window remaining value.
     fn claude_account(id: &str, session: f64, weekly: f64, fable: f64) -> PoolAccountInput {
         PoolAccountInput {
             account_id: id.to_string(),
@@ -581,8 +467,6 @@ mod tests {
         }
         assert_eq!(family(&pool, "session").remaining_percent, 100.0);
         assert_eq!(family(&pool, "weekly").remaining_percent, 120.0);
-        // A model-scoped window pools with the same model, never with the
-        // global weekly allowance.
         assert_eq!(family(&pool, "weekly:fable").remaining_percent, 100.0);
     }
 
@@ -603,7 +487,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("rolling:300", "5-hour"), ("weekly", "Week")]
         );
-        // Each account's own five-hour number, on its own segment.
         let five_hour = family(&pool, "rolling:300");
         assert_eq!(
             five_hour
@@ -629,7 +512,6 @@ mod tests {
         assert_eq!(session.segments[1].resets_at, Some(7_000));
         assert_eq!(session.next_reset_at, Some(5_000));
         assert!(session.resets_differ);
-        // The weekly family shares one reset, so it makes no such claim.
         assert!(!family(&pool, "weekly").resets_differ);
     }
 
@@ -650,7 +532,6 @@ mod tests {
         assert_eq!(session.unknown_count, 1);
         assert_eq!(session.segments[1].state, ProviderPoolSegmentState::Unknown);
         assert_eq!(session.segments[1].remaining_percent, None);
-        // The measured account's own value, and emphatically not 100 more.
         assert_eq!(session.remaining_percent, 60.0);
         assert_eq!(pool.accounts[1].state, ProviderPoolAccountState::Unknown);
     }
@@ -686,11 +567,7 @@ mod tests {
         stale.error = Some("Timed out waiting for claude usage data.".to_string());
         let pool = pool("claude", vec![stale, claude_account("b", 40.0, 30.0, 80.0)]);
 
-        // The account says its last attempt failed — that is what drives the
-        // error banner and the re-authenticate affordance.
         assert_eq!(pool.accounts[0].state, ProviderPoolAccountState::Error);
-        // Its windows are older, not wrong, so the bar still shows them rather
-        // than pretending the account's capacity is unknown.
         let session = family(&pool, "session");
         assert_eq!(
             session.segments[0].state,
@@ -723,8 +600,6 @@ mod tests {
         stale.windows[0].resets_at = Some(NOW - 1);
         let pool = pool("claude", vec![stale]);
 
-        // Nothing reports a live session window, so the family is gone entirely
-        // rather than standing at the exhausted number it used to hold.
         assert!(pool.families.iter().all(|family| family.key != "session"));
         assert_eq!(family(&pool, "weekly").remaining_percent, 90.0);
     }
@@ -768,8 +643,6 @@ mod tests {
     #[test]
     fn a_held_account_contributes_zero_to_every_family_whichever_its_kind() {
         for kind in [AccountHoldKind::Credits, AccountHoldKind::TermsAcceptance] {
-            // The Consumer Terms case: every window reports headroom, and the
-            // provider refuses every request anyway.
             let mut held = claude_account("b", 90.0, 90.0, 90.0);
             held.held = Some(hold(kind));
             let pool = pool("claude", vec![claude_account("a", 60.0, 90.0, 20.0), held]);
@@ -779,10 +652,8 @@ mod tests {
                 let segment = &family.segments[1];
                 assert_eq!(segment.state, ProviderPoolSegmentState::Blocked, "{kind:?}");
                 assert_eq!(segment.remaining_percent, Some(0.0), "{kind:?}");
-                // A hold has no end time, so none is invented for it.
                 assert_eq!(segment.resets_at, None, "{kind:?}");
                 assert_eq!(family.unknown_count, 0, "{kind:?}");
-                // Only the measured account's headroom, never the held one's.
                 assert_eq!(
                     family.remaining_percent,
                     family.segments[0].remaining_percent.unwrap(),
@@ -803,8 +674,6 @@ mod tests {
     fn a_hold_outranks_a_timed_block_and_lends_the_pool_no_reset() {
         let mut timed = claude_account("a", 60.0, 90.0, 20.0);
         timed.blocked_until = Some(4_000);
-        // A re-probe timer recorded under the hold ends sooner than the other
-        // account's block, but the held account does not come back with it.
         let mut held = claude_account("b", 90.0, 90.0, 90.0);
         held.blocked_until = Some(3_000);
         held.held = Some(hold(AccountHoldKind::TermsAcceptance));
@@ -857,7 +726,6 @@ mod tests {
             ],
         );
 
-        // Global capacity is untouched: Opus is still perfectly launchable.
         assert_eq!(family(&pool, "session").remaining_percent, 100.0);
         assert_eq!(family(&pool, "weekly").remaining_percent, 120.0);
         assert_eq!(family(&pool, "weekly:fable").remaining_percent, 0.0);
@@ -867,7 +735,6 @@ mod tests {
         assert_eq!(constraint.family_key.as_deref(), Some("weekly:fable"));
         assert_eq!(constraint.reach, ProviderPoolConstraintReach::Model);
         assert_eq!(constraint.scope_target.as_deref(), Some("Fable"));
-        // Claiming the provider is out would contradict the two families above.
         assert!(pool
             .constraints
             .iter()
@@ -900,8 +767,6 @@ mod tests {
             vec![claude_account("a", 0.0, 0.0, 0.0), unmeasured],
         );
 
-        // Routing would still try the unmeasured account and might succeed, so
-        // asserting exhaustion would fabricate a negative.
         assert!(pool.constraints.is_empty());
     }
 
@@ -991,9 +856,7 @@ mod tests {
             held,
             vec![
                 ("a", Some((1, Some(9_999)))),
-                // The soonest of the account's own credits.
                 ("b", Some((2, Some(4_444)))),
-                // An account the provider reported no credits for says nothing.
                 ("c", None),
             ]
         );

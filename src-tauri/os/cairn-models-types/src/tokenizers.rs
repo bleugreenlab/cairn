@@ -1,30 +1,7 @@
-//! Which tokenizer an offer uses, as pinned knowledge Cairn ships.
-//!
-//! An exact token meter needs the model's own tokenizer, and the bytes it
-//! parses must be ones Cairn chose: toks, the parser behind the exact meters,
-//! is young and unfuzzed. So the files are pinned here by repository, commit,
-//! size and sha256, and nothing else is ever parsed. A provider can only
-//! *select* a pin, by the upstream Hugging Face identity it reports for an
-//! offer (OpenRouter's `hugging_face_id`, vLLM's `root`, an Actual registry
-//! id) or, for a provider that reports none, by an exact `(provider, model)`
-//! pair listed on the pin. Selection is exact equality, never a name pattern.
-//!
-//! A pin's identity is its digest: a single file's sha256, or for a tokenizer
-//! that is several files (Kimi's `tiktoken.model` beside its wrapper) the
-//! sha256 of its manifest, the sorted lines `path\0sha256hex\n`. A
-//! [`TokenizerRef`] carries that digest, so a pin published some other way
-//! later (by a serving node, say) names a tokenizer in the same shape.
-//!
-//! Every row below was checked by `cairn-toks`' fleet test: fetched at the
-//! pinned revision, verified, loaded by toks, and compared with the reference
-//! tokenizer's counts. A family whose tokenizer toks refuses gets no row.
-
 use std::borrow::Cow;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// The tokenizer an offer declares: a family label for people, and the
-/// digest that is its identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenizerRef {
@@ -33,37 +10,27 @@ pub struct TokenizerRef {
     pub sha256: [u8; 32],
 }
 
-/// One file of a pinned tokenizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinnedFile {
-    /// Path within the repository, and within the cache directory.
     pub path: &'static str,
-    /// Lowercase hex sha256.
     pub sha256: &'static str,
     pub size: u64,
 }
 
-/// A tokenizer Cairn trusts, where its bytes come from, and which offers use it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenizerPin {
     pub family: &'static str,
-    /// The Hugging Face repository the files are fetched from.
     pub repo: &'static str,
-    /// A full commit sha, never a branch, so the bytes cannot move.
     pub revision: &'static str,
-    /// One `tokenizer.json`, or every file toks reads for a tiktoken model.
     pub files: &'static [PinnedFile],
-    /// Lowercase hex: the single file's sha256, or the manifest digest.
     pub digest: &'static str,
-    /// Hugging Face repository ids whose tokenizer is exactly these bytes,
-    /// compared ignoring ASCII case as Hugging Face compares them.
+    // WHY: Hugging Face repo ids are case-insensitive, and providers report them
+    // in their own casing.
     pub upstreams: &'static [&'static str],
-    /// `(provider, model)` pairs, for providers that report no upstream id.
     pub offers: &'static [(&'static str, &'static str)],
 }
 
 impl TokenizerPin {
-    /// A tokenizer toks loads from a directory rather than from one buffer.
     pub fn is_directory(&self) -> bool {
         self.files.len() > 1
     }
@@ -90,8 +57,8 @@ const fn tokenizer_json(sha256: &'static str, size: u64) -> PinnedFile {
     }
 }
 
-/// Kimi K2.5 and K3 share one `tiktoken.model`; their wrappers differ, and
-/// toks reads the wrapper to identify the encoding, so each is its own pin.
+// WHY: toks reads the wrapper to identify the encoding, so each Kimi wrapper is
+// its own pin beside this shared `tiktoken.model`.
 const KIMI_TIKTOKEN: PinnedFile = PinnedFile {
     path: "tiktoken.model",
     sha256: "b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103",
@@ -149,6 +116,8 @@ const QWEN_3_8: &[PinnedFile] = &[tokenizer_json(
     "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
     12_809_320,
 )];
+// WHY: a quantized repack serializes its own tokenizer file, so the pin records
+// the bytes served.
 const QWEN_3_8_UNSLOTH_NVFP4: &[PinnedFile] = &[tokenizer_json(
     "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
     19_989_325,
@@ -248,8 +217,6 @@ const PINS: &[TokenizerPin] = &[
         offers: &[],
     },
     TokenizerPin {
-        // A quantized repack ships its own serialization of the file, so it is
-        // pinned as served rather than assumed equal to the original.
         family: "qwen3.8",
         repo: "unsloth/Qwen3.8-27B-NVFP4",
         revision: "f0b7c9e722f5565102fff8481c99e4d86ae099c7",
@@ -292,18 +259,14 @@ const PINS: &[TokenizerPin] = &[
     },
 ];
 
-/// Every shipped pin.
 pub fn pins() -> &'static [TokenizerPin] {
     PINS
 }
 
-/// The pin a digest names, if Cairn ships one.
 pub fn pin_for_digest(digest: &[u8; 32]) -> Option<&'static TokenizerPin> {
     PINS.iter().find(|pin| pin.digest_bytes() == *digest)
 }
 
-/// The tokenizer an offer uses: by its upstream Hugging Face id when the
-/// provider reports one, else by an exact `(provider, model)` pair.
 pub fn tokenizer_for(provider: &str, model: &str, upstream: Option<&str>) -> Option<TokenizerRef> {
     let upstream = upstream.map(str::trim).filter(|id| !id.is_empty());
     let by_upstream = upstream.and_then(|upstream| {
@@ -379,7 +342,6 @@ mod tests {
         }
     }
 
-    /// A single file's digest is the file's; a directory's is its manifest's.
     #[test]
     fn digests_follow_the_manifest_rule() {
         for pin in PINS {
@@ -410,8 +372,6 @@ mod tests {
     fn upstream_identity_selects_exactly() {
         let glm = tokenizer_for("openrouter", "z-ai/glm-5.3", Some("zai-org/GLM-5.3")).unwrap();
         assert_eq!(glm.family, "glm-5");
-        // Hugging Face ids are case-insensitive; OpenRouter reports this one
-        // as `MiniMaxAI/Minimax-M3`.
         let minimax = tokenizer_for(
             "openrouter",
             "minimax/minimax-m3",
@@ -419,7 +379,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(minimax.family, "minimax-m3");
-        // Near misses select nothing: no prefixes, no patterns.
         assert_eq!(
             tokenizer_for("openrouter", "x", Some("zai-org/GLM-5.3-Turbo")),
             None
@@ -436,8 +395,6 @@ mod tests {
             tokenizer_for(OPENCODE_GO, "glm-5.2", None).unwrap().family,
             "glm-5"
         );
-        // The pair is exact: the same model name on another provider, or a
-        // tier name, selects nothing.
         assert_eq!(tokenizer_for("ollama", "kimi-k3", None), None);
         assert_eq!(tokenizer_for(OPENCODE_GO, "lg", None), None);
         assert_eq!(tokenizer_for(OPENCODE_GO, "KIMI-K3", None), None);
