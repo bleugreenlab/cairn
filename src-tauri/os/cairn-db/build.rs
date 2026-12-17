@@ -1,9 +1,5 @@
-//! Derives the migration tail `TURSO_MIGRATIONS` appends after the frozen
-//! cutover.
-//!
-//! See `src/storage/migration_files.rs` for the grammar, which this script
-//! compiles in by path so the build and the tests read the directory one way.
-
+// WHY: the build script compiles the crate's migration grammar in by path, so the
+// build and the tests parse `turso_migrations` one way.
 #[path = "src/storage/migration_files.rs"]
 #[allow(dead_code)]
 mod migration_files;
@@ -54,20 +50,16 @@ fn main() {
         .unwrap_or_else(|error| panic!("write {}: {error}", generated.display()));
 }
 
-/// A composer that closes a lineage's array: the hand-composed items, then the
-/// derived tail. A `macro_rules!` invocation in array-element position expands
-/// to exactly one expression, so the tail cannot be spliced in as a list; the
-/// lineage composers hand their items to this macro instead.
+// WHY: a `macro_rules!` invocation in array-element position expands to exactly one
+// expression, so lineages hand their items to this composer instead of splicing the tail.
 fn write_composer(out: &mut String, name: &str, tail: &[TailMigration]) {
     let _ = writeln!(out, "macro_rules! {name} {{");
     let _ = writeln!(out, "    ($($item:expr),* $(,)?) => {{");
     let _ = writeln!(out, "        &[");
     let _ = writeln!(out, "            $($item,)*");
-    // Each entry expands through `migrations.rs`'s own `migration!`, whose SQL
-    // include is relative to that file. Spelling the include with
-    // `env!("CARGO_MANIFEST_DIR")` would make cairn-db's library depend on the
-    // absolute path of the checkout that compiled it, which Cargo does not
-    // track, so no build cell could reuse it.
+    // WHY: entries expand through `migrations.rs`'s `migration!` so the SQL include stays
+    // relative to that file; `env!("CARGO_MANIFEST_DIR")` would bake the checkout's
+    // absolute path into the library and defeat build-cell reuse.
     for migration in tail {
         let stem = &migration.stem;
         match &migration.headers.rebuild_fk_off {

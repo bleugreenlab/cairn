@@ -1,5 +1,3 @@
-//! Turn models for database records
-
 use crate::models::{Turn, TurnEndReason, TurnStartReason, TurnState, TurnYieldReason};
 use crate::storage::{DbError, DbResult, RowExt};
 

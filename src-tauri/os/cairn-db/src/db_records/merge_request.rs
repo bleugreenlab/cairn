@@ -1,12 +1,9 @@
-//! Merge request models for database records
-
 #[derive(Debug)]
 pub struct DbMergeRequest {
     pub id: String,
     pub job_id: String,
     pub project_id: String,
     pub issue_id: Option<String>,
-    // Authoritative state
     pub title: String,
     pub body: Option<String>,
     pub source_branch: String,
@@ -24,7 +21,6 @@ pub struct DbMergeRequest {
     pub merged_at: Option<i32>,
     pub closed_at: Option<i32>,
     pub updated_at: i32,
-    // GitHub sync
     pub github_pr_number: Option<i32>,
     pub github_pr_url: Option<String>,
     pub github_state: Option<String>,
@@ -58,7 +54,6 @@ pub struct NewMergeRequest<'a> {
     pub github_state: Option<&'a str>,
 }
 
-/// Changeset for updating merge request status and lifecycle timestamps
 #[derive(Debug, Default)]
 pub struct UpdateMergeRequestStatus<'a> {
     pub status: Option<&'a str>,
@@ -68,7 +63,6 @@ pub struct UpdateMergeRequestStatus<'a> {
     pub updated_at: Option<i32>,
 }
 
-/// Changeset for updating GitHub sync fields (from webhooks or fetch)
 #[derive(Debug, Default)]
 pub struct UpdateMergeRequestGitHub<'a> {
     pub title: Option<&'a str>,
@@ -86,7 +80,6 @@ pub struct UpdateMergeRequestGitHub<'a> {
     pub updated_at: Option<i32>,
 }
 
-/// Changeset for updating diff stats from git
 #[derive(Debug, Default)]
 pub struct UpdateMergeRequestDiffStats {
     pub additions: Option<Option<i32>>,

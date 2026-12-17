@@ -1,7 +1,5 @@
-//! Database record conversion into domain values.
 use cairn_domain::*;
 
-/// Convert from database model to domain model
 impl TryFrom<crate::db_records::DbActionConfig> for ActionConfig {
     type Error = String;
 
@@ -38,7 +36,6 @@ impl TryFrom<crate::db_records::DbActionConfig> for ActionConfig {
     }
 }
 
-/// Convert from database model to domain model
 impl TryFrom<crate::db_records::DbActionRun> for ActionRun {
     type Error = String;
 

@@ -1,11 +1,3 @@
-//! File change models for database records
-//!
-//! Tracks files changed by jobs, captured on PR merge for file-to-issue mapping.
-
-// ============================================================================
-// File Change models
-// ============================================================================
-
 #[derive(Debug)]
 pub struct DbFileChange {
     pub id: String,

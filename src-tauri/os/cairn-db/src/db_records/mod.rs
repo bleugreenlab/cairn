@@ -1,10 +1,3 @@
-//! Database records for table-shaped data.
-//!
-//! These models are used for database queries and map directly to database tables.
-//! They work alongside the existing models in `models.rs` which are used for
-//! API responses and business logic.
-
-// Allow dead code for record fields that are populated by narrower query paths.
 #![allow(dead_code)]
 
 mod accumulator;
@@ -32,7 +25,6 @@ mod trigger_source;
 mod turn;
 mod workspace;
 
-// Re-export all table records.
 pub use accumulator::*;
 pub use action::*;
 pub use artifact::*;

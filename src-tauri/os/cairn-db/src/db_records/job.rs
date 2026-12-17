@@ -1,28 +1,13 @@
-//! Job models for database records (replaces Timeline Node)
-
 use crate::storage::{DbResult, RowExt};
 
-/// Canonical column projection for rows mapped by [`db_job_from_row`].
-///
-/// Keep this list in exactly the same order as the positional reads in
-/// `db_job_from_row`; all jobs queries should import this constant rather than
-/// spelling out their own projection.
+// WHY: `db_job_from_row` reads these columns by position, so keep the order;
+// jobs queries import this projection rather than spelling their own.
 pub const JOB_COLUMNS: &str = "id, execution_id, recipe_node_id, parent_job_id,
     branch, base_commit, current_session_id, resume_session_id, status, agent_config_id,
     issue_id, project_id, task_description, created_at, updated_at, completed_at,
     parent_tool_use_id, task_index, started_at, model, node_name, base_branch,
     current_turn_id, uri_segment, pack_anchor, thread_id";
 
-/// Whether job `j` (the statement's alias for `jobs`) can still act on its
-/// branch and the base it records: it is not on a resolved issue, and it is
-/// either still running or still holding an open pull request. A completed job
-/// whose pull request awaits merge is live: it is exactly the sibling that must
-/// rebase onto an advanced base.
-///
-/// The one definition of a live job. Base advance selects the siblings it
-/// rebases and the children it re-points with it, and retention asks it whether
-/// anything can still read a branch's records; a predicate written twice is a
-/// population that eventually differs.
 pub const LIVE_JOB_PREDICATE: &str = concat!(
     "NOT EXISTS (
               SELECT 1 FROM issues i
@@ -46,43 +31,10 @@ pub struct DbJob {
     pub recipe_node_id: Option<String>,
     pub parent_job_id: Option<String>,
     pub branch: Option<String>,
-    /// An **archival record** of where this job's branch was last anchored — not
-    /// a coordinate, and never the answer to "where does this job's work sit?"
-    ///
-    /// Ask the store instead. `branch::resolve_current_for_read` resolves a
-    /// job's live logical head in roughly 0.4ms, and run placement, the
-    /// materialization read authority, and the check impact gate all derive from
-    /// it. Three separate surfaces once reached for this row because it looked
-    /// like a usable commit id, and each produced a defect that took an issue to
-    /// unwind: a builder stranded behind a lineage guard, phantom full-check
-    /// waves on zero-delta planners, and a +6k/−3k diff on a +350/−62 branch
-    /// (CAIRN-3094 / 3108 / 3150, ended by CAIRN-3224).
-    ///
-    /// What legitimately remains (CAIRN-3226 weighed and kept each):
-    ///
-    /// - It seeds [`Self::pack_anchor`] when a child inherits a parent's lineage
-    ///   and the parent's own anchor is NULL. Archival wants an archival value.
-    /// - It is a *verified* fallback for a job inheriting a branch whose
-    ///   bookmark no longer resolves, used only when the store can still produce
-    ///   the commit it names.
-    /// - The base-advance reconcile records the dest it rebased a branch onto.
-    ///   That write is deliberately not a compare-and-swap: nothing downstream
-    ///   depends on the ordering, and the CAS that used to guard it never
-    ///   provided any.
-    ///
-    /// Two things are easy to assume and both are false. It is **not** refreshed
-    /// for every job: `prepare_job` resolves it live, but requires a
-    /// `recipe_node_id`, so sub-agent tasks, ephemeral calls, and standalone
-    /// workflows — all inserted with a NULL node by
-    /// `insert_child_job_session_run` — keep the value copied from their parent
-    /// for their whole life. And it is **not** dropped or renamed despite
-    /// naming what it is not: `jobs` is a synced `ProjectScoped` table, and
-    /// destructive column changes on synced replica tables break Turso sync
-    /// triggers (see the TEAM_TAIL note in `storage::migrations`).
+    // WHY: an archival record of where the branch was last anchored, not where the
+    // job's work sits; resolve that live with `branch::resolve_current_for_read`.
+    // docs/jj-migration.md names the sanctioned readers.
     pub base_commit: Option<String>,
-    /// Nearest durable ancestor commit reachable from the project default
-    /// branch, captured alongside `base_commit`. NULL
-    /// when unresolvable.
     pub pack_anchor: Option<String>,
     pub current_session_id: Option<String>,
     pub resume_session_id: Option<String>,
@@ -136,20 +88,6 @@ pub fn db_job_from_row(row: &turso::Row) -> DbResult<DbJob> {
     })
 }
 
-/// Load the live (non-cancelled) job for a recipe node within an execution,
-/// preferring the newest attempt.
-///
-/// Restart-node archives a node's prior job as `cancelled` and creates a fresh
-/// one (see `execution::advancement::restart_node`), so a single recipe node can
-/// own several job rows at once. Every per-node *job* lookup must resolve to the
-/// live attempt, never the cancelled archive, or downstream readiness and input
-/// resolution read stale state after a restart. This is the one canonical
-/// node→job lookup; callers that previously spelled their own
-/// `WHERE execution_id = ? AND recipe_node_id = ? LIMIT 1` should route here.
-///
-/// Cascade reads that key on `status = 'failed'` (e.g. `upstream_failed_conn`)
-/// are already safe — a cancelled row never matches — and intentionally stay as
-/// they are.
 pub async fn load_live_job_by_execution_node_conn(
     conn: &crate::storage::TrackedConnection,
     execution_id: &str,
@@ -163,8 +101,6 @@ pub async fn load_live_job_by_execution_node_conn(
     .await
 }
 
-/// [`load_live_job_by_execution_node_conn`], reading through statements
-/// prepared once for a pass over many nodes.
 pub async fn load_live_job_by_execution_node(
     cache: &crate::storage::StatementCache<'_>,
     execution_id: &str,
@@ -186,10 +122,8 @@ pub async fn load_live_job_by_execution_node(
         .transpose()
 }
 
-/// The selection record stored on a job (`jobs.selection`, JSON).
-///
-/// Kept out of [`JOB_COLUMNS`]: only selection reads it, and every other job
-/// load would otherwise carry the whole record.
+// WHY: `selection` is a whole JSON record read only by model selection; in `JOB_COLUMNS` it
+// would be fetched and decoded on every job load across the codebase.
 pub async fn load_job_selection_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
@@ -203,7 +137,6 @@ pub async fn load_job_selection_conn(
     }
 }
 
-/// Store (or clear) a job's selection record.
 pub async fn set_job_selection_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
@@ -217,8 +150,6 @@ pub async fn set_job_selection_conn(
     Ok(())
 }
 
-/// The selection record of a recipe node's live attempt within an execution,
-/// the same attempt [`load_live_job_by_execution_node_conn`] resolves to.
 pub async fn load_node_selection_conn(
     conn: &crate::storage::TrackedConnection,
     execution_id: &str,
@@ -319,76 +250,11 @@ pub struct UpdateJobChangeset<'a> {
     pub model: Option<Option<&'a str>>,
 }
 
-/// A structural fence around the one column that keeps being mistaken for a
-/// coordinate.
-///
-/// The stale-coordinate family was not reached through the Rust field on
-/// [`DbJob`] — it was reached through raw SQL. `durable_content.rs` wrote its
-/// own `SELECT base_commit FROM jobs`, and `checks_turn_end.rs` selected
-/// `j.base_commit` into a coordinate struct. Neither is visible to the compiler,
-/// to a type, or to a doc comment, so neither could be prevented by any of them.
-///
-/// **What this covers.** A SQL statement in a string literal — regular or raw,
-/// in any case — that names `base_commit` and puts `jobs` in table position.
-/// Table position is the
-/// token after `FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`, or a comma, so a join
-/// (`... FROM projects p JOIN jobs j ON ...`), a comma-separated `FROM` list, and
-/// a lowercase query are all caught, not just the three shapes that happened to
-/// be in the tree when this was written. [`literal_reads_jobs_base_commit`] is a
-/// pure function with its own positive and negative fixtures, so the bypasses are
-/// proven closed rather than assumed to be.
-///
-/// **What it deliberately does not cover.** A whole-row projection —
-/// `SELECT {JOB_COLUMNS} FROM jobs` into [`DbJob`] — does not name the column,
-/// and flagging it would flag every job load in the codebase. That surface is
-/// fenced differently and adequately: it lands on [`DbJob::base_commit`], whose
-/// documentation states what the value is, and the field access that follows is
-/// ordinary Rust the compiler and a reader can both see. This guard exists for
-/// the surface neither of those reaches.
-///
-/// **What it cannot cover.** SQL assembled at runtime from fragments that
-/// individually name neither the column nor the table. That is a real limit, not
-/// a closed one.
-///
-/// The site list is file-level, so moving code inside a sanctioned file never
-/// churns it.
 #[cfg(test)]
 mod jobs_base_commit_sql_reach {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
-    /// Files permitted to name `jobs.base_commit` in SQL, and why.
-    ///
-    /// - `orchestrator/base_advance.rs` — the reconcile records the dest it
-    ///   rebased a branch onto, and snapshots the record to decide whether a
-    ///   write is needed. Reader and writer are one code path.
-    /// - `execution/jobs/persistence.rs` — writes the record live at branch prep
-    ///   (`update_job_coordinate`) and reads it as the archival seed for
-    ///   `pack_anchor`.
-    /// - `cairn-workflow/advancement/job_creation.rs` — inserts a DAG job with the
-    ///   column NULL; `prepare_job` fills it live.
-    /// - `effects/dag/delegation.rs` — workflow reparenting copies the parent's
-    ///   record onto a delegated child alongside its branch; core retains the
-    ///   host integration fixture for that copy.
-    /// - `storage/migrations.rs` — schema lineage and its fixtures.
-    /// - cairn-resources `mutations/dispatch/rebase/acceptance.rs` — compares the
-    ///   captured archival anchor before recording the accepted native rebuild's
-    ///   base; the store, not this column, proves the accepted head and base.
-    ///   Its test module seeds and checks those archival records and observers.
-    /// - `pr_data/actions/store_merge/tests.rs` — team landing fixtures seed
-    ///   the original recorded cut to prove routed receipt consumption.
-    /// - `execution/jobs/lifecycle.rs` — restart fixtures check that a refused
-    ///   resume preserves the previously recorded anchor.
-    /// - `execution/jobs/stale_plan.rs` — a plan version stored before
-    ///   `artifacts.written_at_commit` existed has no written commit, so its
-    ///   freshness notice says so and counts commits from the planner's recorded
-    ///   base, labelled as an approximate ceiling. It names no changed files from
-    ///   it, and the comparison's end is the live fork point, never this column.
-    /// - `execution/seeding.rs` — the replay harness records the commit a seeded
-    ///   planner's plan was written against as that job's archival anchor, the
-    ///   same fact a live planner's row carries, so the seeded builder's stale-plan
-    ///   notice compares against it. It is written once and never read as a
-    ///   current coordinate.
     const SANCTIONED_SQL_SITES: &[&str] = &[
         "os/cairn-core/src/execution/seeding.rs",
         "os/cairn-core/src/effects/dag/delegation.rs",
@@ -412,9 +278,6 @@ mod jobs_base_commit_sql_reach {
         "cairn-exec/src",
     ];
 
-    /// Tokens after which the next identifier names a table. The comma is here
-    /// because a comma-separated `FROM` list is a join by another spelling, and
-    /// requiring a keyword immediately before `jobs` would miss it.
     const TABLE_POSITION: &[&str] = &["from", "join", "into", "update", "table", ","];
 
     fn src_tauri_root() -> PathBuf {
@@ -425,15 +288,10 @@ mod jobs_base_commit_sql_reach {
             .to_path_buf()
     }
 
-    /// Whether a raw string's terminator sits at `at`: a quote followed by the
-    /// same number of hashes that opened it.
     fn raw_string_ends_at(chars: &[char], at: usize, hashes: usize) -> bool {
         chars[at] == '"' && (1..=hashes).all(|offset| chars.get(at + offset) == Some(&'#'))
     }
 
-    /// Every Rust string literal in `source`, regular and raw alike, with `//`
-    /// comment lines dropped first so prose about the column (of which there is a
-    /// great deal, deliberately) never registers as a SQL site.
     fn string_literals(source: &str) -> Vec<String> {
         let code = source
             .lines()
@@ -444,8 +302,6 @@ mod jobs_base_commit_sql_reach {
         let mut literals = Vec::new();
         let mut i = 0;
         while i < chars.len() {
-            // A raw string opener is an `r` that does not continue an
-            // identifier, then any number of hashes, then a quote.
             let starts_word = i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
             if chars[i] == 'r' && starts_word {
                 let mut cursor = i + 1;
@@ -485,8 +341,6 @@ mod jobs_base_commit_sql_reach {
         literals
     }
 
-    /// Lowercased identifier tokens, with commas surviving as tokens of their
-    /// own so a `FROM` list can be read positionally.
     fn sql_tokens(literal: &str) -> Vec<String> {
         let mut tokens = Vec::new();
         let mut current = String::new();
@@ -508,11 +362,6 @@ mod jobs_base_commit_sql_reach {
         tokens
     }
 
-    /// Whether one string literal holds a statement that reads or writes
-    /// `jobs.base_commit`. Each `;`-separated statement is judged on its own, so
-    /// a batch seeding `jobs` beside another table's `base_commit` is not one.
-    /// The split is not lexical: a `;` inside a quoted value or comment cuts a
-    /// statement in two, which can hide a read only if neither half names both.
     fn literal_reads_jobs_base_commit(literal: &str) -> bool {
         literal.split(';').any(|statement| {
             let tokens = sql_tokens(statement);
@@ -529,15 +378,6 @@ mod jobs_base_commit_sql_reach {
             .any(|literal| literal_reads_jobs_base_commit(literal))
     }
 
-    /// The guard's own file, which the tree scan skips.
-    ///
-    /// Its fixtures are deliberately-written examples of exactly the queries it
-    /// detects, so scanning itself would report itself forever. Nothing hides
-    /// behind this: a real query added to this file would sit directly beside
-    /// the rule that would have flagged it, and
-    /// [`only_sanctioned_sites_name_jobs_base_commit_in_sql`] asserts that the
-    /// skipped file really does still look like a query site — if the fixtures
-    /// ever stop being detectable, that is a broken guard, not a clean tree.
     fn guard_source_file() -> &'static str {
         file!()
     }
@@ -556,20 +396,14 @@ mod jobs_base_commit_sql_reach {
         }
     }
 
-    /// Every shape a jobs-table query can take to expose the column. Each of
-    /// these passed the first version of this guard, which recognized only
-    /// `FROM jobs`, `INTO jobs`, and `UPDATE jobs` as written.
     #[test]
     fn the_detector_catches_every_shape_of_a_jobs_base_commit_query() {
         for sql in [
             "SELECT base_commit FROM jobs WHERE id = ?1",
             "UPDATE jobs SET base_commit = ?2 WHERE id = ?1",
             "INSERT INTO jobs(id, base_commit) VALUES(?1, ?2)",
-            // A join never puts the table in a FROM clause of its own.
             "SELECT j.base_commit FROM projects p JOIN jobs j ON j.project_id = p.id",
-            // A comma-separated FROM list is a join by another spelling.
             "SELECT j.base_commit FROM projects p, jobs j WHERE j.project_id = p.id",
-            // SQL is case-insensitive and this codebase is not uniformly upper.
             "select base_commit from jobs where id = ?1",
         ] {
             assert!(
@@ -579,7 +413,6 @@ mod jobs_base_commit_sql_reach {
         }
     }
 
-    /// A raw string literal is a query like any other.
     #[test]
     fn the_detector_reads_raw_string_literals() {
         let source = "const QUERY: &str = r#\"SELECT j.base_commit FROM projects p \
@@ -590,20 +423,12 @@ mod jobs_base_commit_sql_reach {
         );
     }
 
-    /// The negative half. A guard that flags everything is no more useful than
-    /// one that flags nothing.
     #[test]
     fn the_detector_leaves_alone_what_is_not_a_jobs_coordinate_read() {
         for sql in [
-            // Other tables have a base_commit of their own.
             "SELECT content_hash, base_commit, tip_commit FROM object_transfers",
-            // A multi-statement fixture can seed jobs and a different table's
-            // similarly named column without ever naming jobs.base_commit.
             "INSERT INTO jobs(id) VALUES('job'); INSERT INTO codemap_cache(base_commit_sha) VALUES('sha')",
-            // A rebuild table is not the jobs table.
             "SELECT base_commit FROM jobs_new",
-            // A whole-row projection does not name the column. See the module
-            // doc: this is out of scope on purpose, not by oversight.
             "SELECT id, branch, status, pack_anchor FROM jobs WHERE id = ?1",
         ] {
             assert!(
@@ -612,8 +437,6 @@ mod jobs_base_commit_sql_reach {
             );
         }
 
-        // Prose about the column is not a query, whether it sits in a comment or
-        // inside a message string — including this guard's own failure text.
         assert!(!names_jobs_base_commit_in_sql(
             "// jobs.base_commit is resolved live from the store, never read from the row\n"
         ));
@@ -622,8 +445,6 @@ mod jobs_base_commit_sql_reach {
         ));
     }
 
-    /// The column is judged one statement at a time: the `runs/batches/held.rs`
-    /// drain fixtures seed `jobs` and `held_publications.base_commit` in one batch.
     #[test]
     fn the_detector_reads_each_statement_on_its_own() {
         let jobs = "INSERT INTO jobs(id, project_id, status, branch) \
@@ -657,8 +478,6 @@ mod jobs_base_commit_sql_reach {
             root.display()
         );
 
-        // The skip below is only sound while this file's fixtures still read as
-        // the queries they are meant to imitate.
         let guard_source =
             std::fs::read_to_string(root.join(guard_source_file())).unwrap_or_else(|error| {
                 panic!(
@@ -672,7 +491,6 @@ mod jobs_base_commit_sql_reach {
              stopped testing anything and the skip below hides a real file"
         );
 
-        // A file the scan cannot read is a file it has not cleared.
         let observed: BTreeSet<String> = files
             .iter()
             .filter(|path| {

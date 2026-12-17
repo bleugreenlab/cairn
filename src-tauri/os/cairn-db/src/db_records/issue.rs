@@ -1,5 +1,3 @@
-//! Issue models for database records
-
 #[derive(Debug)]
 pub struct DbIssue {
     pub id: String,

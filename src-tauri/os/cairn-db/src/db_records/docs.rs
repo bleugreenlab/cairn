@@ -1,5 +1,3 @@
-//! Doc reference models for database records
-
 #[derive(Debug)]
 pub struct DbDocReference {
     pub id: String,

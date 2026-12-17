@@ -1,5 +1,3 @@
-//! Session models for database records
-
 #[derive(Debug, Clone)]
 pub struct DbSession {
     pub id: String,

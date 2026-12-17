@@ -1,9 +1,3 @@
-//! Action config and action run models for database records
-
-// ============================================================================
-// Action Config models
-// ============================================================================
-
 #[derive(Debug)]
 pub struct DbActionConfig {
     pub id: String,
@@ -47,10 +41,6 @@ pub struct UpdateActionConfigChangeset<'a> {
     pub output_schema: Option<Option<&'a str>>,
     pub updated_at: Option<i32>,
 }
-
-// ============================================================================
-// Action Run models
-// ============================================================================
 
 #[derive(Debug, Clone)]
 pub struct DbActionRun {

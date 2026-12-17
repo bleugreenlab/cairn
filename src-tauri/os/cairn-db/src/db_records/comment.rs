@@ -1,5 +1,3 @@
-//! Comment models for database records
-
 #[derive(Debug)]
 pub struct DbComment {
     pub id: String,

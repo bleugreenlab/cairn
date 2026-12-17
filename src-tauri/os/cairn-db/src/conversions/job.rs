@@ -1,7 +1,5 @@
-//! Database record conversion into domain values.
 use cairn_domain::*;
 
-/// Convert DbJob to Job
 impl TryFrom<crate::db_records::DbJob> for Job {
     type Error = String;
 
@@ -37,7 +35,7 @@ impl TryFrom<crate::db_records::DbJob> for Job {
             parent_tool_use_id: db.parent_tool_use_id,
             task_index: db.task_index,
             node_name: db.node_name,
-            exec_seq: None, // Populated by query functions via execution join
+            exec_seq: None,
             base_branch: db.base_branch,
             uri_segment: db.uri_segment,
         })

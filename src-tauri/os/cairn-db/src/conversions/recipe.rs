@@ -1,7 +1,5 @@
-//! Database record conversion into domain values.
 use cairn_domain::*;
 
-/// Convert DbRecipeNode to RecipeNode
 impl TryFrom<crate::db_records::DbRecipeNode> for RecipeNode {
     type Error = String;
 
@@ -11,7 +9,6 @@ impl TryFrom<crate::db_records::DbRecipeNode> for RecipeNode {
             .parse()
             .map_err(|e: String| format!("Invalid node_type: {}", e))?;
 
-        // Parse config JSON
         let config: Option<NodeConfig> = db
             .config
             .as_ref()
@@ -33,7 +30,6 @@ impl TryFrom<crate::db_records::DbRecipeNode> for RecipeNode {
     }
 }
 
-/// Convert DbRecipeEdge to RecipeEdge
 impl TryFrom<crate::db_records::DbRecipeEdge> for RecipeEdge {
     type Error = String;
 
@@ -58,9 +54,6 @@ impl TryFrom<crate::db_records::DbRecipeEdge> for RecipeEdge {
 mod tests {
     use super::*;
     use crate::db_records::{DbRecipeEdge, DbRecipeNode};
-    // =========================================================================
-    // TryFrom<DbRecipeNode> tests
-    // =========================================================================
 
     fn make_db_recipe_node(node_type: &str, config: Option<&str>) -> DbRecipeNode {
         DbRecipeNode {
@@ -155,8 +148,6 @@ mod tests {
 
     #[test]
     fn try_from_db_recipe_node_artifact() {
-        // `artifactType` is the legacy key; it deserializes into the canonical
-        // `name` via the serde alias, and `confirmPolicy` carries the gate.
         let config =
             r#"{"artifactType": "plan", "confirmPolicy": "user", "schema": {"type": "object"}}"#;
         let db = make_db_recipe_node("artifact", Some(config));
@@ -254,10 +245,6 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Invalid config JSON"));
     }
-
-    // =========================================================================
-    // TryFrom<DbRecipeEdge> tests
-    // =========================================================================
 
     fn make_db_recipe_edge(edge_type: &str) -> DbRecipeEdge {
         DbRecipeEdge {

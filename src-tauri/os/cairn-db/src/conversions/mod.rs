@@ -1,4 +1,3 @@
-//! Row-to-domain conversions belong to the database boundary.
 mod action;
 mod artifact;
 mod execution;
