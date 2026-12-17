@@ -1,35 +1,3 @@
-//! The user runtime directory, hidden from fenced work on kernels whose
-//! Landlock cannot refuse a pathname unix socket (ABI < 9).
-//!
-//! `/run/user/<uid>` holds the user manager's D-Bus socket and its private
-//! socket. Either one lets `systemd-run --user`, `systemctl --user` or a
-//! libsystemd-linked tmux start processes in units outside the fence, its
-//! cgroup and its ptrace rule. From ABI 9 `RESOLVE_UNIX` refuses those
-//! sockets. Below it, a fenced child instead runs in a private user and mount
-//! namespace in which `/run/user` (and the executor's `XDG_RUNTIME_DIR`, when
-//! that lives elsewhere) is an empty read-only tmpfs. The uid and gid map to
-//! themselves, so ownership and `id` are unchanged for everything the
-//! executor's user owns; files of unmapped owners such as root read as
-//! `nobody`.
-//!
-//! Whether a host can build that namespace is measured once, in the trusted
-//! executor before its first fenced spawn, by a child that builds it and exits
-//! without exec. A host that can is then held to it: every fenced spawn builds
-//! the namespace before Landlock and is refused if any step fails, so no spawn
-//! silently runs unmasked. A host that cannot runs fenced work without the
-//! mask, and the containment probe reports its runtime directory as reachable.
-//! The measured Ubuntu 24.04 hosts refuse the uid map with EPERM; the probe
-//! does not isolate which host policy causes that refusal.
-//!
-//! This hides paths; it is not a socket boundary. A socket inode reachable by
-//! another path (a bind mount or hard link elsewhere), the system bus, TCP and
-//! descriptors a caller deliberately passes down stay outside it. Another
-//! process's `/proc/<pid>/root` still shows the unmasked tree, which Landlock's
-//! ptrace rule closes for every process outside the child's domain. The
-//! namespace's capabilities are dropped before Landlock, so untrusted code
-//! never holds one, and Landlock refuses every mount change afterwards; a
-//! nested namespace the child builds inherits the mask as locked mounts.
-
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -38,23 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-/// The parent of every per-user runtime directory on a systemd host.
 const RUN_USER: &str = "/run/user";
 
-/// How this host keeps fenced work away from the user runtime directory.
 #[derive(Debug, Clone)]
 pub(crate) enum RuntimeMask {
-    /// Landlock refuses pathname sockets served from outside the fence.
     NotNeeded,
-    /// Every fenced spawn runs with these directories hidden.
     Masked(Mask),
-    /// This host cannot hide them, for the stated reason.
     Unavailable(String),
 }
 
 impl RuntimeMask {
-    /// One line for the enforcement description, which moves whenever what a
-    /// fenced spawn gets on this host does.
     pub(crate) fn summary(&self) -> String {
         match self {
             Self::NotNeeded => "not-needed".to_string(),
@@ -71,7 +32,6 @@ impl RuntimeMask {
     }
 }
 
-/// This host's answer, measured on first use and then fixed for the process.
 pub(crate) fn host() -> &'static RuntimeMask {
     static HOST: OnceLock<RuntimeMask> = OnceLock::new();
     HOST.get_or_init(|| {
@@ -82,8 +42,6 @@ pub(crate) fn host() -> &'static RuntimeMask {
     })
 }
 
-/// The executor's own runtime directory, where its user bus is served:
-/// `XDG_RUNTIME_DIR` when set, else `/run/user/<euid>`.
 pub(crate) fn runtime_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -107,10 +65,6 @@ fn detect(abi: Option<i32>, runtime: Option<&OsStr>) -> RuntimeMask {
     }
 }
 
-/// The directories to hide: `/run/user` and a runtime directory outside it,
-/// canonical and existing. A directory that is an ancestor of one already
-/// chosen is never masked, since that would hide system state such as
-/// `/run/systemd/resolve`.
 fn runtime_roots(runtime: Option<&Path>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for candidate in std::iter::once(Path::new(RUN_USER)).chain(runtime) {
@@ -127,8 +81,6 @@ fn runtime_roots(runtime: Option<&Path>) -> Vec<PathBuf> {
     roots
 }
 
-/// The namespace a fenced spawn builds, prepared in the parent so the forked
-/// child only makes syscalls on data it already holds.
 #[derive(Debug, Clone)]
 pub(crate) struct Mask {
     roots: Vec<PathBuf>,
@@ -137,7 +89,6 @@ pub(crate) struct Mask {
     gid_map: CString,
 }
 
-/// One step of [`Mask::install`], named so a refused probe says which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Step {
@@ -180,7 +131,6 @@ impl Step {
     }
 }
 
-/// A failed step and its errno.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Failure {
     step: Step,
@@ -207,8 +157,6 @@ impl Mask {
                 libc::getegid(),
             )
         };
-        // Mapping an id into a new namespace unprivileged needs the real id
-        // to be the effective one.
         if uid != euid || gid != egid {
             return Err("the executor runs with set-id credentials".to_string());
         }
@@ -225,8 +173,6 @@ impl Mask {
         })
     }
 
-    /// Build the namespace in a child that exits without exec, and report
-    /// which step refused, if one did.
     fn probe(&self) -> Result<(), String> {
         let mut command = Command::new("/bin/true");
         command
@@ -272,15 +218,13 @@ impl Mask {
         }
     }
 
-    /// Build the namespace in the forked child, before Landlock. Makes only
-    /// syscalls on prepared data and allocates nothing.
+    // WHY: this runs between fork and exec, so it allocates nothing.
     pub(super) fn install(&self) -> Result<(), Failure> {
         let mut cwd = [0 as libc::c_char; libc::PATH_MAX as usize];
         // SAFETY: syscalls on stack data and on C strings this mask owns.
         unsafe {
-            // The working directory was entered before the mask, so a cwd
-            // inside a hidden directory would still reach it. Re-resolve it
-            // by path afterwards; a hidden one no longer exists.
+            // WHY: an open cwd handle would keep the hidden directory reachable, so the cwd is
+            // re-entered by path.
             if libc::getcwd(cwd.as_mut_ptr(), cwd.len()).is_null() {
                 return Err(failure(Step::ReadCwd));
             }
@@ -320,10 +264,8 @@ impl Mask {
     }
 }
 
-/// Clear the effective, permitted and inheritable sets the new namespace
-/// granted. Ambient was already empty, and with no permitted capability an
-/// exec cannot gain one: Landlock sets no-new-privs, and file capabilities are
-/// ignored in a namespace that does not map host root.
+// WHY: exec cannot regain capabilities: Landlock sets no-new-privs, and a namespace that
+// maps no host root ignores file capabilities.
 unsafe fn drop_capabilities() -> Result<(), Failure> {
     #[repr(C)]
     struct Header {
