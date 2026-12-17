@@ -1,25 +1,3 @@
-//! The toks-backed implementation, compiled where `build.rs` linked toks.
-//!
-//! # Exactness of the part sums
-//!
-//! `count` of a long text and every step of the certified `cut` sum the counts
-//! of parts split at toks' certified cut points. Two documented properties of
-//! those cuts (toks.h `toks_split_points`, docs/split.md) make the sums exact:
-//!
-//! 1. At a certified cut `c` of `x`, the ids of `x` are the ids of `x[..c]`
-//!    followed by the ids of `x[c..]` encoded with `TOKS_CONTINUATION`.
-//! 2. A cut is decided from a window of bytes around it only (the longest
-//!    added token + 16 on each side), reading the end of input only when the
-//!    window reaches it.
-//!
-//! By (2), a cut `c` certified in `x` is also certified in any prefix
-//! `x[..p]` with `c + window <= p`: the predicate reads the same bytes and
-//! never reaches the end. So with bounds spaced at least a window apart, the
-//! count of each prefix `x[..bounds[i]]` is the previous prefix's count plus
-//! the continuation count of the part between them, by induction from
-//! `bounds[0] = 0`; and the last bound is certified in `x` itself, which
-//! closes the sum at `x.len()`.
-
 use std::ffi::{c_void, CStr, CString};
 use std::mem::size_of;
 use std::os::unix::ffi::OsStrExt;
@@ -30,12 +8,8 @@ use std::sync::{Mutex, PoisonError};
 use crate::sys;
 use crate::{AddedTokens, Cut, CutStrategy, EncodeError, LoadError};
 
-/// Content tokens only: no template ids, no whole-document truncation or
-/// padding. Each tokenizer adds its added-token mode ([`Tokenizer::flags`]).
 const CONTENT: u32 = sys::TOKS_NO_POSTPROCESS | sys::TOKS_NO_TRUNCATE | sys::TOKS_NO_PAD;
 
-/// gpt-oss's `tokenizer.json`, compressed (see `crate::O200K_REPO`). Only this
-/// build embeds it: the stub has nothing to load it into.
 const O200K_ZST: &[u8] = include_bytes!("../data/gpt-oss-tokenizer.json.zst");
 
 pub(crate) fn o200k_json() -> Result<Vec<u8>, LoadError> {
@@ -51,26 +25,18 @@ pub(crate) fn o200k_json() -> Result<Vec<u8>, LoadError> {
     Ok(json)
 }
 
-/// The text length a pooled scratch is sized for. toks' scratch is about
-/// 6 MiB plus 36 B per byte of this (111 B under NFC), so 64 KiB keeps a
-/// pooled scratch near 8 MiB; longer parts get a one-off scratch.
+// WHY: toks' scratch is ~6 MiB + 36 B per text byte (111 B under NFC); 64 KiB keeps a pooled scratch near 8 MiB.
 const PART_MAX: usize = 64 * 1024;
 
-/// The length of the coarse parts the certified `cut` sums over. The part that
-/// crosses the budget is then bisected, encoding at most about two of these
-/// per probe.
 const CUT_PART: usize = 1024;
 
-/// Scratches kept for reuse. Each keeps toks' segment memo, which answers a
-/// recount of a body it has seen (the read-budget loop counts one body many
-/// times) at memory speed.
+// WHY: a pooled scratch keeps toks' segment memo, so the read budget's repeated recounts of one body run at memory speed.
 const POOL_KEEP: usize = 4;
 
-/// Char boundaries probed past the bisection's first over-budget offset,
-/// because a BPE prefix count is not strictly monotone in prefix length.
+// WHY: a BPE prefix count is not monotone in prefix length, so bisection alone can stop short.
 const FORWARD_PROBES: usize = 8;
 
-/// toks' cut window beyond the longest added token (docs/split.md).
+// WHY: toks' cut window is the longest recognized added token plus 16 bytes (toks docs/split.md); measuring over all added tokens only widens it.
 const WINDOW_SLACK: usize = 16;
 
 struct Ctx(NonNull<sys::toks_ctx>);
@@ -97,13 +63,9 @@ impl Drop for Ctx {
 
 pub(crate) struct Tokenizer {
     ctx: Ctx,
-    /// Every encode and split call's flags: [`CONTENT`] plus the added-token
-    /// mode chosen at load.
     flags: u32,
     source_sha256: [u8; 32],
     name: String,
-    /// toks' cut window for this tokenizer: no certified cut is decided by a
-    /// byte farther than this from it.
     window: usize,
     certified_cuts: bool,
     scratch_bytes: u64,
@@ -169,9 +131,6 @@ impl Tokenizer {
         }
     }
 
-    /// A text past the pooled scratch size is encoded part by part at
-    /// certified cuts, exactly as `count` sums it, so the scratch stays the
-    /// pooled one instead of growing with the text.
     pub(crate) fn encode(&self, text: &str) -> Result<Vec<u32>, EncodeError> {
         check_len(text)?;
         let bytes = text.as_bytes();
@@ -196,9 +155,6 @@ impl Tokenizer {
         Ok(ids)
     }
 
-    /// One pass over coarse certified parts gives the exact count at every
-    /// bound; the budget falls inside one part, which is then bisected with
-    /// each probe counted from the latest bound a full window behind it.
     fn cut_certified(&self, text: &str, budget: u64) -> Result<Cut, EncodeError> {
         let bytes = text.as_bytes();
         let bounds = self.bounds(text, CUT_PART)?;
@@ -217,7 +173,6 @@ impl Tokenizer {
             });
         }
 
-        // cumulative[0] = 0 fits, and the total does not, so 0 <= k < last.
         let k = cumulative.partition_point(|&tokens| tokens <= budget) - 1;
         let window = self.window;
         let count_at = |p: usize| -> Result<u64, EncodeError> {
@@ -238,11 +193,6 @@ impl Tokenizer {
         )
     }
 
-    /// For tokenizers without certified cuts (Kimi's tiktoken wrapper): the
-    /// token byte lengths place the budget's offset, and the prefixes around it
-    /// are recounted whole. A tiktoken file has no normalizer, so its token
-    /// bytes sum to the input's; if a normalizer ever made the estimate miss,
-    /// the whole text is bisected instead.
     fn cut_by_token_bytes(&self, text: &str, budget: u64) -> Result<Cut, EncodeError> {
         let ids = self.encode(text)?;
         if ids.len() as u64 <= budget {
@@ -280,9 +230,6 @@ impl Tokenizer {
         })
     }
 
-    /// `[0, spaced certified cuts..., len]`. Cuts are requested about `target`
-    /// bytes apart and kept only a full window past the previous kept cut, which
-    /// is what makes the part sums exact (see the module docs).
     fn bounds(&self, text: &str, target: usize) -> Result<Vec<usize>, EncodeError> {
         let len = text.len();
         let mut bounds = vec![0];
@@ -290,6 +237,7 @@ impl Tokenizer {
             let n_want = u32::try_from(len / target).unwrap_or(u32::MAX);
             for cut in self.split_points(text.as_bytes(), n_want)? {
                 let last = bounds[bounds.len() - 1];
+                // WHY: keeping cuts a full window apart is what makes part sums exact (docs/token-counting.md, Exact cuts).
                 let spaced = last == 0 || cut >= last + self.window;
                 if cut > last && cut < len && spaced && text.is_char_boundary(cut) {
                     bounds.push(cut);
@@ -476,7 +424,6 @@ fn longest_added_token(ctx: &Ctx) -> usize {
     longest
 }
 
-/// A scratch checked out of the pool, returned on drop.
 struct Scratch<'t> {
     tokenizer: &'t Tokenizer,
     buffer: Option<Vec<u8>>,
@@ -495,7 +442,6 @@ impl Scratch<'_> {
         self.encode(text, flags, &mut [])
     }
 
-    /// Append `text`'s ids to `ids`, in one encode when they fit the guess.
     fn append_ids(
         &mut self,
         text: &[u8],
@@ -511,8 +457,6 @@ impl Scratch<'_> {
             self.tokenizer.flags
         };
         let start = ids.len();
-        // Most texts have fewer ids than bytes; toks reports the full count
-        // when they do not, and the second call fills the rest.
         ids.resize(start + text.len() + 16, 0);
         let mut n = self.encode(text, flags, &mut ids[start..])? as usize;
         if n > ids.len() - start {
@@ -523,9 +467,6 @@ impl Scratch<'_> {
         Ok(())
     }
 
-    /// Encode with this scratch, or with a one-off scratch sized for a text
-    /// longer than the pooled ones hold. Returns the full id count; `out`
-    /// receives its prefix.
     fn encode(&mut self, text: &[u8], flags: u32, out: &mut [u32]) -> Result<u64, EncodeError> {
         if text.len() as u64 > sys::TOKS_MAX_TEXT {
             return Err(EncodeError::TooLong { len: text.len() });
@@ -584,9 +525,6 @@ impl Drop for Scratch<'_> {
     }
 }
 
-/// The largest char boundary in `[lo, hi)` whose prefix fits `budget`, by
-/// bisection between `lo` (known to fit, at `lo_tokens`) and `hi` (known not
-/// to), then a few probes past the first over-budget offset.
 fn bisect(
     text: &str,
     lo: usize,
@@ -623,7 +561,6 @@ fn bisect(
     })
 }
 
-/// A char boundary strictly between `lo` and `hi`, near their midpoint.
 fn boundary_between(text: &str, lo: usize, hi: usize) -> Option<usize> {
     let mid = lo + (hi - lo) / 2;
     let below = (lo + 1..=mid).rev().find(|&at| text.is_char_boundary(at));
