@@ -670,6 +670,7 @@ pub(super) fn enqueue_or_start(
                 .map_err(|error| format!("bind prepared turn to its run: {error}"))
         }
     })?;
+    let route = placement.as_ref().map(launch_route);
     run_db({
         let db = orch.db.local.clone();
         let durable_request_id = request_id.clone();
@@ -699,33 +700,13 @@ pub(super) fn enqueue_or_start(
                 },
                 snapshot,
                 network_hold,
+                route,
             )
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
         }
     })?;
-    if let Some(placement) = placement {
-        let route = if placement.server_instance_key.is_some() {
-            "pooled"
-        } else {
-            "dedicated"
-        };
-        run_db({
-            let db = orch.db.local.clone();
-            let run_id = prepared.run_id.clone();
-            async move {
-                cairn_core_base::storage::record_launch_route(
-                    &db,
-                    &run_id,
-                    route,
-                    placement.pool_ineligible_reason,
-                )
-                .await
-                .map_err(|error| error.to_string())
-            }
-        })?;
-    }
     // The in-memory launch claim covers preparation and is released only now
     // that the durable admission row exists, so the stale-run reaper always
     // sees one or the other. From here the row is the claim: the reaper treats
@@ -1228,6 +1209,17 @@ fn admission_drifted(
     }
 }
 
+fn launch_route(
+    placement: &crate::backends::OrdinaryPlacement,
+) -> (&'static str, Option<&'static str>) {
+    let route = if placement.server_instance_key.is_some() {
+        "pooled"
+    } else {
+        "dedicated"
+    };
+    (route, placement.pool_ineligible_reason)
+}
+
 /// Send a leased launch back to the queue in its place, re-admitted to
 /// `placement`: `Ok(false)`, nothing started and nothing failed.
 fn readmit(
@@ -1250,17 +1242,12 @@ fn readmit(
         )
         .map_err(|error| format!("convert ordinary runtime capability: {error}"))?;
     capability.provider = admitted.provider.clone();
-    let route = if placement.server_instance_key.is_some() {
-        "pooled"
-    } else {
-        "dedicated"
-    };
+    let (route, reason) = launch_route(&placement);
     let readmitted = run_db({
         let db = orch.db.local.clone();
         let request_id = lease.request_id.clone();
         let generation = lease.lease_generation;
         let requires_network = lease.resource_claim.requires_network;
-        let reason = placement.pool_ineligible_reason;
         async move {
             cairn_core_base::storage::readmit_ordinary_launch(
                 &db,
@@ -1286,8 +1273,7 @@ fn readmit(
     log::info!(
         "ordinary admission {} re-admitted before its start: it now runs {route}{}",
         lease.request_id,
-        placement
-            .pool_ineligible_reason
+        reason
             .map(|reason| format!(" ({reason})"))
             .unwrap_or_default()
     );
@@ -7990,6 +7976,332 @@ mod tests {
         assert_eq!(
             seen[1].2, "resume:conv-1",
             "a failed Resume resumes the same conversation"
+        );
+    }
+
+    fn codex_subscription(account: Option<&str>) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        let exp = chrono::Utc::now().timestamp() + 3600;
+        let mut tokens = serde_json::json!({
+            "id_token": "id-live",
+            "access_token": format!(
+                "e30.{}.at-live",
+                URL_SAFE_NO_PAD.encode(serde_json::json!({ "exp": exp }).to_string())
+            ),
+        });
+        if let Some(account) = account {
+            tokens["account_id"] = account.into();
+        }
+        serde_json::json!({ "tokens": tokens }).to_string()
+    }
+
+    async fn codex_route_fixture(name: &str, token: &str) -> Orchestrator {
+        let (mut orch, _, _) = lifecycle_fixture(name).await;
+        orch.startup_readiness = crate::orchestrator::StartupReadiness::pending();
+        orch.db
+            .local
+            .execute_script(
+                "DELETE FROM runtime_admission_requests WHERE request_id='req';
+                 UPDATE sessions SET backend='codex' WHERE id='s';",
+            )
+            .await
+            .unwrap();
+        std::fs::create_dir_all(&orch.config_dir).unwrap();
+        orch.add_account(
+            crate::credentials::ApiProvider::OpenAI,
+            "Codex subscription".into(),
+            crate::credentials::ProviderAuth::OAuthToken {
+                value: token.to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        orch
+    }
+
+    async fn enqueue_codex(orch: &Orchestrator) {
+        let orch = orch.clone();
+        let started = tokio::task::spawn_blocking(move || {
+            let mut prepared = super::PreparedJob {
+                launch_branch: None,
+                resume_json: None,
+                job_id: "j".into(),
+                project_id: "p".into(),
+                run_id: "cold".into(),
+                session_id: "s".into(),
+                session_start: crate::backends::SessionStart::New {
+                    session_id: "s".into(),
+                },
+                prompt: "queued hello".into(),
+                job_model: Some(crate::models::Model::from("gpt-5.4")),
+                agent_config: None,
+                artifact_schema_info: None,
+                execution_id: Some("e".into()),
+                turn_id: "t".into(),
+                start_reason: crate::models::TurnStartReason::FollowUp,
+                origin: cairn_core_base::storage::LaunchOrigin::Background,
+                launch_claim: Some(orch.claim_job_launch("j", "cold")),
+            };
+            super::enqueue_or_start(&orch, &mut prepared, None)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!started, "a Codex launch is queued, not started inline");
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct RecordedRoute {
+        route: Option<String>,
+        reason: Option<String>,
+        codex: bool,
+        key: Option<String>,
+        claim_key: Option<String>,
+        state: String,
+        enqueue_seq: i64,
+    }
+
+    async fn recorded_route(orch: &Orchestrator) -> RecordedRoute {
+        orch.db
+            .local
+            .query_opt(
+                "SELECT l.route, l.pool_ineligible_reason,
+                        json_extract(l.runtime_capability_json,'$.provider')='codex',
+                        json_extract(l.runtime_capability_json,'$.claim.serverInstanceKey'),
+                        COALESCE(json_extract(r.claim_json,'$.serverInstanceKey'),
+                                 json_extract(r.claim_json,'$.server_instance_key')),
+                        r.state, r.enqueue_seq
+                   FROM prepared_ordinary_launches l
+                   JOIN runtime_admission_requests r ON r.request_id=l.request_id
+                  WHERE l.run_id='cold'",
+                (),
+                |row| {
+                    Ok(RecordedRoute {
+                        route: row.opt_text(0)?,
+                        reason: row.opt_text(1)?,
+                        codex: row.i64(2)? == 1,
+                        key: row.opt_text(3)?,
+                        claim_key: row.opt_text(4)?,
+                        state: row.text(5)?,
+                        enqueue_seq: row.i64(6)?,
+                    })
+                },
+            )
+            .await
+            .unwrap()
+            .expect("run cold has an admitted launch")
+    }
+
+    async fn lease_and_start_cold(orch: &Orchestrator) -> bool {
+        orch.db
+            .local
+            .execute(
+                "UPDATE runtime_admission_requests
+                    SET state='leased', lease_owner='ordinary-session-promoter',
+                        lease_generation=lease_generation+1, lease_expires_at=9999999999
+                  WHERE launch_key='ordinary:cold' AND state='queued'",
+                (),
+            )
+            .await
+            .unwrap();
+        let request_id = text(
+            orch,
+            "SELECT request_id FROM runtime_admission_requests WHERE launch_key='ordinary:cold'",
+        )
+        .await;
+        let lease = cairn_core_base::storage::get_admission_request(&orch.db.local, &request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot =
+            cairn_core_base::storage::get_prepared_ordinary_launch(&orch.db.local, &request_id)
+                .await
+                .unwrap()
+                .unwrap();
+        let orch = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            super::start_leased_for_test(&orch, lease, snapshot, None)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    fn codex_pool_key(orch: &Orchestrator, token: &str) -> String {
+        crate::backends::codex::placement::pool_key(
+            orch,
+            &crate::credentials::CodexAuth::OAuthToken(token.to_string()),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_codex_launch_on_a_named_account_with_a_live_socket_is_admitted_pooled() {
+        let token = codex_subscription(Some("chatgpt-pool"));
+        let orch = codex_route_fixture("codex-route-pooled.db", &token).await;
+        orch.run_bearers.mark_callback_socket_live();
+
+        enqueue_codex(&orch).await;
+
+        let key = codex_pool_key(&orch, &token);
+        assert_eq!(
+            recorded_route(&orch).await,
+            RecordedRoute {
+                route: Some("pooled".into()),
+                reason: None,
+                codex: true,
+                key: Some(key.clone()),
+                claim_key: Some(key),
+                state: "queued".into(),
+                enqueue_seq: 1,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_codex_launch_that_cannot_pool_is_admitted_dedicated_with_its_reason() {
+        for (name, account, socket_live, host, reason) in [
+            (
+                "codex-route-no-socket.db",
+                Some("chatgpt-pool"),
+                false,
+                None,
+                "no_lineage_socket",
+            ),
+            (
+                "codex-route-unknown-auth.db",
+                None,
+                true,
+                None,
+                "unknown_auth",
+            ),
+            (
+                "codex-route-windows.db",
+                Some("chatgpt-pool"),
+                true,
+                Some((false, true)),
+                "windows",
+            ),
+            (
+                "codex-route-executor.db",
+                Some("chatgpt-pool"),
+                true,
+                Some((true, false)),
+                "executor_placed",
+            ),
+        ] {
+            let orch = codex_route_fixture(name, &codex_subscription(account)).await;
+            if socket_live {
+                orch.run_bearers.mark_callback_socket_live();
+            }
+            let _host = host.map(|(unix, runner_resident)| {
+                crate::backends::codex::placement::test_host::set(&orch, unix, runner_resident)
+            });
+
+            enqueue_codex(&orch).await;
+
+            assert_eq!(
+                recorded_route(&orch).await,
+                RecordedRoute {
+                    route: Some("dedicated".into()),
+                    reason: Some(reason.into()),
+                    codex: true,
+                    key: None,
+                    claim_key: None,
+                    state: "queued".into(),
+                    enqueue_seq: 1,
+                },
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_readmitted_codex_launch_records_each_new_route_in_its_place() {
+        let token = codex_subscription(Some("chatgpt-pool"));
+        let mut orch = codex_route_fixture("codex-route-readmitted.db", &token).await;
+        orch.run_bearers.mark_callback_socket_live();
+        enqueue_codex(&orch).await;
+        let key = codex_pool_key(&orch, &token);
+        let admitted = recorded_route(&orch).await;
+        assert_eq!(admitted.route.as_deref(), Some("pooled"));
+        assert_eq!(admitted.key.as_deref(), Some(key.as_str()));
+
+        orch.run_bearers = Arc::new(crate::callback::run_bearer::RunBearerBook::default());
+        assert!(!lease_and_start_cold(&orch).await, "nothing started");
+        assert_eq!(
+            recorded_route(&orch).await,
+            RecordedRoute {
+                route: Some("dedicated".into()),
+                reason: Some("no_lineage_socket".into()),
+                codex: true,
+                key: None,
+                claim_key: None,
+                state: "queued".into(),
+                enqueue_seq: admitted.enqueue_seq,
+            },
+            "re-admitted dedicated in its place"
+        );
+
+        orch.run_bearers.mark_callback_socket_live();
+        assert!(!lease_and_start_cold(&orch).await, "nothing started");
+        assert_eq!(
+            recorded_route(&orch).await,
+            RecordedRoute {
+                route: Some("pooled".into()),
+                reason: None,
+                codex: true,
+                key: Some(key.clone()),
+                claim_key: Some(key),
+                state: "queued".into(),
+                enqueue_seq: admitted.enqueue_seq,
+            },
+            "re-admitted pooled in its place"
+        );
+        assert_ne!(
+            orch.process_state.has_process("cold"),
+            Some(true),
+            "a re-admission starts nothing"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_readmission_racing_the_enqueue_keeps_its_route() {
+        let token = codex_subscription(Some("chatgpt-pool"));
+        let orch = codex_route_fixture("codex-route-race.db", &token).await;
+        orch.run_bearers.mark_callback_socket_live();
+        exclusive_ddl(&orch, "CREATE TABLE first_route(route TEXT, reason TEXT)").await;
+        exclusive_ddl(
+            &orch,
+            "CREATE TRIGGER readmit_on_publish AFTER INSERT ON prepared_ordinary_launches
+             BEGIN
+               INSERT INTO first_route(route, reason)
+                 VALUES (NEW.route, NEW.pool_ineligible_reason);
+               UPDATE prepared_ordinary_launches
+                  SET route='dedicated', pool_ineligible_reason='no_lineage_socket'
+                WHERE request_id=NEW.request_id;
+             END",
+        )
+        .await;
+
+        enqueue_codex(&orch).await;
+
+        let recorded = recorded_route(&orch).await;
+        assert_eq!(
+            (recorded.route.as_deref(), recorded.reason.as_deref()),
+            (Some("dedicated"), Some("no_lineage_socket")),
+            "the re-admission's route stands"
+        );
+        assert!(recorded.codex);
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT group_concat(COALESCE(route,'NULL') || '/' || COALESCE(reason,'NULL'))
+                   FROM first_route"
+            )
+            .await,
+            "pooled/NULL",
+            "the row exists only with its route"
         );
     }
 }

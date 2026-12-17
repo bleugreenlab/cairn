@@ -63,7 +63,12 @@ pub async fn enqueue_prepared_ordinary_launch(
     new: NewAdmissionRequest,
     mut launch: PreparedOrdinaryLaunch,
     network_wait: Option<HostOfflineHold>,
+    route: Option<(&str, Option<&str>)>,
 ) -> DbResult<AdmissionRequest> {
+    let (route, pool_ineligible_reason) = match route {
+        Some((route, reason)) => (Some(route.to_string()), reason.map(str::to_string)),
+        None => (None, None),
+    };
     let claim_json = encode_json(&new.resource_claim, "runtime resource claim")?;
     let reason = decode_json::<String>(
         &encode_json(&launch.reason, "ordinary launch reason")?,
@@ -101,6 +106,8 @@ pub async fn enqueue_prepared_ordinary_launch(
         let identity_override = identity_override.clone();
         let launch_branch = launch_branch.clone();
         let network_wait = network_wait.clone();
+        let route = route.clone();
+        let pool_ineligible_reason = pool_ineligible_reason.clone();
         Box::pin(async move {
             let request_id = insert_admission_request(conn, &new, &claim_json).await?;
             if let Some(hold) = network_wait {
@@ -110,8 +117,8 @@ pub async fn enqueue_prepared_ordinary_launch(
                 ).await?;
             }
             conn.execute(
-                "INSERT OR IGNORE INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json,launch_branch_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-                params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id.as_str(),launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json,launch_branch],
+                "INSERT OR IGNORE INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json,launch_branch_json,route,pool_ineligible_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id.as_str(),launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json,launch_branch,route,pool_ineligible_reason],
             ).await?;
             let mut prepared = conn.query(
                 "SELECT 1 FROM prepared_ordinary_launches WHERE request_id=?1",
@@ -368,26 +375,6 @@ pub async fn prepared_launch_capability_for_run(
         |row| decode_json(&row.text(0)?, "ordinary runtime capability"),
     )
     .await
-}
-
-/// Record where `run_id`'s prepared launch runs: `route` is `pooled` or
-/// `dedicated`, and `pool_ineligible_reason` why it could not pool.
-pub async fn record_launch_route(
-    db: &LocalDb,
-    run_id: &str,
-    route: &str,
-    pool_ineligible_reason: Option<&str>,
-) -> DbResult<()> {
-    db.execute(
-        "UPDATE prepared_ordinary_launches SET route=?2,pool_ineligible_reason=?3 WHERE run_id=?1",
-        params![
-            run_id.to_string(),
-            route.to_string(),
-            pool_ineligible_reason.map(str::to_string)
-        ],
-    )
-    .await?;
-    Ok(())
 }
 
 /// The lane every shared Codex app-server is charged to while it runs.
@@ -2296,7 +2283,7 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
         now: 1,
     };
     let admission =
-        enqueue_prepared_ordinary_launch(&db, ordinary_request.clone(), launch.clone(), None)
+        enqueue_prepared_ordinary_launch(&db, ordinary_request.clone(), launch.clone(), None, None)
             .await
             .unwrap();
     assert_eq!(admission.request_id, "ordinary");
@@ -2315,7 +2302,7 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
     let mut duplicate_launch = launch.clone();
     duplicate_launch.request_id = "duplicate-wake".into();
     let duplicate =
-        enqueue_prepared_ordinary_launch(&db, duplicate_request, duplicate_launch, None)
+        enqueue_prepared_ordinary_launch(&db, duplicate_request, duplicate_launch, None, None)
             .await
             .unwrap();
     assert_eq!(duplicate.request_id, admission.request_id);
@@ -2383,6 +2370,7 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
             now: 1,
         },
         live_launch,
+        None,
         None,
     )
     .await

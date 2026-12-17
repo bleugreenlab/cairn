@@ -2223,11 +2223,18 @@ pub(crate) async fn publish_prepared_admission(
     request: cairn_core_base::storage::NewAdmissionRequest,
     launch: cairn_core_base::storage::PreparedOrdinaryLaunch,
     network_wait: Option<cairn_core_base::storage::HostOfflineHold>,
+    route: Option<(&str, Option<&str>)>,
 ) -> DbResult<()> {
     let _queue = QUEUE_LOCK.lock().await;
-    cairn_core_base::storage::enqueue_prepared_ordinary_launch(db, request, launch, network_wait)
-        .await
-        .map(|_| ())
+    cairn_core_base::storage::enqueue_prepared_ordinary_launch(
+        db,
+        request,
+        launch,
+        network_wait,
+        route,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Fence a displacement against the current queue membership and the seat

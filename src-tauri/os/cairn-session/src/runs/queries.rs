@@ -3334,6 +3334,38 @@ mod tests {
         assert_eq!(table.stopped(), [100]);
     }
 
+    #[tokio::test]
+    async fn reconcile_leaves_a_dedicated_codex_process_alone() {
+        let db = cairn_db::storage::migrated_test_db("dedicated-codex-reconcile.db").await;
+        db.execute(
+            "INSERT INTO codex_pool_servers(server_id,pool_key,resource_lane,pid,start_token,started_at)
+             VALUES('codex-pool-5-0','k','codex-session-process',100,'t-100',1)",
+            (),
+        )
+        .await
+        .unwrap();
+        let dedicated_session_id = "dedicated-codex-session".to_string();
+        seed_run(&db, &dedicated_session_id).await;
+        let table = crate::agent_process::orphan::RecordingProcessTable::new(vec![
+            (100, "codex app-server --listen stdio://".to_string()),
+            (4242, "codex app-server --listen stdio://".to_string()),
+        ])
+        .with_start_tokens(vec![(100, "t-100".to_string()), (4242, "t".to_string())]);
+
+        super::reconcile_pool_servers(&db, &table, 9).await.unwrap();
+        let reaped = crate::agent_process::orphan::reap_sessions(
+            &table,
+            std::slice::from_ref(&dedicated_session_id),
+        );
+
+        assert!(reaped.is_empty());
+        assert_eq!(
+            table.stopped(),
+            [100],
+            "only the recorded predecessor server"
+        );
+    }
+
     use super::*;
     use crate::agent_process::stream::ToolUseInfo;
     use serde_json::json;

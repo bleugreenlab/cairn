@@ -296,13 +296,6 @@ impl AgentBackend for CodexBackend {
         if config.is_ephemeral_call {
             return start_pooled_thread(config, orch, super::pool::AttachmentKind::OneShot, None);
         }
-        if let OrdinaryStart::Pooled(ticket) = ordinary_start(orch, &config)? {
-            return start_pooled_thread(config, orch, super::pool::AttachmentKind::Session, ticket);
-        }
-
-        let start_time = std::time::Instant::now();
-        let session_id = Some(config.session_start.session_id().to_string());
-
         // Resolve the run's owning DB ONCE (CAIRN-2208) and thread it through the
         // run-state, resume-fallback, and streaming-transcript writes below. A team
         // run lives wholly in its synced replica; routing those writes to the
@@ -351,6 +344,13 @@ impl AgentBackend for CodexBackend {
                 claimed,
             )?;
         }
+
+        if let OrdinaryStart::Pooled(ticket) = ordinary_start(orch, &config)? {
+            return start_pooled_thread(config, orch, super::pool::AttachmentKind::Session, ticket);
+        }
+
+        let start_time = std::time::Instant::now();
+        let session_id = Some(config.session_start.session_id().to_string());
 
         let runtime = orch.models_runtime();
         let codex_path = resolve_codex_cli(
@@ -1872,6 +1872,7 @@ mod tests {
         /// than `thread-fresh`, for tests that open many threads.
         unique_threads: Arc<std::sync::atomic::AtomicBool>,
         threads: Arc<std::sync::atomic::AtomicUsize>,
+        missing_threads: Arc<Mutex<std::collections::HashSet<String>>>,
     }
 
     impl ScriptedAppServer {
@@ -1884,6 +1885,7 @@ mod tests {
                 streams: Mutex::default(),
                 unique_threads: Arc::default(),
                 threads: Arc::default(),
+                missing_threads: Arc::default(),
             }
         }
 
@@ -1945,6 +1947,7 @@ mod tests {
         match request["method"].as_str().unwrap_or_default() {
             "thread/resume" => thread(request["params"]["threadId"].as_str().unwrap_or("thread-s")),
             "thread/start" => thread("thread-fresh"),
+            "thread/fork" => thread("thread-forked"),
             "thread/revert" => json!({"result": {
                 "thread": {"id": "thread-s", "forkedFromId": null, "historyMode": "paginated"},
                 "turnsBackwardsCursor": null, "itemsBackwardsCursor": null
@@ -2002,9 +2005,17 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let sent = self.sent.clone();
             let (unique, threads) = (self.unique_threads.clone(), self.threads.clone());
+            let missing_threads = self.missing_threads.clone();
             let (client, stream) = AppServerClient::for_test_with_notifications(
                 move |request| {
                     sent.lock().unwrap().push((ordinal, request.clone()));
+                    if request["method"] == "thread/resume" {
+                        if let Some(id) = request["params"]["threadId"].as_str() {
+                            if missing_threads.lock().unwrap().contains(id) {
+                                return Err(format!("no rollout found for thread id {id}"));
+                            }
+                        }
+                    }
                     if request["method"] == "thread/start"
                         && unique.load(std::sync::atomic::Ordering::SeqCst)
                     {
@@ -3205,6 +3216,14 @@ mod tests {
             "codex pool stress: 100 slots on one key; per-slot micros min {} p50 {} p90 {} max {}; shards {counts:?}",
             timings[0], timings[50], timings[90], timings[99]
         );
+    }
+
+    mod pool_admission {
+        include!("pool_admission_tests.rs");
+    }
+
+    mod pool_rollout {
+        include!("pool_rollout_tests.rs");
     }
 
     /// A message replacement installed with `continuation`, whose successor

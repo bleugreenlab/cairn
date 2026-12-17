@@ -110,17 +110,64 @@ pub(crate) fn codex_placement(
     host: &RuntimeHostRequirement,
 ) -> CodexPlacement {
     let attachment = super::backend_impl::pooled_mcp_attachment(orch);
+    let unix = cfg!(unix);
+    let runner_resident = !matches!(
+        host,
+        RuntimeHostRequirement::ResidentOn(RuntimeHostKind::Executor)
+    );
+    #[cfg(test)]
+    let (unix, runner_resident) = test_host::facts(orch).unwrap_or((unix, runner_resident));
     decide(PlacementFacts {
-        unix: cfg!(unix),
+        unix,
         serves_lineage_roots: orch.run_bearers.serves_lineage_roots(),
-        runner_resident: !matches!(
-            host,
-            RuntimeHostRequirement::ResidentOn(RuntimeHostKind::Executor)
-        ),
+        runner_resident,
         pool_key: auth
             .filter(|auth| auth_identity(auth).is_some())
             .map(|auth| pool_key_with(orch, auth, &attachment)),
     })
+}
+
+// WHY: a unix runner is never a Windows host or an executor, so admission tests
+// set those two placement facts here to reach their routes.
+#[cfg(test)]
+pub(crate) mod test_host {
+    use crate::orchestrator::Orchestrator;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    static FACTS: LazyLock<Mutex<HashMap<usize, (bool, bool)>>> = LazyLock::new(Default::default);
+
+    fn key(orch: &Orchestrator) -> usize {
+        std::sync::Arc::as_ptr(&orch.db) as *const () as usize
+    }
+
+    pub(crate) struct Override(usize);
+
+    impl Drop for Override {
+        fn drop(&mut self) {
+            FACTS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.0);
+        }
+    }
+
+    pub(crate) fn set(orch: &Orchestrator, unix: bool, runner_resident: bool) -> Override {
+        let key = key(orch);
+        FACTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, (unix, runner_resident));
+        Override(key)
+    }
+
+    pub(super) fn facts(orch: &Orchestrator) -> Option<(bool, bool)> {
+        FACTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key(orch))
+            .copied()
+    }
 }
 
 /// The key of the pooled server `auth` is served on. Distinct identities, Codex

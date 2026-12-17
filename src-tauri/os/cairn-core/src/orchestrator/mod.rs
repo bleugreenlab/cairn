@@ -72,7 +72,7 @@ pub mod models;
 mod models_aliases;
 pub mod object_plane;
 pub mod parent_wake;
-mod pipe_floor;
+pub(crate) mod pipe_floor;
 pub mod provider_pool;
 pub mod recipes;
 pub mod replay_base;

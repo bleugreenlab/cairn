@@ -30,7 +30,7 @@
 //! every process sweep.
 
 mod budget;
-mod census;
+pub(crate) mod census;
 mod release;
 
 use std::collections::VecDeque;
@@ -576,7 +576,7 @@ fn take_census(orch: &Orchestrator) -> Result<(Attribution, AdmissionCounts), St
 }
 
 /// The descriptor census attributed to `registered`.
-fn attribute_now(
+pub(crate) fn attribute_now(
     orch: &Orchestrator,
     registered: &[crate::agent_process::process::RegisteredProcess],
 ) -> Attribution {
