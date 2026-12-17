@@ -1,5 +1,3 @@
-//! Database query helpers for jobs and execution snapshots.
-
 pub use cairn_db::lineage::home_uri_for_job;
 pub use cairn_db::lineage::home_uri_for_job_conn;
 
@@ -100,16 +98,6 @@ pub async fn get_node_name_from_execution(
     find_node_in_snapshot(&snapshot, node_id).map(|node| node.name.clone())
 }
 
-/// The newest run belonging to a job, which is the identity its worktree fence is
-/// resolved through.
-///
-/// A surface a *user* opens on a job — a terminal from the `+` menu, a REPL from
-/// the same menu — arrives with no run context, but it is still that job's agent
-/// the process is opened for and still that agent's fence that should govern it.
-/// Answering "no run identity" there means no policy is built and the process
-/// spawns unconfined, so the identity is read from the job instead of from the
-/// caller. Owner-agnostic: it keys on the job alone, so a thread session resolves
-/// exactly as an issue node does.
 pub async fn latest_run_id_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
@@ -132,14 +120,9 @@ pub async fn latest_run_id_for_job(db: &LocalDb, job_id: &str) -> Option<String>
     .flatten()
 }
 
-/// What a job that has not started yet is waiting on.
 pub enum PendingDispatch<'a> {
-    /// A task its parent spawned (`jobs.parent_tool_use_id` is set). It
-    /// launches on its own once prepared; nothing has to settle first.
     Delegated,
-    /// A recipe child that dispatches when its parent node settles.
     AfterParent(&'a str),
-    /// A recipe node that dispatches when its recipe dependencies settle.
     AfterRecipe,
 }
 
@@ -155,47 +138,19 @@ pub fn pending_dispatch_description(pending: PendingDispatch<'_>) -> String {
     }
 }
 
-/// A job claimed `running` before its first run exists is setting itself up;
-/// without this line its read shows a bare running icon and looks hung.
 pub const PREPARING_DESCRIPTION: &str =
     "preparing: claimed and setting up its branch and worktree; no run yet.";
 
-/// Whether a job with no run is a launch claim a predecessor host made: it
-/// reads `running` and was claimed before this host booted. A claim from this
-/// boot is a launch this host may still be preparing. A predecessor's can
-/// never produce a run, because the process that would have launched it is
-/// gone, so it is not active work, whatever its status says.
 pub fn claim_predates_boot(status: &str, started_at: Option<i64>, boot_at: i64) -> bool {
     status == "running" && started_at.is_some_and(|claimed| claimed < boot_at)
 }
 
-/// What a predecessor's never-launched claim ([`claim_predates_boot`]) is, and
-/// the way out. Boot reconciliation returns such a claim to pending and
-/// advances its execution before agents can act, so a reader only meets one
-/// that recovery could not repair.
 pub const NEVER_LAUNCHED_DESCRIPTION: &str = "not launched: claimed to start before Cairn last restarted, and the restart cut its launch before any run existed. Startup recovery returns such a claim to pending and starts it; if it still reads this way, file a new execution on the issue to supersede it.";
 
 fn address_root_predicate(alias: &str) -> String {
     format!("({alias}.parent_job_id IS NULL OR {alias}.agent_config_id = 'workflow')")
 }
 
-/// Resolve the job a node coordinate addresses — the inverse of
-/// [`home_uri_for_job_conn`], and owner-aware in exactly the same way.
-///
-/// `task_name: None` names the node (or thread session) itself; `Some` names a
-/// sub-agent task beneath it. `(0, 0, name)` is the reserved thread coordinate
-/// that [`cairn_uri::NodeAddress`] defines; every other coordinate names
-/// an execution node under an issue.
-///
-/// This is the ONE place the two ownerships are told apart when resolving, so a
-/// thread's terminals, browsers, tasks, and collections resolve through the same
-/// call an issue node's do. Four near-identical issue-shaped copies of this
-/// query previously lived beside the surfaces that needed them, which is why
-/// terminals and browsers could not be addressed from a thread at all: their
-/// resolvers had no arm for an owner without an issue.
-///
-/// Read-only by construction. Resolving a thread that has never run returns
-/// `Ok(None)` rather than minting a session; only a write may do that.
 pub async fn job_id_for_node_coordinate_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
@@ -204,8 +159,6 @@ pub async fn job_id_for_node_coordinate_conn(
     node_id: &str,
     task_name: Option<&str>,
 ) -> Result<Option<String>, DbError> {
-    // A task path names its first generation beneath the root, then each
-    // later generation beneath the one before (`cairn_uri::TASK_PATH_SEPARATOR`).
     let mut generations = task_name.map(cairn_uri::task_path_segments);
     let task_name = generations.as_mut().and_then(Iterator::next);
     let later: Vec<&str> = generations.into_iter().flatten().collect();
@@ -229,9 +182,6 @@ pub async fn job_id_for_node_coordinate_conn(
         };
     }
 
-    // Each step one keyed fetch (`cairn_db::storage::address_lookup`): the
-    // project, the issue, the execution, then the node among the jobs an
-    // address names as one (top-level jobs and workflows).
     let node = address_lookup::issue_node_job_id(
         conn,
         project_key,
@@ -248,9 +198,6 @@ pub async fn job_id_for_node_coordinate_conn(
     descend_task_path(conn, first, &later).await
 }
 
-/// Follow a task path's later generations down from the job its first names:
-/// each is the child of the one before with that segment, the scope a task's
-/// segment is unique in.
 async fn descend_task_path(
     conn: &cairn_db::storage::TrackedConnection,
     mut job_id: Option<String>,
@@ -265,7 +212,6 @@ async fn descend_task_path(
     Ok(job_id)
 }
 
-/// [`job_id_for_node_coordinate_conn`] against a routed database.
 pub async fn job_id_for_node_coordinate(
     db: &LocalDb,
     project_key: &str,
@@ -294,7 +240,6 @@ pub async fn job_id_for_node_coordinate(
     .await
 }
 
-/// The tabs a job's view offers, and the one it opens on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobTabs {
     available_tabs: Vec<String>,
@@ -302,10 +247,6 @@ pub struct JobTabs {
 }
 
 impl JobTabs {
-    /// The tab rule. An artifact that feeds a single downstream action is
-    /// surfaced on that action's node rather than here, so such a job shows
-    /// chat alone, as does a job with no artifact. A running job opens on chat;
-    /// a settled one opens on its artifact when it shows one.
     fn for_job(status: &str, has_artifact: bool, has_downstream_action: bool) -> Self {
         let available_tabs = if has_downstream_action || !has_artifact {
             vec!["chat".to_string()]
@@ -324,20 +265,13 @@ impl JobTabs {
     }
 }
 
-/// What a job's DTO carries beyond its own row: its tabs and its execution's
-/// seq.
 struct JobView {
     tabs: JobTabs,
     exec_seq: Option<i32>,
 }
 
-/// Every fact the tab rule and the exec seq need for `n` jobs, in one
-/// statement.
-///
-/// It must never select `executions.snapshot`. A snapshot runs to hundreds of
-/// kilobytes, and reading it on every job of an issue cost seconds per job
-/// under load (cairn/5206); only the jobs with an artifact consult the recipe
-/// graph, through [`recipe_graphs_sql`].
+// WHY: executions.snapshot runs to hundreds of KB and reading it per job cost seconds under
+// load, so it is never selected here; recipe graphs come from recipe_graphs_sql.
 fn job_view_rows_sql(n: usize) -> String {
     format!(
         "SELECT j.id, j.status, j.recipe_node_id, j.execution_id, e.seq,
@@ -350,9 +284,7 @@ fn job_view_rows_sql(n: usize) -> String {
     )
 }
 
-/// The recipe graph of `n` executions, extracted in SQL. The graph averages a
-/// few kilobytes of a snapshot that averages well over a hundred, so the rest
-/// of the snapshot is neither returned nor parsed.
+// WHY: the recipe graph is a few KB of a snapshot well over 100 KB, so only $.recipe is extracted.
 fn recipe_graphs_sql(n: usize) -> String {
     format!(
         "SELECT id, json_extract(snapshot, '$.recipe')
@@ -371,9 +303,6 @@ struct JobViewRow {
     has_artifact: bool,
 }
 
-/// The tabs and exec seq of each of `job_ids` that exists, in a fixed number
-/// of statements however many jobs an issue has: one per [`IN_LIST_CHUNK`]
-/// jobs, then one recipe-graph read per execution that one of them needs.
 async fn job_views_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_ids: &[String],
@@ -395,9 +324,6 @@ async fn job_views_conn(
         }
     }
 
-    // Only a job with an artifact can have that artifact surfaced on a
-    // downstream action, so only its execution's graph is read, once however
-    // many of the execution's jobs need it.
     let mut graph_execution_ids: Vec<String> = job_rows
         .iter()
         .filter(|row| row.has_artifact && row.recipe_node_id.is_some())
@@ -412,8 +338,6 @@ async fn job_views_conn(
             .await?;
         while let Some(row) = rows.next().await? {
             let execution_id = row.text(0)?;
-            // A graph that does not parse reads as feeding no action, so the
-            // job keeps its own artifact tab.
             if let Some(graph) = row
                 .opt_text(1)?
                 .and_then(|json| serde_json::from_str::<RecipeSnapshot>(&json).ok())
@@ -594,30 +518,14 @@ async fn apply_tabs_and_exec_seq(db: &LocalDb, job: &mut Job) -> Result<(), Cair
     Ok(())
 }
 
-// ============================================================================
-// Node activity indicators (status-colored node-tab icons / sidebar dots)
-// ============================================================================
-
-/// The live activity of a node's agent, independent of `JobStatus`. This is the
-/// signal the node-tab bot icon (and reusable status surfaces like sidebar dots)
-/// color from: a turn actively running, a turn yielded waiting on the user, or
-/// nothing in flight. It is deliberately NOT derived from `job.status` — a
-/// `blocked` job means a completed turn awaiting confirm (an artifact gate), not
-/// a turn awaiting user input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NodeActivity {
-    /// Node alive but no turn in flight (no head turn, or a terminal head turn).
     Idle,
-    /// A turn is actively running (head turn `pending` or `running`).
     Running,
-    /// A turn has yielded for the user: a pending `ask_user` prompt or a pending
-    /// permission request is outstanding.
     AwaitingInput,
 }
 
-/// One job's live activity, keyed by job id so the whole strip (top-level nodes
-/// plus task jobs) is computed in a single batched query.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeStatusIndicator {
@@ -626,13 +534,8 @@ pub struct NodeStatusIndicator {
     head_turn: Option<Turn>,
 }
 
-/// Pure mapping from the three raw facts to a `NodeActivity`. Awaiting-input is
-/// checked first and does NOT require the head turn to be `pending`/`running`:
-/// an `ask_user`/permission wait transitions the head turn to `yielded` (see
-/// `transitions::turn::yield_turn` and the MCP handlers), so a pending
-/// prompt/permission row is the authoritative signal regardless of turn state.
-/// This mirrors exactly what the per-node chat surface uses
-/// (`get_pending_prompt_for_job` / `get_pending_permission_for_job`).
+// WHY: an ask_user or permission wait yields the head turn, so a pending prompt or permission
+// wins whatever state the head turn reads.
 fn derive_node_activity(
     head_turn_state: Option<&str>,
     has_pending_prompt: bool,
@@ -647,14 +550,13 @@ fn derive_node_activity(
     }
 }
 
-// Shared SQL facts for batched activity reads. Keep the fallback tied to job
-// identity, not the newest execution or maximum sequence across sessions.
+// WHY: the head fallback is per job; a per-execution or cross-session maximum would hand one
+// job another job's turn.
 pub const JOB_HEAD_JOIN_SQL: &str = "LEFT JOIN turns ht ON ht.id = COALESCE(
     j.current_turn_id,
     (SELECT t.id FROM turns t WHERE t.job_id = j.id
      ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1)
 )";
-/// Resolve a job's head across session rotations, preferring its explicit pointer.
 pub async fn get_head_turn_for_job(db: &LocalDb, job_id: &str) -> Result<Option<Turn>, DbError> {
     db.query_opt(
         format!(
@@ -707,8 +609,6 @@ pub struct LiveAgentEntry {
     pub activity: NodeActivity,
 }
 
-/// One compact snapshot per runner, one batched statement against the database.
-/// All executions participate. No owner-list or per-job transcript reads.
 pub async fn live_agent_census(
     dbs: &crate::db::DbState,
 ) -> Result<Vec<LiveAgentEntry>, CairnError> {
@@ -732,9 +632,8 @@ pub async fn live_agent_census(
     Ok(out)
 }
 
-// Scan durable activity sources once, not once per historical job. Only live
-// candidates pay for head resolution and ancestor traversal; ancestors may be
-// terminal because their still-live children retain their canonical coordinates.
+// WHY: ancestors are walked without a status filter, because a live child keeps its canonical
+// coordinates under a terminal parent.
 pub fn live_agent_census_sql() -> String {
     let ancestor_root = address_root_predicate("ancestor");
     let root = address_root_predicate("root");
@@ -860,13 +759,6 @@ async fn live_agent_census_db(db: &LocalDb) -> Result<Vec<LiveAgentEntry>, Cairn
     .map_err(Into::into)
 }
 
-/// Which jobs a batch of live-activity indicators covers.
-///
-/// Activity is a property of a job's head turn, not of whatever owns the job, so
-/// one query answers for either owner and only the scoping predicate differs. A
-/// thread's scope deliberately spans every job it owns — its session plus the
-/// sub-agent tasks that session spawns — which is exactly the set its pane
-/// renders tabs and badges for.
 #[derive(Debug, Clone, Copy)]
 pub enum NodeStatusScope<'a> {
     Execution(&'a str),
@@ -888,11 +780,6 @@ impl NodeStatusScope<'_> {
     }
 }
 
-/// Batched live-activity indicators for every job in one scope (top-level
-/// nodes AND task jobs), computed in one query. Reusable for any status surface
-/// that needs the running/awaiting-input/idle distinction without a per-node
-/// fan-out of `get_head_turn_for_job` + `get_pending_prompt_for_job` +
-/// `get_pending_permission_for_job`.
 pub async fn node_status_indicators(
     db: &LocalDb,
     scope: NodeStatusScope<'_>,
@@ -949,7 +836,6 @@ pub async fn node_status_indicators(
     .map_err(CairnError::from)
 }
 
-/// One project's thread rows, read from its owning database.
 pub async fn thread_status_for_project(
     dbs: &crate::db::DbState,
     project_id: &str,
@@ -960,11 +846,6 @@ pub async fn thread_status_for_project(
     thread_status_indicators(&db, &dbs.local, project_id).await
 }
 
-/// Every thread row of a project, from stored facts only: the thread list
-/// with each one's stored unread count, the live jobs under them
-/// (`idx_jobs_sidebar_live`), and the pending tenets and requests. Four
-/// indexed reads, plus the request census's thread-URI lookup; none derives
-/// a state from turns, prompts, permissions or events.
 pub async fn thread_status_indicators(
     db: &LocalDb,
     private_db: &LocalDb,
@@ -998,10 +879,6 @@ pub async fn thread_status_indicators(
     Ok(rows)
 }
 
-/// Request authority stays private even when the threads being projected live
-/// in a team replica. Each contribution names its owning thread at filing;
-/// count each open card once per owner rather than once per rationale or
-/// member identity.
 async fn thread_pending_request_counts(
     db: &LocalDb,
     private_db: &LocalDb,
@@ -1053,43 +930,18 @@ async fn thread_pending_request_counts(
     .map_err(CairnError::Storage)
 }
 
-/// Everything one thread row shows about itself beyond its name: whether work is
-/// happening under it right now, how many of its tenets await the operator's
-/// verdict, and how much of its transcript this operator has not seen. They are
-/// rendered as mutually exclusive trailing states, but they are computed
-/// independently and all travel on one row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStatusIndicator {
     thread_id: String,
-    /// Rolled up across every job the thread owns with
-    /// `AwaitingInput > Running > Idle` precedence, so a thread reads as live
-    /// while either its own session or a task it delegated is working.
     activity: NodeActivity,
-    /// Awaiting input on ordinary questions alone: a job of this thread has an
-    /// open question and none has an open permission. A child thread's
-    /// questions go to its parent (tenet 1510), so on a child this is waiting
-    /// on the parent; a permission prompt is the operator's wherever it is.
     awaiting_question: bool,
-    /// Eligible transcript entries after this operator's acknowledged watermark,
-    /// saturating at [`UNREAD_COUNT_CAP`] so the query cost never scales with how
-    /// long a thread has gone unread. The renderer shows `99+` at the cap.
     unread_count: i64,
-    /// The newest eligible rowid `unread_count` was computed against. A client
-    /// that decides the operator has read this thread hands this back to
-    /// `mark_thread_viewed`, so the marker advances to exactly the position the
-    /// count described rather than to whatever is newest when the write lands.
     latest_event_rowid: i64,
-    /// This thread's tenets still awaiting the operator's verdict (status
-    /// `proposed`). Work filed behind a tenet is held on exactly these, so a
-    /// nonzero count is the operator's own blocker and outranks the unread count.
     pending_tenet_count: i64,
-    /// Distinct open operator-request cohorts contributed by this thread.
     pending_request_count: i64,
 }
 
-/// A job's sidebar activity from its stored rank
-/// ([`cairn_db::stored_status::jobs::SIDEBAR_ACTIVITY_RANK_SQL`]).
 fn activity_of_rank(rank: i64) -> NodeActivity {
     match rank {
         2 => NodeActivity::AwaitingInput,
@@ -1098,10 +950,6 @@ fn activity_of_rank(rank: i64) -> NodeActivity {
     }
 }
 
-/// Each thread's activity, rolled up over its live jobs, with
-/// `AwaitingInput > Running > Idle` precedence, so a thread reads as live
-/// while its own session or a task it delegated works. A thread with no live
-/// job is absent (idle).
 fn thread_live_activity_sql() -> String {
     use cairn_db::stored_status::jobs::{SIDEBAR_ACTIVITY_RANK_SQL, SIDEBAR_LIVE_SQL};
     format!(
@@ -1114,8 +962,6 @@ fn thread_live_activity_sql() -> String {
     )
 }
 
-/// One thread's live jobs, rolled up: its activity, and which kinds of
-/// request hold it waiting.
 #[derive(Debug, Clone, Copy)]
 struct ThreadLiveActivity {
     activity: NodeActivity,
@@ -1158,70 +1004,16 @@ async fn thread_live_activity(
     .map_err(CairnError::from)
 }
 
-// ============================================================================
-// Per-thread unread transcript counts
-// ============================================================================
-
-/// The most a thread row will ever report. The badge renders exact values through
-/// 99 and `99+` at or above this, so counting past it buys nothing and costs a
-/// scan proportional to how long the operator ignored the thread. Saturating here
-/// is what makes the rollup's cost independent of transcript size.
+// WHY: the badge renders `99+` at this value, so the cap matches the renderer's threshold.
 const UNREAD_COUNT_CAP: i64 = 100;
 
-/// What counts as one unread transcript entry, spelled once.
-///
-/// A row in `events` is by definition durable — the live `assistant:streaming`
-/// placeholder is synthesized from `message_streams` at read time and never
-/// stored — so durability needs no clause. What does need saying is that only
-/// TOP-LEVEL entries count: a sub-agent's transcript is nested under the tool use
-/// that spawned it (`parent_tool_use_id`), and a delegated task producing four
-/// hundred events must not read as four hundred things the operator missed in the
-/// parent thread. The task's outcome reaches the thread as its own top-level
-/// entry when the session records it.
-///
-/// Bound to the alias `e`, and used for BOTH the count and the watermark that
-/// clears it, so "what is unread" and "what marking viewed consumes" cannot drift.
 #[cfg(any(test, feature = "test-utils"))]
 const UNREAD_EVENT_SHAPE: &str = "e.parent_tool_use_id IS NULL";
 
-/// The one selector behind every thread's unread count.
-///
-/// A thread's transcript is its reserved session job's, and a job's whole session
-/// rotation lineage hangs off `sessions.job_id` — a cold-resume or model switch
-/// mints a successor session under the SAME job — so joining through it follows
-/// rotation without walking `parent_session_id` by hand. The watermark is a global
-/// `events.rowid`, which is also the cursor the transcript delta walks, so the
-/// sidebar's notion of "new" and the pane's are the same number.
-///
-/// # Why both halves walk one session backwards
-///
-/// Both facts this returns are about the NEWEST end of a transcript, and the only
-/// way to reach that end cheaply is to walk the index down from it. Turso does not
-/// use a rowid range as an index seek bound, so the obvious spellings — `WHERE
-/// e.rowid > watermark ... LIMIT n`, and `MAX(e.rowid)` — both read every entry
-/// the session ever recorded and filter afterwards. Measured over 30 threads of
-/// 1,000 entries each, that is 69.6 ms for the `MAX` alone; the descending walk
-/// below answers the same question in 0.34 ms, and stays there as transcripts grow.
-///
-/// The ordering has to live inside a per-session correlated subquery. Hoisting it
-/// above the `sessions` join makes Turso materialize a sorter over every session's
-/// entries (measured: 126 ms), which is worse than what it replaced.
-///
-/// # Why counting the newest CAP entries is the same answer
-///
-/// Unread entries are by definition the newest ones — the watermark only ever
-/// moves forward — so every entry above it lies within the newest
-/// [`UNREAD_COUNT_CAP`] of its session unless there are more than `CAP` of them,
-/// in which case the count saturates anyway. Taking the newest `CAP` and counting
-/// those above the watermark is therefore identical to counting everything above
-/// the watermark and capping, but it reads a bounded number of index entries
-/// whether the operator is caught up or a month behind.
-///
-/// The per-session counts are summed rather than capped individually: the cap
-/// belongs to the thread's total, and [`thread_unread_counts`] applies it once.
-///
-/// Kept as the oracle the stored count (`stored_status::threads`) is tested
-/// against; nothing reads it in production.
+// WHY: Turso ignores a rowid range as a seek bound, and hoisting the ordering above the
+// sessions join materializes a sorter, so each session's newest entries are reached by
+// ordering down its index inside a correlated subquery. Per-session counts are summed, not
+// capped, because the cap applies to the thread total.
 #[cfg(any(test, feature = "test-utils"))]
 fn thread_unread_rows_sql() -> String {
     format!(
@@ -1266,34 +1058,18 @@ fn thread_unread_rows_sql() -> String {
     )
 }
 
-/// Each thread's stored unread count (`cairn_db::stored_status::threads`)
-/// and the rowid it was counted against, which is the newest entry, or the
-/// acknowledged position when the thread has none.
 const THREAD_UNREAD_STORED_SQL: &str = "SELECT t.id, rp.unread_count,
         MAX(COALESCE(rp.latest_event_rowid, 0), COALESCE(rp.acknowledged_event_rowid, 0))
    FROM threads t
    LEFT JOIN thread_read_positions rp ON rp.thread_id = t.id
   WHERE t.project_id = ?1";
 
-/// One thread's unread facts: how many entries are waiting, and the exact rowid
-/// that number was computed against.
-///
-/// The rowid travels with the count because marking viewed acknowledges it.
-/// Without it the client could only say "clear this thread", and the backend
-/// would have to re-read its own newest row at command time — which is strictly
-/// later than the moment the operator was shown a count, so it would routinely
-/// consume entries the client had never been told about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ThreadUnread {
     pub count: i64,
     pub latest_event_rowid: i64,
 }
 
-/// Batched, project-scoped unread transcript counts, one entry per thread.
-///
-/// A thread with no session job, no events, or no read position is present with
-/// an explicit zero rather than missing: the caller renders "nothing unread",
-/// which is a different statement from "unknown".
 pub async fn thread_unread_counts(
     db: &LocalDb,
     project_id: &str,
@@ -1310,13 +1086,6 @@ pub async fn thread_unread_counts(
                 let thread_id = row.text(0)?;
                 let count = row.opt_i64(1)?.unwrap_or(0);
                 let latest_event_rowid = row.opt_i64(2)?.unwrap_or(0);
-                // A malformed thread with two session-shaped jobs would produce
-                // two rows; the larger of each is the honest answer rather than
-                // whichever arrived last.
-                //
-                // Saturation happens here, once, over the summed per-session
-                // counts the statement returns. The SQL's per-session `LIMIT` is
-                // what bounds the SCAN; this is what bounds the ANSWER.
                 let entry = by_thread.entry(thread_id).or_default();
                 entry.count = entry.count.max(count).min(UNREAD_COUNT_CAP);
                 entry.latest_event_rowid = entry.latest_event_rowid.max(latest_event_rowid);
@@ -1328,21 +1097,11 @@ pub async fn thread_unread_counts(
     .map_err(CairnError::from)
 }
 
-// ============================================================================
-// Per-thread pending tenets
-// ============================================================================
-
-/// The one selector behind every thread's pending-tenet count: one grouped read
-/// of the project's `proposed` tenets, seeked by project through an index, rather
-/// than a lookup per thread row. A project holds tens of tenets, so filtering
-/// status after the project seek costs nothing a sidebar can feel.
 const THREAD_PENDING_TENETS_SQL: &str = "SELECT tn.proposing_thread_id, COUNT(*)
    FROM tenets tn
   WHERE tn.project_id = ?1 AND tn.status = 'proposed'
   GROUP BY tn.proposing_thread_id";
 
-/// How many proposals each thread in a project has awaiting a verdict. A thread
-/// with none is absent from the map; the snapshot reads that as zero.
 pub async fn thread_pending_tenet_counts(
     db: &LocalDb,
     project_id: &str,
@@ -1365,26 +1124,8 @@ pub async fn thread_pending_tenet_counts(
     .map_err(CairnError::from)
 }
 
-/// Advance one thread's read watermark to the newest entry the SERVER can see.
-///
-/// `through_rowid` is the client ACKNOWLEDGING a position it was shown: the
-/// `latest_event_rowid` that travelled with the count it acted on. It is not a
-/// claim the backend trusts — the statement clamps it to the thread's own newest
-/// eligible entry, so it can never address another thread's transcript or a row
-/// that does not exist, and the update takes `MAX(existing, acknowledged)`, so a
-/// stale or concurrent pane cannot walk the marker backwards.
-///
-/// It is REQUIRED, deliberately. There is no caller that can truthfully report
-/// content viewed without knowing which content it displayed, and letting the
-/// backend fall back to "whatever is newest right now" would make consuming
-/// unseen entries a representable, accepted state again: re-reading at write time
-/// is strictly later than the moment the operator was shown a count, so an entry
-/// arriving in between would be swallowed without ever having been offered. A
-/// thread with no transcript reports position 0, so every caller has an honest
-/// value to pass.
-///
-/// Returns whether the watermark actually moved, which is what tells the caller a
-/// projection refresh is worth emitting.
+// WHY: through_rowid has no default: falling back to the newest row at write time would mark
+// read entries the operator was never shown.
 pub async fn mark_thread_viewed(
     db: &LocalDb,
     thread_id: &str,
@@ -1409,14 +1150,6 @@ pub async fn mark_thread_viewed(
     .map_err(CairnError::from)
 }
 
-// ============================================================================
-// Issue-level status indicators (project sidebar status dots)
-// ============================================================================
-
-/// Which agent is live on one of an issue's jobs. The consumer renders the
-/// agent's icon, so the config id plus the node name is all it needs here.
-/// `activity` is this single job's classification (`derive_node_activity`); the
-/// issue's rolled-up activity lives on `IssueStatusIndicator`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueAgentRef {
@@ -1424,22 +1157,14 @@ pub struct IssueAgentRef {
     node_name: Option<String>,
     agent_config_id: Option<String>,
     activity: NodeActivity,
-    /// Timestamp of the head turn that produced this activity. Consumers use it
-    /// to choose the most recently active agent when several jobs are live.
     activity_updated_at: i64,
 }
 
-/// The cached pull-request facts for an issue's current execution, mirrored
-/// straight from the owning `merge_requests` row: the Cairn-owned `status`
-/// (open/merged/closed) plus the last-synced GitHub columns. These are exactly
-/// the fields `merge_requests::queries::PR_COLUMNS` caches; nothing here is
-/// fetched live.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssuePrIndicator {
     pr_number: Option<i64>,
     pr_url: Option<String>,
-    /// Cairn-owned lifecycle: `open` | `merged` | `closed`.
     status: String,
     github_state: Option<String>,
     review_decision: Option<String>,
@@ -1448,33 +1173,17 @@ pub struct IssuePrIndicator {
     is_local: bool,
 }
 
-/// Live status rollup for one in-progress (active/waiting) issue — the unit the
-/// project sidebar renders per issue row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueStatusIndicator {
     issue_id: String,
-    /// Rolled up across the issue's current-execution jobs with
-    /// `AwaitingInput > Running > Idle` precedence: awaiting-input is the
-    /// actionable state, so it wins over a merely-running sibling job.
     activity: NodeActivity,
-    /// The live (non-idle) jobs' agents, so the sidebar can show which agent is
-    /// working. Empty when the issue is idle.
     agents: Vec<IssueAgentRef>,
-    /// The issue's current pull request, if any.
     pr: Option<IssuePrIndicator>,
-    /// Whether a current-execution job's turn-end check attempt is in flight
-    /// (`jobs.turn_end_attempt_state`).
     checks_running: bool,
-    /// Whether a latest non-PR artifact version is awaiting human confirmation.
-    /// This deliberately excludes `create-pr`: open PR attention is represented
-    /// by `pr`, not by the generic artifact-review glyph.
     artifact_waiting: bool,
 }
 
-/// Every live issue of a project with what its canonical execution stores:
-/// the waiting-artifact count and its current pull request's row, by primary
-/// key.
 const ISSUE_ROWS_SQL: &str = "SELECT i.id, e.awaiting_artifacts,
         m.id, m.github_pr_number, m.github_pr_url, m.status, m.github_state,
         m.github_review, m.github_mergeable, m.checks_status, m.is_local
@@ -1483,9 +1192,6 @@ const ISSUE_ROWS_SQL: &str = "SELECT i.id, e.awaiting_artifacts,
    LEFT JOIN merge_requests m ON m.id = e.current_pr_id
   WHERE i.project_id = ?1 AND i.status IN ('active', 'waiting')";
 
-/// The live jobs of a project's canonical executions
-/// (`idx_jobs_sidebar_live`), each with its activity rank, whether its
-/// turn-end checks run, and when its head turn last moved.
 fn issue_live_jobs_sql() -> String {
     use cairn_db::stored_status::jobs::{
         SIDEBAR_ACTIVITY_RANK_SQL, SIDEBAR_CHECKS_RUNNING_SQL, SIDEBAR_LIVE_SQL,
@@ -1500,7 +1206,6 @@ fn issue_live_jobs_sql() -> String {
     )
 }
 
-/// One project's issue rows, read from its owning database.
 pub async fn issue_status_for_project(
     dbs: &crate::db::DbState,
     project_id: &str,
@@ -1511,11 +1216,6 @@ pub async fn issue_status_for_project(
     issue_status_indicators(&db, project_id).await
 }
 
-/// Every live (active or waiting) issue's sidebar row, from stored facts
-/// only, in two indexed statements: the issues with their canonical
-/// execution and its pull request, and the live jobs under canonical
-/// executions. An issue's current execution is its canonical lineage, not its
-/// highest seq; nothing here reads turns, prompts, permissions or artifacts.
 pub async fn issue_status_indicators(
     db: &LocalDb,
     project_id: &str,
@@ -1598,7 +1298,6 @@ pub async fn issue_status_indicators(
     .map_err(CairnError::from)
 }
 
-/// Whether `node_id`'s only context edge feeds an action node.
 fn has_single_downstream_action(recipe: &RecipeSnapshot, node_id: &str) -> bool {
     let node_map: HashMap<&str, &RecipeNode> = recipe
         .nodes
@@ -1622,15 +1321,11 @@ fn has_single_downstream_action(recipe: &RecipeSnapshot, node_id: &str) -> bool 
         .unwrap_or(false)
 }
 
-/// The derivations the stored sidebar reads replaced, kept as the oracle the
-/// stored values are tested against. Nothing reads them in production.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod sidebar_oracle {
     use super::*;
     use std::collections::BTreeMap;
 
-    /// Every job of every thread, with the three facts the thread's activity
-    /// used to be derived from at read time.
     const THREAD_STATUS_ROWS_SQL: &str = concat!(
         "SELECT
             t.id,
@@ -1657,7 +1352,6 @@ pub mod sidebar_oracle {
       WHERE t.project_id = ?1"
     );
 
-    /// `AwaitingInput > Running > Idle`.
     pub(crate) fn rollup(activities: impl IntoIterator<Item = NodeActivity>) -> NodeActivity {
         let mut rolled = NodeActivity::Idle;
         for activity in activities {
@@ -1670,7 +1364,6 @@ pub mod sidebar_oracle {
         rolled
     }
 
-    /// A project's thread rows as they were derived at read time.
     pub(crate) async fn thread_status(
         db: &LocalDb,
         private_db: &LocalDb,
@@ -1681,8 +1374,6 @@ pub mod sidebar_oracle {
             .read(|conn| {
                 let project = project.clone();
                 Box::pin(async move {
-                    // Each thread's activity, and whether any job holds an open
-                    // question or an open permission.
                     let mut activity: BTreeMap<String, (NodeActivity, bool, bool)> =
                         BTreeMap::new();
                     let mut rows = conn
@@ -1740,8 +1431,6 @@ pub mod sidebar_oracle {
             .collect()
     }
 
-    /// Every job of each live issue's highest-seq execution with the three
-    /// facts its activity was derived from, and when its current turn moved.
     const ISSUE_STATUS_JOB_ROWS_SQL: &str = concat!(
         "SELECT
         i.id AS issue_id,
@@ -1782,8 +1471,6 @@ pub mod sidebar_oracle {
        )"
     );
 
-    /// The pull requests of each live issue's highest-seq execution, open
-    /// first, then the most recently updated.
     const ISSUE_STATUS_PR_ROWS_SQL: &str = "WITH current_jobs AS (
         SELECT i.id AS issue_id, j.id AS job_id
           FROM issues i
@@ -1813,8 +1500,6 @@ pub mod sidebar_oracle {
               CASE status WHEN 'open' THEN 0 ELSE 1 END,
               updated_at DESC";
 
-    /// Live issues whose highest-seq execution has a chain ending in an
-    /// unconfirmed, non-create-pr artifact version.
     const ISSUE_STATUS_ARTIFACT_SQL: &str = "SELECT DISTINCT i.id
        FROM issues i
        JOIN jobs j ON j.issue_id = i.id
@@ -1836,11 +1521,6 @@ pub mod sidebar_oracle {
                AND newer.version > a.version
         )";
 
-    /// A project's issue rows as they were derived at read time, with
-    /// `checks_running` from each current job's attempt state (where the
-    /// in-memory decoration used to put it). Agents carry no timestamp: the
-    /// old one was the current turn's `updated_at`, the stored one is when
-    /// the head turn last moved, and only their order is shown.
     pub(crate) async fn issue_status(db: &LocalDb, project_id: &str) -> Vec<IssueStatusIndicator> {
         let project = project_id.to_string();
         db.read(|conn| {
@@ -1928,8 +1608,6 @@ pub mod sidebar_oracle {
         .unwrap()
     }
 
-    /// An issue row with its agents' timestamps dropped and the agents in
-    /// job order, for comparison.
     pub(crate) fn without_times(mut indicator: IssueStatusIndicator) -> IssueStatusIndicator {
         for agent in &mut indicator.agents {
             agent.activity_updated_at = 0;
@@ -1938,7 +1616,6 @@ pub mod sidebar_oracle {
         indicator
     }
 
-    /// The stored issue rows, timestamps dropped.
     pub(crate) async fn stored_issue_status(
         db: &LocalDb,
         project_id: &str,
@@ -1951,9 +1628,6 @@ pub mod sidebar_oracle {
             .collect()
     }
 
-    /// The stored issue rows equal what the oracle derives, or the test fails
-    /// naming `step`. The oracle's highest-seq execution and the stored
-    /// canonical one are the same execution in every walk that calls this.
     pub async fn assert_issue_status_is_derived(db: &LocalDb, project_id: &str, step: &str) {
         assert_eq!(
             stored_issue_status(db, project_id).await,
@@ -1962,8 +1636,6 @@ pub mod sidebar_oracle {
         );
     }
 
-    /// The stored thread rows equal what the oracle derives, or the test
-    /// fails naming `step`.
     pub async fn assert_thread_status_is_derived(db: &LocalDb, project_id: &str, step: &str) {
         let stored = thread_status_indicators(db, db, project_id).await.unwrap();
         let derived = thread_status(db, db, project_id).await;
@@ -2005,9 +1677,6 @@ mod tests {
 
     #[test]
     fn awaiting_input_on_pending_prompt_regardless_of_turn_state() {
-        // A prompt wait yields the head turn, so awaiting-input must win even when
-        // the head turn reads `yielded` (the durable-wait case) — not just while
-        // it is still `running` (the inline-wait window).
         assert_eq!(
             derive_node_activity(Some("yielded"), true, false),
             NodeActivity::AwaitingInput
@@ -2066,7 +1735,6 @@ mod tests {
         assert_eq!(head.sequence, 2);
         assert_eq!(head.state, cairn_db::models::TurnState::Running);
 
-        // Without a pointer, recency still outranks session-local sequence.
         db.execute(
             "UPDATE jobs SET current_turn_id = NULL WHERE id = 'j-run'",
             (),
@@ -2081,7 +1749,6 @@ mod tests {
                 .id,
             "running-head"
         );
-        // An explicit pointer wins over recency.
         db.execute(
             "UPDATE jobs SET current_turn_id = 'old-head' WHERE id = 'j-run'",
             (),
@@ -2105,8 +1772,6 @@ mod tests {
             .unwrap()
             .is_none());
     }
-
-    // ── Per-thread unread transcript counts ────────────────────────────────
 
     #[test]
     fn the_tab_rule() {
@@ -2132,12 +1797,6 @@ mod tests {
         );
     }
 
-    // ── Per-thread unread transcript counts ────────────────────────────────
-
-    /// One project with a thread per case, each job's stored facts written
-    /// directly: the read's precedence and cap, not the writers, are what
-    /// this pins (the writers are held to the oracle in
-    /// `notifications::stored_tests`).
     async fn stored_threads_fixture() -> LocalDb {
         let db = test_db().await;
         db.execute_script(
@@ -2177,12 +1836,6 @@ mod tests {
         db
     }
 
-    /// Awaiting input beats running beats idle across a thread's jobs; an owed
-    /// resume is running; checks alone are not; a thread with no live job is
-    /// idle; the unread count is capped at read and its rowid is never behind
-    /// the acknowledged one. Awaiting on questions alone is told apart from
-    /// awaiting with a permission open, which is the operator's.
-    /// The third column is `awaiting_question`.
     #[tokio::test]
     async fn a_thread_row_is_its_live_jobs_stored_facts_by_precedence() {
         let db = stored_threads_fixture().await;
@@ -2220,8 +1873,6 @@ mod tests {
             ]
         );
 
-        // The read-time oracle, given the pending permission row the stored
-        // counter stands for, agrees: a permission alone is not a question.
         db.execute_script(
             "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at, start_mode)
                VALUES ('r-permission', 'p', 'j-permission', 'live', 1, 1, 'resume');
@@ -2241,9 +1892,6 @@ mod tests {
         );
     }
 
-    /// The activity read seeks the partial index by project, and the whole
-    /// read is its four indexed statements plus the request census's thread
-    /// lookup, whatever the transcripts hold.
     #[tokio::test]
     async fn the_thread_read_seeks_the_live_index_in_five_statements() {
         let db = stored_threads_fixture().await;
@@ -2264,9 +1912,6 @@ mod tests {
         assert_eq!(db.read_statement_count() - before, 5);
     }
 
-    /// A head-turn write announces the thread rollup for a thread's job and
-    /// the issue rollup for an issue's, on commit, and nothing when it changes
-    /// nothing.
     #[tokio::test]
     async fn a_head_turn_write_announces_the_rollups_its_job_feeds() {
         use cairn_db::stored_status::{jobs, projection, take_delivered_on_this_thread};
@@ -2311,27 +1956,8 @@ mod tests {
             .unwrap_or(-1)
     }
 
-    // ── Issue-level (project-scoped) status indicators ──────────────────────
-
-    // ========================================================================
-    // Cost of the sidebar census at production scale
-    // ========================================================================
-
-    /// Seed one project shaped like a long-lived workspace: a few dozen threads
-    /// with real transcripts behind them, and an order of magnitude more
-    /// issue-node jobs whose writes must not be able to move a thread row.
-    ///
-    /// The proportions come from the sample in CAIRN-4331 (32 threads / 15,119
-    /// jobs / 1.5M events, of which ~45k are top-level thread-session entries),
-    /// scaled down to keep the seed under a few seconds while preserving the one
-    /// property that drives cost: transcript length per thread.
-    /// `caught_up` decides which side of the watermark the transcript sits on.
-    /// It is the whole difference between the two cost regimes: a thread the
-    /// operator has read has NOTHING above its watermark, so a count that filters
-    /// on the watermark finds no match and never terminates early, while a thread
-    /// nobody has opened satisfies the filter immediately. Production is mostly
-    /// the first kind, so a benchmark that only seeds the second measures the
-    /// easy case and reports a win that does not exist.
+    // WHY: a caught-up thread has nothing above its watermark, so a watermark filter never stops
+    // early; production is mostly caught up, so both regimes are seeded.
     async fn census_fixture_read(
         threads: usize,
         events_per_thread: usize,
@@ -2405,9 +2031,6 @@ mod tests {
         db
     }
 
-    /// Seed in-progress issues alongside the threads, each with a current
-    /// execution and a handful of jobs under it. The issue rollup's cost tracks
-    /// this, not transcript length: it reads no events at all.
     async fn seed_issues(db: &LocalDb, issues: usize, jobs_per_issue: usize) {
         db.write(move |conn| {
             Box::pin(async move {
@@ -2447,8 +2070,6 @@ mod tests {
         .unwrap();
     }
 
-    /// An issue whose canonical execution is seq 1 and whose seq 2 is a
-    /// gated next attempt: each execution has a live job and a pull request.
     async fn two_lineages_fixture() -> LocalDb {
         let db = test_db().await;
         db.execute_script(
@@ -2488,10 +2109,6 @@ mod tests {
         db
     }
 
-    /// An issue's current execution is its canonical lineage: a higher-seq
-    /// execution off it (a gated next attempt) does not take over the row's
-    /// activity, agents or pull request, though the old highest-seq
-    /// derivation would hand them all to it.
     #[tokio::test]
     async fn a_higher_seq_execution_off_the_canonical_lineage_does_not_take_over_the_issue() {
         use super::sidebar_oracle::{issue_status, stored_issue_status};
@@ -2520,8 +2137,6 @@ mod tests {
         );
         assert_ne!(stored, derived);
 
-        // The next attempt starts: it becomes the canonical lineage, and the
-        // row follows it with no write but the lineage's own.
         db.execute_script(
             "UPDATE executions SET lifecycle = 'superseded' WHERE id = 'e1';
              UPDATE executions SET lifecycle = 'canonical' WHERE id = 'e2';",
@@ -2534,9 +2149,6 @@ mod tests {
         );
     }
 
-    /// The issue read is two statements, each on its index: issues by
-    /// project and status, and the live jobs through the sidebar's partial
-    /// index.
     #[tokio::test]
     async fn the_issue_read_seeks_its_indexes_in_two_statements() {
         let db = two_lineages_fixture().await;
@@ -2564,8 +2176,6 @@ mod tests {
         assert_eq!(db.read_statement_count() - before, 2);
     }
 
-    /// A pull request opened by a PR action run under a job belongs to that
-    /// job's execution, and the most recently opened one is the row's.
     #[tokio::test]
     async fn the_row_shows_its_canonical_executions_most_recently_opened_pull_request() {
         let db = two_lineages_fixture().await;
@@ -2594,29 +2204,16 @@ mod tests {
         assert_eq!(rows[0].pr.as_ref().and_then(|pr| pr.pr_number), Some(33));
     }
 
-    /// What the sidebar census costs, printed rather than asserted.
-    ///
-    /// Ignored by default: it is a measurement, and a wall-clock threshold in CI
-    /// would be a flake. Run it deliberately when changing either rollup's SQL or
-    /// its indexes:
-    ///
-    /// ```text
-    /// cargo test -p cairn-core --features test-utils --lib census_cost -- --ignored --nocapture
-    /// ```
-    ///
-    /// The property it exists to expose is SHAPE, not absolute milliseconds:
-    /// doubling `events_per_thread` must not double the reported cost. A rollup
-    /// whose cost tracks transcript length is one that re-reads the whole
-    /// transcript per sidebar poll, which is the defect CAIRN-4331 fixed.
     #[tokio::test]
-    #[ignore = "measurement, not an assertion; run with --ignored --nocapture"]
+    #[ignore = "measurement, not an assertion; wall-clock thresholds flake in CI; run with --ignored --nocapture"]
     async fn census_cost_at_production_scale() {
         for caught_up in [true, false] {
             for events_per_thread in [500usize, 1000, 2000] {
                 let db = census_fixture_read(30, events_per_thread, caught_up).await;
-                // One untimed pass so the comparison is between warm page caches.
-                thread_live_activity(&db, "p").await.unwrap();
-                thread_unread_counts(&db, "p").await.unwrap();
+                let _warm_page_cache = (
+                    thread_live_activity(&db, "p").await.unwrap(),
+                    thread_unread_counts(&db, "p").await.unwrap(),
+                );
 
                 let started = std::time::Instant::now();
                 for _ in 0..5 {
@@ -2637,9 +2234,6 @@ mod tests {
             }
         }
 
-        // The issue rollup, whose cost tracks in-progress issues rather than
-        // transcript length. This number is what one rebuild costs outright,
-        // before the floor bounds how often it is paid.
         for issues in [25usize, 50, 100] {
             let db = census_fixture_read(4, 200, true).await;
             seed_issues(&db, issues, 3).await;
@@ -2656,12 +2250,6 @@ mod tests {
         }
     }
 
-    // ── Live-agent census ──────────────────────────────────────────────────
-
-    /// A thread with four live agents (a running session, a task under it, one
-    /// awaiting a question on a yielded turn, one awaiting a permission on a
-    /// complete turn) beside `history` finished jobs, each with resolved turns,
-    /// an answered prompt, a withdrawn prompt and a resolved permission.
     async fn census_fixture(history: usize) -> LocalDb {
         let db = test_db().await;
         db.execute_script(
@@ -2751,11 +2339,6 @@ mod tests {
             .collect()
     }
 
-    /// Every table access is a seek bounded by the live set: live turns through
-    /// `idx_turns_live`, open prompts through `idx_prompts_open`, pending
-    /// permissions through the status index, and everything else by primary
-    /// key. The only scans left are of the materialized live-set CTEs and the
-    /// bound project list, so the census's cost does not grow with history.
     #[tokio::test]
     async fn the_census_seeks_only_the_live_set() {
         let db = test_db().await;
@@ -2798,10 +2381,8 @@ mod tests {
         }
     }
 
-    /// A row that leaves the live set leaves its partial index too. The live-turn
-    /// branch reads `idx_turns_live` alone, so a stale entry would report a
-    /// finished agent as live with no table read to contradict it. Each update
-    /// is applied to an indexed and an index-free database, which must agree.
+    // WHY: the live-turn branch reads idx_turns_live alone, so a stale index entry would report a
+    // finished agent as live with no table read to contradict it.
     #[tokio::test]
     async fn rows_leaving_and_reentering_the_live_set_move_the_census() {
         let indexed = census_fixture(0).await;
@@ -2880,8 +2461,6 @@ mod tests {
         assert_eq!(activity[0]["activity"], "awaitingInput", "{activity:#?}");
     }
 
-    /// Resolved history beside the live set changes no census row, and neither
-    /// does dropping the live-set indexes: the plan is the only thing they move.
     #[tokio::test]
     async fn resolved_history_and_the_live_indexes_leave_the_census_unchanged() {
         let live_only = census(&census_fixture(0).await).await;

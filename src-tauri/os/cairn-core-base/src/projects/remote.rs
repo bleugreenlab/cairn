@@ -105,7 +105,6 @@ fn normalize_full_name_from_url(url: &str) -> Result<String, CairnError> {
     normalize_full_name(&format!("{owner}/{repo}"))
 }
 
-/// Extract owner and repo from a GitHub URL or repo path.
 pub fn parse_repo_from_url(url: &str) -> Result<(String, String), String> {
     let url = url.trim_end_matches(".git");
 

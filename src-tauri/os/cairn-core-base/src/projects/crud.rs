@@ -8,10 +8,6 @@ use cairn_db::{db_records::DbProject, error::CairnError, models::CreateProject};
 use crate::services::Clock;
 use crate::storage::{DbError, LocalDb, RowExt};
 
-/// The single repository answer for project-scoped Git and GitHub operations.
-///
-/// Portable project metadata comes from the owning database, while the checkout
-/// path is resolved through this machine's private route overlay for team projects.
 pub struct ProjectRepository {
     pub db: Arc<LocalDb>,
     pub project_id: String,
@@ -80,11 +76,8 @@ fn validate_project_checkout(path: &Path, config_dir: &Path) -> Result<(), Cairn
     Ok(())
 }
 
-/// Whether a canonical path lies in storage Cairn reclaims: this install's
-/// scratch, build slots, or executions, or any executor's `build-slots` tree.
-/// Executor homes are configurable, so the last arm matches the directory name
-/// anywhere rather than a known root. That includes a cell's own scratch, which
-/// is where every writable path of a test run on a remote cell lives.
+// WHY: executor homes are configurable, so build-slots is matched at any depth, which includes a
+// remote cell's scratch where a test run's writable paths live.
 fn is_disposable_execution_storage(canonical: &Path, config: &Path) -> bool {
     canonical.starts_with(config.join("scratch"))
         || canonical.starts_with(config.join("build-slots"))
@@ -117,8 +110,6 @@ pub async fn create_db_with_default_branch(
     let name = input.name.clone();
     let key = input.key.clone();
     let repo_path = input.repo_path.clone();
-    // Repository identity is its own durable column even though Cairn's current
-    // one-repository-per-project creation flow initially assigns the project UUID.
     let repository_id = id.clone();
     let default_branch = default_branch.to_string();
     let (upstream_full_name, upstream_default_branch) = match &input.upstream {
@@ -172,12 +163,10 @@ pub async fn create_db_with_default_branch(
     })
 }
 
-/// Resolve the database that owns the project with this `id`.
 pub async fn owning_db(dbs: &crate::db::DbState, _id: &str) -> Result<Arc<LocalDb>, CairnError> {
     Ok(dbs.local.clone())
 }
 
-/// Resolve a project's effective local repository path and key by id.
 pub async fn resolve_local_repo_path_and_key(
     dbs: &crate::db::DbState,
     project_id: &str,
@@ -215,11 +204,6 @@ pub async fn set_remote_url_db(db: &LocalDb, id: &str, remote_url: &str) -> Resu
     Ok(())
 }
 
-/// Build the canonical `DbProject` SELECT for whichever schema this DB carries.
-/// The private database roots projects at `workspace_id`; a team replica
-/// re-roots them at `team_id` (CAIRN-2129). Aliasing `team_id AS workspace_id`
-/// lets the single `db_project_from_row` decoder serve both, so a team project
-/// surfaces with its team id in the `workspace_id` slot.
 fn projects_select(_db: &LocalDb, tail: &str) -> String {
     format!(
         "SELECT id, workspace_id, name, key, repo_path, context, docs_enabled,
@@ -271,9 +255,8 @@ pub async fn seed_workspace_project_db(
 ) -> Result<(), CairnError> {
     let now = clock.now() as i32;
     let repo_path = repo_path.to_string_lossy().to_string();
-    // This boot singleton represents the workspace library itself, not a
-    // local-folder add. Keep its existing home-backed InTree semantics; boot
-    // has no authenticated creator to author a project configuration store.
+    // WHY: boot has no authenticated principal to author a project configuration store, so this
+    // workspace-library row keeps its home-backed InTree semantics.
     db.write(|conn| {
         let repo_path = repo_path.clone();
         Box::pin(async move {
@@ -295,10 +278,6 @@ pub async fn seed_workspace_project_db(
     Ok(())
 }
 
-/// The team's workspace `projects` row (its single `is_workspace = 1` row), if
-/// seeded. Queried against a team replica; the config resolver uses it to find
-/// the machine-local clone of the team's config home. Returns `None` before the
-/// row is seeded, so callers degrade gracefully rather than erroring.
 pub async fn team_workspace_project(team_db: &LocalDb) -> Result<Option<DbProject>, CairnError> {
     let sql = projects_select(team_db, "WHERE is_workspace = 1 LIMIT 1");
     team_db
@@ -349,10 +328,8 @@ pub async fn update_timestamp_db(
     Ok(())
 }
 
-/// Persist a default branch with no store guard. Valid only for a project no
-/// job can reference yet: the create path and test fixtures that set the row
-/// up before any work exists. Every other writer goes through
-/// the engine's store-guarded write.
+// WHY: no store guard; valid only before any job can reference the project. Every other writer
+// goes through the engine's store-guarded write.
 pub async fn seed_default_branch_db(
     db: &LocalDb,
     id: &str,
@@ -413,11 +390,6 @@ pub async fn set_hidden_db(db: &LocalDb, id: &str, hidden: bool) -> Result<(), C
     Ok(())
 }
 
-/// Turn following the recorded upstream on or off. Only
-/// the engine's upstream tracking operation calls this, because
-/// turning tracking off also forgets the store's copy of upstream. Off also
-/// withdraws the consent to sync automatically, in the same statement, so
-/// turning tracking back on never resumes merging.
 pub async fn set_upstream_tracking_db(
     db: &LocalDb,
     id: &str,
@@ -433,10 +405,6 @@ pub async fn set_upstream_tracking_db(
     Ok(())
 }
 
-/// Give or withdraw the operator's consent to syncing the default branch with
-/// upstream automatically. Only
-/// the engine's upstream auto-sync operation calls this, under the
-/// project's upstream gate, and only while tracking is on.
 pub async fn set_upstream_auto_sync_db(
     db: &LocalDb,
     id: &str,
@@ -450,9 +418,6 @@ pub async fn set_upstream_auto_sync_db(
     Ok(())
 }
 
-/// Record that upstream's default branch is now `branch`. Written only by the
-/// upstream poll, from upstream's own `HEAD`, and only while `previous` is
-/// still the recorded value.
 pub async fn set_upstream_default_branch_db(
     db: &LocalDb,
     id: &str,

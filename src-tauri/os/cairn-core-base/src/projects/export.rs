@@ -1,84 +1,3 @@
-//! Whole-project export: every row a project owns, written to a self-contained
-//! directory for offline analysis.
-//!
-//! # What "owns" means
-//!
-//! The table list is the project ownership manifest in [`super::migrate`] — the
-//! same `COPY_ORDER` entries project deletion sweeps — read as SELECTs instead of DELETEs. Deletion can leave tables to `ON DELETE
-//! CASCADE` and to foreign-key-free ledgers that die with the runner; an export
-//! cannot, so [`EXPORT_ONLY`] names the project-owned tables the sweep does not
-//! need, [`CHANNEL_KEY_ADDRESSED`] and [`EXPORT_KEYED`] the ones addressed by
-//! project key, and [`EXPORT_EXCLUDED`] what is deliberately left out and why.
-//! The `export_plan_covers_every_project_owned_table` test (a cairn-core unit
-//! test in this file, run by the default nextest profile) derives the
-//! project-owned set from the migrated schema: every table with an owner-id
-//! column, and every table a foreign-key chain ties to `projects` or to such a
-//! table. A migration that adds a project-owned table fails it until the table
-//! is planned here or excluded with a reason, rather than silently shrinking
-//! the export.
-//!
-//! # Consistency against a live project
-//!
-//! No transaction is held across the export. A read transaction left open on
-//! the live orchestrator blocks the logical-log checkpoint and keeps every row
-//! version written after it began in the heap, so an export holding one for the
-//! forty-odd minutes a large project takes would grow the orchestrator's memory
-//! with the log (tenet 1260). The export instead reads in two phases:
-//!
-//! 1. **Membership.** Before any row is fetched, every planned table's
-//!    selection runs as `SELECT rowid FROM <table> WHERE <term>`, one short
-//!    statement per term. That fixes which rows each table
-//!    will contain, all as close to one instant as the selections allow;
-//!    `tables[].selected_at_ms` records when each was taken.
-//! 2. **Pages.** Rows are then fetched in rowid order, a bounded number of
-//!    rowids per short read transaction, with the selecting term checked again.
-//!    A freed rowid can be reused by another project's insert, and the re-check
-//!    is what keeps that row out of this export. A selected row absent from its
-//!    page (deleted, or no longer the project's) is counted as `vanished`.
-//!
-//! So membership is fixed per table at its selection, each row is exported as
-//! of its page, and tables are not mutually atomic. The manifest says so and
-//! records, per table, when it was selected, when its first and last pages were
-//! read, and its longest single transaction, which is the number that says the
-//! export stayed out of the checkpoint's way.
-//!
-//! Until per-page export reads have been verified to stay short on a copy of a
-//! production database, run exports of cairn-sized projects against an APFS
-//! clone rather than the live instance (tenet 1260).
-//!
-//! # Events
-//!
-//! `events` rows are passed through the transcript reader
-//! ([`reconstruct_events_reporting`]) in bounded batches, so an archived row
-//! comes out as the plain content an agent saw rather than as its git
-//! coordinate or compressed blob, and the disclosure quarantine withholds
-//! exactly what it withholds from a transcript. A row the reader cannot fully
-//! resolve is written anyway, marked `unresolved`, with its stored form beside
-//! it, and counted in the manifest; a withheld row carries no stored form.
-//!
-//! # Archived history
-//!
-//! A resolved execution archived out of the hot table
-//! ([`crate::storage::history_pack::evict`]) keeps its `events`,
-//! `event_vibes` and `event_read_tokens` rows only in its history pack (its
-//! `tool_invocations` stay hot). After a table's hot pages, every project run of it whose
-//! catalog mapping is evicted has its section rows read from its pack and
-//! written after the hot rows. A pack's `events` row was encoded by the same
-//! functions as an exported one, so it is written as it is, less its `rowid`,
-//! once the disclosure quarantine has gated it again. A row still hot (a scope
-//! evicted but not yet drained) was already written from its page and is not
-//! written twice. A pack that cannot be fetched, does not hash to its key, or
-//! does not decode fails the export: it never writes a project that is
-//! silently missing an execution's history. The catalog itself is not
-//! exported (`EXPORT_EXCLUDED`): its rows name objects in this machine's store.
-//!
-//! # Layout
-//!
-//! `tables/<table>.jsonl` holds one row per line, column names as keys, blob
-//! values base64, every other value as stored (timestamps are not normalized;
-//! the manifest labels the units each timestamp column was observed in).
-//! `manifest.json` is written last, so its presence means the export finished.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::future::Future;
@@ -111,38 +30,26 @@ use crate::storage::{
 };
 use cairn_domain::Event;
 
-/// Version of the on-disk layout described in the module docs. Version 2
-/// replaced the single export-long snapshot with per-table membership and
-/// short-transaction pages.
 const FORMAT_VERSION: u32 = 2;
 
-/// Bytes buffered per table file before a blocking write is handed off.
 const WRITE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
-/// The database every table is read from, as the manifest names it.
 const DATABASE_LABEL: &str = "private";
 
 const fn export_only(table: &'static str, predicate: &'static str) -> TableCopySpec {
     spec(table, predicate)
 }
 
-/// The workspace label vocabulary is not project-owned, so the sweep never
-/// deletes it (`1 = 0`); an export takes the labels the project's issues carry.
+// WHY: COPY_ORDER's labels entry is `1 = 0` because the workspace label vocabulary is not
+// project-owned; the export takes the labels the project's issues carry.
 const EXPORT_LABELS: TableCopySpec = export_only(
     "labels",
     "id IN (SELECT label_id FROM issue_labels WHERE issue_id IN (SELECT id FROM issues WHERE project_id = ?1))",
 );
 
-/// Project-owned tables the ownership manifest does not list, because deletion
-/// reaches them through `ON DELETE CASCADE` or does not need them (runner-local
-/// ledgers keyed by job, run, or session id with no foreign key). Same
-/// predicate grammar as the manifest: an entry either subqueries its owning
-/// table directly or reaches it through an [`OwnerSet`], which reuses that
-/// table's own `COPY_ORDER` predicate.
 const EXPORT_ONLY: &[TableCopySpec] = &[
     export_only("issue_endorsements", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     export_only("issue_endorsement_events", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
-    // Subquerying the owning table directly.
     export_only("execution_gates", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
     export_only("ask_conditions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     export_only("placement_defaults", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
@@ -150,7 +57,6 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
     export_only("pr_resolution_attributions", "merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     export_only("write_check_waves", "project_id = ?1"),
     export_only("branch_conflict_episodes", "project_id = ?1"),
-    // Reached through an owner's ids.
     owned("authorization_events", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
     owned("runtime_admission_requests", &[owner(OwnerSet::Jobs, "request_id IN (SELECT request_id FROM prepared_ordinary_launches WHERE job_id IN {ids})"), owner(OwnerSet::Runs, "request_id IN (SELECT request_id FROM prepared_runtime_calls WHERE run_id IN {ids})")]),
     owned("thread_compaction_entries", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
@@ -161,13 +67,8 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
     owned("write_replay_ledger", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
 ];
 
-/// Tables that name the project by key, beside the channel ledgers.
 const EXPORT_KEYED: &[(&str, &str)] = &[];
 
-/// Tables the coverage test finds project-owned (by foreign-key chain or by an
-/// owner-id column) that the export deliberately leaves out.
-/// A manifest entry named here is dropped from the plan, so the sweep keeps it
-/// while the export does not.
 const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("search_source_cursors", "this install's search-index state: what its index last ingested from each source; a destination indexes from scratch"),
     ("outbound_calls", "install-local egress audit, evicted after 90 days"),
@@ -355,12 +256,9 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ),
 ];
 
-/// Where a planned table's rows are selected from and how.
 #[derive(Debug, Clone)]
 enum Selection {
-    /// An ownership-manifest entry (or an export-only one in the same grammar).
     Owned(&'static TableCopySpec),
-    /// OR'd key-addressed predicates, each binding `?1` to the project key.
     Keyed(Vec<&'static str>),
 }
 
@@ -370,7 +268,6 @@ struct PlannedTable {
     selection: Selection,
 }
 
-/// Every table the export writes, in manifest order (parents before children).
 fn export_plan() -> Result<Vec<PlannedTable>, DbError> {
     let mut plan = Vec::new();
     let excluded = |table: &str| EXPORT_EXCLUDED.iter().any(|(name, _)| *name == table);
@@ -411,7 +308,6 @@ fn export_plan() -> Result<Vec<PlannedTable>, DbError> {
     Ok(plan)
 }
 
-/// What one export wrote, for the caller's one-line answer.
 #[derive(Debug, Clone)]
 pub struct ExportReport {
     pub path: PathBuf,
@@ -419,10 +315,7 @@ pub struct ExportReport {
     pub rows: u64,
     pub bytes: u64,
     pub events: EventTally,
-    /// Tables with rows selected for the export that were gone by the time
-    /// their page was read, and how many.
     pub vanished: Vec<(String, u64)>,
-    /// The longest single read transaction the export held.
     pub longest_transaction_ms: u128,
     pub elapsed_ms: u128,
 }
@@ -449,8 +342,6 @@ impl ExportReport {
             ". Longest read transaction: {} ms",
             self.longest_transaction_ms
         ));
-        // Informational, not a warning: on a live project, rows deleted or
-        // moved between a table's selection and its page are expected.
         if !self.vanished.is_empty() {
             let total: u64 = self.vanished.iter().map(|(_, rows)| rows).sum();
             text.push_str(&format!(
@@ -467,20 +358,16 @@ impl ExportReport {
     }
 }
 
-/// Per-outcome event counts.
 #[derive(Debug, Clone, Default)]
 pub struct EventTally {
     pub rows: u64,
     pub stored: u64,
     pub restored: u64,
-    /// Restored, and verified only under an older read composition.
     pub restored_legacy: u64,
-    /// Restored completely, but matching no recorded render sha.
     pub unverified: u64,
     pub degraded: u64,
     pub undecodable: u64,
     pub withheld: u64,
-    /// Of `rows`, those read from an archived execution's history pack.
     pub packed: u64,
 }
 
@@ -518,8 +405,6 @@ impl EventTally {
     }
 }
 
-/// Describe what an export of `project_key` would write, without reading any
-/// rows or touching `destination`.
 pub async fn plan_summary(project_key: &str, destination: &Path) -> Result<String, String> {
     validate_destination(destination)?;
     let plan = export_plan().map_err(|error| error.to_string())?;
@@ -559,13 +444,7 @@ fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-/// One short pooled read, and how long its transaction ran.
-///
-/// Every read the export makes goes through one of these and ends it before
-/// the next begins, so the longest transaction the export holds is one
-/// membership statement or one page, never the export, and each is bounded
-/// like any other pooled read. `f` runs statements only and returns owned
-/// data; `#[track_caller]` so the gate names the export step that read.
+// WHY: #[track_caller] makes the read gate name the export step that read, not this helper.
 #[track_caller]
 fn short_read<'s, T: Send + 'static>(
     db: &'s LocalDb,
@@ -579,8 +458,6 @@ fn short_read<'s, T: Send + 'static>(
     async move { read.await.map_err(err)? }
 }
 
-/// The start-of-export description of the database: its schema version and
-/// how far its `events` rowids had reached.
 async fn describe(db: &LocalDb) -> Result<Json, String> {
     let described_at_ms = now_ms();
     let ((schema, events_max_rowid), _) = short_read(db, |conn| {
@@ -625,7 +502,6 @@ async fn describe(db: &LocalDb) -> Result<Json, String> {
     }))
 }
 
-/// The columns a table writes, read in a short transaction of its own.
 async fn read_columns(db: &LocalDb, table: &str) -> Result<Vec<Column>, String> {
     let table = table.to_owned();
     short_read(db, move |conn| {
@@ -635,7 +511,6 @@ async fn read_columns(db: &LocalDb, table: &str) -> Result<Vec<Column>, String> 
     .map(|(columns, _)| columns)
 }
 
-/// One table file, written in large chunks off the async worker.
 struct JsonlSink {
     writer: Option<BufWriter<File>>,
     pending: Vec<u8>,
@@ -686,8 +561,6 @@ impl JsonlSink {
     }
 }
 
-/// How timestamp-like values were observed, by magnitude, so the manifest can
-/// label units without normalizing anything.
 #[derive(Debug, Default)]
 struct TimestampTally(BTreeMap<&'static str, u64>);
 
@@ -719,16 +592,19 @@ impl TimestampTally {
     }
 }
 
-/// The epoch unit a magnitude implies for dates after 2001. Below 1e9 is not an
-/// epoch at all: zero, a duration, or a relative offset.
+const MIN_EPOCH_MAGNITUDE: f64 = 1e9;
+const MAX_SECONDS_MAGNITUDE: f64 = 1e11;
+const MAX_MILLIS_MAGNITUDE: f64 = 1e14;
+const MAX_MICROS_MAGNITUDE: f64 = 1e17;
+
 fn epoch_class(magnitude: f64) -> &'static str {
-    if magnitude < 1e9 {
+    if magnitude < MIN_EPOCH_MAGNITUDE {
         "below_epoch_range"
-    } else if magnitude < 1e11 {
+    } else if magnitude < MAX_SECONDS_MAGNITUDE {
         "s"
-    } else if magnitude < 1e14 {
+    } else if magnitude < MAX_MILLIS_MAGNITUDE {
         "ms"
-    } else if magnitude < 1e17 {
+    } else if magnitude < MAX_MICROS_MAGNITUDE {
         "us"
     } else {
         "ns"
@@ -770,7 +646,6 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The project's identity, read from its row.
 struct ProjectRow {
     id: String,
     key: String,
@@ -802,15 +677,9 @@ async fn load_project(db: &LocalDb, project_key: &str) -> Result<ProjectRow, Str
     project.ok_or_else(|| format!("Project '{project_key}' not found"))
 }
 
-/// Run after each page with no transaction held. Production passes a no-op;
-/// tests use it to checkpoint between pages.
 type PageHook<'h> = &'h mut (dyn FnMut() -> PageHookFuture + Send);
 type PageHookFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Export every row `project_key` owns into `destination`.
-///
-/// Takes an owned handle so the caller can run it on a detached task that
-/// outlives a dropped request.
 pub async fn export_project(
     db: Arc<LocalDb>,
     project_key: String,
@@ -847,7 +716,6 @@ async fn export_project_paged(
 
     let databases = vec![describe(db).await?];
 
-    // Phase 1: every table's membership, before any row is fetched.
     let mut resolved = Vec::with_capacity(plan.len());
     for planned in &plan {
         let predicates = table_predicates(planned, &project.id, &canonical_key)?;
@@ -880,7 +748,6 @@ async fn export_project_paged(
         });
     }
 
-    // Phase 2: the rows, a page at a time.
     let mut tables = Vec::new();
     let mut total_rows = 0u64;
     let mut total_bytes = 0u64;
@@ -998,8 +865,6 @@ async fn export_project_paged(
     })
 }
 
-/// The predicates that select a planned table's rows for this project, each
-/// with its own parameter list.
 fn table_predicates(
     planned: &PlannedTable,
     project_id: &str,
@@ -1020,9 +885,6 @@ fn table_predicates(
     })
 }
 
-/// The column list a table's pages select, and the index `rowid` lands at
-/// after it. `events` selects the canonical event projection first so its rows
-/// parse as events.
 fn page_select(table: &str, columns: &[Column]) -> (String, usize) {
     if table == "events" {
         let writer = EventWriter::new(columns);
@@ -1039,19 +901,10 @@ fn page_select(table: &str, columns: &[Column]) -> (String, usize) {
     }
 }
 
-/// One page's statement for one term: the page's rowids, re-checked against
-/// the term that selected them.
-///
-/// The rowid list must be the access path. When the term has an index of its
-/// own (on the pinned Turso, a unique one), Turso plans
-/// `rowid IN (<list>) AND (<term>)` from that index and checks the list per row, whether the list is literals or a
-/// `VALUES` subquery, so every page walked all of the project's rows in the
-/// table (about a second a page at 100k project events, growing with the
-/// project, which makes the export quadratic). So the page's rows are fetched
-/// by rowid alone in a derived table, which the term then filters. The derived
-/// table carries the table's own name, so a term that names the table, or a
-/// subquery in it that does, resolves as it did in the selection.
-/// `every_page_statement_seeks_the_rowid_primary_key` holds that plan.
+// WHY: when a term has its own unique index, Turso plans `rowid IN (...) AND term` from that
+// index and checks the list per row, walking every project row each page. Rows are fetched
+// by rowid in a derived table carrying the table's name, so the term resolves as it did in
+// selection.
 fn page_sql(table: &str, select_list: &str, term: &str, rowids: &[i64]) -> String {
     let list = rowids
         .iter()
@@ -1065,45 +918,27 @@ fn page_sql(table: &str, select_list: &str, term: &str, rowids: &[i64]) -> Strin
     )
 }
 
-/// The rows one table will contain, fixed when it was selected.
 #[derive(Debug)]
 struct Membership {
-    /// Selected rowids, ascending, each with the index (into the table's
-    /// query terms) of the first term that selected it. The page re-checks a
-    /// row against that term.
     rows: Vec<(i64, usize)>,
     selected_at_ms: i64,
-    /// The longest of the selection's statements.
     longest: Duration,
 }
 
-/// A planned table resolved against this project.
 struct ResolvedTable<'p> {
     planned: &'p PlannedTable,
     columns: Vec<Column>,
     queries: Vec<(String, Vec<Value>)>,
     membership: Membership,
-    /// Where the table's archived rows come from, for a packed table on a
-    /// database with a history catalog.
     archived: Option<ArchivedSelection>,
 }
 
-/// A packed table's archived rows: the pack section they are in, and the
-/// `run_id IN (...)` term that names the project's runs of the table, with
-/// its parameters.
 struct ArchivedSelection {
     section: Section,
     runs_term: String,
     params: Vec<Value>,
 }
 
-/// The [`ArchivedSelection`] of `planned`, or `None` for a table archiving
-/// keeps hot (`turn_embeddings` and `tool_invocations` are packed but stay) or
-/// a database with no history catalog, where nothing is archived.
-///
-/// The run set is the manifest's own: `events` and its two child tables select
-/// by the `events` predicate, which is what their `event_id IN (SELECT id FROM
-/// events ...)` predicates reach.
 fn archived_selection(
     db: &LocalDb,
     planned: &PlannedTable,
@@ -1127,24 +962,13 @@ fn archived_selection(
     })
 }
 
-/// The archived runs a `run_id IN (...)` term selects, with their scope and
-/// pack. Reads the catalog's run mappings, which hold one row per packed run,
-/// each probed against the term's run list.
 const ARCHIVED_RUNS_SQL: &str = "SELECT m.scope_id, h.content_hash, m.run_id
      FROM history_tier_runs m JOIN history_tier h ON h.scope_id = m.scope_id
      WHERE h.evicted_at IS NOT NULL AND ({term})
      ORDER BY m.scope_id, m.run_id";
 
-/// Write a packed table's archived rows after its hot pages.
-///
-/// The archived runs are read after the hot pages on purpose: a run marked
-/// evicted after its rows' page was read still has those rows hot (the drain
-/// waits out a grace), so they are written once, from the page; a run marked
-/// before has every row in its pack. `hot_rowids` are the rowids the pages
-/// wrote, ascending, and a pack row with one of them is that same row. A
-/// pack row that was selected but gone by its page was drained into the pack,
-/// so it is written here and no longer counted as vanished. Returns the rows
-/// written, and how many of them had been counted vanished.
+// WHY: archived runs are read after the hot pages: a run evicted after its page was read still
+// has those rows hot, and only hot_rowids says which pack rows were already written.
 #[allow(clippy::too_many_arguments)]
 async fn export_archived_rows(
     db: &LocalDb,
@@ -1192,7 +1016,6 @@ async fn export_archived_rows(
                 return Err(unreadable(&format!("its manifest has no run {run_id}")));
             }
         }
-        // Manifest order, so a run's rows come out in the order they were packed.
         let runs = pack
             .manifest()
             .runs
@@ -1212,7 +1035,7 @@ async fn export_archived_rows(
                     .then(|| decode_event_row(&row))
                     .transpose()
                     .map_err(|error| unreadable(&error))?;
-                // First, while it is the row's last key: an exported row has none.
+                // WHY: Map::remove swap-removes under preserve_order, so rowid goes while it is the row's last key.
                 row.remove("rowid");
                 if let Some(decoded) = decoded {
                     events.record(gate_packed_event(&mut row, decoded));
@@ -1238,9 +1061,6 @@ async fn export_archived_rows(
     Ok((written, recovered))
 }
 
-/// One archived scope's pack, fetched from this database's store, proven to be
-/// the object the catalog names, and opened. Every way it can fail is an error
-/// naming the scope and the pack.
 async fn fetch_pack(db: &LocalDb, scope_id: &str, hash: &str) -> Result<HistoryPack, String> {
     let fail = |why: String| {
         format!(
@@ -1268,11 +1088,6 @@ async fn fetch_pack(db: &LocalDb, scope_id: &str, hash: &str) -> Result<HistoryP
     HistoryPack::open(bytes).map_err(|error| fail(error.to_string()))
 }
 
-/// Gate one packed `events` row, `decoded` from it, through the disclosure
-/// quarantine as a pack read does, and return the outcome it is exported with.
-/// The row was reconstructed when it was packed, so only a quarantine installed
-/// since can change it: a withheld row becomes its notice and loses any stored
-/// form, exactly as [`finish_event_object`] writes a withheld hot row.
 fn gate_packed_event(
     row: &mut Map<String, Json>,
     decoded: crate::storage::events::history::HistoryRow,
@@ -1282,7 +1097,8 @@ fn gate_packed_event(
         return decoded.reconstruction;
     }
     let [event] = event;
-    // Trailing keys, removed last to first.
+    // WHY: Map::remove swap-removes under preserve_order, so the trailing keys finish_event_object
+    // wrote are removed last to first.
     for key in ["stored", "unresolved", "verification"] {
         row.remove(key);
     }
@@ -1295,14 +1111,8 @@ struct Paging<'h> {
     after_page: PageHook<'h>,
 }
 
-/// The statements that select a table: each predicate's top-level `OR` terms
-/// as their own statements.
-///
-/// Turso builds an `IN (subquery)` list once when the IN stands alone, but
-/// rebuilds it for every row when it sits under an OR: the manifest's
-/// `search_outbox` predicate, whose last term lists every event id the project
-/// has, took over two hours that way on a 186k-row table, against seconds per
-/// term on their own.
+// WHY: Turso rebuilds an `IN (subquery)` list for every row when it sits under an OR, so each
+// top-level OR term runs as its own statement.
 fn query_terms(predicates: &[(String, Vec<Value>)]) -> Vec<(String, Vec<Value>)> {
     predicates
         .iter()
@@ -1316,9 +1126,6 @@ fn query_terms(predicates: &[(String, Vec<Value>)]) -> Vec<(String, Vec<Value>)>
         .collect()
 }
 
-/// Select a table's membership: the rowids its terms select, each term one
-/// short statement. Terms (and separate predicates) may select a row twice;
-/// the union keeps it once.
 async fn select_membership(
     db: &LocalDb,
     table: &str,
@@ -1359,33 +1166,22 @@ async fn select_membership(
 
 struct TableWritten {
     rows: u64,
-    /// Of `rows`, those read from history packs.
     archived: u64,
     vanished: u64,
     pages: u64,
     first_page_at_ms: Option<i64>,
     last_page_at_ms: Option<i64>,
-    /// The longest page transaction; the selection's is on the membership.
     longest: Duration,
     bytes: u64,
     columns: Json,
     timestamps: Json,
 }
 
-/// One fetched row, held until its page's transaction has ended.
 enum PageRow {
     Plain(Json),
     Event(Box<(Map<String, Json>, Event)>),
 }
 
-/// Write one table's selected rows, a page of rowids per short transaction.
-///
-/// Within a page, each term present runs as one [`page_sql`] statement over
-/// the page's rowids for that term, re-checking the term so a rowid freed and
-/// reused by another project's row is never written. Rowids are integers the
-/// database produced, so they are inlined rather than bound, leaving the
-/// term's own `?N` placeholders untouched. Rows are written in rowid order after the page's
-/// transaction has ended, and `events` rows are reconstructed only then.
 async fn export_table(
     db: &LocalDb,
     table: &ResolvedTable<'_>,
@@ -1402,7 +1198,6 @@ async fn export_table(
         .collect();
     let mut writer = (name == "events").then(|| EventWriter::new(columns));
     let (select_list, rowid_index) = page_select(name, columns);
-    // The rowids the pages write, for a table whose archived rows follow them.
     let mut hot_rowids: Vec<i64> = Vec::new();
 
     let mut written = TableWritten {
@@ -1433,8 +1228,6 @@ async fn export_table(
                 (page_sql(name, &select_list, term, rowids), params.clone())
             })
             .collect();
-        // The page's read owns the row reader and the tallies while it runs
-        // and hands them back, so the closure borrows nothing from this loop.
         let (page_writer, page_tallies, page_columns) =
             (writer.take(), std::mem::take(&mut tallies), columns.clone());
         let ((fetched, page_writer, page_tallies), open) = short_read(db, move |conn| {
@@ -1548,9 +1341,6 @@ async fn export_table(
     Ok(written)
 }
 
-/// One non-event row as a JSON object, observing its timestamp columns.
-/// An exported execution's snapshot with its skills' prompts inline, so the
-/// export stands without this database's `snapshot_skill_prompts`.
 async fn inline_snapshot(db: &LocalDb, object: &mut Json) -> Result<(), String> {
     if let Some(Json::String(snapshot)) = object.get_mut("snapshot") {
         *snapshot = crate::storage::skill_prompts::inline_snapshot_text(db, snapshot)
@@ -1576,10 +1366,6 @@ fn plain_object(
     Ok(Json::Object(object))
 }
 
-/// A predicate's top-level `OR` terms, when it has more than one and each binds
-/// `?1` (so the predicate's one parameter list fits every term). Parentheses
-/// and quoted literals are respected; anything else returns `None` and the
-/// predicate runs whole.
 fn or_terms(predicate: &str) -> Option<Vec<&str>> {
     let bytes = predicate.as_bytes();
     let mut terms = Vec::new();
@@ -1608,14 +1394,9 @@ fn or_terms(predicate: &str) -> Option<Vec<&str>> {
     (terms.len() > 1 && terms.iter().all(|term| term.contains("?1"))).then_some(terms)
 }
 
-/// Batches `events` rows through the transcript reader and writes each as its
-/// reconstructed content.
 struct EventWriter {
-    /// Every `events` column, in the order [`event_column_order`] gives, so
-    /// [`event_from_row`] parses the prefix.
+    // WHY: event_from_row reads columns by position, so this list leads with event_column_order's sequence.
     columns: Vec<String>,
-    /// For each entry of `columns`, its index in the table's own column list,
-    /// which is what the timestamp tallies are keyed by.
     table_index: Vec<usize>,
     batch: Vec<(Map<String, Json>, Event)>,
     batch_bytes: usize,
@@ -1649,8 +1430,6 @@ impl EventWriter {
             .join(", ")
     }
 
-    /// One fetched row as its output object (less `data`, filled from the
-    /// reader) and the stored event the reader reconstructs.
     fn read_row(
         &self,
         row: &Row,
@@ -1713,7 +1492,6 @@ mod tests {
         || -> PageHookFuture { Box::pin(async {}) }
     }
 
-    /// One EXPLAIN QUERY PLAN node: its id, its parent's id, and its detail.
     type PlanNode = (i64, i64, String);
 
     async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<Value>) -> Vec<PlanNode> {
@@ -1739,11 +1517,8 @@ mod tests {
             .join("\n")
     }
 
-    /// Whether one page's plan fetches its rows of `table` by rowid and never
-    /// walks the table. The page's derived table carries the table's name, so
-    /// its walk over the fetched rows reads `SCAN <table>` too; that walk is
-    /// the parent of the rowid seek, where a walk of the table itself has no
-    /// seek beneath it.
+    // WHY: the page's derived table carries the table's name, so its walk over the fetched rows also
+    // reads `SCAN <table>`; only a walk with no rowid seek beneath it is a table walk.
     fn seeks_the_rowid(plan: &[PlanNode], table: &str) -> bool {
         let seek = format!("SEARCH {table} USING INTEGER PRIMARY KEY");
         let scan = format!("SCAN {table}");
@@ -1759,13 +1534,8 @@ mod tests {
                 .all(|(id, _, _)| seeks.contains(id))
     }
 
-    /// Every page statement the export can issue seeks its rows on the rowid
-    /// primary key, for every planned table and every term.
-    ///
-    /// Behavior cannot catch the regression this guards (cairn/5382): a page
-    /// planned from the term's index returns the same rows, only by walking
-    /// every project row in the table each page. The plan is the only witness,
-    /// and the plan needs no rows.
+    // WHY: a page planned from the term's index returns the same rows, so only the plan shows the
+    // regression, and the plan needs no rows.
     #[tokio::test]
     async fn every_page_statement_seeks_the_rowid_primary_key() {
         let db = crate::storage::migrated_test_db("export-page-plans.db").await;
@@ -1792,9 +1562,6 @@ mod tests {
             failures.join("\n\n")
         );
 
-        // Negative controls: the page as it was before cairn/5382, the rowid
-        // list beside a term a unique index serves, plans from that index; and
-        // a term no index serves walks the whole table.
         let project = || vec![Value::Text("project-p".into())];
         let naive =
             "SELECT rowid FROM main_incidents WHERE rowid IN (1, 2, 3) AND (project_id = ?1)";
@@ -1809,9 +1576,6 @@ mod tests {
         assert!(!seeks_the_rowid(&plan, "issues"), "{}", render_plan(&plan));
     }
 
-    /// An `events` row is encoded by one function, so a pack's row is the
-    /// export's row byte for byte, with the pack's `rowid` beside it. Holds
-    /// across every outcome: stored, restored, degraded, undecodable, withheld.
     #[tokio::test]
     async fn an_event_row_is_the_same_bytes_in_the_export_and_in_a_pack() {
         use crate::storage::history_pack::testing::seed_fixture_execution;
@@ -1820,7 +1584,6 @@ mod tests {
 
         let db = crate::storage::migrated_test_db("export-pack-parity.db").await;
         let fixture = seed_fixture_execution(&db, "export-parity").await;
-        // Keep a restored row alongside its separately quarantined copy.
         db.execute(
             "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp,
                                 event_type, data, storage_mode, data_blob, codec, created_at)
@@ -1934,8 +1697,6 @@ mod tests {
             .contains("export-incident"));
     }
 
-    /// The tables an archived execution's rows leave the hot table from, by
-    /// file, each as its sorted lines.
     fn packed_tables(dir: &Path) -> BTreeMap<&'static str, Vec<String>> {
         [
             "events",
@@ -1965,9 +1726,6 @@ mod tests {
         (db, tempfile::tempdir().unwrap())
     }
 
-    /// An archived execution exports exactly what it exported while hot: the
-    /// packed tables' rows come back from its pack, byte for byte, and the
-    /// quarantine still gates them.
     #[tokio::test]
     async fn an_archived_execution_exports_the_rows_its_pack_holds() {
         use crate::storage::history_pack::testing::archive_for_test;
@@ -2065,7 +1823,6 @@ mod tests {
         assert_eq!(events["rows"], 8);
         assert_eq!(events["from_history_packs"], 8);
 
-        // A quarantine installed after archiving still withholds a packed row.
         struct ClearQuarantine(std::path::PathBuf);
         impl Drop for ClearQuarantine {
             fn drop(&mut self) {
@@ -2095,8 +1852,6 @@ mod tests {
         assert!(!data.contains("the restored body"), "{data}");
     }
 
-    /// A pack that cannot be read is an export failure, never a project
-    /// written with an execution's history silently missing.
     #[tokio::test]
     async fn an_unreadable_history_pack_fails_the_export() {
         use crate::storage::history_pack::testing::archive_for_test;
@@ -2136,16 +1891,11 @@ mod tests {
                 "run_id IN (SELECT id FROM runs WHERE project_id = ?1 OR issue_id = ?1)",
             ])
         );
-        // One term, a term that does not bind ?1, or an OR inside a literal.
         assert_eq!(or_terms("project_id = ?1"), None);
         assert_eq!(or_terms("project_id = ?1 OR 1 = 0"), None);
         assert_eq!(or_terms("kind = 'a OR b' AND project_id = ?1"), None);
     }
 
-    /// Membership is fixed at selection and the page re-checks it. A selected
-    /// rowid that is gone by its page counts as vanished, and a selected rowid
-    /// that now holds another project's row (a freed rowid reused by an insert)
-    /// is never written.
     #[tokio::test]
     async fn a_row_gone_by_its_page_is_vanished_and_a_reused_rowid_is_not_written() {
         let db = migrated_test_db("export-vanished.db").await;
@@ -2207,7 +1957,6 @@ mod tests {
         assert_eq!(issues[0]["id"], "issue-delete");
     }
 
-    /// The project-owned tables the export neither plans nor excludes.
     fn unclassified(owned: &BTreeSet<String>) -> Vec<String> {
         let plan: HashSet<&str> = export_plan()
             .unwrap()
@@ -2222,11 +1971,6 @@ mod tests {
             .collect()
     }
 
-    /// Every table the migrations tie to a project is either exported or
-    /// excluded with a reason, so a migration that adds a project-owned table
-    /// fails here instead of silently shrinking the export. The plan and the
-    /// exclusions name real tables, once each, and never the same one; and a
-    /// table added in neither list is caught, by column and by foreign key.
     #[tokio::test]
     async fn export_plan_covers_every_project_owned_table() {
         let db = migrated_test_db("export-coverage.db").await;
@@ -2274,8 +2018,6 @@ mod tests {
             );
         }
 
-        // Negative control: one table owned by an owner-id column and one
-        // owned only through a foreign key to `issues`, in neither list.
         db.execute_batch(
             "CREATE TABLE coverage_canary_column(id TEXT PRIMARY KEY, project_id TEXT NOT NULL);
              CREATE TABLE coverage_canary_chain(id TEXT PRIMARY KEY, parent TEXT REFERENCES issues(id));",
@@ -2288,8 +2030,6 @@ mod tests {
         );
     }
 
-    /// The tables first planned by the coverage audit export the project's row
-    /// and never another project's.
     #[tokio::test]
     async fn audit_classified_tables_export_only_the_projects_rows() {
         let db = Arc::new(migrated_test_db("export-audit-tables.db").await);

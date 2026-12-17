@@ -1,5 +1,3 @@
-//! Canonical teardown for the graph rooted at jobs owned by one entity.
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::storage::{DbError, DbResult, RowExt};
@@ -13,8 +11,6 @@ use cairn_db::turso::{params, Value};
 pub enum JobOwner {
     Issue,
     Thread,
-    /// One execution's jobs, which leave when a queued execution that never
-    /// launched is held again.
     Execution,
 }
 
@@ -29,7 +25,7 @@ impl JobOwner {
 
     fn runs(self, jobs: &str) -> String {
         match self {
-            // Historical issue runs may predate jobs or otherwise have no job_id.
+            // WHY: runs from before jobs existed have a NULL job_id, so the issue arm also matches by issue_id.
             Self::Issue => format!("SELECT id FROM runs WHERE issue_id = ?1 OR job_id IN ({jobs})"),
             Self::Thread | Self::Execution => {
                 format!("SELECT id FROM runs WHERE job_id IN ({jobs})")
@@ -37,10 +33,6 @@ impl JobOwner {
         }
     }
 
-    /// Every run the owner's deletion removes, including runs the caller's final
-    /// parent delete reaches only by foreign-key cascade. An issue delete cascades
-    /// to its executions and on to their jobs and runs, and an event that leaves
-    /// that way would bypass the skyline counters.
     fn removed_runs(self, runs: &str) -> String {
         match self {
             Self::Issue => format!(
@@ -52,12 +44,7 @@ impl JobOwner {
     }
 }
 
-/// Delete the events matching `events_where` and record each actual removal in
-/// the skyline counters of the same transaction.
-///
-/// Ownership is captured by primary key before the delete because the vibe rows
-/// leave by cascade. The delete must remove exactly the captured rows; any
-/// mismatch, or a counter write failure, fails the caller's transaction.
+// WHY: vibe rows leave by cascade with their event, so ownership is captured before the delete.
 pub async fn delete_counted_events(
     conn: &TrackedConnection,
     events_where: &str,
@@ -106,8 +93,6 @@ pub async fn delete_counted_events(
     Ok(deleted)
 }
 
-/// Delete the vibes matching `vibes_where`, journalling each actual removal so
-/// readers can clear a color whose vibe no longer exists.
 pub async fn delete_counted_vibes(
     conn: &TrackedConnection,
     vibes_where: &str,
@@ -144,18 +129,6 @@ pub async fn delete_counted_vibes(
     Ok(deleted)
 }
 
-/// Release the history catalog of the runs `removed_runs` selects (bound to
-/// `?1`, the owner id), before any of them is deleted.
-///
-/// An archived run's events are no longer hot, so no delete trigger queues
-/// their search deletes. Instead each job with an archived run gets one
-/// job-scoped search delete, which removes every event document of the job:
-/// the whole job leaves with its owner, and naming the events one by one would
-/// mean fetching packs inside this write.
-///
-/// A catalog scope whose mapped runs all leave is dropped with its run and
-/// session mappings. Its pack object stays for the content store's collector.
-/// A scope that keeps other runs keeps its catalog rows.
 async fn forget_archived_history(
     conn: &TrackedConnection,
     removed_runs: &str,
@@ -242,10 +215,8 @@ async fn forget_archived_history(
     Ok(())
 }
 
-/// Delete every job selected by one owner and the non-cascading graph beneath it.
-///
-/// The owner column comes from a closed enum, never user input. Pointer cycles are
-/// broken before leaves are removed in immediate-foreign-key order.
+// WHY: these pointer columns reference rows deleted below, so they are nulled first or the
+// child-first deletes fail their foreign-key checks.
 pub async fn delete_owned_jobs(
     conn: &TrackedConnection,
     owner: JobOwner,
@@ -255,8 +226,8 @@ pub async fn delete_owned_jobs(
     let jobs = format!("SELECT id FROM jobs WHERE {column} = ?1");
     let runs = owner.runs(&jobs);
 
-    // Once the jobs are gone the capture locator must still be able to finish
-    // its file-first cleanup, even if the file's build volume is detached.
+    // WHY: the capture locator finishes its file-first cleanup after the jobs are gone, even
+    // with the build volume detached, so deletion is requested before they go.
     conn.execute(
         format!(
             "UPDATE execution_outputs SET delete_requested_at = COALESCE(delete_requested_at, unixepoch())
