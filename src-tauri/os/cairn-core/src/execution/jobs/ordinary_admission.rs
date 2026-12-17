@@ -1002,6 +1002,8 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
         }
         let floor = orch.process_floor_refusal();
         let offline = orch.host_network.offline_hold();
+        let room = cairn_core_base::storage::SharedServerRoom::new(orch.codex_pool.joinable_keys());
+        let lease_room = room.clone();
         let now = chrono::Utc::now().timestamp();
         let decision = run_db(async move {
             cairn_core_base::storage::lease_next_admission_within(
@@ -1017,6 +1019,7 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
                 cairn_core_base::storage::MemoryPriority::Interactive,
                 floor.as_ref(),
                 offline.as_ref(),
+                Some(&lease_room),
             )
             .await
             .map_err(|error| error.to_string())
@@ -1096,8 +1099,10 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
         // the pass, and its claim names that server before the next lease is
         // decided: one joining a running server adds no process, and only
         // one that starts a new shard is charged one.
-        let Some(slot) = pin_shared_slot(orch, &mut lease, &mut snapshot)? else {
-            continue;
+        let slot = match pin_shared_slot(orch, &mut lease, &mut snapshot, &room)? {
+            SharedSlot::NotPooled => None,
+            SharedSlot::Pinned(slot) => Some(slot),
+            SharedSlot::Replaced | SharedSlot::Requeued => continue,
         };
         let request_id = lease.request_id.clone();
         let run_id = snapshot.run_id.clone();
@@ -1114,25 +1119,67 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
     }
 }
 
+enum SharedSlot {
+    NotPooled,
+    Pinned(crate::backends::codex::pool::SlotTicket),
+    Replaced,
+    Requeued,
+}
+
 /// Take the slot a leased launch admitted onto a shared server starts on, and
-/// pin its claim (row and prepared launch) to that server. `Some(None)` for a
-/// launch that is not pooled or is already pinned; `None` when the lease was
-/// replaced before the pin held, so the pass moves on and the slot goes back.
+/// pin its claim (row and prepared launch) to that server.
 fn pin_shared_slot(
     orch: &Orchestrator,
     lease: &mut cairn_core_base::storage::AdmissionRequest,
     snapshot: &mut cairn_core_base::storage::PreparedOrdinaryLaunch,
-) -> Result<Option<Option<crate::backends::codex::pool::SlotTicket>>, String> {
+    room: &cairn_core_base::storage::SharedServerRoom,
+) -> Result<SharedSlot, String> {
     let Some(key) = lease.resource_claim.server_instance_key.clone() else {
-        return Ok(Some(None));
+        return Ok(SharedSlot::NotPooled);
     };
     if crate::backends::codex::pool::split_concrete_key(&key)
         .1
         .is_some()
     {
-        return Ok(Some(None));
+        return Ok(SharedSlot::NotPooled);
     }
     let slot = orch.codex_pool.reserve_slot(&key);
+    if slot.new_shard() && room.admits(&key) {
+        drop(slot);
+        let readmitted = run_db({
+            let db = orch.db.local.clone();
+            let request_id = lease.request_id.clone();
+            let generation = lease.lease_generation;
+            let capability = snapshot.runtime_capability.clone();
+            let requires_network = lease.resource_claim.requires_network;
+            async move {
+                cairn_core_base::storage::readmit_ordinary_launch(
+                    &db,
+                    &request_id,
+                    generation,
+                    &capability,
+                    requires_network,
+                    "pooled",
+                    None,
+                    chrono::Utc::now().timestamp(),
+                )
+                .await
+                .map_err(|error| error.to_string())
+            }
+        })?;
+        if !readmitted {
+            log::info!(
+                "ordinary admission {} was replaced before its shared-server slot was pinned",
+                lease.request_id
+            );
+            return Ok(SharedSlot::Replaced);
+        }
+        log::info!(
+            "ordinary admission {} was admitted to join a running shared server, but another open took its last slot first; it is queued again in its place",
+            lease.request_id
+        );
+        return Ok(SharedSlot::Requeued);
+    }
     let concrete = slot.concrete_key();
     let pinned = run_db({
         let db = orch.db.local.clone();
@@ -1150,11 +1197,11 @@ fn pin_shared_slot(
             "ordinary admission {} was replaced before its shared-server slot was pinned",
             lease.request_id
         );
-        return Ok(None);
+        return Ok(SharedSlot::Replaced);
     }
     lease.resource_claim.server_instance_key = Some(concrete.clone());
     snapshot.runtime_capability.claim.server_instance_key = Some(concrete);
-    Ok(Some(Some(slot)))
+    Ok(SharedSlot::Pinned(slot))
 }
 
 /// Whether a leased launch would now start somewhere other than where it was
@@ -3319,6 +3366,100 @@ mod tests {
         lifecycle_fixture_with_gc(name, None).await
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_whose_slot_lands_on_a_new_shard_is_queued_again_and_charged() {
+        let (orch, mut lease, mut snapshot) = lifecycle_fixture("ordinary-join-race.db").await;
+        let key = "codex:k@codex-1".to_string();
+        orch.db
+            .local
+            .execute(
+                "UPDATE runtime_admission_requests SET claim_json=?1 WHERE request_id='req'",
+                (format!(
+                    "{{\"residentProcessUnits\":1,\"serverInstanceKey\":\"{key}\",\"logicalStreamUnits\":1}}"
+                ),),
+            )
+            .await
+            .unwrap();
+        lease.resource_claim.server_instance_key = Some(key.clone());
+        snapshot.runtime_capability.claim.server_instance_key = Some(key.clone());
+        cairn_core_base::storage::persist_prepared_ordinary_launch(
+            &orch.db.local,
+            snapshot.clone(),
+        )
+        .await
+        .unwrap();
+        let enqueue_seq = || async {
+            orch.db
+                .local
+                .query_opt_i64(
+                    "SELECT enqueue_seq FROM runtime_admission_requests WHERE request_id='req'",
+                    (),
+                )
+                .await
+                .unwrap()
+        };
+        let place = enqueue_seq().await;
+
+        let stale =
+            cairn_core_base::storage::SharedServerRoom::new(std::collections::HashSet::from([
+                key.clone()
+            ]));
+        let requeued = {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                super::pin_shared_slot(&orch, &mut lease, &mut snapshot, &stale)
+                    .map(|slot| matches!(slot, super::SharedSlot::Requeued))
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(requeued, Ok(true));
+        let row = cairn_core_base::storage::get_admission_request(&orch.db.local, "req")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "queued");
+        assert_eq!(
+            row.resource_claim.server_instance_key.as_deref(),
+            Some(key.as_str()),
+            "not pinned"
+        );
+        assert_eq!(enqueue_seq().await, place, "queued in its place");
+
+        let room = cairn_core_base::storage::SharedServerRoom::new(orch.codex_pool.joinable_keys());
+        let now = chrono::Utc::now().timestamp();
+        let decision = cairn_core_base::storage::lease_next_admission_within(
+            &orch.db.local,
+            "private-runtime",
+            "lane",
+            "owner",
+            now,
+            now + 300,
+            cairn_core_base::storage::RuntimeResourceCapacity {
+                resident_process_units: 0,
+                logical_stream_units: u32::MAX,
+            },
+            None,
+            None,
+            cairn_core_base::storage::MemoryPriority::Interactive,
+            None,
+            None,
+            Some(&room),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                decision,
+                cairn_core_base::storage::LeaseDecision::Blocked {
+                    shortfall: cairn_core_base::storage::LaneShortfall::Units { active: 0, .. },
+                    ..
+                }
+            ),
+            "{decision:?}"
+        );
+    }
+
     /// An explicit operator ceiling, as the settings file would carry it.
     fn set_ceiling(orch: &Orchestrator, ceiling: u32) {
         orch.update_settings(crate::models::UpdateSettings {
@@ -4663,6 +4804,7 @@ mod tests {
             None,
             None,
             cairn_core_base::storage::MemoryPriority::Interactive,
+            None,
             None,
             None,
         )

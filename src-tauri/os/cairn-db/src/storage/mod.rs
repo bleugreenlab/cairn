@@ -156,8 +156,8 @@ pub use runtime_admission::{
     PreparedRuntimeHostRequirement, PreparedSessionStart, PreparedUserIdentity,
     ProviderAdmissionOwner, ProviderAdmissionRecord, QueuedOrdinaryLaunch, RuntimeAdmissionReason,
     RuntimeAdmissionState, RuntimeHostIdentity, RuntimeResourceCapacity, RuntimeResourceClaim,
-    SpawnWindow, UnsettledCallAdmission, WithdrawnAdmission, CALL_ADMISSION_WORKSPACE,
-    CODEX_POOL_SERVER_LANE, DEFAULT_URGENT_BURST,
+    SharedServerRoom, SpawnWindow, UnsettledCallAdmission, WithdrawnAdmission,
+    CALL_ADMISSION_WORKSPACE, CODEX_POOL_SERVER_LANE, DEFAULT_URGENT_BURST,
 };
 pub use search_index::{
     backfill as search_backfill, epoch_seconds, queue_external, queue_external_at, source_key,

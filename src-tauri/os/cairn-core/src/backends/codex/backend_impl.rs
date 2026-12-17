@@ -2914,7 +2914,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         orch.run_bearers.mark_callback_socket_live();
         orch.update_settings(crate::models::UpdateSettings {
-            private_dedicated_process_capacity: Some(4),
+            private_dedicated_process_capacity: Some(2),
             ..Default::default()
         })
         .unwrap();
@@ -3079,6 +3079,7 @@ mod tests {
             cairn_core_base::storage::MemoryPriority::Interactive,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3178,6 +3179,7 @@ mod tests {
                     None,
                     None,
                     cairn_core_base::storage::MemoryPriority::Interactive,
+                    None,
                     None,
                     None,
                 )

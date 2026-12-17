@@ -53,7 +53,7 @@
 //!   down once their last thread is let go; that is planned cleanup, not a
 //!   loss.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -1899,6 +1899,19 @@ impl CodexAppServerPool {
             new_shard: true,
             held: true,
         }
+    }
+
+    pub fn joinable_keys(&self) -> HashSet<PoolKey> {
+        lock(&self.pools)
+            .iter()
+            .filter(|(_, shards)| {
+                shards.iter().find_map(|shard| match shard {
+                    Shard::Live(server) => server.has_room(&lock(&server.threads)).then_some(true),
+                    Shard::Pending { tickets, .. } => (*tickets < SHARD_THREADS).then_some(false),
+                }) == Some(true)
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// Give back a ticket's slot whose server it never saw running.

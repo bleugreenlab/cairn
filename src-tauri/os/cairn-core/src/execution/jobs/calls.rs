@@ -484,6 +484,8 @@ fn lease_next_call(
     let floor = orch.process_floor_refusal();
     let offline = orch.host_network.offline_hold();
     let now = budget.measured_at;
+    let session_room =
+        cairn_core_base::storage::SharedServerRoom::new(orch.codex_pool.joinable_keys());
     let decision = run_db(async move {
         cairn_core_base::storage::lease_next_admission_within(
             &db,
@@ -495,9 +497,13 @@ fn lease_next_call(
             budget.capacity(),
             budget.memory,
             None,
-            cairn_core_base::storage::MemoryPriority::YieldsTo(super::private_lane::WORKSPACE),
+            cairn_core_base::storage::MemoryPriority::YieldsTo {
+                workspace: super::private_lane::WORKSPACE,
+                room: &session_room,
+            },
             floor.as_ref(),
             offline.as_ref(),
+            None,
         )
         .await
         .map_err(|e| e.to_string())

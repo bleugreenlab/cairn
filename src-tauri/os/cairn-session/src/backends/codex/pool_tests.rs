@@ -1268,6 +1268,69 @@ fn the_sixty_fifth_slot_on_a_key_opens_a_second_shard() {
     );
 }
 
+#[test]
+fn joinable_keys_name_only_keys_whose_next_slot_is_on_a_running_server() {
+    let pool = Arc::new(CodexAppServerPool::default());
+    let key = "identity-a".to_string();
+    let mut streams = Vec::new();
+    assert!(
+        pool.joinable_keys().is_empty(),
+        "no shards, nothing to join"
+    );
+
+    let mut first = pool.reserve_slot(&key);
+    assert!(
+        pool.joinable_keys().is_empty(),
+        "the first shard is minted but not started"
+    );
+    let server = start_on(&pool, &mut first, &mut streams);
+    assert_eq!(pool.joinable_keys(), HashSet::from([key.clone()]));
+    assert!(
+        !pool.reserve_slot(&key).new_shard(),
+        "and reserve_slot agrees"
+    );
+
+    {
+        let mut slots = lock(&server.threads);
+        for n in 0..SHARD_THREADS - 1 {
+            slots.insert(
+                format!("filler-{n}"),
+                ThreadSlot::Releasing { generation: 1 },
+            );
+        }
+    }
+    assert!(
+        pool.joinable_keys().is_empty(),
+        "a full server takes no join"
+    );
+    let pending = pool.reserve_slot(&key);
+    assert!(pending.new_shard());
+    assert!(
+        pool.joinable_keys().is_empty(),
+        "the next slot is on a shard not started yet"
+    );
+    drop(pending);
+
+    lock(&server.threads).retain(|thread, _| !thread.starts_with("filler-"));
+    assert_eq!(pool.joinable_keys(), HashSet::from([key.clone()]));
+    server.retiring.store(true, Ordering::SeqCst);
+    assert!(
+        pool.joinable_keys().is_empty(),
+        "a retiring server takes no join"
+    );
+    server.retiring.store(false, Ordering::SeqCst);
+    server.lost.store(true, Ordering::SeqCst);
+    assert!(
+        pool.joinable_keys().is_empty(),
+        "a lost server takes no join"
+    );
+    assert!(
+        pool.reserve_slot(&key).new_shard(),
+        "and reserve_slot agrees"
+    );
+    drop(first);
+}
+
 /// A thread held on one shard of a key, in any state, is refused on its
 /// sibling, and the refused ticket gives its slot back; once its release is
 /// confirmed, the sibling takes it. The check runs both ways.
