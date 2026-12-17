@@ -1,6 +1,3 @@
-//! CLI subcommands (thin client: forward to the running app, print to stdout).
-//! `read`/`write`/`watch` build a callback request, forward it over the same
-//! HTTP callback the MCP server uses, and print the result.
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use std::env;
@@ -14,23 +11,11 @@ use cairn_mcp_server::CairnMcpServer;
 
 use crate::http_sink::fixed_server;
 
-// ============================================================================
-// CLI subcommands (thin client: forward to the running app, print to stdout)
-// ============================================================================
-
 pub(crate) fn default_callback_url() -> String {
-    // The runner owns the local MCP callback endpoint after the daemon cutover.
-    // Agent-spawned processes still receive CAIRN_CALLBACK_URL explicitly, but
-    // bare CLI and externally installed MCP invocations should target the runner
-    // transport by convention.
     let port = cairn_common::paths::runner_port();
     format!("http://127.0.0.1:{}/api/mcp", port)
 }
 
-/// A check request's answer, from a read of `<request URI>?format=json`. The
-/// read returns the request's object alone; anything around it is tolerated.
-/// An answer with no object in it at all is the runner refusing the read, and
-/// is reported as that refusal, verbatim.
 #[allow(
     clippy::string_slice,
     reason = "both bounds come from find/rfind of ASCII braces"
@@ -80,7 +65,6 @@ fn parse_check_run_observation(raw: &str) -> Result<serde_json::Value, String> {
     }
 }
 
-/// A read of one check request as JSON: what `cairn check watch` polls.
 fn check_run_status_request(client: &CairnMcpServer, request_uri: &str) -> CallbackRequest {
     CallbackRequest {
         answer_bound_ms: None,
@@ -95,16 +79,12 @@ fn check_run_status_request(client: &CairnMcpServer, request_uri: &str) -> Callb
     }
 }
 
-/// The exact `run` item that waits for a check request's verdict, holding no
-/// batch, slot or branch while it waits.
 fn wait_line(request_uri: &str) -> String {
     format!(
         "run({{commands:[{{waitFor:{{kind:\"checks\",ref:\"{request_uri}\",on:\"verdict\"}}}}]}})"
     )
 }
 
-/// Callback URL for CLI use: explicit env var (set by the runner or a remote
-/// executor relay for in-run invocations), else the local runner transport port.
 pub(crate) fn cli_callback_url() -> String {
     select_callback_url(env::var("CAIRN_CALLBACK_URL").ok())
 }
@@ -113,16 +93,12 @@ fn select_callback_url(explicit: Option<String>) -> String {
     explicit.unwrap_or_else(default_callback_url)
 }
 
-/// The client key file `--client-key-file` named, set once at startup.
 static CLIENT_KEY_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// Record the `--client-key-file` this invocation was given.
 pub(crate) fn set_client_key_file(path: std::path::PathBuf) {
     let _ = CLIENT_KEY_FILE.set(path);
 }
 
-/// The client key file to present, if any: `--client-key-file`, else
-/// `CAIRN_CLIENT_KEY_FILE`. A path only; the key stays in the file.
 pub(crate) fn client_key_file() -> Option<std::path::PathBuf> {
     CLIENT_KEY_FILE.get().cloned().or_else(|| {
         env::var_os(cairn_common::auth::CLIENT_KEY_FILE_ENV)
@@ -131,10 +107,6 @@ pub(crate) fn client_key_file() -> Option<std::path::PathBuf> {
     })
 }
 
-/// The credential this process presents at the callback: a client key when
-/// one is named (outside a run only), else the run's bearer or this home's
-/// machine credential. A refusal is printed and the process exits, since no
-/// call can be made as what it asked to be.
 pub(crate) fn callback_credential(run_id: Option<&str>) -> Option<String> {
     match cairn_common::auth::client_callback_token(
         client_key_file().as_deref(),
@@ -150,11 +122,6 @@ pub(crate) fn callback_credential(run_id: Option<&str>) -> Option<String> {
     }
 }
 
-/// Build a thin server client from the environment for CLI forwarding.
-///
-/// A process named a lineage callback socket calls it, with no credential: it
-/// never reads `CAIRN_MCP_SECRET` or the machine credential on disk. Such a
-/// process is inside a run, so a client key it names is refused.
 pub(crate) fn build_cli_client(callback_url: String) -> CairnMcpServer {
     let cwd = env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
@@ -169,8 +136,6 @@ pub(crate) fn build_cli_client(callback_url: String) -> CairnMcpServer {
     fixed_server(callback_url, cwd, run_id, mcp_secret)
 }
 
-/// A process on a lineage callback socket is inside a run, where a client key
-/// is never used.
 #[cfg(unix)]
 pub(crate) fn refuse_client_key_in_a_run() {
     if client_key_file().is_some() {
@@ -183,10 +148,7 @@ pub(crate) fn refuse_client_key_in_a_run() {
     }
 }
 
-/// Extract printable text and the error flag from a tool result
-/// (version-tolerant: reads the serialized JSON rather than rmcp internals).
-/// Text blocks join with newlines, the inverse of how the edge splits a result
-/// around its images, so a split result prints as the text the host composed.
+// WHY: reads the serialized JSON rather than rmcp's types so an rmcp upgrade cannot change what is printed.
 fn tool_result_text(result: &CallToolResult) -> (String, bool) {
     let value = serde_json::to_value(result).unwrap_or_default();
     let is_error = value
@@ -208,10 +170,6 @@ fn tool_result_text(result: &CallToolResult) -> (String, bool) {
     (out, is_error)
 }
 
-/// Print a `read` or `write` result and return the exit code: 2 when the
-/// runner refused the call before any handler ran (nothing it asked for was
-/// done), 1 for any other failure, 0 on success. The class is read first, so
-/// refusal prose never passes as an answer.
 fn tool_result_exit_code(result: &CallToolResult) -> i32 {
     let ok = emit_tool_result(result);
     if cairn_mcp_server::output::refusal_class(result).is_some() {
@@ -223,7 +181,6 @@ fn tool_result_exit_code(result: &CallToolResult) -> i32 {
     }
 }
 
-/// Print tool output to the right stream and return success.
 fn emit_tool_result(result: &CallToolResult) -> bool {
     let (text, is_error) = tool_result_text(result);
     if is_error {
@@ -242,7 +199,6 @@ fn emit_tool_result(result: &CallToolResult) -> bool {
     !is_error
 }
 
-/// Parse `host`/`port` from a callback URL.
 fn callback_host_port(callback_url: &str) -> Option<(String, u16)> {
     let parsed = url::Url::parse(callback_url).ok()?;
     let host = parsed.host_str()?.to_string();
@@ -250,7 +206,6 @@ fn callback_host_port(callback_url: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-/// True if something is listening on the callback endpoint.
 fn probe_callback(callback_url: &str) -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
     let Some((host, port)) = callback_host_port(callback_url) else {
@@ -264,8 +219,6 @@ fn probe_callback(callback_url: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Ensure the local MCP callback endpoint is reachable: the lineage callback
-/// socket when this process was named one, else the URL.
 pub(crate) async fn ensure_callback_reachable(callback_url: &str) -> bool {
     #[cfg(unix)]
     if let Some(socket) = crate::http_sink::callback_socket() {
@@ -295,12 +248,6 @@ pub(crate) fn unreachable_callback_message(callback_url: &str) -> String {
     }
 }
 
-/// Why a local callback is not answering, when the reason is a person's stop.
-///
-/// A stopped orchestrator is a state someone chose, not a fault, and the useful
-/// answer names it and who can lift it. Only a loopback callback is explained
-/// this way: the stop recorded in this machine's Cairn home says nothing about
-/// a server elsewhere.
 pub(crate) fn operator_stop_explanation(callback_url: &str) -> Option<String> {
     stop_explanation_for(
         callback_url,
@@ -326,8 +273,6 @@ fn stop_explanation_for(
     stop.map(|stop| stop.refusal(now_unix_ms))
 }
 
-/// The write payload's shape and where each target's keys are listed, shown
-/// under `cairn write --help` and after a payload that does not parse.
 pub(crate) const WRITE_PAYLOAD_HELP: &str = "\
 Payload shape:
   {\"changes\":[{\"target\":URI,\"mode\":\"create|append|patch|replace|delete\",\"payload\":{...}}]}
@@ -340,13 +285,10 @@ write mechanics and every resource.
 Example (message an issue's channel):
   cairn write --json '{\"changes\":[{\"target\":\"cairn://p/PROJECT/NUMBER/messages\",\"mode\":\"append\",\"payload\":{\"content\":\"hello\"}}]}'";
 
-/// What `cairn write` prints for a payload that does not parse: the parser's
-/// complaint, then the shape it expected.
 fn invalid_write_json(error: &str) -> String {
     format!("cairn write: invalid JSON: {error}\n\n{WRITE_PAYLOAD_HELP}")
 }
 
-/// Parse a `ChangeInput` from a JSON object (with `changes`) or a bare array.
 fn parse_change_input(raw: &str) -> Result<ChangeInput, String> {
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
     if value.is_array() {
@@ -364,15 +306,11 @@ fn parse_change_input(raw: &str) -> Result<ChangeInput, String> {
     }
 }
 
-/// `cairn read`: the exit code [`tool_result_exit_code`] gives.
 pub(crate) async fn run_cli_read(
     targets: &[String],
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> i32 {
-    // --offset/--limit are a single-target human convenience: fold them into the
-    // lone target's query string. With multiple targets they are ambiguous, so
-    // scope must be expressed per-URI in each target's query.
     let paths = match fold_cli_scope(targets, offset, limit) {
         Ok(paths) => paths,
         Err(message) => {
@@ -403,8 +341,6 @@ async fn cli_read(client: &CairnMcpServer, input: ReadFileInput) -> i32 {
     }
 }
 
-/// Fold CLI `--offset`/`--limit` flags into a single target's query string.
-/// Errors if either flag is given alongside multiple targets.
 fn fold_cli_scope(
     targets: &[String],
     offset: Option<usize>,
@@ -430,14 +366,6 @@ fn fold_cli_scope(
     Ok(vec![format!("{target}{separator}{}", extra.join("&"))])
 }
 
-/// Block until an issue needs attention or is done, re-issuing the long-poll
-/// transparently.
-///
-/// Each iteration is a real server-side broadcast await (no client polling); on
-/// a `pending` sentinel the loop re-calls carrying the latest `updated_at` as
-/// `--since`, so a change that lands between chunks is caught by the next call's
-/// current-state check. Returns when the issue is `actionable` (needs the
-/// driver) or `resolved` (reached a terminal status — merged/closed/failed).
 pub(crate) async fn run_cli_watch(issue_uri: String, since: Option<i64>) -> bool {
     let callback_url = cli_callback_url();
     if !ensure_callback_reachable(&callback_url).await {
@@ -482,8 +410,6 @@ pub(crate) async fn run_cli_watch(issue_uri: String, since: Option<i64>) -> bool
                 return false;
             }
         };
-        // Augmentation reminders (e.g. a queued DM to the watcher's run) ride as
-        // data alongside the JSON event; surface them so they are not lost.
         if !outcome.reminders.is_empty() {
             eprintln!(
                 "cairn watch:{}",
@@ -491,12 +417,6 @@ pub(crate) async fn run_cli_watch(issue_uri: String, since: Option<i64>) -> bool
             );
         }
         match value.get("status").and_then(|s| s.as_str()) {
-            // The issue needs the driver (a question, gated artifact, review),
-            // or it reached a terminal status (merged/closed/failed). Either
-            // ends the loop: print the typed event JSON the server returned.
-            // The `fact` block carries the inline content (question text,
-            // permission tool, artifact summary, PR state) so the caller does
-            // not have to do a follow-up `read` to act.
             Some("actionable") | Some("resolved") => {
                 println!(
                     "{}",
@@ -505,8 +425,6 @@ pub(crate) async fn run_cli_watch(issue_uri: String, since: Option<i64>) -> bool
                 return true;
             }
             Some("pending") => {
-                // Advance the cursor and re-issue; the server call blocks, so
-                // there is no client-side sleep or poll here.
                 cursor = value.get("updated_at").and_then(|u| u.as_i64()).or(cursor);
                 continue;
             }
@@ -518,18 +436,12 @@ pub(crate) async fn run_cli_watch(issue_uri: String, since: Option<i64>) -> bool
     }
 }
 
-/// Where a check lane was asked to run, and who asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CheckPlacement {
     selector: ExecutorSelector,
     source: CheckSelectorSource,
 }
 
-/// The placement this invocation requests, in precedence order: an explicit
-/// `--os`/`--executor`, then the pin of the batch whose shell this is
-/// (`CAIRN_BATCH_EXECUTOR`), then none. An inherited value that does not parse
-/// as a placement pin is ignored rather than refused: the shell did not write
-/// it, and the check can still run where its configuration says.
 fn check_placement(
     os: Option<String>,
     executor: Option<String>,
@@ -554,8 +466,6 @@ fn check_placement(
     })
 }
 
-/// The write `cairn check run` is: one append to the run's own node's checks,
-/// filing one request per suite.
 fn check_request_filing(
     client: &CairnMcpServer,
     suites: &[String],
@@ -603,9 +513,6 @@ struct FiledChecks {
     refused: Vec<String>,
 }
 
-/// What a filing answered: the requests it filed, or why it filed none. The
-/// runner's refusal class is read first, so a refusal is never mistaken for a
-/// malformed report.
 fn filing_result(outcome: &cairn_mcp_server::CallbackOutcome) -> Result<FiledChecks, String> {
     match outcome.refusal {
         Some(class) => Err(refused_before_filing(&outcome.result, Some(class))),
@@ -613,9 +520,6 @@ fn filing_result(outcome: &cairn_mcp_server::CallbackOutcome) -> Result<FiledChe
     }
 }
 
-/// A filing the runner refused before any handler ran. Every filing answers
-/// with a change report, so an answer that is not one (an older runner's
-/// untyped refusal) means the same thing: nothing was filed.
 fn refused_before_filing(
     text: &str,
     class: Option<cairn_common::protocol::RefusalClass>,
@@ -629,7 +533,6 @@ fn refused_before_filing(
     )
 }
 
-/// A read the runner refused, as the line that precedes how to resume.
 fn refused_read(text: &str, class: Option<cairn_common::protocol::RefusalClass>) -> String {
     let class = class
         .map(|class| format!(" ({})", class.word()))
@@ -637,7 +540,6 @@ fn refused_read(text: &str, class: Option<cairn_common::protocol::RefusalClass>)
     format!("the runner refused this read{class}:\n{}", text.trim())
 }
 
-/// The requests a filing's change report names, or why it filed none.
 fn filed_requests(raw: &str) -> Result<FiledChecks, String> {
     let report: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| refused_before_filing(raw, None))?;
@@ -670,8 +572,6 @@ fn filed_requests(raw: &str) -> Result<FiledChecks, String> {
         .unwrap_or_else(|| raw.trim().to_string()))
 }
 
-/// One filed request as `cairn check run` prints it: its address, where it
-/// stands, and the wait that holds nothing.
 fn filed_request_line(request: &serde_json::Value) -> String {
     let text = |key: &str| request[key].as_str().unwrap_or_default();
     let uri = text("uri");
@@ -695,12 +595,8 @@ fn filed_request_line(request: &serde_json::Value) -> String {
     }
 }
 
-/// Why `cairn check run` cannot file from a shell with no run.
 const CHECK_RUN_NEEDS_A_RUN: &str = "cairn check run files check requests on the node whose run this shell belongs to, and this shell carries no run. File on a node's checks directly: cairn write '{\"changes\":[{\"target\":\"cairn://p/PROJECT/ISSUE/EXEC/NODE/checks\",\"mode\":\"append\",\"payload\":{\"suite\":\"<suite>\"}}]}'";
 
-/// Why `cairn check watch` refuses inside an agent's run batch: the batch
-/// would hold a slot and the branch for as long as the check takes, which is
-/// exactly what a check request exists not to do.
 fn watch_refusal(run_id: Option<&str>, request_uri: &str) -> Option<String> {
     run_id.filter(|run| !run.is_empty()).map(|_| {
         format!(
@@ -710,10 +606,6 @@ fn watch_refusal(run_id: Option<&str>, request_uri: &str) -> Option<String> {
     })
 }
 
-/// The machine a verdict came from, as the result line names it: `fedora
-/// (linux, bun 1.4.4)` for a run, `reused from fedora (linux, bun 1.4.4)` for a
-/// cached verdict. The runtime rides with the platform because a verdict under
-/// one Bun is not the verdict under another.
 fn check_machine_clause(result: &serde_json::Value, disposition: &str) -> Option<String> {
     let executor = result.get("executor").filter(|value| !value.is_null())?;
     let name = executor.get("name").and_then(serde_json::Value::as_str)?;
@@ -736,17 +628,10 @@ fn check_machine_clause(result: &serde_json::Value, disposition: &str) -> Option
     })
 }
 
-/// What the runner left out of a check result, as something the caller can act on.
 fn incomplete_check_result(field: &str) -> String {
     format!("Cairn's runner left {field} out of its check result. Run the command again.")
 }
 
-/// Render one manual configured-check reply.
-///
-/// Three different things come back here and each has to read as itself: a
-/// verdict about the tree, a run that produced NO verdict because Cairn's own
-/// machinery failed, and a verdict Cairn holds but will not reuse. Returns the
-/// text to print and whether the command succeeded.
 fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
     let envelope: serde_json::Value = serde_json::from_str(raw)
         .map_err(|_| format!("invalid response from runner: {}", raw.trim_end()))?;
@@ -808,8 +693,6 @@ fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
             "cache miss: no reusable verdict matched suite input tree, verdict environment, and schema"
         }
     };
-    // An inherited batch pin the suite's configuration overruled is stated
-    // before anything else, so a lane that landed elsewhere says why.
     let cache = match result
         .get("placementNote")
         .and_then(serde_json::Value::as_str)
@@ -821,8 +704,6 @@ fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
         .map(|machine| format!(" · {machine}"))
         .unwrap_or_default();
 
-    // A verdict from a placement the request did not demand is not its
-    // answer, whatever it says about the tree, so it never renders as one.
     if let Some(unmet) = result
         .get("placementUnmet")
         .and_then(serde_json::Value::as_str)
@@ -842,8 +723,6 @@ fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
         ));
     }
 
-    // A run that produced no verdict is a fact about Cairn, never a red against
-    // the tree, so it renders from its own named cause instead of a ✗ line.
     if let Some(no_verdict) = result.get("noVerdict").filter(|value| !value.is_null()) {
         let cause = no_verdict
             .get("cause")
@@ -941,9 +820,6 @@ fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
             format!("Cairn recorded no observation for this run: {cause}")
         }
     };
-    // Recording failures are supplied by the producer that observed them. An
-    // empty fingerprint is not evidence of any particular failure mode. A cause
-    // already rendered beside a missing citation must not be repeated as a suffix.
     let reuse = match (
         not_recorded,
         result
@@ -963,8 +839,6 @@ fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
         }
         (None, _) => String::new(),
     };
-    // A fast-tier or related-selection verdict names its population on the
-    // verdict line itself, so a green there never reads as a whole-suite one.
     let tier = ["tier", "selection"]
         .iter()
         .filter_map(|key| result.get(*key).and_then(serde_json::Value::as_str))
@@ -979,9 +853,6 @@ fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
     ))
 }
 
-/// File one check request per suite and exit. Nothing waits here: the
-/// request is durable from the moment it is filed, and an agent waits for it
-/// with the `waitFor` line printed for each.
 pub(crate) async fn run_cli_check(
     suites: Vec<String>,
     branch: Option<String>,
@@ -1040,8 +911,6 @@ pub(crate) async fn run_cli_check(
     }
 }
 
-/// Follow one check request to its answer, for a person at a terminal. An
-/// agent waits with `run` waitFor instead, which holds nothing.
 pub(crate) async fn run_cli_check_watch(request: String) -> i32 {
     if let Some(refusal) = watch_refusal(env::var("CAIRN_RUN_ID").ok().as_deref(), &request) {
         eprintln!("cairn check watch: {refusal}");
@@ -1061,8 +930,6 @@ pub(crate) async fn run_cli_check_watch(request: String) -> i32 {
     follow_check_runs(&client, &[("check".into(), request)], 0).await
 }
 
-/// Exit 1 requires an observed failed check. Exit 2 means the requested
-/// evidence was not obtained, including an abandoned or broken observation.
 async fn follow_check_runs(
     client: &CairnMcpServer,
     started: &[(String, String)],
@@ -1120,7 +987,6 @@ async fn follow_check_runs_reporting(
                         report(check_run_stop_line(last.as_ref(), suite, handle, now));
                     }
                 }
-                // The signal describes this client, never a backend verdict.
                 return code;
             }
         };
@@ -1173,12 +1039,8 @@ fn check_response_exit_code(raw: &str, passed: bool) -> i32 {
     }
 }
 
-/// How often a waiting `cairn check run` restates where its check stands. A
-/// requester can be killed without warning (a run item's timeout, SIGKILL), so
-/// this bounds how stale the last line it printed can be.
 const CHECK_RUN_HEARTBEAT: Duration = Duration::from_secs(10 * 60);
 
-/// Where one manual check stands, as its requester last observed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CheckWatch {
     state: String,
@@ -1188,7 +1050,6 @@ struct CheckWatch {
 }
 
 impl CheckWatch {
-    /// `None` for a settled observation.
     fn from_observation(observation: &serde_json::Value) -> Option<Self> {
         let state = observation.get("state")?.as_str()?;
         if !matches!(state, "queued" | "running" | "parked") {
@@ -1210,7 +1071,6 @@ impl CheckWatch {
         })
     }
 
-    /// The state, the machine, or the start time moved since `previous`.
     fn is_news_after(&self, previous: Option<&Self>) -> bool {
         previous.is_none_or(|previous| {
             previous.state != self.state
@@ -1219,8 +1079,6 @@ impl CheckWatch {
         })
     }
 
-    /// Where the check stands, for a line that may be the last one printed:
-    /// `RUNNING on fedora since 09:48:09Z (1h10m elapsed)`.
     fn standing(&self, now_unix_ms: u64) -> String {
         let state = self.state.to_uppercase();
         match (&self.executor, self.since_unix_ms) {
@@ -1259,9 +1117,6 @@ fn check_run_stop_line(
     )
 }
 
-/// Poll one observation until it settles, or return why observation stopped.
-/// `last` always holds the latest unsettled
-/// observation, for the line printed if the wait is abandoned.
 async fn watch_check_run(
     client: &CairnMcpServer,
     suite: &str,
@@ -1318,8 +1173,6 @@ async fn watch_check_run(
                     .unwrap_or("the check request ended without a result")
                     .to_string());
             }
-            // Neither is a verdict, and neither is a failed check: the lane
-            // was withdrawn, or the machine running it is gone.
             Some("cancelled") => {
                 return Err(format!(
                     "no verdict: {}",
@@ -1345,11 +1198,6 @@ async fn watch_check_run(
     }
 }
 
-/// Resolves when this process is asked to stop, with the exit code a process
-/// ended by that signal reports: 130 for Ctrl-C, 143 for SIGTERM. SIGKILL
-/// cannot be caught, which is why [`CHECK_RUN_HEARTBEAT`] exists. A signal that
-/// cannot be registered never resolves, rather than reading as a request to
-/// stop.
 async fn stop_requested() -> i32 {
     const INTERRUPTED: i32 = 130;
     async fn interrupted() {
@@ -1378,7 +1226,6 @@ fn unix_now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-/// `09:48:09Z`, the form the runner's own check diagnostics use.
 fn clock_utc(unix_ms: u64) -> String {
     let seconds = unix_ms / 1_000 % 86_400;
     format!(
@@ -1398,7 +1245,6 @@ fn describe_elapsed(elapsed_ms: u64) -> String {
     }
 }
 
-/// `cairn write`: the exit code [`tool_result_exit_code`] gives.
 pub(crate) async fn run_cli_change(json: Option<String>, commit_msg: Option<String>) -> i32 {
     let raw = match json {
         Some(j) => j,
@@ -1444,9 +1290,6 @@ async fn cli_change(client: &CairnMcpServer, input: ChangeInput) -> i32 {
 mod tests {
     use super::*;
 
-    /// While a person's stop stands, an agent or CLI call to the local runner
-    /// learns that state and who can lift it, not a connection error. A remote
-    /// callback is never explained by this machine's stop.
     #[test]
     fn a_local_runner_stopped_by_a_person_is_named_as_stopped() {
         let stop = cairn_common::operator_stop::OperatorStop {
@@ -1495,7 +1338,6 @@ mod tests {
         );
         assert!(message.contains("Payload shape:"), "{message}");
         assert!(message.contains("`actions` block"), "{message}");
-        // The example the hint offers is itself a write that parses.
         let example = WRITE_PAYLOAD_HELP
             .split("--json '")
             .nth(1)
@@ -1540,8 +1382,6 @@ mod tests {
         )
     }
 
-    /// `cairn check run` is one write to the run's own node's checks: every
-    /// suite in one append, and nothing else.
     #[test]
     fn check_run_is_one_write_to_the_nodes_checks() {
         let request = check_request_filing(
@@ -1587,8 +1427,6 @@ mod tests {
         );
     }
 
-    /// The filing prints each request's address and the exact wait that holds
-    /// nothing; a verdict the ledger already had is printed instead.
     #[test]
     fn check_run_prints_each_request_and_its_wait_line() {
         let report = serde_json::json!({"applied":[{"index":0,"data":{"requests":[
@@ -1628,8 +1466,6 @@ mod tests {
         );
     }
 
-    /// Waiting inside an agent's batch is the wrapper this replaced: refused,
-    /// naming the wait that holds nothing.
     #[test]
     fn check_watch_refuses_inside_an_agent_batch_and_names_the_wait() {
         let uri = "cairn://p/proj/check-requests/a";
@@ -1706,7 +1542,6 @@ mod tests {
         assert_eq!(filing["executor"], serde_json::json!({ "name": "fedora" }));
     }
 
-    /// Watching reads the request resource as JSON; it never files anything.
     #[test]
     fn check_watch_reads_the_request_resource_as_json() {
         let request = check_run_status_request(&filing_client(), "cairn://p/proj/check-requests/a");
@@ -2004,7 +1839,6 @@ mod tests {
         assert!(error.contains("invalid observation response"), "{error}");
         assert!(error.contains(body), "{error}");
 
-        // A body with no object in it is a refusal, and says so verbatim.
         let refused = "Refused: callback context expired";
         let error = parse_check_run_observation(refused).unwrap_err();
         assert!(error.starts_with("the runner refused this read"), "{error}");
@@ -2012,25 +1846,19 @@ mod tests {
         assert!(!error.contains("invalid observation"), "{error}");
     }
 
-    /// The fence's own sentence for a terminal whose run had finalized
-    /// (cairn/5944 on bgsrv-ub2), as an older runner sends it: prose in
-    /// `result`, with no refusal class.
-    const FINALIZED_REFUSAL: &str = "This run is no longer served. This run has already been finalized, so nothing is recording this session's transcript.";
+    const UNTYPED_FINALIZED_REFUSAL: &str = "This run is no longer served. This run has already been finalized, so nothing is recording this session's transcript.";
 
-    /// cairn/6113: a filing the runner refused says nothing was filed and no
-    /// check started, then gives the refusal verbatim, never as a parse error.
     #[test]
     fn check_run_a_refused_filing_prints_the_refusal_and_says_nothing_started() {
-        let error = filed_requests(FINALIZED_REFUSAL).unwrap_err();
+        let error = filed_requests(UNTYPED_FINALIZED_REFUSAL).unwrap_err();
         assert!(error.starts_with("nothing was filed"), "{error}");
         assert!(error.contains("no check started"), "{error}");
-        assert!(error.ends_with(FINALIZED_REFUSAL), "{error}");
+        assert!(error.ends_with(UNTYPED_FINALIZED_REFUSAL), "{error}");
         for parse_error in ["invalid", "expected value", "\\\""] {
             assert!(!error.contains(parse_error), "{error}");
         }
     }
 
-    /// The typed class decides, whatever the text looks like, and is named.
     #[test]
     fn check_run_a_typed_refusal_is_read_before_the_report() {
         let outcome = cairn_mcp_server::CallbackOutcome {
@@ -2058,7 +1886,6 @@ mod tests {
         assert_eq!(filing_result(&filed).unwrap().requests.len(), 1);
     }
 
-    /// A sink that answers every call with one refusal.
     struct Refusing(Option<cairn_common::protocol::RefusalClass>);
 
     impl cairn_mcp_server::CallbackSink for Refusing {
@@ -2072,7 +1899,7 @@ mod tests {
         ) -> cairn_mcp_server::BoxFuture<'a, cairn_mcp_server::CallbackOutcome> {
             Box::pin(async move {
                 cairn_mcp_server::CallbackOutcome {
-                    result: FINALIZED_REFUSAL.into(),
+                    result: UNTYPED_FINALIZED_REFUSAL.into(),
                     transport_ok: true,
                     refusal: self.0,
                     ..Default::default()
@@ -2081,9 +1908,6 @@ mod tests {
         }
     }
 
-    /// cairn/6113: a `cairn read` or `cairn write` the runner refused exits 2,
-    /// whatever the refusal's sentence looks like, so a script never takes a
-    /// refused mutation for a done one.
     #[tokio::test]
     async fn a_refused_read_or_write_exits_two() {
         let client = CairnMcpServer::new(
@@ -2104,8 +1928,6 @@ mod tests {
         assert_eq!(cli_change(&client, change).await, 2);
     }
 
-    /// A refused poll ends the wait with the refusal and the way back to the
-    /// check, which a refused read does not stop; typed or not, exit 2.
     #[tokio::test]
     async fn check_run_a_refused_poll_keeps_the_handle_and_names_the_watch() {
         for class in [
@@ -2131,7 +1953,7 @@ mod tests {
             assert_eq!(code, 2, "{lines:?}");
             let report = lines.join("\n");
             assert!(report.contains("the runner refused this read"), "{report}");
-            assert!(report.contains(FINALIZED_REFUSAL), "{report}");
+            assert!(report.contains(UNTYPED_FINALIZED_REFUSAL), "{report}");
             assert!(
                 report.contains("does not stop the check (request request-1)"),
                 "{report}"
@@ -2153,7 +1975,6 @@ mod tests {
         assert!(error.contains("unknown or expired"));
     }
 
-    /// 2026-10-19T09:48:09Z.
     const CLAIMED_AT: u64 = 1_792_403_289_000;
 
     fn running_on_fedora() -> CheckWatch {
@@ -2202,8 +2023,6 @@ mod tests {
         );
     }
 
-    /// The line a requester leaves behind says the check goes on, and never
-    /// that it timed out.
     #[test]
     fn check_run_stop_line_says_the_check_goes_on() {
         let line = check_run_stop_line(
@@ -2223,7 +2042,6 @@ mod tests {
         );
     }
 
-    /// A runner that predates the machine and the start time still renders.
     #[test]
     fn check_run_observation_without_since_still_reads() {
         let watch = CheckWatch::from_observation(&serde_json::json!({
@@ -2304,8 +2122,6 @@ mod tests {
         );
     }
 
-    /// A run names the machine it ran on, a reused verdict names its source's,
-    /// and a batch pin the suite overruled says so first.
     #[test]
     fn check_run_response_names_the_machine_and_an_unapplied_pin() {
         let render = |disposition: &str, note: Option<&str>| {
@@ -2348,9 +2164,6 @@ mod tests {
         );
     }
 
-    /// A verdict names the runtime it was produced under beside its platform,
-    /// so a red under one Bun and a reused green under another read as
-    /// different verdicts rather than as a regression.
     #[test]
     fn check_run_response_names_the_runtime_beside_the_platform() {
         let rendered = render_check_run_response(
@@ -2380,8 +2193,6 @@ mod tests {
         );
     }
 
-    /// A verdict produced for another placement than the one demanded never
-    /// reads as this request's fresh answer, and the command does not succeed.
     #[test]
     fn check_run_response_refuses_a_verdict_for_another_placement() {
         let (rendered, ok) = render_check_run_response(
@@ -2497,9 +2308,6 @@ mod tests {
         );
     }
 
-    /// The specimen this rendering exists for: a check that ran on another
-    /// machine. Its verdict comes back like any other, and the producer carries
-    /// the concrete reason it could not become reusable evidence.
     #[test]
     fn check_run_response_returns_a_remotely_executed_verdict() {
         let (summary, passed) = render_check_run_response(
@@ -2594,8 +2402,6 @@ mod tests {
         assert!(!summary.contains("cache miss") && !summary.contains('✗'));
     }
 
-    /// cairn/4650: a run killed by a signal, or one whose selection matched
-    /// nothing, renders as what happened to it, never as a red against the tree.
     #[test]
     fn check_run_response_renders_a_killed_or_empty_run_as_itself() {
         for (kind, headline) in [

@@ -1,11 +1,3 @@
-//! `--client-key-file` and `CAIRN_CLIENT_KEY_FILE`, through the real binary.
-//!
-//! An enrolled outside agent names the file its client key is in; only that
-//! path travels. The key is read from the file and presented as the bearer of
-//! the callback, it never appears in the spawned process's arguments or
-//! environment, and a process inside a run is refused instead of served as
-//! the client.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -26,9 +18,8 @@ fn key_file(name: &str) -> PathBuf {
     path
 }
 
-/// Accept connections until one carries an HTTP request (the CLI first probes
-/// that the callback answers by connecting and hanging up), and return that
-/// request's head, answering with an empty callback result so the CLI exits.
+// WHY: the CLI first probes reachability by connecting and hanging up, so accept until a connection
+// carries a request.
 fn capture_one(listener: TcpListener) -> Receiver<String> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || loop {
@@ -41,10 +32,6 @@ fn capture_one(listener: TcpListener) -> Receiver<String> {
     receiver
 }
 
-/// The request the CLI made, which it has already sent by the time it exits.
-/// A CLI that exited without calling (a refused flag, a binary that is not
-/// this tree's) fails here with its own stderr, rather than leaving the
-/// accept loop to wait out the test runner's timeout.
 fn request_from(captured: &Receiver<String>, output: &Output, context: &str) -> String {
     captured
         .recv_timeout(Duration::from_secs(5))
@@ -159,7 +146,6 @@ fn the_flag_and_the_variable_present_the_key_from_the_file() {
 #[test]
 fn a_process_in_a_run_is_refused_its_client_key() {
     let path = key_file("run");
-    // Something answers, so what refuses the call is the key, not reach.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/api/mcp", listener.local_addr().unwrap());
     let _answering = capture_one(listener);

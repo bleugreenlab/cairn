@@ -1,21 +1,3 @@
-//! The interactive Cairn shell: a cursor over the URI grammar.
-//!
-//! Bare `cairn` on a terminal opens this. The prompt holds a current URI and a
-//! typed line resolves against it the way a path resolves against a working
-//! directory — except that arriving somewhere *is* reading it, so `cd` and `cat`
-//! are the same gesture.
-//!
-//! Nothing here is a new interface. Resolution is [`cairn_uri`], reads go
-//! through the same `read_batch` callback `cairn read` uses and print its exact
-//! output, writes go through `cairn write`'s change path, and the commands
-//! available at any location are whatever that resource's affordance block
-//! advertises. The shell adds a cursor and nothing else, which is why
-//! `src/shell/` contains no resource name anywhere in it.
-//!
-//! The split: [`nav`] turns a line into an [`Intent`] with no I/O at all,
-//! [`actions`] derives commands from affordances, [`complete`] names what is
-//! reachable from here, and this module supplies the terminal and the client.
-
 mod actions;
 mod complete;
 mod nav;
@@ -36,8 +18,6 @@ use nav::{Intent, Shell};
 const BANNER: &str =
     "cairn shell — type a segment to go there, `?` for what is here, `:quit` to leave";
 
-/// Run the prompt until end of input or `:quit`. `false` means the shell could
-/// not start, which is the process exit code.
 pub(crate) async fn run() -> bool {
     let callback_url = cli_callback_url();
     if !ensure_callback_reachable(&callback_url).await {
@@ -55,7 +35,6 @@ pub(crate) async fn run() -> bool {
         print!("{}", shell.prompt());
         let _ = std::io::stdout().flush();
         let Some(line) = read_line().await else {
-            // End of input is how a person leaves a prompt.
             println!();
             return true;
         };
@@ -79,7 +58,6 @@ pub(crate) async fn run() -> bool {
     }
 }
 
-/// Read one line without holding a runtime thread hostage.
 async fn read_line() -> Option<String> {
     tokio::task::spawn_blocking(|| {
         let mut line = String::new();
@@ -93,32 +71,22 @@ async fn read_line() -> Option<String> {
     .flatten()
 }
 
-/// Read a target, print it, and move the cursor there — but only if the read
-/// actually produced the resource.
 async fn navigate(client: &CairnMcpServer, shell: &mut Shell, target: &str, remember: bool) {
     let Some((text, spec, kind)) = render(client, &shell.read_target(target)).await else {
         return;
     };
     shell.record(text, spec);
-    // A parseable URI can still name nothing that exists. The segment's own
-    // metadata says so, and standing somewhere unreadable is worse than
-    // refusing to move.
     if kind != Some(SegmentKind::Error) {
         shell.arrive(target, remember);
     }
 }
 
-/// Read a target and print it without moving: a file, a web page, or the next
-/// page of what is already on screen.
 async fn peek(client: &CairnMcpServer, shell: &mut Shell, target: &str) {
     if let Some((text, _, _)) = render(client, target).await {
-        // The command set belongs to where the cursor stands, not to whatever was
-        // just looked at, so the spec survives a peek.
         shell.record_peek(text);
     }
 }
 
-/// Issue the read and render the structured envelope for a human terminal.
 async fn render(
     client: &CairnMcpServer,
     target: &str,
@@ -148,10 +116,6 @@ async fn render(
     }
 }
 
-/// Stream the issue's attention until it arrives or the operator interrupts.
-///
-/// Racing the interrupt is what lets Ctrl-C end the watch and return to the
-/// prompt rather than ending the session.
 async fn watch(uri: String) {
     tokio::select! {
         _ = run_cli_watch(uri, None) => {}
@@ -159,8 +123,6 @@ async fn watch(uri: String) {
     }
 }
 
-/// Send one mutation through the same change path `cairn write` uses, so the
-/// shell reports a write exactly the way the CLI does.
 async fn mutate(target: String, mode: String, payload: serde_json::Value, confirm: Option<String>) {
     if let Some(question) = confirm {
         if !ask(&question).await {
@@ -187,7 +149,6 @@ async fn mutate(target: String, mode: String, payload: serde_json::Value, confir
     }
 }
 
-/// Ask before something a keystroke cannot take back.
 async fn ask(question: &str) -> bool {
     print!("{question} [y/N] ");
     let _ = std::io::stdout().flush();

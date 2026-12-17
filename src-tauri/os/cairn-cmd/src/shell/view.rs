@@ -1,5 +1,3 @@
-//! Pure terminal presentation for shell reads.
-
 use std::io::IsTerminal;
 
 use cairn_common::read::{ReadBatchEnvelope, SegmentKind, SegmentMeta};
@@ -116,8 +114,6 @@ fn render_body(body: &str, kind: SegmentKind, width: usize, color: bool) -> Vec<
             break;
         }
         if matches!(kind, SegmentKind::File | SegmentKind::Grep) {
-            // Source and grep output are preformatted data. Preserve indentation,
-            // tabs, and columns; clipping is preferable to changing their meaning.
             out.push(truncate(&expand_tabs(raw, 8), width));
             continue;
         }
