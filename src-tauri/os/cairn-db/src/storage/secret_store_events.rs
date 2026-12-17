@@ -1,19 +1,8 @@
-//! The journal of the secret store's escrow and restore acts.
-//!
-//! One append-only row per act: a recovery code issued, OpenBao escrow set up
-//! or verified, the backup configured, a restore done or refused, a reset
-//! after a lost key. Each names the principal the act was attributed to and
-//! the appearance it was made with, typed and validated on the way in and on
-//! the way out: a row this build cannot read as a valid principal and a
-//! matching appearance is an error, never a row with the attribution left off.
-//! `detail` is non-secret by contract; the callers in `cairn-core` build it.
-
 use cairn_common::identity::{AppearanceSnapshot, PrincipalPosition, PrincipalRef};
 use serde_json::Value;
 
 use super::{DbError, DbResult, LocalDb, RowExt};
 
-/// What the operator did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscrowAct {
     RecoveryCodeIssued,
@@ -67,7 +56,6 @@ pub struct EscrowEvent {
     pub principal: PrincipalRef,
     pub appearance: AppearanceSnapshot,
     pub detail: Value,
-    /// Unix seconds.
     pub at: i64,
 }
 
@@ -95,7 +83,6 @@ fn from_json<T: serde::de::DeserializeOwned>(what: &str, json: &str) -> DbResult
         .map_err(|e| DbError::internal(format!("unreadable escrow act {what}: {e}")))
 }
 
-/// Append one act.
 pub async fn record(
     db: &LocalDb,
     act: EscrowAct,
@@ -148,7 +135,6 @@ fn event(row: &crate::turso::Row) -> DbResult<EscrowEvent> {
     })
 }
 
-/// The newest acts first.
 pub async fn list(db: &LocalDb, limit: i64) -> DbResult<Vec<EscrowEvent>> {
     db.query_all(
         "SELECT id,act,principal_json,appearance_json,detail_json,at \

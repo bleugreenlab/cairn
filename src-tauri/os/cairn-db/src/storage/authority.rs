@@ -1,17 +1,3 @@
-//! Storage for journaled authority grants and the authorization journal.
-//!
-//! This module owns the on-disk encoding of [`AuthorityGrant`] and nothing else:
-//! normalization, policy, and matching live in `cairn-core`'s authorization
-//! service. The split matters because it keeps the encoding in one place — a
-//! grant is written and read by exactly these functions, so a column and its
-//! typed meaning cannot drift apart.
-//!
-//! Decoding is strict. A row whose constraint envelope carries an encoding
-//! version this build does not understand is an error, not a skipped row: the
-//! caller's authorization check then fails closed and asks the operator again,
-//! which is the only safe reading of "there is an approval here that I cannot
-//! interpret".
-
 use cairn_common::authorization::{
     AuthorityAudience, AuthorityConstraintSet, AuthorityGrant, AuthorityLifetime,
     AuthorityPrincipal, AuthorityProvenance, AuthorityScope, SlotUseRecord,
@@ -25,7 +11,6 @@ const GRANT_COLUMNS: &str = "id,scope_json,constraints_json,principal_json,audie
      lifetime_kind,lifetime_anchor,provenance_json,created_at,expires_at,consumed_at,revoked_at,\
      actor_principal_json,appearance_snapshot_json,lapsed_at";
 
-/// A grant that can still authorize something.
 const LIVE_GRANT: &str = "revoked_at IS NULL AND consumed_at IS NULL AND lapsed_at IS NULL";
 
 fn decode<T: serde::de::DeserializeOwned>(what: &str, json: &str) -> DbResult<T> {
@@ -137,12 +122,6 @@ fn grant_from_row(row: &crate::turso::Row) -> DbResult<AuthorityGrant> {
     })
 }
 
-/// Persist a newly minted grant.
-///
-/// Refuses a grant at a secret slot: those are minted only inside the
-/// `secret_slot` supply transaction ([`super::requests::supply_secret_slot`]),
-/// from what the card showed when the operator stored the value. No approval,
-/// `cairn://grants` write or other path can bind a slot.
 pub async fn insert_grant(db: &LocalDb, grant: &AuthorityGrant) -> DbResult<()> {
     if matches!(
         grant.scope.place,
@@ -160,7 +139,6 @@ pub async fn insert_grant(db: &LocalDb, grant: &AuthorityGrant) -> DbResult<()> 
     .await
 }
 
-/// Insert a grant in the caller's transaction.
 pub(super) async fn insert_grant_conn(
     conn: &super::TrackedConnection,
     grant: &AuthorityGrant,
@@ -189,8 +167,6 @@ pub(super) async fn insert_grant_conn(
     let lifetime_anchor = grant.lifetime.anchor().map(str::to_string);
     let created_at = grant.created_at;
     let expires_at = grant.expires_at;
-    // Indexed so an issue's resolution and a thread's closure can find the
-    // grants they end.
     let holder = grant.constraints.holder();
     let holder_key = holder.map(|holder| holder.key());
     let issuer_thread_id = match holder {
@@ -232,7 +208,6 @@ pub(super) async fn insert_grant_conn(
     Ok(())
 }
 
-/// Revoke a grant in the caller's transaction; false when already revoked.
 pub(super) async fn revoke_grant_conn(
     conn: &super::TrackedConnection,
     id: &str,
@@ -253,8 +228,6 @@ pub(super) async fn revoke_grant_conn(
     Ok(changed > 0)
 }
 
-/// [`candidate_grants`] for every key in `scope_keys` (a bucket place and
-/// the places above it, from `AuthorityScope::candidate_keys`).
 pub async fn candidate_grants_for_keys(
     db: &LocalDb,
     workspace_id: &str,
@@ -268,22 +241,12 @@ pub async fn candidate_grants_for_keys(
     Ok(grants)
 }
 
-// ============================================================================
-// Grant endings
-// ============================================================================
-
-/// Why a grant ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantEndReason {
-    /// Someone took it back.
     Revoked,
-    /// Its issue holder resolved.
     IssueResolved,
-    /// The thread that delegated it closed.
     ThreadClosed,
-    /// A grant it derived from ended.
     SourceRevoked,
-    /// Its issue moved away from the thread that delegated it.
     Reparented,
 }
 
@@ -298,7 +261,6 @@ impl GrantEndReason {
         }
     }
 
-    /// The journal outcome of an ending for this reason.
     pub fn outcome(self) -> &'static str {
         match self {
             GrantEndReason::Revoked => "grant_revoked",
@@ -307,8 +269,6 @@ impl GrantEndReason {
     }
 }
 
-/// Why a grant ends, and who ended it when a person or agent did. A system
-/// ending (a resolution, a closure, a cascade) names no one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantEnding {
     pub reason: GrantEndReason,
@@ -321,17 +281,13 @@ impl GrantEnding {
     }
 }
 
-/// Which live grants an ending applies to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrantSelector {
     Ids(Vec<String>),
-    /// Every live grant held by this holder key (`project:{p}/issue:{id}`).
     HolderKey(String),
-    /// Every live grant this thread delegated.
     IssuerThread(String),
 }
 
-/// A live grant with the delegation columns stored beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveGrantRow {
     pub grant: AuthorityGrant,
@@ -339,7 +295,6 @@ pub struct LiveGrantRow {
     pub issuer_thread_id: Option<String>,
 }
 
-/// The live grants `selector` names, in the caller's transaction.
 pub async fn live_grants_conn(
     conn: &super::TrackedConnection,
     selector: &GrantSelector,
@@ -378,7 +333,6 @@ pub async fn live_grants_conn(
     Ok(out)
 }
 
-/// [`live_grants_conn`] in its own read.
 pub async fn live_grants(db: &LocalDb, selector: GrantSelector) -> DbResult<Vec<LiveGrantRow>> {
     db.read(move |conn| {
         let selector = selector.clone();
@@ -387,10 +341,6 @@ pub async fn live_grants(db: &LocalDb, selector: GrantSelector) -> DbResult<Vec<
     .await
 }
 
-/// End every live grant `selector` names, in the caller's transaction, and
-/// every live grant derived from one of them (`source_revoked`). Each ending
-/// is journaled, with who ended it when someone did. Returns the ids ended,
-/// derived ones included.
 pub async fn end_grants_conn(
     conn: &super::TrackedConnection,
     selector: &GrantSelector,
@@ -409,7 +359,6 @@ pub async fn end_grants_conn(
     Ok(ended)
 }
 
-/// [`end_grants_conn`] in its own write.
 pub async fn end_grants(
     db: &LocalDb,
     selector: GrantSelector,
@@ -485,8 +434,6 @@ async fn end_one_conn(
     Ok(true)
 }
 
-/// End every live delegated grant derived from one of `sources`, and every
-/// grant derived from those, so authority never outlives what it came from.
 async fn cascade_conn(
     conn: &super::TrackedConnection,
     sources: Vec<String>,
@@ -496,8 +443,6 @@ async fn cascade_conn(
     let mut ended = Vec::new();
     let ending = GrantEnding::system(GrantEndReason::SourceRevoked);
     while let Some(source) = queue.pop() {
-        // `delegated_from` lives in the provenance JSON; the LIKE narrows and
-        // the decoded provenance confirms.
         let mut rows = conn
             .query(
                 &format!(
@@ -526,35 +471,17 @@ async fn cascade_conn(
     Ok(ended)
 }
 
-/// One delegation, recorded in one transaction.
 #[derive(Debug, Clone)]
 pub struct Delegation {
-    /// The holder key the grants are held under (`project:{p}/issue:{id}`).
     pub holder_key: String,
-    /// The thread delegating.
     pub issuer_thread_id: String,
-    /// The place delegated; the thread's earlier delegation to this holder
-    /// here is replaced.
     pub place: cairn_common::authorization::AuthorityPlace,
-    /// The standing grants that formed the thread's access, each of which must
-    /// still be live when the delegation commits.
     pub sources: Vec<String>,
     pub grants: Vec<AuthorityGrant>,
     pub events: Vec<NewAuthorizationEvent>,
-    /// How the replaced grants end.
     pub replaced_by: GrantEnding,
 }
 
-/// Record a delegation: confirm and claim its sources, end the thread's
-/// earlier delegation to the holder at the place, insert the grants and
-/// journal them, all in one transaction. Returns the ids replaced.
-///
-/// Each source row is written (a no-op assignment), not only read, so a
-/// concurrent revocation of it conflicts with this transaction instead of
-/// committing beside it and cascading over a set that does not yet hold the
-/// new grants. The replaced set is selected here too, and
-/// `idx_authority_grants_one_live_delegation` refuses a second live
-/// delegation that a concurrent transaction inserted at the same key.
 pub async fn delegate_grants(
     db: &LocalDb,
     delegation: Delegation,
@@ -575,6 +502,8 @@ pub async fn delegate_grants_conn(
     {
         {
             for source in &delegation.sources {
+                // WHY: a no-op write, not a read, so a concurrent revocation of the source
+                // conflicts with this transaction instead of committing beside it.
                 let claimed = conn
                     .execute(
                         &format!(
@@ -620,9 +549,6 @@ pub async fn delegate_grants_conn(
     }
 }
 
-/// Whether every grant `grant` was delegated from is still live, so a
-/// delegated grant never outlives its source, whatever order a revocation and
-/// the delegation committed in.
 pub async fn sources_live(db: &LocalDb, grant: &AuthorityGrant, now: i64) -> DbResult<bool> {
     for source in &grant.provenance.delegated_from {
         match get_grant(db, source).await? {
@@ -633,7 +559,6 @@ pub async fn sources_live(db: &LocalDb, grant: &AuthorityGrant, now: i64) -> DbR
     Ok(true)
 }
 
-/// The reason and attribution recorded when a grant ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantEndRecord {
     pub reason: Option<String>,
@@ -641,7 +566,6 @@ pub struct GrantEndRecord {
     pub issuer_thread_id: Option<String>,
 }
 
-/// How a grant ended, if it did, and the thread that delegated it.
 pub async fn grant_end_record(db: &LocalDb, id: &str) -> DbResult<Option<GrantEndRecord>> {
     db.query_opt(
         "SELECT ended_reason, ended_by_principal_json, ended_by_appearance_json, issuer_thread_id \
@@ -660,12 +584,6 @@ pub async fn grant_end_record(db: &LocalDb, id: &str) -> DbResult<Option<GrantEn
     .await
 }
 
-/// Every grant that could possibly authorize this scope in this workspace.
-///
-/// Narrowing is by the injective scope shorthand only; the caller confirms the
-/// match structurally against the full [`AuthorityScope`], audience, and
-/// constraints. Spent grants come back too, so a caller can tell "revoked"
-/// apart from "never granted" when it journals the reason.
 pub async fn candidate_grants(
     db: &LocalDb,
     workspace_id: &str,
@@ -715,7 +633,6 @@ pub async fn grants_by_actor(
     Ok(grants)
 }
 
-/// [`get_grant`] in the caller's transaction.
 pub(super) async fn get_grant_conn(
     conn: &super::TrackedConnection,
     id: &str,
@@ -741,8 +658,6 @@ pub async fn get_grant(db: &LocalDb, id: &str) -> DbResult<Option<AuthorityGrant
     .await
 }
 
-/// The highest generation any grant binds for each secret slot, by slot ref:
-/// every grant, live or spent, since a restore must land above all of them.
 pub async fn slot_grant_generations(
     db: &LocalDb,
     workspace_id: &str,
@@ -773,7 +688,6 @@ pub async fn slot_grant_generations(
     Ok(highest)
 }
 
-/// Every grant in a workspace, newest first.
 pub async fn list_grants(
     db: &LocalDb,
     workspace_id: &str,
@@ -790,12 +704,6 @@ pub async fn list_grants(
     .await
 }
 
-/// Atomically consume a once-grant, returning whether THIS caller consumed it.
-///
-/// The `consumed_at IS NULL` predicate lives in the UPDATE rather than in a
-/// read-then-write, so two concurrent authorizations of the same once-grant
-/// cannot both observe it unconsumed and both proceed. Exactly one sees a
-/// non-zero row count; the loser is told no and asks again.
 pub async fn consume_grant(db: &LocalDb, id: &str, now: i64) -> DbResult<bool> {
     let id = id.to_string();
     db.write(move |conn| {
@@ -814,8 +722,6 @@ pub async fn consume_grant(db: &LocalDb, id: &str, now: i64) -> DbResult<bool> {
     .await
 }
 
-/// Revoke a grant. Returns false when it was already revoked, so a caller can
-/// report "already revoked" instead of claiming it did something.
 pub async fn revoke_grant(
     db: &LocalDb,
     id: &str,
@@ -832,45 +738,25 @@ pub async fn revoke_grant(
     .await
 }
 
-// ============================================================================
-// Authorization journal
-// ============================================================================
-
-/// One decision to append to the journal.
-///
-/// Only approval-required decisions are journaled. Recording ordinary direct
-/// work here would bury the boundary crossings the journal exists to surface,
-/// and would put an authorization write in the hot path of every project edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAuthorizationEvent {
     pub scope: AuthorityScope,
-    /// `create`, `update` or `delete`; none for a read or a grant's ending.
     pub mutation: Option<String>,
     pub summary: String,
-    /// `allowed_by_grant` | `approval_required` | `forbidden` | `direct`.
-    /// `direct` is journaled only for an act carried by an instrument (a page
-    /// write), whose principal is not a run and so is recorded nowhere else.
     pub outcome: String,
-    /// Stable policy reason code.
     pub reason: String,
     pub principal: AuthorityPrincipal,
     pub audience: AuthorityAudience,
     pub run_id: Option<String>,
     pub request_uri: Option<String>,
-    /// Required for `allowed_by_grant`: the grant the decision cites.
     pub grant_id: Option<String>,
     pub decision_actor: Option<PrincipalRef>,
     pub appearance_snapshot: Option<AppearanceSnapshot>,
     pub request_acceptance: Option<cairn_common::requests::RequestAcceptance>,
-    /// What a storage backend's use of a secret slot journals beside the
-    /// decision: its purpose, operation and, for a window, its counts. Only
-    /// on a `SecretSlot` row whose outcome is `allowed_by_grant` or
-    /// `forbidden`.
     pub slot_use: Option<SlotUseRecord>,
     pub decided_at: i64,
 }
 
-/// A journal row as read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationEventRecord {
     pub id: String,
@@ -924,11 +810,6 @@ fn event_from_row(row: &crate::turso::Row) -> DbResult<AuthorizationEventRecord>
     })
 }
 
-/// Append a decision to the journal, returning its id.
-///
-/// An `allowed_by_grant` outcome with no cited grant is refused rather than
-/// written: an allow whose authority cannot be named is exactly the record an
-/// audit needs to be able to trust.
 pub async fn append_event(db: &LocalDb, event: NewAuthorizationEvent) -> DbResult<String> {
     if event.outcome == "request_accepted" || event.request_acceptance.is_some() {
         return Err(DbError::internal(
@@ -944,20 +825,11 @@ pub async fn append_event(db: &LocalDb, event: NewAuthorizationEvent) -> DbResul
     .await
 }
 
-/// Only the request acceptance transaction may call this writer. It constructs
-/// the journal record itself: callers cannot substitute scope, provenance or grant.
-/// The journal reason of an acceptance an operator decided.
 pub const REQUEST_ACCEPTANCE_REASON: &str = "operator_request_acceptance";
-/// The journal reason of an acceptance the request primitive derived from a
-/// parent acceptance's verified report (`RequestAcceptance::chained_from`).
 pub const CHAINED_ACCEPTANCE_REASON: &str = "operator_request_chained_acceptance";
 
-/// The journal reason of an acceptance the runner carried across its restart
-/// (`RequestAcceptance::carried_from`).
 pub const CARRIED_ACCEPTANCE_REASON: &str = "operator_request_carried_acceptance";
 
-/// The reason an acceptance's journal event records: chained, carried or
-/// operator.
 pub(super) fn acceptance_reason(
     acceptance: &cairn_common::requests::RequestAcceptance,
 ) -> &'static str {
@@ -970,8 +842,6 @@ pub(super) fn acceptance_reason(
     }
 }
 
-/// The principal an acceptance's journal event records: always the operator,
-/// and for a carried acceptance the runner as the instrument that asserted it.
 pub(super) fn acceptance_principal(
     acceptance: &cairn_common::requests::RequestAcceptance,
 ) -> AuthorityPrincipal {
@@ -1069,7 +939,6 @@ async fn insert_event_conn(
     Ok(id.to_string())
 }
 
-/// The most recent decisions in a workspace, newest first.
 pub async fn list_events(
     db: &LocalDb,
     workspace_id: &str,
@@ -1119,7 +988,6 @@ pub async fn events_by_actor(
     Ok(events)
 }
 
-/// Every decision that cited a given grant — the audit trail for one approval.
 pub async fn events_citing_grant(
     db: &LocalDb,
     grant_id: &str,
@@ -1135,11 +1003,6 @@ pub async fn events_citing_grant(
     .await
 }
 
-// ============================================================================
-// Standing grants of reach: labelled rows and their use log
-// ============================================================================
-
-/// One labelled reach row with the widening stored beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReachGrantRow {
     pub grant: AuthorityGrant,
@@ -1159,9 +1022,6 @@ fn reach_row(row: &crate::turso::Row) -> DbResult<ReachGrantRow> {
 
 const REACH_COLUMNS: &str = "label,holder_key,widening_json";
 
-/// Mint one labelled reach row in the caller's transaction: the accepting
-/// `grant` request's own mint, and no other path. Refuses a row whose
-/// `Widening` constraint does not fingerprint the widening stored beside it.
 pub async fn insert_reach_grant_conn(
     conn: &super::TrackedConnection,
     grant: &AuthorityGrant,
@@ -1187,8 +1047,6 @@ pub async fn insert_reach_grant_conn(
     Ok(())
 }
 
-/// The unrevoked rows one holder holds under `label`, in the caller's
-/// transaction.
 pub async fn live_label_conn(
     conn: &super::TrackedConnection,
     workspace_id: &str,
@@ -1212,9 +1070,6 @@ pub async fn live_label_conn(
     Ok(out)
 }
 
-/// Every labelled reach row whose holder is in `project_id` (the project
-/// itself, or one of its runs), newest first; revoked rows too when
-/// `include_revoked`, so a listing can show what was taken back.
 pub async fn reach_grants_for_project(
     db: &LocalDb,
     workspace_id: &str,
@@ -1243,7 +1098,6 @@ pub async fn reach_grants_for_project(
     .await
 }
 
-/// Every labelled reach row in a workspace, newest first, for the operator.
 pub async fn reach_grants(db: &LocalDb, workspace_id: &str) -> DbResult<Vec<ReachGrantRow>> {
     db.query_all(
         format!(
@@ -1257,7 +1111,6 @@ pub async fn reach_grants(db: &LocalDb, workspace_id: &str) -> DbResult<Vec<Reac
     .await
 }
 
-/// Revoke every live row one holder holds under `label`; the ids revoked.
 pub async fn revoke_label(
     db: &LocalDb,
     workspace_id: &str,
@@ -1293,7 +1146,6 @@ pub async fn revoke_label(
     .await
 }
 
-/// One run made under a cited grant: evidence of use, never an approval.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantUse {
@@ -1307,19 +1159,14 @@ pub struct GrantUse {
     pub node_uri: Option<String>,
     pub agent_principal: Option<PrincipalRef>,
     pub executor_id: String,
-    /// `batch`, `terminal` or `repl`.
     pub surface: String,
-    /// At most 2 KB of the command.
     pub command: String,
-    /// The login Cairn observed at dispatch; `None` where the far side is not
-    /// observed (an ssh host).
     pub observed_account: Option<String>,
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub exit_code: Option<i64>,
 }
 
-/// The longest command a use row keeps.
 pub const GRANT_USE_COMMAND_BYTES: usize = 2048;
 
 fn bounded_command(command: &str) -> String {
@@ -1371,7 +1218,6 @@ pub async fn insert_grant_use(db: &LocalDb, use_row: &GrantUse) -> DbResult<()> 
     Ok(())
 }
 
-/// Record how a logged use ended.
 pub async fn finish_grant_use(
     db: &LocalDb,
     id: &str,
@@ -1410,7 +1256,6 @@ fn grant_use_row(row: &crate::turso::Row) -> DbResult<GrantUse> {
     })
 }
 
-/// A project's uses, newest first, optionally of one label.
 pub async fn list_grant_uses(
     db: &LocalDb,
     project_id: &str,
@@ -1458,12 +1303,6 @@ mod tests {
         )
     }
 
-    /// The configuration identity an MCP write is bound to. [`tool_scope`] is an
-    /// MCP server write, and such a request may only be authorized by a grant
-    /// that names the configuration it approved — so the fixtures below carry
-    /// this on both sides. Without it every grant here fails to cover its own
-    /// request, and the lifetime assertions this module is actually about hold
-    /// for the wrong reason. The rule itself is covered in `cairn-common`.
     fn mcp_config() -> McpConfigFingerprint {
         McpConfigFingerprint {
             algorithm: "sha256".to_string(),
@@ -1504,9 +1343,6 @@ mod tests {
             .with_mcp_config(mcp_config())
     }
 
-    /// A labelled reach row round-trips with its widening, a revoke of the
-    /// label revokes every row under it, and a row whose binding does not
-    /// fingerprint its stored widening is refused at insert.
     #[tokio::test]
     async fn reach_rows_revoke_by_label_and_log_their_uses() {
         use cairn_common::standing_grant::{GrantExecutor, GrantHolder, ReachWidening};
@@ -1747,16 +1583,12 @@ mod tests {
         assert_eq!(linear.len(), 1);
         assert_eq!(linear[0].id, "g-linear");
 
-        // A different workspace shares nothing, even for the same tool name.
         let elsewhere = candidate_grants(&db, "other", &tool_scope("linear").shorthand())
             .await
             .unwrap();
         assert!(elsewhere.is_empty());
     }
 
-    /// Both racers see an unconsumed grant; the conditional UPDATE is what
-    /// decides. Exactly one may win, or the whole single-use guarantee is a
-    /// suggestion. Looped, from OS threads.
     #[test]
     fn concurrent_use_of_a_once_grant_authorizes_exactly_one_mutation() {
         let runtime = crate::storage::race_runtime();
@@ -1825,8 +1657,6 @@ mod tests {
         assert!(revoke_grant(&db, "g-standing", Some("mitch"), 2001)
             .await
             .unwrap());
-        // Revoking twice reports that nothing changed rather than claiming a
-        // second revocation happened.
         assert!(!revoke_grant(&db, "g-standing", Some("mitch"), 2002)
             .await
             .unwrap());
@@ -1865,7 +1695,6 @@ mod tests {
         );
         g.constraints = AuthorityConstraintSet::new(vec![]);
         insert_grant(&db, &g).await.unwrap();
-        // Simulate a grant written by a future encoding.
         db.write(move |conn| {
             Box::pin(async move {
                 conn.execute(
@@ -1879,8 +1708,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Reading errors rather than yielding a grant with its constraints
-        // quietly dropped, so the caller re-prompts instead of over-authorizing.
         candidate_grants(&db, "default", &tool_scope("linear").shorthand())
             .await
             .expect_err("an unreadable grant must not parse");
@@ -1919,10 +1746,6 @@ mod tests {
         assert_eq!(events[0].scope, tool_scope("linear"));
     }
 
-    /// A storage slot use is journaled only beside an allowed or forbidden
-    /// secret-slot decision, and only well formed: a window with its counts,
-    /// `ended` only on a final window, a presign naming its recipient. A
-    /// valid one reads back exactly.
     #[tokio::test]
     async fn a_slot_use_is_journaled_only_where_and_as_it_belongs() {
         use cairn_common::authorization::{
@@ -2123,9 +1946,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_anchored_lifetime_cannot_be_stored_without_its_anchor() {
-        // The table's CHECK is the backstop for the invariant the type system
-        // states: only a standing grant is unanchored. Without it a corrupted
-        // row could read back as broader authority than was ever granted.
         let db = db().await;
         let result = db
             .write(move |conn| {
@@ -2155,9 +1975,6 @@ mod bucket_authority_migration_tests {
     use super::*;
     use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
 
-    /// The journal rebuild keeps every row's id and rowid, so listings that
-    /// break `decided_at` ties by rowid read in the same order, and keeps its
-    /// indexes, its append-only triggers and the request attempts' reference.
     #[tokio::test]
     async fn the_journal_rebuild_preserves_rows_order_indexes_and_immutability() {
         let temp = tempfile::tempdir().unwrap();
@@ -2172,7 +1989,6 @@ mod bucket_authority_migration_tests {
             .copied()
             .collect::<Vec<_>>();
         MigrationRunner::new(prior).run(&db).await.unwrap();
-        // Inserted out of `decided_at` order, with ties, so rowid decides.
         let seeded = [
             ("e-c", 30, "g-1"),
             ("e-a", 10, "g-1"),
@@ -2257,7 +2073,6 @@ mod bucket_authority_migration_tests {
                 "{sql}"
             );
         }
-        // Request attempts still reference the journal by id.
         let references = db
             .query_all(
                 "SELECT \"table\" FROM pragma_foreign_key_list('request_attempts')".to_string(),
@@ -2269,7 +2084,6 @@ mod bucket_authority_migration_tests {
         assert!(references
             .iter()
             .any(|table| table == "authorization_events"));
-        // A read journals no mutation, and a grant's ending is an outcome.
         let ending = NewAuthorizationEvent {
             scope: serde_json::from_str(
                 r#"{"place":{"place":"project","project_id":"p"},"action":"read"}"#,

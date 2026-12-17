@@ -1,25 +1,3 @@
-//! Single-use security-key ceremonies, and the proof a consumed operator-request
-//! ceremony settles with.
-//!
-//! A ceremony is one physical tap the runner issued a challenge for. Its id is
-//! the random challenge id the signed material projection covers, and
-//! `client_data_hash` is the exact hash the runner issued for the key to sign;
-//! a caller never supplies one at verification. The context names the operation
-//! (the request the card showed, or an enrollment stage) in non-secret terms:
-//! no secret, raw credential id or unsalted commitment is stored here.
-//!
-//! Storage enforces, in code and again by trigger: at most one ceremony is open
-//! per installation and desktop operator credential across every purpose
-//! (preparing another supersedes it), a ceremony lives at most
-//! [`CEREMONY_LIFETIME_MS`], it leaves `open` exactly once, and an expired one
-//! is never consumed. Cancelling, failing or a materially changed card burns it.
-//! [`consume_conn`] runs inside the caller's transaction, so the effect the
-//! ceremony authorizes and its consumption commit or roll back together; the
-//! request settlement lives in [`super::requests::accept_request_with_key_proof`].
-//!
-//! Storage verifies no cryptography: the runner's verifier checks the assertion
-//! against the issued hash and the enrolled key before settlement.
-
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef, SignedCoverage};
 use cairn_common::requests::RequestKind;
 use cairn_common::security_key::KeyAlgorithm;
@@ -29,7 +7,6 @@ use super::security_keys::{SecurityKeyId, SecurityKeyScope};
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::{Row, Value};
 
-/// The longest a ceremony stays open, from issue to consumption.
 pub const CEREMONY_LIFETIME_MS: i64 = 120_000;
 
 const ID_PREFIX: &str = "skc_";
@@ -42,9 +19,6 @@ pub(super) fn lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `skc_<32 lowercase hex>`: 128 bits from the operating system's generator.
-/// It is the challenge id the material projection covers, so the hash the key
-/// signs is unique to this one ceremony.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CeremonyId(String);
@@ -101,53 +75,33 @@ impl CeremonyPurpose {
     }
 }
 
-/// The request a card showed when its ceremony was issued. The projection the
-/// key signs was computed from the facts at `facts_version`; settlement
-/// recomputes it from the facts standing then and settles only on identical
-/// bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestCeremony {
     pub workspace_id: String,
     pub cohort_id: String,
-    /// The request the operator pressed; it must stay a member of the
-    /// acceptance.
     pub request_id: String,
     pub kind: RequestKind,
     pub target_identity: String,
-    /// The cohort revision the card showed.
     pub revision: i64,
-    /// The facts version the card showed and the signature covers.
     pub facts_version: i64,
-    /// The named encoding the key signs for this card: its material
-    /// projection, or a slot supply's secret-act encoding.
     pub coverage: SignedCoverage,
 }
 
-/// A `secret_slot` supply the operator pressed Store on: the card, and the
-/// destination and binding source it showed. The values are bound only through
-/// the issued hash, by a commitment salted with a secret the runner holds in
-/// memory for the ceremony's life, so nothing here or in the hash can be
-/// guessed back to a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SlotSupplyCeremony {
     pub request: RequestCeremony,
-    /// The slot scope's key (`SlotScope::key`).
     pub scope: String,
     pub name: String,
-    /// `typed` or `file`.
     pub source: String,
     pub field_names: Vec<String>,
 }
 
-/// A secret-store act a key tap may authorize, with its non-secret arguments.
-/// A restore's backup and code are bound only through the issued hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "act", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SecretStoreAct {
     IssueRecoveryCode {
-        /// The code id the operator saw as current.
         replacing_code_id: Option<String>,
     },
     Reset,
@@ -167,8 +121,6 @@ impl SecretStoreAct {
     }
 }
 
-/// What a ceremony was issued for. Every variant is non-secret attribution and
-/// identity: the registry, not this record, holds key material.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "purpose", content = "context", rename_all = "snake_case")]
 pub enum CeremonyContext {
@@ -191,8 +143,6 @@ pub enum CeremonyContext {
     },
     SecretSlotSupply(SlotSupplyCeremony),
     SecretStore(SecretStoreAct),
-    /// A Mac key about to be created, and the verification that admitted its
-    /// enrollment: a security key's (`vouched`) or the device-owner check.
     MacKeyEnrollment {
         label: String,
         vouched: bool,
@@ -218,15 +168,11 @@ impl CeremonyContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CeremonyState {
     Open,
-    /// Settled the one effect it was issued for.
     Consumed,
     Cancelled,
-    /// A presented assertion failed verification, or the key was refused.
     Failed,
-    /// The facts it covers moved materially; a fresh ceremony is needed.
     Changed,
     Expired,
-    /// Another ceremony was issued for the same installation and credential.
     Superseded,
 }
 
@@ -257,7 +203,6 @@ impl CeremonyState {
     }
 }
 
-/// Why an open ceremony ends without its effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Burn {
     Cancelled,
@@ -275,10 +220,6 @@ impl Burn {
     }
 }
 
-/// Which kind of key must answer a ceremony. A Mac key ceremony is bound to
-/// the one key it was issued for (for an enrollment, the id minted for the key
-/// about to be created), so a FIDO2 assertion never settles it, nor a Mac
-/// signature a FIDO2 ceremony.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CeremonySigner {
     SecurityKey,
@@ -301,8 +242,6 @@ impl CeremonySigner {
     }
 }
 
-/// A ceremony to issue. The caller mints the id first, because the hash the
-/// key signs is computed over it.
 #[derive(Debug, Clone)]
 pub struct NewCeremony {
     pub id: CeremonyId,
@@ -311,8 +250,6 @@ pub struct NewCeremony {
     pub context: CeremonyContext,
     pub client_data_hash: [u8; 32],
     pub created_at_ms: i64,
-    /// At most [`CEREMONY_LIFETIME_MS`] after `created_at_ms`; earlier when a
-    /// later stage shares an earlier stage's deadline.
     pub expires_at_ms: i64,
 }
 
@@ -371,7 +308,6 @@ fn scoped(scope: &SecurityKeyScope, mut values: Vec<Value>) -> Vec<Value> {
     values
 }
 
-/// Issue a ceremony in its own transaction. See [`prepare_conn`].
 pub async fn prepare(db: &LocalDb, new: &NewCeremony) -> DbResult<()> {
     let new = new.clone();
     db.exclusive(move |conn| {
@@ -381,9 +317,6 @@ pub async fn prepare(db: &LocalDb, new: &NewCeremony) -> DbResult<()> {
     .await
 }
 
-/// Issue a ceremony in the caller's transaction. Any ceremony still open for
-/// the same installation and credential ends first: as expired when its time
-/// has passed, otherwise as superseded, so it can never complete later.
 pub async fn prepare_conn(conn: &TrackedConnection, new: &NewCeremony) -> DbResult<()> {
     if new.created_at_ms < 0
         || new.expires_at_ms <= new.created_at_ms
@@ -434,7 +367,6 @@ pub async fn prepare_conn(conn: &TrackedConnection, new: &NewCeremony) -> DbResu
     Ok(())
 }
 
-/// The ceremony with this id in the scope, in any state.
 pub async fn get(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -468,8 +400,6 @@ pub async fn get_conn(
     }
 }
 
-/// End an open ceremony without its effect. Past its deadline it ends as
-/// expired whatever the reason. False when it was not open in this scope.
 pub async fn burn(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -510,11 +440,6 @@ pub async fn burn_conn(
     Ok(changed == 1)
 }
 
-/// Consume an open, unexpired ceremony of `purpose` in the caller's
-/// transaction, returning it as it was issued. Anything else is refused, so
-/// a second completion, a replay, a late callback after cancel or expiry, and
-/// a ceremony from another scope or stage all fail here. The caller commits
-/// the effect in the same transaction or nothing at all.
 pub async fn consume_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -562,12 +487,6 @@ pub async fn consume_conn(
     })
 }
 
-/// Consume `proof`'s ceremony of `purpose` in the caller's transaction and
-/// apply its key: the ceremony must have issued exactly the proof's hash, the
-/// key must be active in the scope with the proof's algorithm, and a nonzero
-/// counter must rise above the key's high-water mark. Returns the ceremony as
-/// issued; the caller checks its context names the effect and commits the
-/// effect, or nothing, in the same transaction.
 pub(super) async fn consume_for_proof_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -585,8 +504,6 @@ pub(super) async fn consume_for_proof_conn(
         ));
     }
     let ProofKeyAlgorithm::Fido2(algorithm) = proof.algorithm else {
-        // A Mac key: the ceremony must have been issued for exactly this key,
-        // which must still be the scope's active Mac key.
         if ceremony.signer != CeremonySigner::MacKey(proof.key_id.clone()) {
             return Err(refused("this ceremony was issued for another signer"));
         }
@@ -619,7 +536,6 @@ pub(super) async fn consume_for_proof_conn(
     }
 }
 
-/// Spend an operator-act challenge before dispatch, with its key counter.
 pub async fn consume_operator_act(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -649,8 +565,6 @@ pub async fn consume_operator_act(
     .await
 }
 
-/// The key algorithm a proof was verified with: a FIDO2 key's, or a Mac key's
-/// P-256 and ML-DSA-65 pair, both required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofKeyAlgorithm {
     Fido2(KeyAlgorithm),
@@ -672,20 +586,13 @@ impl ProofKeyAlgorithm {
     }
 }
 
-/// What the runner checked for one consumed ceremony. Never the raw credential
-/// id: the key is named by its registry reference. A Mac key proof has no
-/// authenticator data and no counter, its user verification is macOS
-/// `.userPresence`, `signature` is its DER P-256 half and `pq_signature` its
-/// ML-DSA-65 half.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KeyProof {
     pub ceremony_id: CeremonyId,
     pub key_id: SecurityKeyId,
     pub algorithm: ProofKeyAlgorithm,
     pub user_verified: bool,
-    /// The counter the assertion reported; 0 means the key keeps none.
     pub sign_count: u32,
-    /// The named encoding the signature covered, never a bare version.
     pub coverage: SignedCoverage,
     pub client_data_hash: [u8; 32],
     pub authenticator_data: Vec<u8>,
@@ -705,7 +612,6 @@ impl std::fmt::Debug for KeyProof {
     }
 }
 
-/// A settled proof and the acceptance it authorized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredProof {
     pub proof: KeyProof,
@@ -755,7 +661,6 @@ fn stored_proof(row: &Row) -> DbResult<StoredProof> {
     })
 }
 
-/// Record a proof for the ceremony the caller consumed in this transaction.
 pub(super) async fn insert_proof_conn(
     conn: &TrackedConnection,
     proof: &KeyProof,
@@ -822,8 +727,6 @@ pub(super) async fn proof_for_ceremony_conn(
     proof_where(conn, "ceremony_id", ceremony_id).await
 }
 
-/// The proof that authorized an acceptance attempt, if a key tap did. A
-/// chained child attempt has none: its authority is its parent's.
 pub async fn proof_for_attempt(db: &LocalDb, attempt_id: &str) -> DbResult<Option<StoredProof>> {
     let attempt_id = attempt_id.to_string();
     db.read(move |conn| {

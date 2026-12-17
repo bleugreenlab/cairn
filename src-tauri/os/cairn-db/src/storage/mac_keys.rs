@@ -1,18 +1,3 @@
-//! The Mac Secure Enclave key's rows in the protected security-key registry
-//! (`kind = 'mac_enclave'`), and its forced-removal cooldown.
-//!
-//! A Mac key is enrolled straight to active once the caller has verified its
-//! possession signatures; at most one is active per scope (enforced again by
-//! a partial unique index). It keeps no counter. Its public halves leave this
-//! module only through [`ProtectedMacKey`], which has no serialization.
-//!
-//! A forced removal is the recovery path for a key whose holder can no longer
-//! sign. It takes effect [`FORCED_REMOVAL_COOLDOWN_MS`] after its request, on
-//! the runner's clock: [`settle_due_conn`] runs at the start of every registry
-//! read and every device-owner admission, so nothing a client sends decides
-//! when it is due. A signature by the key or an enrolled security key cancels
-//! it first. Request, cancellation and completion are distinct journal acts.
-
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef, VerificationMethod};
 use cairn_common::security_key::{PublicKey, RP_ID};
 use serde::Serialize;
@@ -25,7 +10,6 @@ use super::security_keys::{
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::{Row, Value};
 
-/// 72 hours. The schema pins the same interval; no caller supplies it.
 pub const FORCED_REMOVAL_COOLDOWN_MS: i64 = 72 * 60 * 60 * 1000;
 
 const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
@@ -34,7 +18,6 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// The registry's one value for a Mac key's `kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum MacEnclaveKind {
     #[default]
@@ -42,7 +25,6 @@ pub enum MacEnclaveKind {
     MacEnclave,
 }
 
-/// A pending forced removal as management reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ForcedRemoval {
     pub id: String,
@@ -50,15 +32,12 @@ pub struct ForcedRemoval {
     pub effective_at_ms: i64,
 }
 
-/// A Mac key as the settings list shows it: no public key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MacKeySummary {
     pub kind: MacEnclaveKind,
     pub id: SecurityKeyId,
     pub label: SecurityKeyLabel,
     pub state: SecurityKeyState,
-    /// False when it was enrolled on a device-owner check alone, with no
-    /// security key to vouch for it.
     pub vouched: bool,
     pub created_at_ms: i64,
     pub revoked_at_ms: Option<i64>,
@@ -66,7 +45,6 @@ pub struct MacKeySummary {
     pub forced_removal: Option<ForcedRemoval>,
 }
 
-/// A Mac key as the runner's verifier needs it.
 #[derive(Clone)]
 pub struct ProtectedMacKey {
     pub id: SecurityKeyId,
@@ -84,7 +62,6 @@ impl std::fmt::Debug for ProtectedMacKey {
     }
 }
 
-/// A Mac key whose possession signatures the caller has verified.
 #[derive(Clone)]
 pub struct NewMacKey {
     pub scope: SecurityKeyScope,
@@ -92,7 +69,6 @@ pub struct NewMacKey {
     pub label: SecurityKeyLabel,
     pub p256: PublicKey,
     pub mldsa65: Vec<u8>,
-    /// Whether an enrolled security key vouched for the enrollment.
     pub vouched: bool,
     pub created_at_ms: i64,
 }
@@ -106,7 +82,6 @@ impl std::fmt::Debug for NewMacKey {
     }
 }
 
-/// The verification each Mac key act's attribution must carry.
 const ENROLL_VOUCHED: &[VerificationMethod] = &[VerificationMethod::Fido2SecurityKeyUserPresence];
 const ENROLL_UNVOUCHED: &[VerificationMethod] = &[VerificationMethod::DeviceOwnerAuthentication];
 const SIGNED: &[VerificationMethod] = &[
@@ -135,7 +110,6 @@ fn protected(row: &Row) -> DbResult<ProtectedMacKey> {
     })
 }
 
-/// The scope's active Mac key, if any.
 pub async fn active(db: &LocalDb, scope: &SecurityKeyScope) -> DbResult<Option<ProtectedMacKey>> {
     let scope = scope.clone();
     db.read(move |conn| {
@@ -161,7 +135,6 @@ pub async fn active_conn(
     .await
 }
 
-/// The Mac key with this id in the scope, in any state.
 pub async fn protected_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -213,7 +186,6 @@ fn summary(row: &Row) -> DbResult<MacKeySummary> {
     })
 }
 
-/// Every Mac key in the scope, oldest first, revoked tombstones included.
 pub async fn summaries_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -248,16 +220,12 @@ async fn summary_conn(
     .await
 }
 
-/// What the device-owner choke point needs to know about a scope, read after
-/// settling any forced removal that has come due.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeSigners {
     pub mac_key: Option<MacKeySummary>,
     pub security_key_active: bool,
 }
 
-/// Settle what has come due at `now`, then report the scope's signers, in one
-/// transaction.
 pub async fn signers(db: &LocalDb, scope: &SecurityKeyScope, now: i64) -> DbResult<ScopeSigners> {
     let scope = scope.clone();
     db.write(move |conn| {
@@ -299,21 +267,15 @@ pub async fn signers_conn(
     })
 }
 
-/// What [`insert_active_conn`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MacEnrollment {
     Enrolled {
         key: MacKeySummary,
         event: SecurityKeyEvent,
     },
-    /// The scope already has an active Mac key; remove it first.
     AlreadyActive,
 }
 
-/// Insert a verified Mac key as active and journal its enrollment, in the
-/// caller's transaction. A vouched enrollment's attribution is a security
-/// key's verification; an unvouched one's is the device-owner check, and it
-/// is journaled as `mac_key_enrolled_unvouched`.
 pub async fn insert_active_conn(
     conn: &TrackedConnection,
     key: &NewMacKey,
@@ -371,9 +333,6 @@ pub async fn insert_active_conn(
     Ok(MacEnrollment::Enrolled { key, event })
 }
 
-/// Stamp a signed use of the active key, in the transaction that consumes its
-/// ceremony, so a removal committing concurrently conflicts with it. `false`
-/// when the key is no longer active.
 pub async fn mark_used_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -394,16 +353,12 @@ pub async fn mark_used_conn(
     Ok(changed == 1)
 }
 
-/// What [`revoke_conn`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MacRevocation {
     Revoked(SecurityKeyEvent),
     NotActive,
 }
 
-/// Revoke the Mac key now, on a signature by itself or an enrolled security
-/// key, in the caller's transaction. A pending forced removal is cancelled
-/// with it.
 pub async fn revoke_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -449,21 +404,16 @@ async fn revoke_row_conn(
     Ok(changed == 1)
 }
 
-/// What [`request_forced_removal_conn`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForcedRemovalRequest {
     Requested {
         removal: ForcedRemoval,
         event: SecurityKeyEvent,
     },
-    /// One is already pending; its effective time stands.
     AlreadyPending(ForcedRemoval),
     NotActive,
 }
 
-/// Request the forced removal of the active Mac key `id` at the runner's
-/// `now`, on a fresh device-owner check. It takes effect
-/// [`FORCED_REMOVAL_COOLDOWN_MS`] later unless a signature cancels it.
 pub async fn request_forced_removal_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -523,8 +473,6 @@ pub async fn request_forced_removal_conn(
     Ok(ForcedRemovalRequest::Requested { removal, event })
 }
 
-/// Cancel a pending forced removal of `id` on a signature by the key or an
-/// enrolled security key. `None` when none was pending.
 pub async fn cancel_forced_removal_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -572,9 +520,6 @@ async fn cancel_pending_conn(
     ))
 }
 
-/// Complete every forced removal in the scope whose effective time is at or
-/// before `now`: revoke the key and journal the completion and the
-/// revocation, attributed to whoever requested it. Returns the completions.
 pub async fn settle_due_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -627,21 +572,15 @@ pub async fn settle_due_conn(
     Ok(completed)
 }
 
-/// How long a settled forced removal is still reported: in the notification
-/// center as resolved, and in Settings beside this Mac's key.
 pub const SETTLED_REMOVAL_SHOWN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-/// How a forced removal ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemovalOutcome {
-    /// A signature by the key or a security key kept it.
     Cancelled,
-    /// Its cooldown ran out and the key was revoked.
     Completed,
 }
 
-/// A forced removal that has ended, with the key it named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettledRemoval {
     pub id: String,
@@ -652,9 +591,6 @@ pub struct SettledRemoval {
     pub settled_at_ms: i64,
 }
 
-/// The scope's forced removals that ended at or after `since`, newest first.
-/// Read from the removals' own committed state, so one settled by any path
-/// (an approval's admission, a registry read, startup) is reported alike.
 pub async fn settled_removals_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -688,7 +624,6 @@ pub async fn settled_removals_conn(
     .await
 }
 
-/// [`settled_removals_conn`] after settling what is due at `now`.
 pub async fn settled_removals(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -705,18 +640,13 @@ pub async fn settled_removals(
     .await
 }
 
-/// The journal of one Mac key, oldest first.
 pub async fn journal_of_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
     id: &SecurityKeyId,
 ) -> DbResult<Vec<SecurityKeyEvent>> {
-    // The journal reads in insertion order (rowid). Event ids are random, and
-    // `at_ms` is the time a caller stamped, which can share a millisecond with
-    // another event or trail one inserted before it. One key's events are
-    // written by acts that each follow the last, so insertion order is the
-    // order they happened. The order stays stable because the table is
-    // append-only and reclaim's copy preserves rowids.
+    // WHY: rowid, not `at_ms`: a caller-stamped `at_ms` can tie or trail an
+    // earlier insert, and reclaim's copy preserves rowids.
     all(
         conn,
         &format!(

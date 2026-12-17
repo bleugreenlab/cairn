@@ -1,26 +1,3 @@
-//! Durable claims for sealed-store effects a security-key tap authorized: a
-//! `secret_slot` supply, and the secret store's recovery-code issuance, reset
-//! and restore.
-//!
-//! The sealed secret store is a file, so no transaction spans it and this
-//! database. A key-verified effect is therefore claimed first: [`claim`]
-//! consumes the ceremony, checks the key is active, applies its counter and
-//! inserts the claim in one transaction, and only then does the caller touch
-//! the file. Whatever happens next, the ceremony is spent: a retry or a
-//! duplicate completion finds it consumed and never repeats the effect.
-//!
-//! A store act then records how the file effect ended with [`settle`]. A slot
-//! supply settles its claim as `done` inside the transaction that binds the
-//! slot, mints its grant and writes the acceptance
-//! (`requests::supply_secret_slot_with_key_proof`), which consumes and
-//! advances nothing again. A claim left `claimed` (the runner stopped, or the
-//! final settlement failed after the write) means the outcome is unknown,
-//! never that nothing happened.
-//!
-//! A claim holds what the runner checked and the signed coverage that names
-//! the act, like a request proof, and nothing secret: no value, code, backup
-//! digest or raw credential id.
-
 use cairn_common::identity::SignedCoverage;
 
 use super::security_key_ceremonies::{
@@ -35,13 +12,10 @@ fn refused(message: impl Into<String>) -> DbError {
     DbError::internal(message)
 }
 
-/// How a claimed effect ended, as far as the runner knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimOutcome {
-    /// Claimed; the effect's outcome is not recorded.
     Claimed,
     Done,
-    /// The store refused the effect; it changed nothing.
     Refused,
 }
 
@@ -64,8 +38,6 @@ impl ClaimOutcome {
     }
 }
 
-/// The act column a claimable ceremony names; `None` for a ceremony whose
-/// effect is a database transaction and is never claimed here.
 fn act_of(context: &CeremonyContext) -> Option<&'static str> {
     match context {
         CeremonyContext::SecretSlotSupply(_) => Some("secret_slot_supply"),
@@ -82,8 +54,6 @@ fn act_of(context: &CeremonyContext) -> Option<&'static str> {
     }
 }
 
-/// A claim as stored: the act, the key and signed coverage that authorized
-/// it, its outcome, and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectClaim {
     pub ceremony_id: CeremonyId,
@@ -96,11 +66,6 @@ pub struct EffectClaim {
     pub settled_at_ms: Option<i64>,
 }
 
-/// Claim the effect `expected` names on `proof`, in one exclusive
-/// transaction: consume the ceremony, which must have been issued for exactly
-/// this context and still be unexpired when the transaction runs, apply the
-/// key, and insert the claim. Any refusal rolls all of it back and the effect
-/// must not run.
 pub async fn claim(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -120,8 +85,8 @@ pub async fn claim(
             coverage.clone(),
         );
         Box::pin(async move {
-            // Read here, not by the caller: a claim that queued for the
-            // transaction past its ceremony's deadline must find it expired.
+            // WHY: read inside the transaction, so a claim that queued past its
+            // ceremony's deadline finds it expired.
             let now_ms = chrono::Utc::now().timestamp_millis();
             let ceremony =
                 consume_for_proof_conn(conn, &scope, &proof, expected.purpose(), now_ms).await?;
@@ -158,8 +123,6 @@ pub async fn claim(
     .await
 }
 
-/// Record how a claimed effect ended, in the caller's transaction. False
-/// when the claim was not open (already settled, or never made).
 pub(super) async fn settle_conn(
     conn: &TrackedConnection,
     ceremony_id: &CeremonyId,
@@ -183,7 +146,6 @@ pub(super) async fn settle_conn(
     Ok(changed == 1)
 }
 
-/// [`settle_conn`] in its own transaction.
 pub async fn settle(
     db: &LocalDb,
     ceremony_id: &CeremonyId,
@@ -198,9 +160,6 @@ pub async fn settle(
     .await
 }
 
-/// The claim on a ceremony of this scope, read in the caller's transaction.
-/// Reached only through the scoped ceremony, so another installation's or
-/// credential's claim is never read.
 pub(super) async fn get_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -235,7 +194,6 @@ pub(super) async fn get_conn(
     }))
 }
 
-/// [`get_conn`] in its own read.
 pub async fn get(
     db: &LocalDb,
     scope: &SecurityKeyScope,
