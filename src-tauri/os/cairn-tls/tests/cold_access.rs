@@ -1,7 +1,3 @@
-//! A synchronous accessor reached before the root store has loaded says so,
-//! naming its caller, because that thread now waits out the whole load. Its own
-//! test binary, so nothing has loaded the store yet.
-
 use std::sync::Mutex;
 
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -20,6 +16,8 @@ impl log::Log for Capture {
     fn flush(&self) {}
 }
 
+// WHY: the load is process-global, so this test needs its own binary to start
+// with the store unloaded.
 #[test]
 fn a_cold_synchronous_access_warns_with_its_caller_and_a_warm_one_is_silent() {
     log::set_logger(&Capture).unwrap();

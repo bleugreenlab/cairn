@@ -98,7 +98,6 @@ fn messages_match_the_documented_shapes() {
             "generation_config": {"chunk_length_schedule": [50, 120, 160, 250]}
         })
     );
-    // Nothing set: only the opening space.
     assert_eq!(
         init_message(&ElevenLabsExtras::default(), None),
         json!({"text": " "})
@@ -111,7 +110,6 @@ fn messages_match_the_documented_shapes() {
         flush_message("done. "),
         json!({"text": "done. ", "flush": true})
     );
-    // An empty flush must not read as the close message.
     assert_eq!(flush_message(""), json!({"text": " ", "flush": true}));
     assert_eq!(close_message(), json!({"text": ""}));
 }
@@ -145,14 +143,14 @@ fn an_audio_frame_decodes_from_base64_with_and_without_alignment() {
         decode_frame(FINAL, "pcm_24000").unwrap(),
         Some(ServerEvent::Final)
     );
-    // The snake_case spelling the reference's prose example shows is read too.
+    // WHY: ElevenLabs' reference prose shows snake_case field names, so both spellings
+    // are read.
     let snake = r#"{"audio":"AA==","is_final":false,"alignment":{"chars":["a"],"char_start_times_ms":[3],"char_durations_ms":[4]}}"#;
     let Some(ServerEvent::Audio { alignment, .. }) = decode_frame(snake, "pcm_24000").unwrap()
     else {
         panic!("expected audio");
     };
     assert_eq!(alignment.unwrap().char_start_times_ms, vec![3]);
-    // A frame carrying nothing is not an event.
     assert_eq!(decode_frame(r#"{"audio":""}"#, "pcm_24000").unwrap(), None);
     assert!(matches!(
         decode_frame("not json", "pcm_24000"),
@@ -188,13 +186,11 @@ fn errors_map_from_their_documented_type_and_code() {
         matches!(&server, SpeechWireError::Upstream { status: 503, message } if message.contains("upstream connect error")),
         "{server:?}"
     );
-    // A close frame with an unrecognised reason keeps its close code.
     let closed = classify_error(Source::Close(1011), "internal", "pcm_24000");
     assert!(
         matches!(closed, SpeechWireError::Upstream { status: 1011, .. }),
         "{closed:?}"
     );
-    // A close reason that is itself the JSON error frame classifies the same.
     let quota = classify_error(Source::Close(1008), ERROR_FRAME_QUOTA, "pcm_24000");
     assert!(
         matches!(quota, SpeechWireError::QuotaExceeded(_)),
@@ -212,7 +208,6 @@ fn a_plan_gated_format_refusal_names_the_format_and_the_plan() {
     assert!(message.contains("output format pcm_44100"), "{message}");
     assert!(message.contains("plan may not include it"), "{message}");
     assert!(message.contains("does not switch formats"), "{message}");
-    // The documented validation code for a format is the same refusal.
     let invalid = classify_error(
         Source::Http(400),
         r#"{"detail":{"type":"validation_error","code":"invalid_output_format","message":"The requested output format is not supported."}}"#,
@@ -224,8 +219,6 @@ fn a_plan_gated_format_refusal_names_the_format_and_the_plan() {
     ));
 }
 
-/// A one-connection stream-input server: records the handshake, then hands
-/// the socket to `script`.
 #[allow(
     clippy::result_large_err,
     reason = "tungstenite's handshake Callback fixes the closure's Err to its own ErrorResponse"
@@ -410,7 +403,7 @@ fn dropping_the_socket_sends_a_close_frame() {
 fn a_close_frame_with_a_reason_is_classified() {
     let (base, _handshake) = serve(move |socket| {
         let _ = read_json(socket);
-        // A close reason is at most 123 bytes, so ElevenLabs' are short text.
+        // WHY: RFC 6455 caps a close reason at 123 bytes.
         let _ = socket.close(Some(CloseFrame {
             code: CloseCode::Policy,
             reason: "This request exceeds your quota.".into(),

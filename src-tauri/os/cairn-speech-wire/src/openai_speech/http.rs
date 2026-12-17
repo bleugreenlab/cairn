@@ -1,13 +1,3 @@
-//! The `audio/speech` POST and its streamed read.
-//!
-//! Cancellation contract (the llm thread's ruling, amending
-//! `speak-blocking-kokoro-first`): the caller is released at once on cancel
-//! or drop and never waits on the network. A responsive server's connection
-//! closes promptly, because the worker's next read sees the stream is gone and
-//! drops the response. A silent server's closes within the stall bound, which
-//! is reqwest blocking's per-operation timeout: it bounds the send up to the
-//! headers and then each body read, never the whole stream.
-
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,29 +12,18 @@ use super::wire::{classify_error, decode_sse_data, SpeechUsage, SseEvent, Stream
 use crate::SpeechWireError;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the worker may take, from `post_clip`'s return, to get the request
-/// out: fetching or building the shared client, local work that takes under a
-/// second. Never derived from the stall bound, which is the server's silence;
-/// overrunning it is our side failing and is reported apart from a stall.
 const SETUP: Duration = Duration::from_secs(10);
-/// How often a waiting stream rechecks the cancel flag.
-const POLL: Duration = Duration::from_millis(20);
-/// Raw audio is read in chunks of at most this many bytes.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
 const READ_CHUNK: usize = 16 * 1024;
-/// How much of an error body is kept for the message.
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 
-/// Where an `audio/speech` deployment lives and how it authenticates.
 #[derive(Clone)]
 pub struct OpenAiSpeechEndpoint {
-    /// What to call this provider in an error a user will read.
     pub provider_name: String,
-    /// The full `{base}/audio/speech` URL.
     pub url: String,
     pub headers: Vec<(String, String)>,
 }
 
-/// Header values carry bearer keys; only their names are printed.
 impl std::fmt::Debug for OpenAiSpeechEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenAiSpeechEndpoint")
@@ -85,10 +64,6 @@ impl OpenAiSpeechEndpoint {
 }
 
 pub(super) enum Piece {
-    /// The client is ready and the request is leaving. The stall bound is the
-    /// server's silence, so it starts here: preparing the shared client (the
-    /// first one in a process loads the platform's root certificates, most of
-    /// a second on macOS) is never charged to it.
     Sent,
     Audio(Vec<u8>),
     Usage(Option<SpeechUsage>),
@@ -96,26 +71,13 @@ pub(super) enum Piece {
     Failed(SpeechWireError),
 }
 
-/// One clip's audio as it arrives.
-///
-/// A worker thread makes the request and reads the response, handing pieces
-/// over a bounded channel; iteration waits on the channel, rechecking `cancel`
-/// every few milliseconds, so the caller is never held by the network. The
-/// stall bound applies once the request has left ([`Piece::Sent`]); before
-/// that the request must leave within the setup bound. Once the stream ends
-/// (cancelled, stalled, not sent, finished or dropped) the worker is detached:
-/// it sees that at its next read and drops the response, closing the
-/// connection, and a read that never returns ends at the stall bound.
 pub struct ClipStream {
     pieces: Receiver<Piece>,
     gone: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     stall: Duration,
-    /// The setup bound, for its message.
     setup: Duration,
-    /// When the request must have left by.
     send_by: Instant,
-    /// Whether [`Piece::Sent`] has arrived, so every wait is stall-bounded.
     sent: bool,
     usage: Option<SpeechUsage>,
     finished: bool,
@@ -123,8 +85,6 @@ pub struct ClipStream {
 }
 
 impl ClipStream {
-    /// A stream over `pieces` whose request must leave within `setup` from
-    /// now, then whose every wait is bounded by `stall`.
     pub(super) fn new(
         pieces: Receiver<Piece>,
         gone: Arc<AtomicBool>,
@@ -147,7 +107,6 @@ impl ClipStream {
         }
     }
 
-    /// Token usage, once `speech.audio.done` has been read (SSE only).
     pub fn usage(&self) -> Option<SpeechUsage> {
         self.usage
     }
@@ -175,7 +134,7 @@ impl Iterator for ClipStream {
                 self.end();
                 return None;
             }
-            match self.pieces.recv_timeout(POLL) {
+            match self.pieces.recv_timeout(CANCEL_POLL) {
                 Ok(Piece::Sent) => {
                     self.sent = true;
                     deadline = Instant::now() + self.stall;
@@ -225,10 +184,6 @@ impl Drop for ClipStream {
     }
 }
 
-/// The shared client for `stall`. Its timeout is per operation (the send up to
-/// the headers, then each body read), so it is the bound a silent server is
-/// held to; a long, steadily streaming clip is never cut off by it. Shared so
-/// segments reuse connections instead of paying a TLS handshake each.
 fn client(stall: Duration) -> Result<reqwest::blocking::Client, SpeechWireError> {
     static CLIENTS: OnceLock<Mutex<HashMap<Duration, reqwest::blocking::Client>>> = OnceLock::new();
     let mut clients = CLIENTS
@@ -247,16 +202,6 @@ fn client(stall: Duration) -> Result<reqwest::blocking::Client, SpeechWireError>
     Ok(client)
 }
 
-/// Start one clip request and stream its audio. Returns at once: the request,
-/// its headers (a refusal status included) and its audio all arrive through
-/// the stream. The request must leave within the setup bound (10 s) of this
-/// return; `stall` then bounds each network operation the worker makes, and
-/// every wait for the next piece.
-///
-/// The caller's thread only parses the URL, headers and body. Even fetching
-/// the shared client stays on the worker, because building one the first time
-/// loads the platform's root certificates and proxy settings, which takes
-/// hundreds of milliseconds on macOS.
 pub fn post_clip(
     endpoint: &OpenAiSpeechEndpoint,
     body: &Value,
@@ -294,7 +239,6 @@ pub fn post_clip(
     ))
 }
 
-/// `error` with every cause it wraps, since reqwest's own message hides them.
 fn with_causes(error: &dyn std::error::Error) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
@@ -306,16 +250,13 @@ fn with_causes(error: &dyn std::error::Error) -> String {
 }
 
 struct Worker {
-    /// Selects the shared client, which the worker fetches itself.
     stall: Duration,
     provider: String,
-    /// Set once the stream has ended: stop at the next read.
     gone: Arc<AtomicBool>,
     sender: SyncSender<Piece>,
 }
 
 impl Worker {
-    /// The server went silent past the per-operation bound.
     fn stalled(&self) -> SpeechWireError {
         SpeechWireError::Transport(format!(
             "{} speech stalled: the server sent nothing within the stall bound",
@@ -334,7 +275,6 @@ impl Worker {
         ))
     }
 
-    /// Hand `piece` over; `false` once the stream has ended.
     fn deliver(&self, piece: Piece) -> bool {
         !self.gone.load(Ordering::SeqCst) && self.sender.send(piece).is_ok()
     }
@@ -348,7 +288,6 @@ impl Worker {
                 return;
             }
         };
-        // A clip that ended while the client was being prepared sends nothing.
         if !self.deliver(Piece::Sent) {
             return;
         }
@@ -381,7 +320,6 @@ impl Worker {
             StreamFormat::Audio => self.read_audio(response),
             StreamFormat::Sse => self.read_sse(response),
         }
-        // Dropping the response here closes a connection cut short.
     }
 
     fn read_audio(&self, mut body: impl Read) {
