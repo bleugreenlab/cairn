@@ -995,15 +995,18 @@ impl LegPlacer for FleetPlacer {
 }
 
 /// What a running publication reads and writes beyond its own row: the
-/// ledger, where logs go, how legs are placed, and the fleet as it stood when
-/// the publication was claimed.
+/// ledger, where logs go, how legs are placed, and where it reads the fleet
+/// and the clock. Both are read each time a leg is placed, never kept from
+/// the claim: a publication can run for hours, and a publisher's isolation
+/// evidence ages and refreshes while it does.
 struct Actor {
     db: Arc<LocalDb>,
     config_dir: PathBuf,
     policy: Arc<RedactionPolicy>,
     placer: Arc<dyn LegPlacer>,
     name_of: Arc<dyn Fn(&str) -> String + Send + Sync>,
-    machines: Vec<KnownMachinePlatform>,
+    machines: Arc<dyn Fn() -> Vec<KnownMachinePlatform> + Send + Sync>,
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
     project_key: String,
     /// Set once a leg ends because the runner is stopping.
     interrupted: AtomicBool,
@@ -1012,16 +1015,29 @@ struct Actor {
 impl Actor {
     async fn of(orch: &Orchestrator, publication: &Publication) -> Self {
         let fleet = orch.clone();
+        let machines = orch.clone();
         Self {
             db: orch.db.local.clone(),
             config_dir: orch.config_dir.clone(),
             policy: crate::security::redaction_policy(&orch.config_dir),
             placer: Arc::new(FleetPlacer(orch.clone())),
             name_of: Arc::new(move |executor: &str| fleet.fleet.executor_name_for_text(executor)),
-            machines: orch.fleet.known_machine_platforms(),
+            machines: Arc::new(move || machines.fleet.known_machine_platforms()),
+            now: Arc::new(now_unix_ms),
             project_key: publication_project_key(orch, publication).await,
             interrupted: AtomicBool::new(false),
         }
+    }
+
+    /// Which machines could take a leg for `spec` right now: the fleet and
+    /// its publish-isolation evidence as they stand at this call.
+    fn builders(&self, spec: TargetSpec, custody: PublicationCustody) -> plan::Builders {
+        plan::builders_for(spec, &(self.machines)(), custody, (self.now)())
+    }
+
+    /// The plan leg's `--eligible-targets`, from the fleet as it stands now.
+    fn eligible_targets_csv(&self, live_targets: &[String]) -> String {
+        plan::eligible_targets_csv(&(self.machines)(), live_targets, (self.now)())
     }
 }
 
@@ -1157,7 +1173,7 @@ async fn run_tool_pin(
         publisher_required: false,
         kind: cairn_common::executor_protocol::PublicationKind::ToolPin,
     };
-    let builders = plan::builders_for(spec, &actor.machines, custody, now_unix_ms());
+    let builders = actor.builders(spec, custody);
     if builders.eligible.is_empty() {
         settle_leg(
             actor,
@@ -1213,7 +1229,6 @@ async fn run_executor(
     commit: &str,
 ) -> Result<String, String> {
     let live_targets = &publication.live_targets;
-    let now = now_unix_ms();
     add_leg(actor, publication, ALL_TARGETS, "plan", 0, false).await?;
     let plan_ending = place_leg(
         actor,
@@ -1225,7 +1240,7 @@ async fn run_executor(
             leg: "plan",
             command: plan::plan_command(
                 &publication.id,
-                &plan::eligible_targets_csv(&actor.machines, live_targets, now),
+                &actor.eligible_targets_csv(live_targets),
                 &publication.force_targets,
             ),
             env: Vec::new(),
@@ -1293,7 +1308,6 @@ async fn run_executor(
             target,
             *live,
             &plan_text,
-            now,
         )
     });
     let endings = futures_util::future::join_all(runs).await;
@@ -1308,7 +1322,7 @@ async fn run_executor(
     }
     if !live_targets.is_empty() && (published || stale_combined) {
         let seq = 1 + targets.len() as i64 * 3;
-        for state in run_combine(actor, context, publication, commit, seq, now).await? {
+        for state in run_combine(actor, context, publication, commit, seq).await? {
             *counts.entry(state).or_default() += 1;
         }
     }
@@ -1351,7 +1365,6 @@ async fn run_target(
     target: &plan::PlannedTarget,
     live: bool,
     plan_text: &str,
-    now: u64,
 ) -> Result<TargetEnding, String> {
     let triple = target.triple.as_str();
     let legs: &[&str] = if live {
@@ -1372,16 +1385,20 @@ async fn run_target(
         });
     };
     let custody = plan::custody_for(live);
-    let builders = plan::builders_for(spec, &actor.machines, custody, now);
+    let builders = actor.builders(spec, custody);
     let unplaced = if spec.os == "windows" {
         Some(LegVerdict::Refused(plan::WINDOWS_SIGNING_REFUSAL.into()))
-    } else if target.deferred || builders.eligible.is_empty() {
-        // The plan was told which targets have a builder, so its deferral and
-        // this one agree; the fleet's own account is the reason recorded, in
-        // placement's words for a publisher it refused.
+    } else if builders.eligible.is_empty() {
+        // The fleet's own account, in placement's words for a publisher it
+        // refused: whether or not the plan found a builder, none is here now.
         Some(LegVerdict::Deferred(plan::no_builder_reason(
             spec, &builders,
         )))
+    } else if target.deferred {
+        // The plan found no builder and one has appeared since. The plan
+        // already decided this target's rows, so its deferral stands, in its
+        // own words.
+        Some(LegVerdict::Deferred(plan_deferred_reason(target)))
     } else {
         None
     };
@@ -1473,20 +1490,33 @@ async fn run_target(
     })
 }
 
+/// The deferral a target the plan deferred keeps: the plan's own reason, which
+/// already reads `deferred: …`, or the plan's finding in tenet 953's words.
+fn plan_deferred_reason(target: &plan::PlannedTarget) -> String {
+    let reason = target.reason.trim();
+    if reason.starts_with("deferred:") {
+        reason.to_string()
+    } else if reason.is_empty() {
+        plan::deferred_no_builder(&target.triple, "the plan found no eligible builder")
+    } else {
+        plan::deferred_no_builder(&target.triple, reason)
+    }
+}
+
 /// Combine, then the combined verify. Combine needs the release secret, so a
-/// fleet with no measured Linux publisher defers both with nothing queued.
+/// fleet with no measured Linux publisher when combine is laid out defers
+/// both with nothing queued.
 async fn run_combine(
     actor: &Actor,
     context: &ProjectContext,
     publication: &Publication,
     commit: &str,
     seq: i64,
-    now: u64,
 ) -> Result<Vec<&'static str>, String> {
     add_leg(actor, publication, ALL_TARGETS, "combine", seq, true).await?;
     add_leg(actor, publication, ALL_TARGETS, "verify", seq + 1, true).await?;
     let custody = plan::custody_for(true);
-    let builders = plan::builders_for(COMBINE_MACHINE, &actor.machines, custody, now);
+    let builders = actor.builders(COMBINE_MACHINE, custody);
     let (combine, combined_sha256) = if builders.eligible.is_empty() {
         let verdict = plan_deferral(ALL_TARGETS, COMBINE_MACHINE, &builders);
         settle_leg(actor, publication, ALL_TARGETS, "combine", &verdict).await?;
@@ -2197,6 +2227,7 @@ mod tests {
             CellCommandClass, PublishIsolationEvidence, PublishIsolationVerdict,
         };
         use serde_json::json;
+        use std::sync::atomic::AtomicU64;
         use std::sync::Mutex;
 
         const LINUX: &str = "x86_64-unknown-linux-gnu";
@@ -2348,7 +2379,21 @@ mod tests {
             context: ProjectContext,
         }
 
+        /// The fleet an actor reads, which a test's script may change between
+        /// legs.
+        type Fleet = Arc<Mutex<Vec<KnownMachinePlatform>>>;
+
         async fn harness(machines: Vec<KnownMachinePlatform>, script: Script) -> Harness {
+            harness_with(
+                Arc::new(Mutex::new(machines)),
+                Arc::new(AtomicU64::new(now_unix_ms())),
+                script,
+            )
+            .await
+        }
+
+        /// A harness whose actor reads `fleet` and `clock` each time it asks.
+        async fn harness_with(fleet: Fleet, clock: Arc<AtomicU64>, script: Script) -> Harness {
             let dir = tempfile::tempdir().unwrap();
             let db = Arc::new(
                 LocalDb::open_migrated_for_test(dir.path().join("ledger.db"))
@@ -2366,7 +2411,8 @@ mod tests {
                 policy: crate::security::redaction_policy(dir.path()),
                 placer: placer.clone(),
                 name_of: Arc::new(|id: &str| id.to_string()),
-                machines,
+                machines: Arc::new(move || fleet.lock().unwrap().clone()),
+                now: Arc::new(move || clock.load(Ordering::SeqCst)),
                 project_key: "cairn".into(),
                 interrupted: AtomicBool::new(false),
             };
@@ -2471,6 +2517,133 @@ mod tests {
                 machine("cairn-publish", "linux", MachineRole::PublishOnly),
                 machine("mac", "macos", MachineRole::General),
             ]
+        }
+
+        /// Record a new publish-isolation measurement for `name`.
+        fn measure(fleet: &Fleet, name: &str, verdict: PublishIsolationVerdict, at: u64) {
+            let mut machines = fleet.lock().unwrap();
+            let machine = machines
+                .iter_mut()
+                .find(|machine| machine.name == name)
+                .unwrap_or_else(|| panic!("no {name} in the fleet"));
+            machine.publish_isolation = Some(PublishIsolationEvidence {
+                verdict,
+                measured_at_unix_ms: at,
+                lines: Vec::new(),
+            });
+        }
+
+        const MINUTE_MS: u64 = 60_000;
+
+        /// Combine reads the fleet when it is laid out, after every target: a
+        /// publisher whose isolation failed while the targets ran is refused
+        /// there, in placement's words, and combine is never queued.
+        #[tokio::test]
+        async fn combine_reads_the_fleet_when_it_is_laid_out() {
+            let fleet: Fleet = Arc::new(Mutex::new(fleet()));
+            let changes = fleet.clone();
+            let h = harness_with(
+                fleet,
+                Arc::new(AtomicU64::new(now_unix_ms())),
+                Box::new(move |name: &str| match name {
+                    "publish all plan" => (0, plan_output(&[(LINUX, true)], true)),
+                    "publish x86_64-unknown-linux-gnu build" => {
+                        measure(
+                            &changes,
+                            "cairn-publish",
+                            PublishIsolationVerdict::Fail {
+                                reason: "the runner's credentials are readable".into(),
+                            },
+                            now_unix_ms(),
+                        );
+                        publisher_output(true)
+                    }
+                    "publish x86_64-unknown-linux-gnu verify" => {
+                        (0, result(json!({"leg": "verify"})))
+                    }
+                    other => panic!("{other} must not be placed"),
+                }),
+            )
+            .await;
+            let (_, legs) = h.run("manual", &[LINUX]).await;
+            for leg in ["build", "publish", "verify"] {
+                assert_eq!(row(&legs, LINUX, leg).state, "succeeded", "{leg}");
+            }
+            let combine = row(&legs, "all", "combine");
+            assert_eq!(combine.state, "deferred");
+            let reason = combine.reason.as_deref().unwrap();
+            assert!(
+                reason.contains("cairn-publish") && reason.contains("isolation FAIL"),
+                "{reason}"
+            );
+            assert_eq!(row(&legs, "all", "verify").state, "deferred");
+            assert!(h
+                .placed()
+                .iter()
+                .all(|placed| !placed.name.starts_with("publish all ")
+                    || placed.name == "publish all plan"));
+        }
+
+        /// The plan decides a target's rows: one it deferred for want of a
+        /// builder stays deferred, in the plan's words, when a publisher
+        /// attaches after the plan ran.
+        #[tokio::test]
+        async fn a_target_the_plan_deferred_keeps_the_plans_reason_when_a_builder_appears() {
+            use crate::fleet::MachineRole;
+            let plan_reason =
+                "deferred: no eligible builder for x86_64-unknown-linux-gnu: placement found none";
+            let fleet: Fleet = Arc::new(Mutex::new(vec![
+                machine("fedora", "linux", MachineRole::General),
+                machine("mac", "macos", MachineRole::General),
+            ]));
+            let changes = fleet.clone();
+            let h = harness_with(
+                fleet,
+                Arc::new(AtomicU64::new(now_unix_ms())),
+                Box::new(move |name: &str| match name {
+                    "publish all plan" => {
+                        changes.lock().unwrap().push(machine(
+                            "cairn-publish",
+                            "linux",
+                            MachineRole::PublishOnly,
+                        ));
+                        (
+                            0,
+                            format!(
+                                "{}{}\n",
+                                plan::PLAN_RESULT_MARKER,
+                                json!({"protocolVersion": 171, "combinedLive": true, "plans": [
+                                    {"target": LINUX, "publish": false, "deferred": true, "reason": plan_reason}
+                                ]})
+                            ),
+                        )
+                    }
+                    other => panic!("{other} must not be placed"),
+                }),
+            )
+            .await;
+            let (_, legs) = h.run("manual", &[LINUX]).await;
+            for leg in ["build", "publish"] {
+                let row = row(&legs, LINUX, leg);
+                assert_eq!(
+                    (row.state.as_str(), row.reason.as_deref()),
+                    ("deferred", Some(plan_reason)),
+                    "{leg}"
+                );
+            }
+            assert_eq!(row(&legs, LINUX, "verify").state, "deferred");
+            let placed = h.placed();
+            assert_eq!(placed.len(), 1, "only the plan was placed");
+            let eligible = placed[0]
+                .command
+                .split("--eligible-targets=")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap();
+            assert!(
+                !eligible.split(',').any(|target| target == LINUX),
+                "{eligible}"
+            );
         }
 
         /// A live target builds and publishes in one publisher batch carrying
@@ -2610,12 +2783,9 @@ mod tests {
                 assert!(batch
                     .command
                     .contains(&format!("publish-leg.ts publish --target {target}")));
-                let builders = plan::builders_for(
-                    plan::target_spec(target).unwrap(),
-                    &h.actor.machines,
-                    batch.custody.unwrap(),
-                    now_unix_ms(),
-                );
+                let builders = h
+                    .actor
+                    .builders(plan::target_spec(target).unwrap(), batch.custody.unwrap());
                 assert_eq!(builders.eligible, ["cairn-publish"]);
                 assert_eq!(row(&legs, target, "publish").assets.len(), 1);
             }
@@ -3053,6 +3223,137 @@ mod tests {
                     "publish all verify" => (0, ok("verify", "all", None)),
                     other => panic!("unexpected leg {other}"),
                 })
+            }
+
+            /// The release fleet, both desktop publishers measured PASS at
+            /// `at`, and a clock reading `at`.
+            fn measured_at(at: u64) -> (Fleet, Arc<AtomicU64>) {
+                let fleet: Fleet = Arc::new(Mutex::new(release_fleet()));
+                for publisher in ["cairn-release", "cairn-release-mac"] {
+                    measure(&fleet, publisher, PublishIsolationVerdict::Pass, at);
+                }
+                (fleet, Arc::new(AtomicU64::new(at)))
+            }
+
+            /// `releasing`, with `change` run once as the first Windows probe
+            /// is answered, so the next probe sees what it changed.
+            fn after_the_first_windows_probe(
+                probes: Arc<AtomicUsize>,
+                change: impl Fn() + Send + Sync + 'static,
+            ) -> Script {
+                let releasing = releasing(probes);
+                let seen = AtomicUsize::new(0);
+                Box::new(move |name: &str| {
+                    let answer = releasing(name);
+                    if name == "publish x86_64-pc-windows-msvc build"
+                        && seen.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        change();
+                    }
+                    answer
+                })
+            }
+
+            /// A Windows poll that outlasts the publishers' first
+            /// measurements' horizon keeps placing while they keep measuring:
+            /// eligibility is read at each probe, not from the claim.
+            #[tokio::test]
+            async fn a_publisher_that_keeps_measuring_stays_eligible_past_its_first_measurements_horizon(
+            ) {
+                let t0 = now_unix_ms();
+                let (fleet, clock) = measured_at(t0);
+                let probes = Arc::new(AtomicUsize::new(0));
+                let (changes, ticks) = (fleet.clone(), clock.clone());
+                let script = after_the_first_windows_probe(probes.clone(), move || {
+                    ticks.store(t0 + 100 * MINUTE_MS, Ordering::SeqCst);
+                    for publisher in ["cairn-release", "cairn-release-mac"] {
+                        measure(
+                            &changes,
+                            publisher,
+                            PublishIsolationVerdict::Pass,
+                            t0 + 95 * MINUTE_MS,
+                        );
+                    }
+                });
+                let h = harness_with(fleet, clock, script).await;
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("succeeded"), "{summary}");
+                assert_eq!(row(&legs, WIN, "build").state, "succeeded");
+                assert_eq!(probes.load(Ordering::SeqCst), 2);
+                let names = names(&h);
+                for leg in ["mirror", "combine", "verify"] {
+                    assert!(
+                        names.contains(&format!("publish all {leg}")),
+                        "{leg}: {names:?}"
+                    );
+                }
+            }
+
+            /// A publisher that stops measuring mid-release goes stale on the
+            /// live clock, and the next Windows probe is refused for it.
+            #[tokio::test]
+            async fn a_publisher_that_stops_measuring_mid_release_is_refused_on_the_next_poll() {
+                let t0 = now_unix_ms();
+                let (fleet, clock) = measured_at(t0);
+                let probes = Arc::new(AtomicUsize::new(0));
+                let ticks = clock.clone();
+                let script = after_the_first_windows_probe(probes.clone(), move || {
+                    ticks.store(t0 + 91 * MINUTE_MS, Ordering::SeqCst);
+                });
+                let h = harness_with(fleet, clock, script).await;
+                assert_refused_on_the_next_poll(&h, &probes, "stale").await;
+            }
+
+            /// A publisher whose isolation fails mid-release is refused on
+            /// the next Windows probe, though the claim saw it PASS.
+            #[tokio::test]
+            async fn a_publisher_whose_isolation_fails_mid_release_is_refused_on_the_next_poll() {
+                let t0 = now_unix_ms();
+                let (fleet, clock) = measured_at(t0);
+                let probes = Arc::new(AtomicUsize::new(0));
+                let changes = fleet.clone();
+                let script = after_the_first_windows_probe(probes.clone(), move || {
+                    measure(
+                        &changes,
+                        "cairn-release",
+                        PublishIsolationVerdict::Fail {
+                            reason: "the runner's credentials are readable".into(),
+                        },
+                        t0,
+                    );
+                });
+                let h = harness_with(fleet, clock, script).await;
+                assert_refused_on_the_next_poll(&h, &probes, "isolation FAIL").await;
+            }
+
+            /// Windows' `build` is deferred in placement's words for
+            /// `cairn-release` after one probe, and nothing after the targets
+            /// is placed. Linux and macOS ran beside the poll, so whether they
+            /// were placed before the change is not asserted.
+            async fn assert_refused_on_the_next_poll(h: &Harness, probes: &AtomicUsize, why: &str) {
+                let publication = claim(h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, legs) =
+                    release(h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("a target did not publish"), "{summary}");
+                let windows = row(&legs, WIN, "build");
+                assert_eq!(windows.state, "deferred");
+                let reason = windows.reason.as_deref().unwrap();
+                assert!(
+                    reason.contains("cairn-release") && reason.contains(why),
+                    "{reason}"
+                );
+                assert_eq!(probes.load(Ordering::SeqCst), 1);
+                let names = names(h);
+                assert!(
+                    !names.iter().any(|name| name.ends_with("mirror")
+                        || name.ends_with("combine")
+                        || name.ends_with("verify")),
+                    "{names:?}"
+                );
             }
 
             async fn claim(h: &Harness, id: &str, mode: &str) -> Publication {

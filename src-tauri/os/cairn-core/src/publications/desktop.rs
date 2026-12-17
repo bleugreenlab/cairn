@@ -794,7 +794,7 @@ impl Release<'_> {
         env: Vec<(String, String)>,
         poll: bool,
     ) -> Result<(Vec<LegVerdict>, Vec<Value>), String> {
-        let builders = plan::builders_for(machine, &self.actor.machines, CUSTODY, now_unix_ms());
+        let builders = self.actor.builders(machine, CUSTODY);
         if builders.eligible.is_empty() {
             let verdict = plan_deferral(target, machine, &builders);
             let mut verdicts = Vec::new();
