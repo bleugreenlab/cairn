@@ -1,9 +1,4 @@
-//! A full transfer (validate, install, prove the closure) succeeds while the
-//! process's temp directory refuses every create, because the codec writes its
-//! throwaway repositories only where its caller says.
-//!
-//! Its own test binary, so pointing `TMPDIR` at a read-only directory touches
-//! no other test.
+// WHY: This separate test executable isolates process-wide temp environment changes.
 
 #![cfg(unix)]
 
@@ -53,8 +48,7 @@ fn a_transfer_succeeds_while_process_temp_refuses_every_create() {
     fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555)).unwrap();
     std::env::set_var("TMPDIR", &sealed);
     if tempfile::tempdir().is_ok() {
-        // A privileged runner writes through the mode bits, so the condition
-        // under test cannot be produced here.
+        // WHY: Privileged runners bypass the mode bits and cannot exercise the refusal.
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755)).unwrap();
         eprintln!("skipped: this process can write to a read-only directory");
         return;

@@ -1,22 +1,3 @@
-//! Reconstruct a batch's unified diff from its archived commit.
-//!
-//! A `gitcoord` write event drops the heavy inline diff and keeps only the batch
-//! commit sha. Reconstruction regenerates a `git show <sha>`-equivalent unified
-//! diff from the commit's tree against its first parent, resolved entirely
-//! through the in-memory [`ObjectStore`] (no `.git`, no shelling out). The output
-//! is byte-compatible with `git show --format= <sha>` for the file-content diff:
-//! `diff --git` envelope, abbreviated `index` lines, `--- / +++` headers, and
-//! context-grouped `@@` hunks.
-//!
-//! The line differ is a linear-space Myers alignment that, like git's xdiff,
-//! marks changed lines per side and emits each change block's deletions before
-//! its insertions, with difflib-style context grouping (3 lines, hunks merged
-//! when their context windows touch). For the unambiguous edits an agent write
-//! batch produces — added files, deleted files, and localized in-file edits —
-//! this reproduces git's hunks exactly, verified against shelled `git show` in
-//! tests. Memory is O(n+m) per file, and a work budget bounds the time on a file
-//! that changed nearly everywhere (see [`ALIGN_WORK_BUDGET`]).
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gix_hash::{oid, ObjectId};
@@ -26,7 +7,6 @@ use super::objects::ObjectStore;
 
 const HASH_KIND: gix_hash::Kind = gix_hash::Kind::Sha1;
 
-/// Unified-diff context lines, matching git's default.
 const CONTEXT: usize = 3;
 
 struct TreeEntry {
@@ -35,9 +15,6 @@ struct TreeEntry {
     is_tree: bool,
 }
 
-/// List commits on the first-parent chain from `base` (exclusive) to `tip`
-/// (inclusive), oldest first. Archived Git objects do not preserve jj change
-/// ids, so callers render that field as unavailable.
 pub fn list_range_commits(
     store: &ObjectStore,
     base_hex: &str,
@@ -131,8 +108,6 @@ struct FileChange {
     new: Option<(u16, ObjectId)>,
 }
 
-/// Render the unified diff of `commit_oid` against its first parent, equivalent
-/// to `git show --format= <commit_oid>`.
 pub fn render_commit_diff(store: &ObjectStore, commit_hex: &str) -> Result<String, String> {
     let commit_oid = ObjectId::from_hex(commit_hex.as_bytes())
         .map_err(|e| format!("invalid commit sha: {e}"))?;
@@ -178,12 +153,6 @@ pub fn render_commit_diff(store: &ObjectStore, commit_hex: &str) -> Result<Strin
     Ok(out)
 }
 
-/// A structured per-file entry of a range diff, surfaced in the node-tab diff
-/// facet. `patch` holds just the unified hunks (starting at the first `@@`),
-/// matching the shape the frontend `DiffViewer` parses; the `diff --git`
-/// envelope is intentionally omitted here. Rename detection is out of scope
-/// (a rename shows as a delete plus an add, git's default `-M`-off behavior),
-/// so `previous_path` is always `None` from this renderer.
 #[derive(Debug, Clone)]
 pub struct NodeDiffFile {
     pub path: String,
@@ -197,7 +166,6 @@ pub struct NodeDiffFile {
     pub new_size: Option<u64>,
 }
 
-/// Resolve a commit's root tree into a flat name → entry map.
 fn resolve_commit_tree(
     store: &ObjectStore,
     commit_oid: &oid,
@@ -214,7 +182,6 @@ fn resolve_commit_tree(
     read_tree(store, &tree_id)
 }
 
-/// Collect the sorted set of file changes between two commit trees.
 fn range_changes(
     store: &ObjectStore,
     base_oid: &oid,
@@ -228,9 +195,6 @@ fn range_changes(
     Ok(changes)
 }
 
-/// One changed path of a [`RangePatch`]: its status, `+`/`-` line counts, and
-/// for a binary change (whose counts are 0/0) the marker and blob sizes, the
-/// same metadata [`NodeDiffFile`] carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeFileSummary {
     pub path: String,
@@ -242,23 +206,12 @@ pub struct RangeFileSummary {
     pub new_size: Option<u64>,
 }
 
-/// A range's unified diff together with its per-file summary, rendered in one
-/// pass so each file's lines are aligned once.
 #[derive(Debug, Clone, Default)]
 pub struct RangePatch {
     pub patch: String,
     pub files: Vec<RangeFileSummary>,
 }
 
-/// Render the unified diff of `tip_oid`'s tree against `base_oid`'s tree,
-/// equivalent to `git diff <base_oid> <tip_oid>` (two-dot). When `base_oid` is
-/// the recorded fork point this equals git's three-dot `<base>...<tip>`, so a
-/// cumulative branch diff matches.
-///
-/// Only paths `include` accepts are rendered, and an excluded path's blobs are
-/// never read: the tree walk is cheap, while aligning a large file is not, so a
-/// caller that wants one file of a wide range must say so here rather than
-/// filtering the finished patch.
 pub fn render_range_patch(
     store: &ObjectStore,
     base_hex: &str,
@@ -289,9 +242,6 @@ pub fn render_range_patch(
     Ok(out)
 }
 
-/// Structured variant of [`render_range_diff`]: one [`NodeDiffFile`] per changed
-/// path, carrying its hunk patch and `+`/`-` counts so the frontend needn't
-/// re-parse a concatenated diff.
 pub fn render_range_file_diffs(
     store: &ObjectStore,
     base_hex: &str,
@@ -301,9 +251,6 @@ pub fn render_range_file_diffs(
         .map(|(files, _)| files)
 }
 
-/// Render every row, optionally retaining the hunks only if the whole range
-/// fits a cache budget. The returned flag says whether all hunks were kept.
-/// A caller serving a patch passes `None` and gets every hunk.
 pub fn render_range_file_diffs_with_patch_budget(
     store: &ObjectStore,
     base_hex: &str,
@@ -338,9 +285,6 @@ pub fn render_range_file_diffs_with_patch_budget(
     Ok((files, kept_patches))
 }
 
-/// The paths a range changes, sorted: the tree walk behind
-/// [`render_range_file_diffs`] without aligning a single file, so it answers
-/// "did this range touch X" without reading any blob.
 pub fn range_changed_paths(
     store: &ObjectStore,
     base_hex: &str,
@@ -356,9 +300,6 @@ pub fn range_changed_paths(
         .collect())
 }
 
-/// Count commits on the first-parent chain from `tip` back to (but not
-/// including) `base`, resolved through the layered [`ObjectStore`]. Bounded so a
-/// missing base or a cycle can't spin; an unparseable coordinate yields 0.
 pub fn count_commits_ahead(store: &ObjectStore, base_hex: &str, tip_hex: &str) -> i32 {
     const CAP: i32 = 100_000;
     let (Ok(base), Ok(tip)) = (
@@ -405,10 +346,6 @@ fn render_node_diff_file(store: &ObjectStore, change: &FileChange) -> Result<Nod
     })
 }
 
-/// Count added/removed lines in a unified-hunk body. The body has no `+++`/`---`
-/// file headers (those live in the `diff --git` envelope), so a leading `+`/`-`
-/// is always a content line; `@@` hunk headers and `\ No newline` markers are
-/// ignored.
 fn count_changes(patch: &str) -> (u32, u32) {
     let mut additions = 0u32;
     let mut deletions = 0u32;
@@ -574,7 +511,6 @@ struct ChangeBody {
     new_size: Option<u64>,
 }
 
-/// A change's unified hunks, or the binary marker when either side is binary.
 fn change_hunks(store: &ObjectStore, change: &FileChange) -> Result<ChangeBody, String> {
     let old_bytes = match &change.old {
         Some((_, oid)) => blob_bytes(store, oid)?,
@@ -601,7 +537,6 @@ fn change_hunks(store: &ObjectStore, change: &FileChange) -> Result<ChangeBody, 
     })
 }
 
-/// A change's `diff --git` envelope through its `+++` line.
 fn file_envelope(change: &FileChange, binary: bool) -> String {
     let old_hex = change
         .old
@@ -657,14 +592,12 @@ fn file_labels(change: &FileChange) -> (String, String) {
     (a_label, b_label)
 }
 
-/// One aligned diff step over interned line indices.
 enum Op {
     Equal(usize, usize),
     Del(usize),
     Ins(usize),
 }
 
-/// Split content into lines, reporting whether it ended with a newline.
 fn split_lines(text: &str) -> (Vec<&str>, bool) {
     if text.is_empty() {
         return (Vec::new(), true);
@@ -672,30 +605,14 @@ fn split_lines(text: &str) -> (Vec<&str>, bool) {
     let ends_with_newline = text.ends_with('\n');
     let mut lines: Vec<&str> = text.split('\n').collect();
     if ends_with_newline {
-        // Trailing empty element from the final newline is not a line.
         lines.pop();
     }
     (lines, ends_with_newline)
 }
 
-/// Work one file's alignment may spend, in snake steps plus diagonal visits,
-/// before the regions still unaligned are reported as wholly replaced.
-///
-/// Myers runs in O((n+m)·D) time for D differing lines, so the memory bound
-/// alone does not bound a file that changed almost everywhere (a regenerated
-/// lockfile or JSON dump): D approaches n and the time is quadratic again. A
-/// few-edit change to a 100k-line file costs a few million units; past the
-/// budget the result is still a correct diff, only no longer minimal.
+// WHY: Linear-space Myers can still take quadratic time; after this budget the remaining lines are emitted as replacements.
 const ALIGN_WORK_BUDGET: u64 = 16_000_000;
 
-/// Align two line sequences into an edit script.
-///
-/// Linear-space Myers (divide and conquer on the middle snake) over interned
-/// line ids, so memory is O(n+m) however large the file: a full LCS table is
-/// 4·n·m bytes, which is 66 GB for a 128k-line file edited in place. Like
-/// git's xdiff it marks which lines of each side changed and then reads the
-/// script off the marks, so each change block emits its deletions before its
-/// insertions.
 fn align_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
     let (a, b) = intern_lines(a, b);
     let mut changed_a = vec![false; a.len()];
@@ -705,7 +622,6 @@ fn align_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
     ops_from_marks(&changed_a, &changed_b)
 }
 
-/// Map each distinct line to a small integer so comparisons are word-sized.
 fn intern_lines<'t>(a: &[&'t str], b: &[&'t str]) -> (Vec<u32>, Vec<u32>) {
     let mut ids: HashMap<&'t str, u32> = HashMap::with_capacity(a.len() + b.len());
     let mut intern = |line: &'t str| -> u32 {
@@ -717,8 +633,6 @@ fn intern_lines<'t>(a: &[&'t str], b: &[&'t str]) -> (Vec<u32>, Vec<u32>) {
     (a_ids, b_ids)
 }
 
-/// Mark the lines of `a` and `b` that a shortest edit script deletes or
-/// inserts. `changed_a`/`changed_b` are index-aligned with `a`/`b`.
 fn mark_changes(
     a: &[u32],
     b: &[u32],
@@ -743,9 +657,6 @@ fn mark_changes(
         return;
     }
     match middle_snake(a, b, budget) {
-        // A split at either corner would recurse on the whole region; the
-        // theory rules it out once the ends are trimmed, and the guard keeps a
-        // bug from becoming unbounded recursion.
         Some((x, y)) if (x, y) != (0, 0) && (x, y) != (a.len(), b.len()) => {
             let (head_a, tail_a) = changed_a.split_at_mut(x);
             let (head_b, tail_b) = changed_b.split_at_mut(y);
@@ -759,24 +670,17 @@ fn mark_changes(
     }
 }
 
-/// Find a point `(x, y)` on a shortest edit path from `(0, 0)` to
-/// `(a.len(), b.len())`, searching forward and backward at once until the two
-/// frontiers overlap (Myers 1986, section 4b). Returns `None` when the work
-/// budget runs out first.
 fn middle_snake(a: &[u32], b: &[u32], budget: &mut u64) -> Option<(usize, usize)> {
     let (n, m) = (a.len() as isize, b.len() as isize);
     let max_d = (n + m + 1) / 2;
     let offset = max_d;
     let width = (2 * max_d + 2) as usize;
-    // Furthest x reached on each diagonal k = x - y, forward from the start and
-    // backward from the end (the backward array counts x from the far edge).
     let mut forward = vec![-1isize; width];
     let mut backward = vec![-1isize; width];
     forward[(offset + 1) as usize] = 0;
     backward[(offset + 1) as usize] = 0;
     let delta = n - m;
-    // With an odd delta the frontiers can first overlap on a forward step,
-    // with an even one on a backward step.
+    // WHY: Frontier overlap is possible on the forward step for odd deltas, and on the backward step for even deltas.
     let overlap_forward = delta % 2 != 0;
     let (mut k1_start, mut k1_end, mut k2_start, mut k2_end) = (0isize, 0isize, 0isize, 0isize);
 
@@ -852,8 +756,6 @@ fn middle_snake(a: &[u32], b: &[u32], budget: &mut u64) -> Option<(usize, usize)
     None
 }
 
-/// Read an edit script off per-side change marks: kept lines pair up in order,
-/// and each block of changes emits its deletions, then its insertions.
 fn ops_from_marks(changed_a: &[bool], changed_b: &[bool]) -> Vec<Op> {
     let (n, m) = (changed_a.len(), changed_b.len());
     let mut ops = Vec::with_capacity(n.max(m));
@@ -875,8 +777,6 @@ fn ops_from_marks(changed_a: &[bool], changed_b: &[bool]) -> Vec<Op> {
             j += 1;
         }
         if (i, j) == before {
-            // Kept lines left on one side only: marks no alignment produces.
-            // Close the remainder out as replaced rather than loop.
             ops.extend((i..n).map(Op::Del));
             ops.extend((j..m).map(Op::Ins));
             break;
@@ -902,8 +802,6 @@ fn unified_hunks(old: &[u8], new: &[u8]) -> String {
         return String::new();
     }
 
-    // Group changes into hunks: a context window of CONTEXT equal lines on each
-    // side, with adjacent groups merged when their windows touch.
     let mut hunks: Vec<(usize, usize)> = Vec::new();
     let mut start = change_positions[0].saturating_sub(CONTEXT);
     let mut last = change_positions[0];
@@ -1000,9 +898,6 @@ mod tests {
     use crate::testutil::{commit_all, git, init_repo, write_file};
     use std::path::Path;
 
-    /// Build a repo with a base commit and several feature commits exercising
-    /// add / modify / delete, then assert the object-store range renderer matches
-    /// shelled `git diff <base> <tip>` byte-for-byte.
     #[test]
     fn render_range_patch_matches_git_diff() {
         let temp = tempfile::tempdir().unwrap();
@@ -1014,7 +909,6 @@ mod tests {
         write_file(dir, "edit.txt", b"alpha\nbeta\ngamma\n");
         let base = commit_all(dir, "base");
 
-        // A run of commits: modify edit.txt, add new.txt, delete gone.txt.
         write_file(dir, "edit.txt", b"alpha\nBETA\ngamma\ndelta\n");
         commit_all(dir, "edit");
         write_file(dir, "nested/new.txt", b"fresh\ncontent\n");
@@ -1047,7 +941,6 @@ mod tests {
             ]
         );
 
-        // A filter renders only what it names; the rest is never aligned.
         let one = render_range_patch(&store, &base, &tip, &|path| path == "edit.txt").unwrap();
         assert_eq!(one.files.len(), 1);
         assert_eq!(
@@ -1056,8 +949,6 @@ mod tests {
         );
     }
 
-    /// The structured variant carries the same per-file content as the string
-    /// renderer: status, hunk patch, and accurate `+`/`-` counts.
     #[test]
     fn render_range_file_diffs_reports_status_and_counts() {
         let temp = tempfile::tempdir().unwrap();
@@ -1135,7 +1026,6 @@ mod tests {
 
         let edit = by_path["edit.txt"];
         assert_eq!(edit.status, "modified");
-        // one line replaced (TWO) plus one appended (four) => +2 / -1
         assert_eq!((edit.additions, edit.deletions), (2, 1));
         assert!(edit.patch.starts_with("@@"), "patch holds hunks only");
 
@@ -1143,14 +1033,11 @@ mod tests {
         assert_eq!(gone.status, "removed");
         assert_eq!((gone.additions, gone.deletions), (0, 1));
 
-        // The paths-only walk names exactly the files the rendered diff carries.
         assert_eq!(
             range_changed_paths(&store, &base, &tip).unwrap(),
             vec!["added.txt", "binary.dat", "edit.txt", "gone.txt"]
         );
     }
-    /// LCS length by the full quadratic table: the reference the alignment's
-    /// minimality is checked against, on inputs small enough to afford it.
     fn reference_lcs_len(a: &[&str], b: &[&str]) -> usize {
         let mut table = vec![vec![0usize; b.len() + 1]; a.len() + 1];
         for i in (0..a.len()).rev() {
@@ -1165,9 +1052,6 @@ mod tests {
         table[0][0]
     }
 
-    /// Every random pair aligns into a script that consumes both sides in
-    /// order, pairs only equal lines, keeps as many lines as an LCS (so it is a
-    /// shortest script), and emits each change block's deletions first.
     #[test]
     fn alignment_is_consistent_and_minimal() {
         const ALPHABET: [&str; 4] = ["a", "b", "c", "d"];
@@ -1235,9 +1119,6 @@ mod tests {
         text.into_bytes()
     }
 
-    /// Scattered replacements, an inserted block, and a deleted block in a
-    /// file large enough that the old table cost gigabytes still render
-    /// byte-for-byte as git renders them.
     #[test]
     fn scattered_edits_in_a_large_file_match_git_diff() {
         let temp = tempfile::tempdir().unwrap();
@@ -1272,9 +1153,6 @@ mod tests {
         );
     }
 
-    /// The production case: a 128k-line file edited in a few places, whose
-    /// full LCS table was 66 GB and 16 billion compares. Linear-space
-    /// alignment finishes it well inside the bound even in a debug build.
     #[test]
     fn a_large_file_with_few_edits_aligns_quickly() {
         let old = numbered_lines(128_000);
@@ -1294,8 +1172,6 @@ mod tests {
         );
     }
 
-    /// A file that changed on every line drives Myers toward its quadratic
-    /// worst case; the work budget reports it as replaced wholesale instead.
     #[test]
     fn a_file_rewritten_everywhere_stays_within_the_work_budget() {
         let old = numbered_lines(50_000);

@@ -1,14 +1,3 @@
-//! Git plumbing for node scratch trees, shared by the runner's store and every
-//! executor's replica (cairn/5253).
-//!
-//! A node scratch is a directory tree stored as a Git tree. Each state is a
-//! parentless commit with a fixed identity and date, so two machines that
-//! record the same files record the same commit. Every invocation runs with
-//! [`SCRATCH_GIT_CONFIG`], uses `-z` plumbing throughout so any file name
-//! survives (this module never goes through [`crate::objects`], whose reader
-//! rejects non-UTF-8 names), and goes through Git's CLI like the rest of
-//! [`crate::transfer`].
-
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
@@ -17,12 +6,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// The empty tree's object id, which every Git repository can name.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/// Configuration every scratch Git invocation carries. Scratch files are data:
-/// no line-ending conversion, no signing, and no automatic gc, which would
-/// prune blobs only a replica's own index names.
 pub const SCRATCH_GIT_CONFIG: [&str; 10] = [
     "-c",
     "core.autocrlf=false",
@@ -36,8 +21,6 @@ pub const SCRATCH_GIT_CONFIG: [&str; 10] = [
     "gc.auto=0",
 ];
 
-/// The identity and date of every scratch commit. Fixed, so a runner and an
-/// executor that build a commit from the same tree build the same commit.
 pub const SCRATCH_COMMIT_ENV: [(&str, &str); 6] = [
     ("GIT_AUTHOR_NAME", "Cairn node scratch"),
     ("GIT_AUTHOR_EMAIL", "scratch@cairn.invalid"),
@@ -49,61 +32,36 @@ pub const SCRATCH_COMMIT_ENV: [(&str, &str); 6] = [
 
 const SCRATCH_COMMIT_MESSAGE: &str = "node scratch";
 
-/// The line of a scratch commit's message that names one private path, by
-/// the hex of its bytes (a commit message cannot carry every byte a path can).
 const PRIVATE_LINE: &str = "private ";
 
-/// A symlink's Git mode. A link has no permissions of its own to keep.
 pub const SYMLINK_MODE: u32 = 0o120000;
 
-/// Whether a regular file with these permission bits is private: other users
-/// cannot read it. Its group may, but a group on one machine names nobody in
-/// particular on the next, so a replica restores a private file owner-only,
-/// with its group and other bits cleared. Git records only whether a file is
-/// executable, so this bit travels beside the mode, in the commit message; it
-/// is what keeps a `0600` key from arriving `0644` under the next machine's
-/// umask.
 pub fn is_private(permissions: u32) -> bool {
     permissions & 0o004 == 0
 }
 
-/// One file of a scratch tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeFile {
     pub path: Vec<u8>,
-    /// `0o100644`, `0o100755`, or `0o120000`.
     pub mode: u32,
     pub oid: String,
     pub size: u64,
-    /// Whether the file was private ([`is_private`]) where it was recorded.
-    /// Never set on a symlink. A tree alone never carries it; a commit does.
     pub private: bool,
 }
 
-/// One path that differs between two trees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeChange {
     pub path: Vec<u8>,
-    /// `(mode, oid)` before; `None` when the path was added.
     pub old: Option<(u32, String)>,
-    /// `(mode, oid)` after; `None` when the path was deleted.
     pub new: Option<(u32, String)>,
 }
 
-/// One Git child this process is running against an index file.
 struct Registration {
     token: u64,
     index: PathBuf,
     pid: Option<u32>,
 }
 
-/// Every Git child this process is running against an index of its own.
-///
-/// Git guards an index with `<index>.lock` and removes it on every exit it
-/// handles, but not on a signal it does not catch (`SIGBUS`, `SIGKILL`). So a
-/// lock found while no child of this process is registered against its index
-/// cannot belong to one of them: it is residue, or belongs to some other
-/// process (cairn/8542).
 static LIVE_CHILDREN: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(0);
 
@@ -111,8 +69,6 @@ fn live_registry() -> MutexGuard<'static, Vec<Registration>> {
     LIVE_CHILDREN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The Git children this process is running against `index`, each with its
-/// pid once spawned.
 pub fn live_children(index: &Path) -> Vec<Option<u32>> {
     live_registry()
         .iter()
@@ -121,9 +77,6 @@ pub fn live_children(index: &Path) -> Vec<Option<u32>> {
         .collect()
 }
 
-/// A Git child registered against the index it writes, for as long as this
-/// lives. Registered before the spawn, so no window exists in which the child
-/// can hold the index lock while the registry says nothing runs there.
 pub struct LiveChild {
     token: u64,
 }
@@ -155,10 +108,7 @@ impl Drop for LiveChild {
     }
 }
 
-/// A spawned Git child that is killed and reaped if it is let go before it is
-/// waited on, so no early return or unwind leaves one running against its
-/// index beside the next writer. Its registration ends only once it is reaped:
-/// `drop` runs before the fields drop.
+// WHY: The child must be reaped before field drop unregisters its index, so recovery cannot mistake its lock for residue.
 struct Running {
     child: Child,
     reaped: bool,
@@ -174,8 +124,6 @@ impl Drop for Running {
     }
 }
 
-/// A scratch repository: a bare object store, optionally paired with a work
-/// tree and an index of its own.
 #[derive(Clone, Debug)]
 pub struct ScratchRepo {
     git_dir: PathBuf,
@@ -192,8 +140,6 @@ impl ScratchRepo {
         }
     }
 
-    /// A store whose index sits outside the work tree, so whatever runs in the
-    /// work tree sees no `.git` at all.
     pub fn with_work_tree(
         git_dir: impl Into<PathBuf>,
         work_tree: impl Into<PathBuf>,
@@ -210,7 +156,6 @@ impl ScratchRepo {
         &self.git_dir
     }
 
-    /// The index file of a store paired with a work tree.
     pub fn index(&self) -> Option<&Path> {
         self.index.as_deref()
     }
@@ -219,15 +164,6 @@ impl ScratchRepo {
         self.git_dir.join("objects")
     }
 
-    /// Create the bare store if it does not exist yet. Idempotent, and safe to
-    /// call concurrently for one path.
-    ///
-    /// Two writers can reach a store that does not exist yet at the same time
-    /// (two machines' first write-backs), and two `git init`s into one
-    /// directory race on its config lock. So each caller builds a complete
-    /// store aside and renames it into place: the rename is atomic, the store
-    /// at `git_dir` is always whole, and a caller that loses finds the
-    /// winner's and drops its own.
     pub fn ensure(&self) -> Result<(), String> {
         if self.is_initialized() {
             return Ok(());
@@ -243,8 +179,7 @@ impl ScratchRepo {
             .tempdir_in(parent)
             .map_err(|error| format!("stage a store in {}: {error}", parent.display()))?;
         let staged = staging.path().join("store.git");
-        // host-default-branch: a bare store addressed by object id; its HEAD only
-        // marks a finished create and is never resolved to a branch.
+        // host-default-branch: HEAD only marks a finished create and is never resolved to a branch.
         let output = Command::new("git")
             .args(["init", "--bare", "--quiet"])
             .arg(&staged)
@@ -261,8 +196,7 @@ impl ScratchRepo {
         let staged_repo = ScratchRepo::bare(&staged);
         staged_repo.run(["config", "gc.auto", "0"], None)?;
         staged_repo.run(["config", "core.logAllRefUpdates", "false"], None)?;
-        // Nothing ever initializes in place, so a directory here without a
-        // HEAD is debris from an interrupted create, never a store in progress.
+        // WHY: Stores are initialized off-path, so a target without HEAD cannot be an in-flight initialization.
         if self.git_dir.exists() && !self.is_initialized() {
             let _ = std::fs::remove_dir_all(&self.git_dir);
         }
@@ -285,8 +219,6 @@ impl ScratchRepo {
         command
             .args(SCRATCH_GIT_CONFIG)
             .env("GIT_DIR", &self.git_dir)
-            // A scratch store is never anyone's repository: no user or system
-            // configuration decides how its bytes are recorded.
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_WORK_TREE")
@@ -306,7 +238,6 @@ impl ScratchRepo {
         command
     }
 
-    /// Run Git with optional stdin and return its stdout.
     pub fn run<I, S>(&self, args: I, stdin: Option<&[u8]>) -> Result<Vec<u8>, String>
     where
         I: IntoIterator<Item = S>,
@@ -336,6 +267,7 @@ impl ScratchRepo {
         if stdin.is_some() {
             command.stdin(Stdio::piped());
         }
+        // WHY: Register before spawn so lock recovery cannot miss a running writer.
         let live = self.index.as_deref().map(LiveChild::register);
         let child = command
             .spawn()
@@ -349,8 +281,6 @@ impl ScratchRepo {
             reaped: false,
             _live: live,
         };
-        // Written and read from their own threads, so a large input cannot
-        // deadlock against Git filling its stdout or stderr.
         let writer = stdin.map(|input| {
             let mut pipe = running.child.stdin.take().expect("stdin is piped");
             let input = input.to_vec();
@@ -379,8 +309,7 @@ impl ScratchRepo {
             .join()
             .map_err(|_| "git stderr reader panicked".to_string())?
             .map_err(|error| format!("read git stderr: {error}"))?;
-        // Git that dies before reading its input (an index.lock it cannot
-        // take) breaks the pipe; its own error is the one that explains.
+        // WHY: An early Git failure can break stdin; Git's own error explains the cause.
         let stdout = finish(&args, pid, status, stdout, &stderr)?;
         if let Some(writer) = writer {
             writer
@@ -391,7 +320,6 @@ impl ScratchRepo {
         Ok(stdout)
     }
 
-    /// Whether `commit` names a commit this store holds.
     pub fn has_commit(&self, commit: &str) -> bool {
         valid_oid(commit)
             && self
@@ -399,22 +327,14 @@ impl ScratchRepo {
                 .is_ok()
     }
 
-    /// Every file of a commit's tree, with its size and private bit. `None`
-    /// is the empty tree. Every blob must be present: Git cannot size one it
-    /// lacks.
     pub fn files(&self, commit: Option<&str>) -> Result<Vec<TreeFile>, String> {
         self.list(commit, true)
     }
 
-    /// Every file of a commit's tree without sizes (each `size` is 0), which
-    /// needs only the trees: what a replica lists to learn which blobs to ask
-    /// for.
     pub fn file_ids(&self, commit: Option<&str>) -> Result<Vec<TreeFile>, String> {
         self.list(commit, false)
     }
 
-    /// Every file of a bare tree, with its size. No file is private: only a
-    /// commit records that.
     pub fn tree_files(&self, tree: &str) -> Result<Vec<TreeFile>, String> {
         self.list_tree(tree, true)
     }
@@ -433,7 +353,6 @@ impl ScratchRepo {
         Ok(files)
     }
 
-    /// The paths a scratch commit records as private.
     pub fn private_paths(
         &self,
         commit: &str,
@@ -461,7 +380,6 @@ impl ScratchRepo {
                 .map_err(|_| "ls-tree metadata is not text".to_string())?;
             let fields: Vec<&str> = meta.split_whitespace().collect();
             if fields.len() != fields_per_record || fields[1] != "blob" {
-                // Gitlinks never enter a scratch; anything else is not a file.
                 continue;
             }
             files.push(TreeFile {
@@ -482,7 +400,6 @@ impl ScratchRepo {
         Ok(files)
     }
 
-    /// The size of each object, or `None` for one this store lacks.
     pub fn sizes(&self, oids: &[String]) -> Result<Vec<Option<u64>>, String> {
         if oids.is_empty() {
             return Ok(Vec::new());
@@ -514,7 +431,6 @@ impl ScratchRepo {
             .collect())
     }
 
-    /// The objects of `oids` this store lacks, in order.
     pub fn missing(&self, oids: &[String]) -> Result<Vec<String>, String> {
         Ok(oids
             .iter()
@@ -524,7 +440,6 @@ impl ScratchRepo {
             .collect())
     }
 
-    /// Validate a pack and install it into this store.
     pub fn install_pack(&self, pack: &[u8]) -> Result<u64, String> {
         let validated = crate::transfer::validate_pack(
             pack,
@@ -535,12 +450,10 @@ impl ScratchRepo {
         Ok(validated.manifest.object_count)
     }
 
-    /// A pack of exactly `oids`.
     pub fn pack_of(&self, oids: &[String]) -> Result<Vec<u8>, String> {
         crate::transfer::build_pack_of_objects(&self.git_dir, oids).map(|(pack, _)| pack)
     }
 
-    /// The commit and trees of `want` that `have` does not already carry.
     pub fn skeleton_objects(&self, want: &str, have: Option<&str>) -> Result<Vec<String>, String> {
         if !valid_oid(want) {
             return Err(format!("not a commit id: {want:?}"));
@@ -564,8 +477,6 @@ impl ScratchRepo {
             .collect())
     }
 
-    /// Write a tree from a flat list of files, verifying every blob is
-    /// present. Uses a throwaway index, never the store's own.
     pub fn write_tree(&self, files: &[TreeFile]) -> Result<String, String> {
         if files.is_empty() {
             return self.ensure_empty_tree();
@@ -594,19 +505,15 @@ impl ScratchRepo {
         parse_oid(&tree)
     }
 
-    /// Make sure the empty tree object exists here, and name it.
     pub fn ensure_empty_tree(&self) -> Result<String, String> {
         let tree = self.run(["mktree", "-z"], Some(b""))?;
         parse_oid(&tree)
     }
 
-    /// The tree of a commit.
     pub fn tree_of(&self, commit: &str) -> Result<String, String> {
         parse_oid(&self.run(["rev-parse", &format!("{commit}^{{tree}}")], None)?)
     }
 
-    /// The scratch commit of `tree`, whose files are `files`: parentless,
-    /// with the fixed identity, and a message naming the private ones.
     pub fn commit(&self, tree: &str, files: &[TreeFile]) -> Result<String, String> {
         let mut command = self.command();
         for (name, value) in SCRATCH_COMMIT_ENV {
@@ -620,7 +527,6 @@ impl ScratchRepo {
         parse_oid(&commit)
     }
 
-    /// What changed between two trees, path by path, without rename detection.
     pub fn changes(&self, from_tree: &str, to_tree: &str) -> Result<Vec<TreeChange>, String> {
         let raw = self.run(
             [
@@ -664,8 +570,6 @@ impl ScratchRepo {
         Ok(changes)
     }
 
-    /// Point `refs/heads/head` at `commit`, or remove it. The ref exists only
-    /// so gc keeps the head's objects; the caller's authority decides it.
     pub fn set_head_ref(&self, commit: Option<&str>) -> Result<(), String> {
         match commit {
             Some(commit) => self.run(["update-ref", "refs/heads/head", commit], None),
@@ -674,7 +578,6 @@ impl ScratchRepo {
         .map(|_| ())
     }
 
-    /// Bytes the store holds on disk and how many packs, from `count-objects`.
     pub fn footprint(&self) -> Result<(u64, u64), String> {
         let output = self.run(["count-objects", "-v"], None)?;
         let text = String::from_utf8_lossy(&output);
@@ -691,10 +594,6 @@ impl ScratchRepo {
     }
 }
 
-/// A scratch commit's message: the fixed subject, then one line per private
-/// path in byte order, so two machines recording the same files and bits write
-/// the same commit. With nothing private it is the subject alone, the message
-/// every scratch commit carried before private bits travelled.
 fn commit_message(files: &[TreeFile]) -> Vec<u8> {
     let mut private: Vec<&[u8]> = files
         .iter()
@@ -717,7 +616,6 @@ fn commit_message(files: &[TreeFile]) -> Vec<u8> {
     message
 }
 
-/// The private paths a raw commit object (`cat-file commit`) names.
 fn private_paths_of(raw: &[u8]) -> Result<std::collections::BTreeSet<Vec<u8>>, String> {
     let body = raw
         .windows(2)
@@ -751,8 +649,6 @@ fn private_paths_of(raw: &[u8]) -> Result<std::collections::BTreeSet<Vec<u8>>, S
     Ok(private)
 }
 
-/// The subcommand of a Git invocation: its first argument that is neither an
-/// option nor the value of a `-c`.
 fn git_verb(args: &[std::ffi::OsString]) -> String {
     let mut args = args.iter().map(|arg| arg.to_string_lossy());
     while let Some(arg) = args.next() {
@@ -765,7 +661,6 @@ fn git_verb(args: &[std::ffi::OsString]) -> String {
     String::new()
 }
 
-/// What separates the exit line [`finish`] writes from Git's own messages.
 const ENDED_WITH: &str = ") ended with ";
 
 fn finish(
@@ -779,10 +674,7 @@ fn finish(
         return Ok(stdout);
     }
     let verb = git_verb(args);
-    // How the child ended goes on a line of its own, after Git's messages:
-    // callers recognise those by how a line ends (cairn/7542). A child killed
-    // by a signal it does not catch writes nothing, and this line is then all
-    // there is to say what ended it.
+    // WHY: Callers classify Git diagnostics by their line endings, so append the exit status on its own line.
     let ended = format!("git {verb} (pid {pid}{ENDED_WITH}{status}");
     let stderr = String::from_utf8_lossy(stderr);
     match stderr.trim() {
@@ -791,15 +683,10 @@ fn finish(
     }
 }
 
-/// Whether `line` is the exit line a failed Git's error ends with, rather
-/// than one of Git's own messages.
 pub fn is_exit_line(line: &str) -> bool {
     line.starts_with("git ") && line.contains(" (pid ") && line.contains(ENDED_WITH)
 }
 
-/// Whether a failed Git died of `SIGBUS`: a file it had mapped was truncated
-/// under it. Git does not catch the signal, so the child leaves its index lock
-/// behind.
 pub fn died_of_bus_error(error: &str) -> bool {
     error
         .lines()
@@ -819,7 +706,6 @@ pub fn valid_oid(oid: &str) -> bool {
     oid.len() == 40 && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Index files by path, for merging and for diffing listings.
 pub fn by_path(files: Vec<TreeFile>) -> BTreeMap<Vec<u8>, TreeFile> {
     files
         .into_iter()
@@ -1057,7 +943,6 @@ mod tests {
         };
         let public = vec![file(b"notes.md", 0o100644, false)];
         let tree = repo.write_tree(&public).unwrap();
-        // The commit every scratch made before private bits travelled.
         let mut legacy = repo.command();
         for (name, value) in SCRATCH_COMMIT_ENV {
             legacy.env(name, value);
@@ -1078,7 +963,6 @@ mod tests {
             file(b"notes.md", 0o100644, false),
             file(b"keys/lab\n\xff.pem", 0o100644, true),
             file(b"bin/unlock", 0o100755, true),
-            // A link has no permissions; a stray bit on one is not recorded.
             file(b"latest", SYMLINK_MODE, true),
         ];
         let tree = repo.write_tree(&files).unwrap();

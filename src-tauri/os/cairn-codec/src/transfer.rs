@@ -1,9 +1,3 @@
-//! Verified Git pack transfer and object-database installation.
-//!
-//! This module is the gix-free boundary used by the execution fabric. Public
-//! values are bytes, paths, counts, and lowercase SHA-1 strings only; Git's
-//! internal object and pack types never cross this boundary.
-
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -22,7 +16,6 @@ use crate::packfile::{pack_scratch_dir, ExecutionPack};
 const PACK_FRAME_MAGIC: &[u8; 8] = b"CAIRNPK1";
 const PACK_FRAME_VERSION: u16 = 1;
 
-/// One stable object-store envelope for pack and generated index bytes.
 pub fn frame_pack(pack: &[u8], index: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(26 + pack.len() + index.len());
     framed.extend_from_slice(PACK_FRAME_MAGIC);
@@ -61,8 +54,6 @@ pub fn content_sha256(bytes: &[u8]) -> String {
     hex_hash(hash_bytes(bytes))
 }
 
-/// [`content_sha256`] over bytes that arrive in pieces, so a body streamed to
-/// disk is hashed without ever being held whole.
 #[derive(Default)]
 pub struct ContentHasher(Sha256);
 
@@ -84,8 +75,6 @@ fn hex_hash(hash: [u8; 32]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Decode the canonical frame. The legacy two-length envelope remains readable
-/// so existing execution_history.pack_hash pointers can be cataloged lazily.
 pub fn unframe_pack(bytes: &[u8]) -> Result<ExecutionPack, String> {
     if bytes.starts_with(PACK_FRAME_MAGIC) {
         if bytes.len() < 26 {
@@ -162,8 +151,6 @@ impl Default for PackLimits {
 }
 
 impl PackLimits {
-    /// Limits narrower than the defaults, so a test can cross every bound
-    /// with a repository small enough to build in milliseconds.
     pub fn new(max_pack_bytes: u64, max_object_count: u64, max_inflated_bytes: u64) -> Self {
         Self {
             max_pack_bytes,
@@ -177,7 +164,6 @@ impl PackLimits {
     }
 }
 
-/// Which transfer bound a pack crossed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LimitDimension {
     PackBytes,
@@ -207,7 +193,6 @@ impl std::fmt::Display for LimitViolation {
     }
 }
 
-/// Why a received pack was refused: a transfer bound, or anything else.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PackValidationError {
     Limit(LimitViolation),
@@ -233,7 +218,6 @@ impl From<String> for PackValidationError {
 pub struct ObjectSize {
     pub oid: String,
     pub kind: String,
-    /// Canonical, decompressed and undeltified Git object bytes.
     canonical_bytes: u64,
 }
 
@@ -270,9 +254,6 @@ pub struct ClosureManifest {
     pub objects: Vec<ObjectSize>,
 }
 
-/// Build a complete, non-thin pack containing objects reachable from `wants`
-/// but not reachable from `haves`. Returns `None` when the accepted haves fully
-/// cover every want.
 pub fn build_reachable_pack(
     repository: &Path,
     wants: &[String],
@@ -293,8 +274,7 @@ pub fn build_reachable_pack(
             args.push(have);
         }
     }
-    // Each line stays "<oid> [path]": pack-objects pairs delta candidates by
-    // path, and without the names its delta search finds little.
+    // WHY: Git uses the optional path to find delta candidates; dropping it harms compression.
     let listed = git(repository, &args, None, &[])?;
     if listed.trim().is_empty() {
         return Ok(None);
@@ -302,10 +282,6 @@ pub fn build_reachable_pack(
     build_pack_from_oids(repository, &listed).map(Some)
 }
 
-/// Build a complete, non-thin pack of exactly `object_ids`, which must all be
-/// present in `repository`. The node scratch asks for objects by identity
-/// (blob-level want lists) rather than by reachability, so a transfer that was
-/// cut off resumes by asking only for what is still missing.
 pub fn build_pack_of_objects(
     repository: &Path,
     object_ids: &[String],
@@ -322,12 +298,6 @@ pub fn build_pack_of_objects(
     build_pack_from_oids(repository, &listed)
 }
 
-/// The commits among `candidates` that `repository` holds, in their order.
-///
-/// A have the store does not know cannot narrow a pack, and handed to
-/// `rev-list --not` it fails the whole walk, so a fetch filters its haves
-/// through this first. The executor offers its checkouts' heads, and a head
-/// can be a commit sealed there and not yet received here.
 pub fn known_commits(repository: &Path, candidates: &[String]) -> Result<Vec<String>, String> {
     validate_oids(candidates)?;
     if candidates.is_empty() {
@@ -351,7 +321,6 @@ pub fn known_commits(repository: &Path, candidates: &[String]) -> Result<Vec<Str
         .collect())
 }
 
-/// Build the complete AllowDelta object range `base_commit..delta_commit`.
 pub fn build_delta_pack(
     repository: &Path,
     delta_commit: &str,
@@ -364,15 +333,6 @@ pub fn build_delta_pack(
     )
 }
 
-/// Validate a received non-thin pack, derive its v2 index and canonical object
-/// manifest, and enforce transfer limits. Indexing occurs against an empty ODB,
-/// so a thin pack with an external delta base is rejected.
-///
-/// The throwaway repository the pack is indexed in is created under `scratch`
-/// and removed before returning, on success and failure alike. The caller
-/// names `scratch` because only it knows which filesystem it owns: a
-/// process-wide temp directory is shared with every other tenant of the host
-/// and can be full while the caller's own volume has ample room.
 pub fn validate_pack(
     pack: &[u8],
     limits: PackLimits,
@@ -401,10 +361,6 @@ pub fn validate_pack(
     })
 }
 
-/// A validated pack still on disk, beside the index validation derived for
-/// it, in a scratch directory removed when this is dropped. Receivers and
-/// producers that move many packs hold one of these at a time, so no more than
-/// one pack's bytes is ever resident in memory or scratch at once.
 #[derive(Debug)]
 pub struct ValidatedPackFile {
     _dir: tempfile::TempDir,
@@ -413,9 +369,6 @@ pub struct ValidatedPackFile {
     pub manifest: PackManifest,
 }
 
-/// [`validate_pack`] for a pack already in a file. The file is moved into the
-/// validation scratch under `scratch`, so the caller's copy is gone either way;
-/// on refusal the scratch is removed with it.
 pub fn validate_pack_file(
     pack: &Path,
     limits: PackLimits,
@@ -448,10 +401,6 @@ pub fn validate_pack_file(
     })
 }
 
-/// Index `pack_path` in process, writing `index_path`, and hold the result to
-/// `limits`. Only objects inside the pack can serve as delta bases, so a thin
-/// pack is refused; commits whose parents an alternate object database
-/// supplies are fine, since indexing never follows links between objects.
 fn index_quarantined_pack(
     pack_path: &Path,
     index_path: &Path,
@@ -503,9 +452,6 @@ fn index_quarantined_pack(
     })
 }
 
-/// Atomically install an already validated pack into `objects_dir/pack`.
-/// Quarantine files are created on the same filesystem, synced, and renamed;
-/// reinstallation of the same checksum is idempotent.
 pub fn install_pack(
     objects_dir: &Path,
     validated: &ValidatedPack,
@@ -516,8 +462,6 @@ pub fn install_pack(
     })
 }
 
-/// [`install_pack`] for a pack validated on disk. The files are copied, so
-/// the validated pack can be installed again elsewhere.
 pub fn install_pack_file(
     objects_dir: &Path,
     validated: &ValidatedPackFile,
@@ -528,11 +472,6 @@ pub fn install_pack_file(
     })
 }
 
-/// What publishing a staged pack needs: its files and identity, and no object
-/// list. A receiver of many packs keeps one of these per pack until the
-/// closure is proven, so what it holds grows with the pack count, never with
-/// the objects the packs carry; an [`InstalledPack`]'s manifest is let go as
-/// soon as the pack is staged.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedPack {
     pub pack_path: PathBuf,
@@ -554,10 +493,6 @@ impl From<InstalledPack> for StagedPack {
     }
 }
 
-/// Move a staged pack into `objects_dir`, which must be on the same volume:
-/// how a staged closure is published once proven. Idempotent like
-/// [`install_pack`]; the staged files are left in place when the destination
-/// already holds the pack.
 pub fn publish_staged_pack(objects_dir: &Path, staged: &StagedPack) -> Result<StagedPack, String> {
     let manifest = PackManifest {
         pack_checksum: staged.pack_checksum.clone(),
@@ -608,9 +543,7 @@ fn install_with(
         let _ = fs::remove_file(&pack_path);
         return Err(format!("publishing pack index: {error}"));
     }
-    // Windows does not expose directory handles through File::open. The pack
-    // and index contents are already durable through write_synced; directory
-    // fsync is the additional rename-durability seam on platforms that support it.
+    // WHY: File::open cannot open directory handles on Windows; the pack and index are synced separately.
     #[cfg(not(windows))]
     File::open(&pack_dir)
         .and_then(|directory| directory.sync_all())
@@ -623,7 +556,6 @@ fn install_with(
     })
 }
 
-/// What [`build_bounded_packs`] sent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BoundedPackSummary {
     pub packs: u64,
@@ -631,31 +563,23 @@ pub struct BoundedPackSummary {
     pub pack_bytes: u64,
 }
 
-/// One object the closure reaches, as a limit refusal names it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClosureObject {
     pub oid: String,
     pub kind: String,
-    /// The path the reachable listing reached it by; `None` for an object
-    /// listed without one (a commit, a root tree).
     pub path: Option<String>,
     pub canonical_bytes: u64,
-    /// The bytes of the pack that held only this object, when one was built.
     pub packed_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BoundedPackError {
-    /// One object cannot fit a pack within the limits, alone. Deterministic.
     Oversized {
         object: ClosureObject,
         violation: LimitViolation,
     },
-    /// The source repository lacks an object the closure reaches.
     SourceMissing(String),
-    /// Listing, building or validating failed for another reason.
     Failed(String),
-    /// The consumer refused a pack (it went away, or its write failed).
     Stopped(String),
 }
 
@@ -674,10 +598,6 @@ impl std::fmt::Display for BoundedPackError {
     }
 }
 
-/// Stops a [`build_bounded_packs`] in progress. Cancelling kills the git
-/// child the build is waiting on (with its whole process group), waits for
-/// it, and the build returns [`BoundedPackError::Stopped`] with its spool
-/// removed. Clones share one flag.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 
@@ -695,14 +615,12 @@ impl CancelToken {
     }
 }
 
-/// How often a cancellable child is checked for exit and for its token.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 fn cancelled() -> BoundedPackError {
     BoundedPackError::Stopped("the pack build was cancelled".into())
 }
 
-/// One reachable object on its way into a pack.
 #[derive(Clone, Debug)]
 struct ListedObject {
     oid: String,
@@ -712,23 +630,6 @@ struct ListedObject {
     path: Option<String>,
 }
 
-/// Build the closure [`build_reachable_pack`] would, as a sequence of packs
-/// each within `limits`, and hand each to `emit` as it is validated.
-///
-/// A closure is bounded only by disk and time; each pack is bounded by
-/// `limits`. The reachable listing and its object sizes are spooled under
-/// `scratch` rather than held, and objects are batched in listing order by
-/// count, canonical bytes and their on-disk size. Every candidate pack is
-/// non-thin and is indexed against an empty object database before `emit`
-/// sees it, which is what proves it carries no delta against an object in
-/// another pack. A candidate that exceeds a limit is split in half and
-/// rebuilt; one object that exceeds a limit alone is a deterministic refusal
-/// naming it. One pack exists at a time: `emit` owns it, and it is gone
-/// before the next is built.
-///
-/// `cancel` is checked between objects and polled while each git child runs;
-/// a cancelled build kills that child's process group, reaps it, removes its
-/// spool, and returns [`BoundedPackError::Stopped`].
 pub fn build_bounded_packs(
     repository: &Path,
     wants: &[String],
@@ -780,9 +681,7 @@ pub fn build_bounded_packs(
     )
     .map_err(ChildError::into_pack_error)?;
 
-    // The on-disk size is the source's representation, which a pack can
-    // grow past when it undeltifies, so batches aim at half the byte limit
-    // and validation remains the judge.
+    // WHY: Source disk sizes can understate pack sizes when deltas are expanded; validation still enforces the limit.
     let disk_budget = (limits.max_pack_bytes / 2).max(1);
     let reader = std::io::BufReader::new(
         File::open(&sized).map_err(|e| BoundedPackError::Failed(format!("reading spool: {e}")))?,
@@ -863,7 +762,6 @@ fn parse_listed_object(line: &str) -> Result<ListedObject, BoundedPackError> {
     })
 }
 
-/// Build, validate and emit `batch` as one or more legal packs.
 fn pack_batch(
     repository: &Path,
     batch: Vec<ListedObject>,
@@ -904,7 +802,6 @@ fn pack_batch(
             Err(PackValidationError::Limit(_)) => {
                 let mut left = batch;
                 let right = left.split_off(left.len() / 2);
-                // Popped from the end, so the first half goes out first.
                 pending.push(right);
                 pending.push(left);
             }
@@ -918,11 +815,6 @@ fn pack_batch(
     Ok(())
 }
 
-/// `git pack-objects` of exactly `batch`, in a scratch directory the returned
-/// guard removes. Without `--thin` Git never writes a delta whose base is
-/// outside the pack; a reused delta whose base belongs to another batch is
-/// searched again within the batch or written whole. Validation against an
-/// empty object database proves it.
 fn build_candidate_pack(
     repository: &Path,
     batch: &[ListedObject],
@@ -969,10 +861,6 @@ fn build_candidate_pack(
     Ok((dir, pack))
 }
 
-/// Prove `commit`'s closure is complete through a primary and alternate
-/// object databases, stopping at `shallow`, without enumerating object sizes:
-/// the verdict alone, for a receiver that needs no manifest. Returns how many
-/// objects the closure reaches.
 pub fn prove_commit_closure(
     primary_objects_dir: &Path,
     alternate_objects_dirs: &[PathBuf],
@@ -1017,18 +905,6 @@ pub fn prove_commit_closure(
     Ok(count)
 }
 
-/// Verify and enumerate the complete commit/tree/blob closure through a primary
-/// ODB and zero or more alternate ODB directories.
-///
-/// `shallow` is the history boundary the closure stops at: commits whose
-/// parents the objects deliberately do not hold, as a shallow clone's `shallow`
-/// file records them. The walk runs in a throwaway repository that cannot see
-/// any repository's own `shallow` file, so the boundary must be passed in;
-/// without it a shallow source's never-fetched parent reads as a missing
-/// object. Anything missing on the near side of the boundary is still refused.
-///
-/// The throwaway repository is created under `scratch`, for the same reason
-/// [`validate_pack`] takes one.
 pub fn verify_commit_closure(
     primary_objects_dir: &Path,
     alternate_objects_dirs: &[PathBuf],
@@ -1081,13 +957,8 @@ pub fn verify_commit_closure(
     })
 }
 
-/// The most boundary commits one transfer may declare. A `--depth` clone has
-/// one per branch tip it was cut at; this bound only refuses a degenerate list
-/// before it becomes an oversized header.
 pub const MAX_SHALLOW_BOUNDARY_COMMITS: usize = 512;
 
-/// The commits `repository` records in its `shallow` file, sorted. A complete
-/// repository has none. Works for bare and non-bare repositories alike.
 pub fn shallow_commits(repository: &Path) -> Result<Vec<String>, String> {
     let listed = git(
         repository,
@@ -1117,16 +988,12 @@ pub fn shallow_commits(repository: &Path) -> Result<Vec<String>, String> {
     Ok(commits)
 }
 
-/// The part of `repository`'s shallow boundary that the history of `commit`
-/// reaches: what a receiver of `commit`'s closure must also treat as shallow.
-/// Empty, without walking anything, for a complete repository.
 pub fn shallow_boundary(repository: &Path, commit: &str) -> Result<Vec<String>, String> {
     validate_oid(commit)?;
     let shallow = shallow_commits(repository)?;
     if shallow.is_empty() {
         return Ok(shallow);
     }
-    // Run inside the repository, so Git honors the same boundary it reports.
     let history = git(repository, &["rev-list", commit], None, &[])?;
     let reached: BTreeSet<&str> = history.lines().map(str::trim).collect();
     Ok(shallow
@@ -1135,9 +1002,6 @@ pub fn shallow_boundary(repository: &Path, commit: &str) -> Result<Vec<String>, 
         .collect())
 }
 
-/// `commit`'s direct parents as `repository` sees them: none for a root commit
-/// or for one on the repository's shallow boundary, whose parents it does not
-/// hold.
 pub fn commit_parents(repository: &Path, commit: &str) -> Result<Vec<String>, String> {
     validate_oid(commit)?;
     let listed = git(
@@ -1153,9 +1017,6 @@ pub fn commit_parents(repository: &Path, commit: &str) -> Result<Vec<String>, St
         .collect())
 }
 
-/// Add `boundary` to `repository`'s `shallow` file, so every later walk of the
-/// repository stops where its objects deliberately stop. Entries already
-/// recorded are kept. Returns whether the file changed.
 pub fn extend_shallow_boundary(repository: &Path, boundary: &[String]) -> Result<bool, String> {
     validate_oids(boundary)?;
     if boundary.is_empty() {
@@ -1184,7 +1045,6 @@ pub fn extend_shallow_boundary(repository: &Path, boundary: &[String]) -> Result
     Ok(true)
 }
 
-/// Encode a shallow boundary as one header value: space-separated commit IDs.
 pub fn encode_shallow_boundary(boundary: &[String]) -> Result<String, String> {
     validate_oids(boundary)?;
     if boundary.len() > MAX_SHALLOW_BOUNDARY_COMMITS {
@@ -1196,7 +1056,6 @@ pub fn encode_shallow_boundary(boundary: &[String]) -> Result<String, String> {
     Ok(boundary.join(" "))
 }
 
-/// Parse a header value [`encode_shallow_boundary`] produced.
 pub fn parse_shallow_boundary(value: &str) -> Result<Vec<String>, String> {
     let boundary: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
     if boundary.len() > MAX_SHALLOW_BOUNDARY_COMMITS {
@@ -1209,7 +1068,6 @@ pub fn parse_shallow_boundary(value: &str) -> Result<Vec<String>, String> {
     Ok(boundary)
 }
 
-/// Atomically replace a `shallow` file with `commits`, one per line.
 fn write_shallow_list(path: &Path, commits: &[String]) -> Result<(), String> {
     let directory = path
         .parent()
@@ -1231,8 +1089,6 @@ fn write_shallow_list(path: &Path, commits: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Return canonical sizes for object IDs resolved through primary plus
-/// alternates, using the throwaway `plumbing_git_dir` as the repository.
 fn canonical_object_sizes(
     plumbing_git_dir: &Path,
     primary_objects_dir: &Path,
@@ -1279,17 +1135,10 @@ fn canonical_object_sizes(
     Ok(result)
 }
 
-/// Delta search for transport packs. Git reuses a stored delta whose base is
-/// in the pack and searches this window for the rest; a store filled from
-/// undeltified packs has few deltas to reuse, and without a search every
-/// object in it would travel whole. Passed explicitly so a repository's
-/// `pack.window`/`pack.depth` cannot change what crosses the wire.
+// WHY: An explicit delta window prevents repository config from controlling transport compression and lets loose objects delta-compress.
 const TRANSPORT_DELTA_WINDOW: &str = "--window=10";
 const TRANSPORT_DELTA_DEPTH: &str = "--depth=50";
 
-/// `git pack-objects` of the `<oid> [path]` lines in `object_ids`. Without
-/// `--thin` Git never writes a delta whose base is outside the pack, so the
-/// pack is self-contained whatever the delta search finds.
 fn build_pack_from_oids(repository: &Path, object_ids: &str) -> Result<ExecutionPack, String> {
     let scratch = pack_scratch_dir(repository)?;
     let base = scratch.path().join("range");
@@ -1329,13 +1178,7 @@ fn build_pack_from_oids(repository: &Path, object_ids: &str) -> Result<Execution
     Ok((pack, index))
 }
 
-/// Copy `from` to a new file at `to`, durable before it is published.
-///
-/// The flush goes through the handle the bytes were written with: Windows'
-/// `FlushFileBuffers` refuses a read-only handle, and git packs are read-only,
-/// so neither reopening the copy read-only nor reopening it writable after
-/// `fs::copy` carried the read-only attribute across can sync it. The source's
-/// permissions are applied only once the bytes are on disk.
+// WHY: Windows cannot flush a read-only handle. Sync the writable copy before applying the source pack's read-only permissions.
 fn copy_synced(from: &Path, to: &Path) -> Result<(), String> {
     let mut source = File::open(from).map_err(|e| format!("opening {}: {e}", from.display()))?;
     let permissions = source
@@ -1357,8 +1200,6 @@ fn copy_synced(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(|e| format!("setting permissions on {}: {e}", to.display()))
 }
 
-/// Run git in `cwd` with its standard output written to `stdout` and its
-/// standard input, if any, read from a file: for listings too large to hold.
 fn run_to_file(
     command: Command,
     stdin: Option<&Path>,
@@ -1374,20 +1215,14 @@ fn run_to_file(
         .map_err(ChildError::into_message)
 }
 
-/// What a child reads on its standard input.
 enum ChildInput<'a> {
     Null,
     File(&'a Path),
-    /// Written from a thread while the output drains, so a batch command
-    /// that answers each input line never deadlocks on full pipes.
     Bytes(&'a [u8]),
 }
 
-/// Where a child's standard output goes.
 enum ChildOutput<'a> {
-    /// Created (truncated) and written directly, for listings too large to hold.
     File(&'a Path),
-    /// Returned by [`run_child`].
     Captured,
 }
 
@@ -1412,13 +1247,6 @@ impl ChildError {
     }
 }
 
-/// Run `command` to completion and return its captured standard output.
-///
-/// With a `cancel` token the child leads its own process group (on Unix) and
-/// is polled every [`CANCEL_POLL`]; a cancel kills the group, reaps the
-/// child, and answers [`ChildError::Cancelled`]. On Windows the child itself
-/// is killed: the git plumbing run here (`rev-list`, `cat-file`,
-/// `pack-objects`) starts no helpers of its own.
 fn run_child(
     mut command: Command,
     input: ChildInput<'_>,
@@ -1459,6 +1287,7 @@ fn run_child(
         }
         _ => None,
     };
+    // WHY: Git batch commands can fill their output pipes before consuming all input.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         pipe.map(|mut pipe| {
             std::thread::spawn(move || {
@@ -1510,8 +1339,6 @@ fn run_child(
     Ok(stdout)
 }
 
-/// Wait for `child`, or kill its process group and reap it once `cancel`
-/// fires (`Ok(None)`).
 fn wait_unless_cancelled(
     child: &mut Child,
     cancel: &CancelToken,
@@ -1534,7 +1361,6 @@ fn wait_unless_cancelled(
     }
 }
 
-/// Kill `child` and, on Unix, every process in the group it leads.
 fn kill_process_tree(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -1556,8 +1382,6 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("syncing {}: {e}", path.display()))
 }
 
-/// A uniquely named directory under `parent`, removed when dropped. The error
-/// names `parent`, so a refusal says which filesystem could not take it.
 fn scratch_tempdir(parent: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
     tempfile::Builder::new()
         .prefix(prefix)
@@ -1568,8 +1392,7 @@ fn scratch_tempdir(parent: &Path, prefix: &str) -> Result<tempfile::TempDir, Str
 fn plumbing_repository(scratch: &Path) -> Result<tempfile::TempDir, String> {
     let repo = scratch_tempdir(scratch, ".closure-")
         .map_err(|e| format!("creating plumbing repository under {e}"))?;
-    // host-default-branch: a throwaway repository for object plumbing; no ref
-    // in it is ever read.
+    // host-default-branch: no ref in this throwaway object database is read.
     let output = Command::new("git")
         .args(["init", "--bare", "--quiet"])
         .arg(repo.path())
@@ -1690,7 +1513,6 @@ mod tests {
         let copied = copy_synced(&source, &copy);
         let copy_read_only = fs::metadata(&copy).map(|m| m.permissions().readonly());
         let copy_bytes = fs::read(&copy);
-        // Restore write access so the tempdir can be removed on every platform.
         fs::set_permissions(&source, writable.clone()).unwrap();
         if copy.exists() {
             fs::set_permissions(&copy, writable).unwrap();
@@ -1843,8 +1665,6 @@ mod tests {
             "a failed closure proof leaves no scratch behind"
         );
 
-        // A parent that cannot be written to is named in the refusal, so the
-        // condition is diagnosable from the error alone.
         let missing = scratch.path().join("absent");
         let refused = validate_pack(&pack, PackLimits::default(), &missing).unwrap_err();
         assert!(
@@ -1893,8 +1713,6 @@ mod tests {
         .is_err());
     }
 
-    /// A three-commit upstream and a `--depth 1` clone of it: the clone holds
-    /// the tip and records it as shallow, and never fetched its parent.
     fn shallow_clone() -> (tempfile::TempDir, PathBuf, String, String) {
         let temp = tempfile::tempdir().unwrap();
         let upstream = temp.path().join("upstream");
@@ -1922,9 +1740,6 @@ mod tests {
         let shallow = shallow_commits(&clone).unwrap();
         assert_eq!(shallow, vec![tip.clone()]);
 
-        // Blind to the boundary, the walk crosses it into the parent the clone
-        // never fetched: the failure every resident batch of a shallow-cloned
-        // project hit.
         let blind = verify_commit_closure(&objects_dir(&clone), &[], &[], &tip, scratch.path())
             .unwrap_err();
         assert_eq!(blind, format!("commit closure is missing object {parent}"));
@@ -1935,8 +1750,6 @@ mod tests {
         assert!(closure.objects.iter().any(|object| object.oid == tip));
         assert!(closure.objects.iter().all(|object| object.oid != parent));
 
-        // The boundary excuses history, not content: a blob the tip's own tree
-        // names is still required.
         let blob = git(&clone, &["rev-parse", "HEAD:three"]).trim().to_owned();
         let packed = tempfile::tempdir().unwrap();
         let (pack, _) = build_reachable_pack(&clone, std::slice::from_ref(&tip), &[])
@@ -1976,7 +1789,6 @@ mod tests {
         assert!(shallow_commits(source.path()).unwrap().is_empty());
         assert!(shallow_boundary(source.path(), &tip).unwrap().is_empty());
 
-        // Lose the parent from a repository that never declared a boundary.
         let loose = objects_dir(source.path()).join(&base[..2]).join(&base[2..]);
         fs::remove_file(loose).unwrap();
         let shallow = shallow_commits(source.path()).unwrap();
@@ -2001,8 +1813,6 @@ mod tests {
         let child = commit_all(&clone, "four");
         assert_eq!(shallow_boundary(&clone, &child).unwrap(), vec![tip.clone()]);
 
-        // A receiver: an empty bare repository that is sent the child's
-        // closure, which stops at the clone's boundary.
         let receiver = tempfile::tempdir().unwrap();
         git(receiver.path(), &["init", "-b", "main", "-q", "--bare"]);
         let (pack, _) = build_reachable_pack(&clone, std::slice::from_ref(&child), &[])
@@ -2021,8 +1831,6 @@ mod tests {
         assert!(!extend_shallow_boundary(receiver.path(), &boundary).unwrap());
         assert_eq!(shallow_commits(receiver.path()).unwrap(), vec![tip]);
 
-        // Git itself now agrees in the receiver: the walk the repository's own
-        // tools make reports nothing missing.
         let walked = git(
             receiver.path(),
             &["rev-list", "--objects", "--missing=print", &child],
@@ -2043,7 +1851,6 @@ mod tests {
         assert!(parse_shallow_boundary(&oversized.join(" ")).is_err());
     }
 
-    /// `len` bytes no compressor shrinks, different for every `seed`.
     fn incompressible(seed: u64, len: usize) -> Vec<u8> {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         (0..len)
@@ -2056,7 +1863,6 @@ mod tests {
             .collect()
     }
 
-    /// A history of `commits` commits, each adding one incompressible file.
     fn history(commits: usize, file_bytes: usize) -> (tempfile::TempDir, Vec<String>) {
         let source = tempfile::tempdir().unwrap();
         init_repo(source.path());
@@ -2073,9 +1879,6 @@ mod tests {
         (source, tips)
     }
 
-    /// Every emitted pack, installed alone into a fresh empty object database
-    /// (so each is proven independent of the others) and also into one
-    /// shared database the closure is proven against.
     fn collect_bounded(
         source: &Path,
         want: &str,
@@ -2117,7 +1920,6 @@ mod tests {
             .unwrap()
             .0;
         for limits in [
-            // The aggregate pack is several times each of these bounds.
             PackLimits::new(full.len() as u64 / 4, 1_000_000, u64::MAX),
             PackLimits::new(u64::MAX, 5, u64::MAX),
             PackLimits::new(u64::MAX, 1_000_000, 3 * 4096),
@@ -2133,8 +1935,6 @@ mod tests {
                 assert!(manifest.object_count <= limits.max_object_count);
                 assert!(manifest.canonical_bytes <= limits.max_inflated_bytes);
             }
-            // The assembled packs are the source's whole reachable set, and
-            // its history: every commit back to the root.
             let objects = assembled.path().join("objects");
             let reached = prove_commit_closure(&objects, &[], &[], tip, scratch.path()).unwrap();
             let source_listing = git(source.path(), &["rev-list", "--objects", tip]);
@@ -2164,8 +1964,6 @@ mod tests {
             .trim()
             .to_owned();
 
-        // 256 KiB of zeros compresses far below 32 KiB, so it packs; the
-        // incompressible 64 KiB cannot, and is named with where it lives.
         let limits = PackLimits::new(32 * 1024, 1_000_000, u64::MAX);
         let (result, _, _) = collect_bounded(source.path(), &tip, &[], limits, scratch.path());
         let BoundedPackError::Oversized { object, violation } = result.unwrap_err() else {
@@ -2190,9 +1988,6 @@ mod tests {
         assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
     }
 
-    /// Transport packs delta-compress objects stored loose and whole, rather
-    /// than sending each version of a modified file whole, and stay
-    /// self-contained: each indexes against an empty object database.
     #[test]
     fn transport_packs_deltify_modified_files_and_stay_self_contained() {
         let scratch = tempfile::tempdir().unwrap();
@@ -2356,7 +2151,6 @@ mod tests {
         let cancel = CancelToken::new();
         let pid_file = tempfile::NamedTempFile::new().unwrap();
         let mut command = Command::new("sh");
-        // A grandchild in the same group outlives a kill of the leader alone.
         command.args([
             "-c",
             &format!("sleep 30 & echo $$ > {}; wait", pid_file.path().display()),
@@ -2391,10 +2185,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // The killed grandchild is an orphan, and stays a zombie member of the
-        // group until whichever process reaps orphans here (init, or a
-        // subreaper such as an executor) collects it. Give that a bound a
-        // surviving `sleep 30` could never meet.
+        // WHY: An orphan can remain in the group as a zombie until its adopter reaps it.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let error = loop {
             // SAFETY: signal 0 only probes for the group's existence.
