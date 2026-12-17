@@ -394,6 +394,11 @@ checks:
     - scripts/third-party-texts/**
     - src-tauri/os/cairn-toks/build.rs
     - src-tauri/os/cairn-models-types/data/benchmarks/**
+    # The license texts read from vendored crates and from workspace members
+    # under a license other than the workspace's.
+    - src-tauri/vendor/**
+    - src-tauri/**/LICENSE*
+    - src-tauri/**/NOTICE*
     - web/src/pages/docs/acknowledgments-credits.ts
     - src-tauri/THIRD-PARTY-NOTICES.md
     - web/src/pages/docs/third-party-inventory.json
@@ -829,10 +834,14 @@ checks:
       platforms:
       - linux
       notify: testing
-  # eslint over src/. On a branch the verdict is what the branch adds over its
-  # merge base's recorded findings, so a red main no longer makes every branch
-  # red (cairn/5851); on main it is the whole tree. The harness scripts are
-  # inputs because they decide the verdict.
+  # eslint over LINT_TARGETS (scripts/lib/adapters/eslint.ts): src/ and
+  # packages/ui/src/. eslint also reads eslint-suppressions.json and every
+  # eslint.config.* from a linted file's directory up to the root, so those
+  # are inputs; input-reads.test.ts holds this list to the adapter. On a branch
+  # the verdict is what the branch adds over its merge base's recorded
+  # findings, so a red main no longer makes every branch red (cairn/5851); on
+  # main it is the whole tree. The harness scripts are inputs because they
+  # decide the verdict.
   lint:
     command: bun run check:lint
     executor:
@@ -844,7 +853,9 @@ checks:
     when: review
     impact:
     - src/**
-    - eslint.config.*
+    - packages/ui/src/**
+    - "**/eslint.config.*"
+    - eslint-suppressions.json
     - tsconfig*.json
     - package.json
     - bun.lock
@@ -878,10 +889,15 @@ checks:
     - linux
     - macos
     when: review
+    # knip reads knip.json on its own; the packages are its workspaces.
     impact:
     - src/**
+    - knip.json
     - packages/ui/**
     - packages/sdk/**
+    - packages/chat-stream/**
+    - packages/tokens/**
+    - packages/page-kit/**
     - scripts/check-dead.ts
     - scripts/lib/adapters/knip.ts
     - scripts/lib/check-base.ts
@@ -925,6 +941,11 @@ checks:
     - src-tauri/**/Cargo.toml
     - src-tauri/Cargo.lock
     - src-tauri/.cargo/**
+    # cargo also reads the repository root's, an ancestor of src-tauri.
+    - .cargo/**
+    # clippy's per-crate configuration, which can change its findings.
+    - src-tauri/**/clippy.toml
+    - src-tauri/**/.clippy.toml
     - src-tauri/rust-toolchain*
     - rust-toolchain*
     - src-tauri/turso_migrations/**
@@ -996,6 +1017,9 @@ checks:
     - src-tauri/**/Cargo.toml
     - src-tauri/Cargo.lock
     - src-tauri/.cargo/**
+    - .cargo/**
+    - src-tauri/**/clippy.toml
+    - src-tauri/**/.clippy.toml
     - src-tauri/rust-toolchain*
     - rust-toolchain*
     - src-tauri/turso_migrations/**
@@ -1400,7 +1424,8 @@ checks:
     # An `impact` entry outside src-tauri/ is one of three things, and the
     # selection has to agree with each:
     #  - an input a crate declares under extraInputs, which selects that crate;
-    #  - the repo-root toolchain pin, which selects everything;
+    #  - the repo-root toolchain pin or cargo configuration (.cargo/), which
+    #    cargo and rustup find by searching upward, and which selects everything;
     #  - a file of the bun runner's own closure, named one by one (package.json,
     #    the skip manifest, and rustRunnerInputs in scripts/lib/rust-related.ts:
     #    the entry scripts and every module they import). It keys the lane so an
@@ -1426,6 +1451,9 @@ checks:
     # Already under src-tauri/** for globset; named so the input-reads audit's
     # path.matchesGlob, which skips dot-directories, sees the runner's read.
     - src-tauri/.config/nextest.toml
+    # cargo reads the repository root's configuration as an ancestor of
+    # src-tauri; its [env] reaches every build.
+    - .cargo/**
     - bench/execution-placement/preregistration.json
     - rust-toolchain*
     - .cairn/config.yaml
