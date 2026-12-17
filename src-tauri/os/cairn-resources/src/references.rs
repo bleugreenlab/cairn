@@ -186,6 +186,36 @@ pub async fn resolve_reference(orch: &Orchestrator, uri: &str) -> Option<Referen
             check_preview(orch, &cite, &project, &handle).await
         }
         CairnResource::Executor { name } => executor_preview(orch, &cite, &name),
+        // A messages channel is described by who owns it: a thread's or a
+        // node's inbox by that thread or node, an issue's by the issue. The
+        // project-wide channel has no single owner worth previewing.
+        CairnResource::IssueMessages { project, number } => {
+            issue_preview(orch, &cite, &project, number).await
+        }
+        ref channel @ CairnResource::NodeMessages { .. } => {
+            if let Some(home) = cairn_uri::owning_thread_home(channel) {
+                let project = channel.project()?.to_string();
+                let owner = cairn_uri::build_thread_uri(&project, &home);
+                let owner_cite = Cite {
+                    label: parse_uri(&owner)
+                        .map(|thread| thread.label(&LabelContext::default()))
+                        .unwrap_or_else(|| cite.label.clone()),
+                    ..cite
+                };
+                return thread_preview(orch, &owner_cite, &project, &home).await;
+            }
+            let CairnResource::NodeMessages {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } = channel
+            else {
+                return None;
+            };
+            let node = NodeRef::new(project, *number, *exec_seq, node_id, None);
+            node_preview(orch, &cite, &node).await
+        }
         _ => None,
     }
 }
@@ -503,8 +533,9 @@ async fn node_preview(orch: &Orchestrator, cite: &Cite, node: &NodeRef) -> Optio
 /// `summary` or, lacking one, the first prose line of its markdown `body` or
 /// `content` (a board or a plan rarely carries a summary), and dated by when
 /// its newest version was last written. Nothing past that one line of the body
-/// is inlined. `None` for an artifact that does not resolve, does not parse, or
-/// has no title.
+/// is inlined. An artifact with no title of its own (a task's `return`) is
+/// named by its address's label. `None` for an artifact that does not resolve
+/// or does not parse.
 async fn artifact_preview(
     orch: &Orchestrator,
     cite: &Cite,
@@ -555,7 +586,7 @@ async fn artifact_preview(
     Some(ReferenceEntry::Preview {
         uri: cite.uri.clone(),
         resource: cite.resource.clone(),
-        title: field("title")?,
+        title: field("title").unwrap_or_else(|| cite.label.clone()),
         status: review.map(|state| state.line()),
         line,
         at: Some(artifact.updated_at),

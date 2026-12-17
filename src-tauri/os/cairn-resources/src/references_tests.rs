@@ -407,6 +407,87 @@ async fn a_body_only_artifact_previews_its_opening_prose_and_last_write() {
     );
 }
 
+/// An artifact written without a `title` (a task's `return`) still previews,
+/// named by its address's label and described by its opening prose.
+#[tokio::test]
+async fn an_untitled_artifact_previews_under_its_label() {
+    let orch = fixture("references-untitled.db", &[]).await;
+    artifact(
+        &orch,
+        "return",
+        1,
+        r#"{"content":"Found the cause.\n\nDetails."}"#,
+        40,
+    )
+    .await;
+    let uri = format!("{NODE}/return");
+    let label = parse_uri(&uri).unwrap().label(&LabelContext::default());
+    let Some(ReferenceEntry::Preview {
+        title, line, at, ..
+    }) = resolve_reference(&orch, &uri).await
+    else {
+        panic!("an untitled artifact previews");
+    };
+    assert_eq!(
+        (title, line.as_deref(), at),
+        (label, Some("Found the cause."), Some(40))
+    );
+}
+
+/// A messages channel previews as whoever owns it, under its own address: a
+/// thread's inbox as the thread, an issue's channel as the issue.
+#[tokio::test]
+async fn a_messages_channel_previews_as_its_owner() {
+    let orch = fixture("references-channels.db", &[]).await;
+    let thread = "cairn://p/proj/execution/messages";
+    let Some(ReferenceEntry::Preview {
+        uri,
+        title,
+        status,
+        line,
+        at,
+        ..
+    }) = resolve_reference(&orch, thread).await
+    else {
+        panic!("a thread's messages channel previews");
+    };
+    assert_eq!(
+        (
+            uri.as_str(),
+            title.as_str(),
+            status.as_deref(),
+            line.as_deref(),
+            at
+        ),
+        (
+            thread,
+            "proj/execution",
+            Some("active"),
+            Some("Where work physically runs."),
+            Some(80)
+        )
+    );
+
+    let issue = "cairn://p/proj/2/messages";
+    let Some(ReferenceEntry::Preview {
+        uri, title, status, ..
+    }) = resolve_reference(&orch, issue).await
+    else {
+        panic!("an issue's messages channel previews");
+    };
+    assert_eq!(
+        (uri.as_str(), title.as_str(), status.as_deref()),
+        (issue, "Child", Some("active"))
+    );
+
+    let Some(ReferenceEntry::Preview { title, .. }) =
+        resolve_reference(&orch, &format!("{NODE}/messages")).await
+    else {
+        panic!("a node's messages channel previews");
+    };
+    assert_eq!(title, "Child");
+}
+
 /// A review push's line is the resolver's artifact preview: the newest version
 /// of the named artifact, the `/artifact` alias read as the PR rather than the
 /// newest artifact of any name, its summary when it has one, and otherwise the
