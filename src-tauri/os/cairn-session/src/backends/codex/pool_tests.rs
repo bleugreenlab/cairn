@@ -1268,6 +1268,193 @@ fn the_sixty_fifth_slot_on_a_key_opens_a_second_shard() {
     );
 }
 
+/// A thread held on one shard of a key, in any state, is refused on its
+/// sibling, and the refused ticket gives its slot back; once its release is
+/// confirmed, the sibling takes it. The check runs both ways.
+#[test]
+fn a_thread_held_on_one_shard_is_refused_on_its_sibling_until_released() {
+    let pool = Arc::new(CodexAppServerPool::default());
+    let key = "identity-a".to_string();
+    let mut streams = Vec::new();
+    let mut first = pool.reserve_slot(&key);
+    let a = start_on(&pool, &mut first, &mut streams);
+    {
+        let mut slots = lock(&a.threads);
+        for n in 0..SHARD_THREADS - 1 {
+            slots.insert(
+                format!("filler-{n}"),
+                ThreadSlot::Releasing { generation: 1 },
+            );
+        }
+    }
+    let mut second = pool.reserve_slot(&key);
+    assert!(second.new_shard());
+    let b = start_on(&pool, &mut second, &mut streams);
+    assert!(!Arc::ptr_eq(&a, &b));
+    lock(&a.threads).retain(|thread, _| !thread.starts_with("filler-"));
+    drop(second);
+
+    let occupancy = |server: &PooledAppServer| {
+        let threads = lock(&server.threads).len();
+        threads + server.snapshot(false).tickets
+    };
+    let held = || {
+        Some(AttachRefused::Held(RouteTaken {
+            thread_id: "thread-t".to_string(),
+        }))
+    };
+    let pending = || {
+        Some(AttachRefused::ReleasePending {
+            thread_id: "thread-t".to_string(),
+        })
+    };
+
+    let (attachment, _rx) = a
+        .attach(
+            "thread-t",
+            first,
+            AttachmentKind::Session,
+            Some("run-a"),
+            None,
+            no_turn(),
+        )
+        .unwrap();
+    let before = occupancy(&b);
+    assert_eq!(b.reserve("thread-t", b.ticket()).err(), held());
+    assert_eq!(
+        occupancy(&b),
+        before,
+        "the refused ticket gave its slot back"
+    );
+    drop(attachment);
+    assert!(a.settle_releases(Duration::from_secs(5)));
+
+    let reservation = a.reserve("thread-t", a.ticket()).unwrap();
+    assert_eq!(
+        b.reserve("thread-t", b.ticket()).err(),
+        held(),
+        "a bare reservation holds the thread"
+    );
+    drop(reservation);
+
+    lock(&a.threads).insert(
+        "thread-t".to_string(),
+        ThreadSlot::Releasing { generation: 1 },
+    );
+    assert_eq!(b.reserve("thread-t", b.ticket()).err(), pending());
+    lock(&a.threads).insert(
+        "thread-t".to_string(),
+        ThreadSlot::Uncertain {
+            generation: 1,
+            owed: Owed::default(),
+        },
+    );
+    assert_eq!(b.reserve("thread-t", b.ticket()).err(), pending());
+    lock(&a.threads).remove("thread-t");
+
+    let (on_b, _rx) = b
+        .attach(
+            "thread-t",
+            b.ticket(),
+            AttachmentKind::Session,
+            Some("run-b"),
+            None,
+            no_turn(),
+        )
+        .unwrap();
+    assert_eq!(
+        a.reserve("thread-t", a.ticket()).err(),
+        held(),
+        "held on the second shard, refused on the first"
+    );
+    drop(on_b);
+    assert!(b.settle_releases(Duration::from_secs(5)));
+    assert!(a.reserve("thread-t", a.ticket()).is_ok());
+}
+
+/// A thread still held on a retiring old-release server, whose key differs
+/// from its replacement's, is refused on the new server until the old one
+/// confirms its release; the old server then closes as before. A closed old
+/// server still holding an unconfirmed release survives a later retirement
+/// and fences the thread until its end drains it.
+#[test]
+fn a_thread_on_a_retiring_old_release_server_is_refused_on_the_new_one() {
+    let pool = Arc::new(CodexAppServerPool::default());
+    let old = versioned_key("a", Some("1"));
+    let new = versioned_key("a", Some("2"));
+    let mut streams = Vec::new();
+    let mut ticket = pool.reserve_slot(&old);
+    let old_server = start_on(&pool, &mut ticket, &mut streams);
+    let (attachment, _rx) = old_server
+        .attach(
+            "thread-t",
+            ticket,
+            AttachmentKind::Session,
+            Some("run-old"),
+            None,
+            no_turn(),
+        )
+        .unwrap();
+
+    pool.retire_versions_except("2");
+    let mut fresh = pool.reserve_slot(&new);
+    let new_server = start_on(&pool, &mut fresh, &mut streams);
+    drop(fresh);
+    assert_eq!(
+        new_server
+            .reserve("thread-t", pool.reserve_slot(&new))
+            .err(),
+        Some(AttachRefused::Held(RouteTaken {
+            thread_id: "thread-t".to_string()
+        }))
+    );
+
+    // A release that has not settled yet, held deterministically.
+    let parked = std::mem::replace(
+        lock(&old_server.threads).get_mut("thread-t").unwrap(),
+        ThreadSlot::Uncertain {
+            generation: 0,
+            owed: Owed::default(),
+        },
+    );
+    assert_eq!(
+        new_server
+            .reserve("thread-t", pool.reserve_slot(&new))
+            .err(),
+        Some(AttachRefused::ReleasePending {
+            thread_id: "thread-t".to_string()
+        })
+    );
+    *lock(&old_server.threads).get_mut("thread-t").unwrap() = parked;
+
+    drop(attachment);
+    assert!(old_server.settle_releases(Duration::from_secs(5)));
+    assert!(old_server.is_closed(), "the old server closes once let go");
+
+    // Closed, but holding a release Codex never confirmed, with its process
+    // not yet gone: a later retirement keeps it, so the thread stays fenced.
+    lock(&old_server.threads).insert(
+        "thread-t".to_string(),
+        ThreadSlot::Uncertain {
+            generation: 0,
+            owed: Owed::default(),
+        },
+    );
+    pool.retire_versions_except("2");
+    assert_eq!(
+        new_server
+            .reserve("thread-t", pool.reserve_slot(&new))
+            .err(),
+        Some(AttachRefused::ReleasePending {
+            thread_id: "thread-t".to_string()
+        })
+    );
+    old_server.channel_closed();
+    assert!(new_server
+        .reserve("thread-t", pool.reserve_slot(&new))
+        .is_ok());
+}
+
 /// A ticket becomes its thread's slot when the thread is reserved, so one
 /// thread is never charged twice; refused, or dropped unused, it gives the
 /// slot back.

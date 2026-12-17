@@ -270,10 +270,11 @@ pub struct ServerLoss {
 /// Why a thread could not be attached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachRefused {
-    /// Another attachment holds the thread on this server.
+    /// Another attachment or reservation holds the thread on a server of
+    /// the pool.
     Held(RouteTaken),
-    /// The thread's release on this server is still pending or was never
-    /// confirmed; it may not be attached again until it is.
+    /// The thread's release on a server of the pool is still pending or was
+    /// never confirmed; it may not be attached again until it is.
     ReleasePending { thread_id: String },
     /// The server is lost or closed.
     ServerGone,
@@ -285,7 +286,7 @@ impl std::fmt::Display for AttachRefused {
             Self::Held(taken) => taken.fmt(f),
             Self::ReleasePending { thread_id } => write!(
                 f,
-                "Codex thread {thread_id} is still being released on this server"
+                "Codex thread {thread_id} is still being released by a pooled Codex server"
             ),
             Self::ServerGone => write!(f, "the pooled Codex server is gone"),
         }
@@ -322,6 +323,22 @@ struct Owed {
 }
 
 type Threads = Arc<Mutex<HashMap<String, ThreadSlot>>>;
+
+/// Why `thread_id` cannot be reserved while `slots` hold it, if they do.
+fn refusal(slots: &HashMap<String, ThreadSlot>, thread_id: &str) -> Option<AttachRefused> {
+    match slots.get(thread_id)? {
+        ThreadSlot::Releasing { .. } | ThreadSlot::Uncertain { .. } => {
+            Some(AttachRefused::ReleasePending {
+                thread_id: thread_id.to_string(),
+            })
+        }
+        ThreadSlot::Reserved { .. } | ThreadSlot::Attached { .. } => {
+            Some(AttachRefused::Held(RouteTaken {
+                thread_id: thread_id.to_string(),
+            }))
+        }
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -845,10 +862,17 @@ impl PooledAppServer {
     /// Hold `thread_id` on this server across the protocol calls that open
     /// it, so no release of it can run and no other owner can take it
     /// meanwhile. The slot `ticket` reserved here becomes the thread's slot,
-    /// so the server is never charged twice for one thread. Refused while
-    /// another attachment holds it, while its release is pending or
-    /// unconfirmed, on a lost server, and for a ticket on another server;
-    /// a refused ticket is dropped, which gives its slot back.
+    /// so the server is never charged twice for one thread.
+    ///
+    /// A thread is held at most once across the pool: the reservation is
+    /// refused while any server of the pool, in lookup or retiring, holds
+    /// the thread reserved or attached (`Held`) or its release is pending or
+    /// unconfirmed (`ReleasePending`). Every reservation holds `pools` from
+    /// that check to its insert, and only a reservation creates a slot for a
+    /// thread a server does not hold, so no other server can take the
+    /// thread in between. Also refused on a lost or closed server and for a
+    /// ticket on another server; a refused ticket is dropped, which gives
+    /// its slot back.
     pub fn reserve(
         self: &Arc<Self>,
         thread_id: &str,
@@ -858,25 +882,42 @@ impl PooledAppServer {
             return Err(AttachRefused::ServerGone);
         }
         let reservation = self.next_reservation.fetch_add(1, Ordering::Relaxed);
-        let mut slots = lock(&self.threads);
-        match slots.get(thread_id) {
-            None => {}
-            Some(ThreadSlot::Releasing { .. } | ThreadSlot::Uncertain { .. }) => {
-                return Err(AttachRefused::ReleasePending {
-                    thread_id: thread_id.to_string(),
-                })
+        // The pool guards end with this block, before a refused `ticket`
+        // drops: giving its slot back can lock `pools`.
+        let reserved: Result<(), AttachRefused> = 'reserve: {
+            let pool = self.pool.upgrade();
+            // Lock order: `pools`, then `retiring`, then one server's
+            // `threads` at a time; two servers' `threads` are never held
+            // together.
+            let pools = pool.as_deref().map(|pool| lock(&pool.pools));
+            let retiring = pool.as_deref().map(|pool| lock(&pool.retiring));
+            let in_lookup = pools
+                .as_deref()
+                .map(CodexAppServerPool::live_shards)
+                .unwrap_or_default();
+            let siblings = in_lookup
+                .iter()
+                .chain(retiring.iter().flat_map(|retiring| retiring.iter()));
+            for sibling in siblings {
+                if Arc::ptr_eq(sibling, self) {
+                    continue;
+                }
+                let refused = refusal(&lock(&sibling.threads), thread_id);
+                if let Some(refused) = refused {
+                    break 'reserve Err(refused);
+                }
             }
-            Some(ThreadSlot::Reserved { .. } | ThreadSlot::Attached { .. }) => {
-                return Err(AttachRefused::Held(RouteTaken {
-                    thread_id: thread_id.to_string(),
-                }))
+            let mut slots = lock(&self.threads);
+            if let Some(refused) = refusal(&slots, thread_id) {
+                break 'reserve Err(refused);
             }
-        }
-        slots.insert(thread_id.to_string(), ThreadSlot::Reserved { reservation });
-        ticket.held = false;
-        let held = self.tickets.load(Ordering::SeqCst);
-        self.tickets.store(held.saturating_sub(1), Ordering::SeqCst);
-        drop(slots);
+            slots.insert(thread_id.to_string(), ThreadSlot::Reserved { reservation });
+            ticket.held = false;
+            let held = self.tickets.load(Ordering::SeqCst);
+            self.tickets.store(held.saturating_sub(1), Ordering::SeqCst);
+            Ok(())
+        };
+        reserved?;
         Ok(ThreadReservation {
             server: self.clone(),
             thread_id: thread_id.to_string(),
@@ -1890,12 +1931,6 @@ impl CodexAppServerPool {
                     .cloned(),
             }
         };
-        let live = live.or_else(|| {
-            lock(&self.retiring)
-                .iter()
-                .find(|server| server.id == server_id)
-                .cloned()
-        });
         if let Some(server) = live {
             server.return_ticket();
         }
@@ -2126,7 +2161,12 @@ impl CodexAppServerPool {
             log::info!("codex pool: retiring a server not on Codex {current}");
             server.close_if_drained();
         }
-        lock(&self.retiring).retain(|server| !server.is_closed());
+        // A closed server that still holds a thread (a release Codex never
+        // confirmed) stays until its end drains it (`handle_loss`): its
+        // process may not have exited, and the pool-wide reservation fence
+        // must keep seeing what it holds.
+        lock(&self.retiring)
+            .retain(|server| !server.is_closed() || !lock(&server.threads).is_empty());
     }
 
     /// Move `server` from lookup to retiring, if it is in lookup.
