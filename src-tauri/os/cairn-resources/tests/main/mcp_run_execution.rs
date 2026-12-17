@@ -1766,6 +1766,94 @@ mod callback_surface {
     }
 
     #[tokio::test]
+    async fn javascript_read_many_crosses_large_ordered_batches_in_both_profiles() {
+        use cairn_common::js_call::CellEnvelope;
+        use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+
+        let run_id = "run-javascript-large-read";
+        let (temp, _db, orch, cwd) = setup_with_agent(run_id, false, agent_snapshot()).await;
+        let oversized = temp.path().join("oversized.log");
+        std::fs::write(&oversized, "x".repeat((1 << 20) + 1)).unwrap();
+        let oversized = format!("file:{}", oversized.display());
+
+        for (count, kib) in [(16, 96), (32, 288)] {
+            let bytes = kib * 1024;
+            let mut paths = Vec::new();
+            for index in 0..count {
+                let marker = format!("record-{index}:");
+                let path = temp.path().join(format!("{kib}-{index}.log"));
+                let body = format!("{marker}{}", "x".repeat(bytes - marker.len() - 7));
+                std::fs::write(&path, body).unwrap();
+                paths.push(format!("file:{}", path.display()));
+            }
+            // The smaller batch has room in the dispatch count for a refused target.
+            let rejected = if count == 16 {
+                paths.insert(8, oversized.clone());
+                8
+            } else {
+                -1
+            };
+            let code = r#"
+                const paths = PATHS;
+                const records = await cairn.readMany(paths);
+                if (records.length !== paths.length) throw new Error("record count");
+                let good = 0;
+                for (let i = 0; i < records.length; i++) {
+                    const record = records[i];
+                    if (record.target !== paths[i]) throw new Error("target order: " + i);
+                    if (i === REJECTED) {
+                        if (record.error?.code !== "targetCeiling" || "body" in record)
+                            throw new Error("oversized target: " + JSON.stringify(record.error));
+                        continue;
+                    }
+                    const marker = "     1\trecord-" + good + ":";
+                    if (record.error || record.body !== marker + "x".repeat(BYTES - marker.length))
+                        throw new Error("body mismatch: " + i + " length " + record.body?.length);
+                    good++;
+                }
+                return good;
+            "#
+            .replace("PATHS", &json!(paths).to_string())
+            .replace("REJECTED", &rejected.to_string())
+            .replace("BYTES", &bytes.to_string());
+
+            let dispatch = |tool: &str, source: &str| {
+                let mut payload = json!({"js": source});
+                stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+                let mut request = request(&cwd, Some(run_id), payload);
+                request.tool = tool.into();
+                let orch = &orch;
+                async move {
+                    let answer = cairn_mcp::dispatch::dispatch_tool(orch, &request).await;
+                    assert!(answer.refusal.is_none(), "{}", answer.content);
+                    assert!(answer.content.len() < 1024, "{}", answer.content.len());
+                    serde_json::from_str::<CellEnvelope>(&answer.content).unwrap()
+                }
+            };
+
+            for tool in ["read_batch", "run"] {
+                let cell = dispatch(tool, &code).await;
+                assert!(!cell.js_failed, "{tool}: {}", cell.text);
+                assert_eq!(cell.text, count.to_string());
+            }
+
+            if count == 32 {
+                let parallel = format!(
+                    "const paths = {}; await Promise.all([cairn.readMany(paths), cairn.readMany(paths)]);",
+                    json!(paths)
+                );
+                let cell = dispatch("read_batch", &parallel).await;
+                assert!(cell.js_failed);
+                assert!(
+                    cell.text.contains("JavaScript host value budget exceeded"),
+                    "{}",
+                    cell.text
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn javascript_explore_reads_without_acquiring_run_or_write_authority() {
         use cairn_common::js_call::CellEnvelope;
         use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};

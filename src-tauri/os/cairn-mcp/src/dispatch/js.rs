@@ -304,10 +304,17 @@ async fn execute_js_binding(
                 orch,
                 checked.request(),
                 &paths,
-                ProgramReadLimits {
-                    max_targets: 64,
-                    target_bytes: 512 * 1024,
-                    total_bytes: 512 * 1024,
+                if binding == Binding::ReadMany {
+                    ProgramReadLimits {
+                        total_bytes: 10 << 20,
+                        ..ProgramReadLimits::DEFAULT
+                    }
+                } else {
+                    ProgramReadLimits {
+                        max_targets: 64,
+                        target_bytes: 512 * 1024,
+                        total_bytes: 512 * 1024,
+                    }
                 },
             )
             .await

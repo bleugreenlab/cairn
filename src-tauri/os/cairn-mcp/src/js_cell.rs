@@ -107,7 +107,8 @@ pub(super) async fn prepare(
 const HOST_CALL_LIMIT: usize = 64;
 const HOST_IN_FLIGHT_LIMIT: usize = 8;
 const VALUE_BYTES: usize = 1024 * 1024;
-const TOTAL_CROSSING_BYTES: usize = 8 * VALUE_BYTES;
+const READ_MANY_REPLY_BYTES: usize = 12 * VALUE_BYTES;
+const TOTAL_CROSSING_BYTES: usize = 16 * VALUE_BYTES;
 const ARGUMENT_LIMIT: usize = 8;
 /// How long a cell that ends with host calls in flight waits for them to
 /// settle after it interrupts them, so an interrupted completion can still
@@ -131,6 +132,8 @@ struct PendingCall {
     request: Invocation,
 }
 
+type Reply = (djs_embed::CallId, u32, HostReply);
+
 enum Event {
     Yield,
     Done(djs_embed::Data),
@@ -145,21 +148,17 @@ struct Driver {
 }
 
 impl Driver {
-    fn charge(&mut self, size: usize) -> Result<(), Error> {
-        if size > VALUE_BYTES || size > TOTAL_CROSSING_BYTES.saturating_sub(self.crossings) {
+    fn charge(&mut self, size: usize, value_limit: usize) -> Result<(), Error> {
+        if size > value_limit || size > TOTAL_CROSSING_BYTES.saturating_sub(self.crossings) {
             return Err(Error::Data("JavaScript host value budget exceeded".into()));
         }
         self.crossings += size;
         Ok(())
     }
 
-    fn step(
-        &mut self,
-        in_flight: usize,
-        reply: Option<(djs_embed::CallId, HostReply)>,
-    ) -> Result<Event, Error> {
+    fn step(&mut self, in_flight: usize, reply: Option<Reply>) -> Result<Event, Error> {
         use djs_embed::{Step, Value};
-        if let Some((id, reply)) = reply {
+        if let Some((id, function, reply)) = reply {
             match reply {
                 HostReply::Abort(error) => {
                     self.vm.abort();
@@ -170,12 +169,18 @@ impl Driver {
                     return Ok(Event::Done(djs_embed::Data::Undefined));
                 }
                 HostReply::Throw(reason) => {
-                    self.charge(reason.message.len())?;
+                    self.charge(reason.message.len(), VALUE_BYTES)?;
                     self.vm.resolve(id, Err(reason))?;
                 }
                 HostReply::Value(value) => {
                     let wire = value.to_wire();
-                    self.charge(wire.len())?;
+                    drop(value);
+                    let limit = if function == Binding::ReadMany as u32 {
+                        READ_MANY_REPLY_BYTES
+                    } else {
+                        VALUE_BYTES
+                    };
+                    self.charge(wire.len(), limit)?;
                     self.vm.resolve(id, Ok(Value::Wire(&wire)))?;
                 }
             }
@@ -184,7 +189,7 @@ impl Driver {
             Step::Yield => return Ok(Event::Yield),
             Step::Done => {
                 let wire = self.vm.result()?.to_wire()?;
-                self.charge(wire.len())?;
+                self.charge(wire.len(), VALUE_BYTES)?;
                 return Ok(Event::Done(djs_embed::Data::from_wire(&wire)?));
             }
             Step::HostCall(id) => (vec![id], true),
@@ -212,7 +217,7 @@ impl Driver {
             // materialize a host Data tree until the smaller crossing limit passes.
             for index in 0..call.len() {
                 let wire = self.vm.host_call(id)?.arg(index).to_wire()?;
-                self.charge(wire.len())?;
+                self.charge(wire.len(), VALUE_BYTES)?;
                 args.push(djs_embed::Data::from_wire(&wire)?);
             }
             if !sync && function == Binding::ReadMany as u32 {
@@ -321,15 +326,17 @@ where
                 Event::Sync(call) => {
                     // The VM cannot step past a synchronous call until that exact
                     // call is answered, even if an older async result is ready.
+                    let function = call.request.function;
                     let value = tokio::time::timeout_at(deadline, host(call.request))
                         .await
                         .map_err(|_| Error::Deadline)?;
-                    reply = Some((call.id, value));
+                    reply = Some((call.id, function, value));
                 }
                 Event::Invoke(calls) => {
                     for call in calls {
+                        let function = call.request.function;
                         let future = host(call.request);
-                        pending.push(async move { (call.id, future.await) });
+                        pending.push(async move { (call.id, function, future.await) });
                     }
                     reply = tokio::time::timeout_at(deadline, pending.next())
                         .await
@@ -843,7 +850,11 @@ mod tests {
                 panic!("expected a synchronous text call");
             };
             assert_eq!(call.request.args[0].as_f64(), Some(f64::from(i)));
-            reply = Some((call.id, HostReply::Value(Data::Undefined)));
+            reply = Some((
+                call.id,
+                call.request.function,
+                HostReply::Value(Data::Undefined),
+            ));
         }
         assert!(matches!(
             driver.step(HOST_IN_FLIGHT_LIMIT, reply).unwrap(),
@@ -916,6 +927,75 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Ok(Data::Number(25.0))));
+    }
+
+    #[tokio::test]
+    async fn large_read_many_allowance_is_directional_and_shared() {
+        for source in [
+            "await other();",
+            "await readMany(['x'.repeat(1048577)]);",
+            "await Promise.all([readMany(['a']), readMany(['b']), readMany(['pending'])]);",
+        ] {
+            let concurrent = source.contains("Promise.all");
+            let deadline = Instant::now() + CELL_TIME;
+            let (image, permit) = prepare(
+                source,
+                deadline,
+                Arc::new(Semaphore::new(1)),
+                vec![
+                    HostFn::asynchronous(Binding::ReadMany as u32, "readMany"),
+                    HostFn::asynchronous(Binding::Read as u32, "other"),
+                ],
+            )
+            .await
+            .unwrap();
+            let barrier = Arc::new(tokio::sync::Barrier::new(3));
+            let (interrupt, interrupted) = tokio::sync::watch::channel(false);
+            let mut admitted = 0;
+            let settled = std::sync::atomic::AtomicBool::new(false);
+            let result = drive(
+                image,
+                permit,
+                deadline,
+                |call| {
+                    admitted += 1;
+                    let barrier = Arc::clone(&barrier);
+                    let mut interrupted = interrupted.clone();
+                    let settled = &settled;
+                    async move {
+                        // Keep all three large values live before allowing a crossing.
+                        let value = Data::String("x".repeat(9 * VALUE_BYTES));
+                        if concurrent {
+                            barrier.wait().await;
+                            if call.args[0].as_array().unwrap()[0].as_str() == Some("pending") {
+                                interrupted.changed().await.unwrap();
+                                settled.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        HostReply::Value(value)
+                    }
+                },
+                || interrupt.send(true).unwrap(),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(Error::Data(ref message))
+                if message == "JavaScript host value budget exceeded"),
+                "{source}: {result:?}"
+            );
+            assert_eq!(
+                admitted,
+                if concurrent {
+                    3
+                } else {
+                    usize::from(source.contains("other"))
+                }
+            );
+            assert_eq!(
+                settled.load(std::sync::atomic::Ordering::Relaxed),
+                concurrent
+            );
+        }
     }
 
     #[tokio::test]
