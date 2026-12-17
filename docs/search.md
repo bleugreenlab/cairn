@@ -808,7 +808,10 @@ one row per stored version. Transcript hits are merged:
   date; without the split, months of a thread ranked as one place holding
   every word any of it held.
 - Each span renders as one row carrying the **peak** hit's excerpt, the number of
-  matches merged, and the turn range covered.
+  matches merged, and the turn range covered. A text span counts matching
+  events; a span only the semantic lane found counts matching turns, since that
+  lane retrieves turns, so its count says how much of the conversation was on
+  topic.
 - A span's rank is the peak hit's score plus a damped share of the rest, so a
   stretch where the query's words recur outranks a lone strong hit. This is the
   other half of the disjunction: the query lets partial matches through, and the
@@ -1060,7 +1063,10 @@ within the gap that built them; the lanes merge different hits, so their spans
 overlap rather than coincide. A place found by both keeps the text lane's row,
 because its excerpt is the passage that literally matched. Ties fall to the
 better single position, then the text lane, then the newer place and the
-address, so one corpus and one query always give one order.
+address, so one corpus and one query always give one order. A result's `rank`
+is therefore an order and never a threshold: it is the text lane's score when
+only that lane answers and the fused reciprocal-rank score when both do, so its
+magnitude depends on which lanes answered.
 
 The rule is chosen by measurement, not assumed (`resource::Fusion`; the
 evaluation scores each against the text ranking alone on both case sets):
@@ -1176,7 +1182,10 @@ comments, `agent`/`operator`/`system` for messages), `issue`, `thread`, `since`,
 `until`, and `in=title` all push down into the Tantivy query as zero-score
 clauses, so filtering never perturbs ranking. `kind=message&role=agent,operator`
 is not a filter the grammar takes (a role is one value); to leave machine
-notices out, filter `role=agent` or `role=operator`.
+notices out, filter `role=agent` or `role=operator`. `thread` takes everything
+under one thread: its own chat and the documents of its issues and their
+sub-issues. Library definitions are restricted the same way to the one scope
+the search covers (its project, or the workspace's empty scope).
 
 ## Verified operator words
 

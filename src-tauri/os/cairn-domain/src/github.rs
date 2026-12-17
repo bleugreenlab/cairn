@@ -1,11 +1,11 @@
-//! GitHub App types.
-
 use serde::{Deserialize, Serialize};
 
-/// GitHub App settings
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "unused anywhere in the workspace; kept pending a removal decision"
+)]
 pub struct GitHubApp {
     pub id: String,
     pub app_id: Option<i64>,
@@ -19,9 +19,6 @@ pub struct GitHubApp {
     pub updated_at: i64,
 }
 
-/// Status of the GitHub App connection.
-///
-/// Shared between Tauri and cairn-server so both serialize the same shape.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubStatus {
@@ -29,7 +26,6 @@ pub struct GitHubStatus {
     pub event_delivery: EventDeliveryStatus,
 }
 
-/// Locally usable GitHub App authorization. This is independent of installations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubAppAuthorizationStatus {
@@ -38,7 +34,6 @@ pub struct GitHubAppAuthorizationStatus {
     pub app_slug: Option<String>,
 }
 
-/// Observable facts about the per-device event-delivery channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventDeliveryStatus {
@@ -52,7 +47,5 @@ pub struct EventDeliveryStatus {
     pub failing_event_id: Option<String>,
     pub failing_event_at: Option<String>,
     pub last_successful_delivery_at: Option<String>,
-    /// Events recorded and skipped since the last successful delivery; with
-    /// `health_state` `skipping`, the feed is moving but dropping events.
     pub undeliverable_since_healthy: i64,
 }

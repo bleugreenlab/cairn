@@ -1,64 +1,26 @@
-//! The `decision` node kind and the typed answers that `decide` produces.
-//!
-//! A decision selects among finite answers and generates nothing: typed
-//! questions go in, one typed answer per question comes out, each stating how
-//! its probabilities were measured. It is the cheapest of Cairn's three cost
-//! orders (Agent: minutes, delegated; Response: seconds, generates text;
-//! Decision: sub-second, selects).
-//!
-//! This module is the one definition every consumer shares. Recipes wrap
-//! [`DecisionNode`] as their `decision` node, whose ports are the degenerate
-//! case of one `choice` question; routes wrap the same type with edge
-//! predicates over the answers. The cairn-models facet's `decide` takes these
-//! questions and returns a [`Decision`]; it defines no mirror of them.
-//!
-//! Two rules the types exist to keep:
-//!
-//! - **A refusal is its own answer.** [`DecisionAnswer::Refusal`] is never an
-//!   option, never a probability of 0, and never folded into a pick.
-//! - **A probability states how it was measured.** Native decision models
-//!   return calibrated probabilities; a chat model's next-token logprobs
-//!   measure its own distribution but are not calibrated. Every answer carries
-//!   [`MeasuredBy`], and a threshold is keyed by it ([`Thresholds`]) rather
-//!   than shared as one number.
-
 use std::collections::HashSet;
 use std::fmt;
 
 use cairn_models_types::usage::{BillingUnit, Charge, MeteredUsage};
 use serde::{Deserialize, Serialize};
 
-/// The most options a `choice` question may offer (the industry cap).
 pub const MAX_CHOICE_OPTIONS: usize = 255;
-/// The fewest and most levels a `score` question may have.
 pub const MIN_SCORE_LEVELS: usize = 2;
 pub const MAX_SCORE_LEVELS: usize = 10;
 
-/// The name a recipe decision node's one routing question carries.
 pub const PORT_QUESTION_NAME: &str = "route";
 
-/// The most picks a `choice` question may admit at once (`topK`).
 pub const MAX_TOP_K: usize = 5;
 
-/// Defined in the facet's vocabulary, where a `decide` offer declares it.
 pub use cairn_models_types::decision::MeasuredBy;
 
-/// One option of a `choice` question.
-///
-/// `address` and `revision` are the consumer's, never the model's: the wire
-/// builders send only `value` and `description`, so an option can carry where
-/// a pick of it is delivered and which version of its description was asked
-/// without either reaching a provider.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionOption {
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Where a pick of this option is delivered: a canonical cairn URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    /// A digest of the text the option was resolved from, so a recorded
-    /// answer says which version of that text the model chose between.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
 }
@@ -73,13 +35,9 @@ impl DecisionOption {
     }
 }
 
-/// Where a `choice` question's options come from when they are not listed:
-/// a set the consumer resolves into ordinary options before the question is
-/// asked, so the facet only ever sees a literal question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionSource {
-    /// The project's active threads that declare a jurisdiction (charter).
     CharteredThreads,
 }
 
@@ -97,7 +55,6 @@ impl fmt::Display for OptionSource {
     }
 }
 
-/// One level of a `score` question, lowest first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoreLevel {
     pub label: String,
@@ -105,63 +62,43 @@ pub struct ScoreLevel {
     pub description: Option<String>,
 }
 
-/// What kind of answer a question takes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum QuestionKind {
-    /// Pick one of 1-255 options, listed or drawn from a `source`.
     #[serde(rename_all = "camelCase")]
     Choice {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<DecisionOption>,
-        /// Draw the options from this set instead of listing them. Resolved
-        /// into `options` (and cleared) before the question is asked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<OptionSource>,
-        /// How many picks may be admitted, best first (see
-        /// [`Thresholds::admit_top`]). Unset admits one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         top_k: Option<u8>,
     },
-    /// Yes or no.
     Predicate,
-    /// Place the input on 2-10 ordered levels.
-    Score { levels: Vec<ScoreLevel> },
+    Score {
+        levels: Vec<ScoreLevel>,
+    },
 }
 
-/// One authored question.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionQuestion {
-    /// Unique within its node; the answer is bound as `answers.<name>`.
     pub name: String,
     pub instructions: String,
     #[serde(flatten)]
     pub kind: QuestionKind,
-    /// The post-context adapter this question is answered under, overriding
-    /// the call's. Only an offer declaring `supportsPostContextAdapters`
-    /// takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
 }
 
-/// One cached segment of a decision's state, by its content: the server
-/// builds it once and the call names it by id, so a long context reused
-/// across calls is read once. Callers pass the content, never an id, since
-/// only a holder of the content can build a segment again after the server
-/// evicts it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SegmentSource {
     pub content: String,
-    /// What the content is called to the model (a file's path); empty names
-    /// nothing.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
 }
 
 impl DecisionQuestion {
-    /// The question a recipe's question-and-ports pair always meant: one
-    /// `choice` whose options are the port names.
     pub fn port_choice(instructions: &str, ports: &[String]) -> Self {
         Self::choice(
             PORT_QUESTION_NAME,
@@ -173,7 +110,6 @@ impl DecisionQuestion {
         )
     }
 
-    /// A `choice` question over listed options, admitting one pick.
     pub fn choice(
         name: impl Into<String>,
         instructions: impl Into<String>,
@@ -191,7 +127,6 @@ impl DecisionQuestion {
         }
     }
 
-    /// The most picks this question admits: its `topK`, else one.
     pub fn top_k(&self) -> usize {
         match &self.kind {
             QuestionKind::Choice {
@@ -201,7 +136,6 @@ impl DecisionQuestion {
         }
     }
 
-    /// The source a choice draws its options from, when it declares one.
     pub fn option_source(&self) -> Option<OptionSource> {
         match &self.kind {
             QuestionKind::Choice { source, .. } => *source,
@@ -209,9 +143,6 @@ impl DecisionQuestion {
         }
     }
 
-    /// The answers this question can take, in authored order: option values,
-    /// level labels, or `yes`/`no`. Empty for a choice whose options are
-    /// still a source.
     pub fn answer_values(&self) -> Vec<&str> {
         match &self.kind {
             QuestionKind::Choice { options, .. } => {
@@ -225,11 +156,6 @@ impl DecisionQuestion {
     }
 }
 
-/// The lowest confidence an answer's pick must reach to be acted on, per
-/// measuring method. An unset method imposes no floor.
-///
-/// Keyed by method because a number set against calibrated native
-/// probabilities does not transfer to an instruct model's logprobs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Thresholds {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,11 +176,6 @@ impl Thresholds {
         }
     }
 
-    /// The pick an answer may be acted on, or why it may not.
-    ///
-    /// A refusal is never admitted. With a threshold set for the answer's
-    /// method, an answer that reports no confidence is not admitted either:
-    /// the floor cannot be shown to hold.
     pub fn admit<'a>(&self, answer: &'a DecisionAnswer) -> Result<&'a str, Abstention> {
         let Some(pick) = answer.pick() else {
             return Err(Abstention::Refused {
@@ -280,15 +201,6 @@ impl Thresholds {
         Ok(pick)
     }
 
-    /// Up to `k` picks an answer may be acted on, best first, or why none may.
-    ///
-    /// The first is [`Self::admit`]'s. Each runner-up, taken from the reported
-    /// probabilities in descending order (ties in `declared` order), is
-    /// admitted while its own [`choice_confidence`] over the `declared`
-    /// options reaches the answer's method threshold, or, with no threshold
-    /// set, while it sits above an even split. The first runner-up that falls
-    /// short ends the list. An answer that reports no probabilities admits
-    /// only its pick.
     pub fn admit_top<'a>(
         &self,
         answer: &'a DecisionAnswer,
@@ -334,7 +246,6 @@ impl Thresholds {
     }
 }
 
-/// Why an answer was not acted on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Abstention {
     Refused {
@@ -384,15 +295,12 @@ impl fmt::Display for Abstention {
     }
 }
 
-/// One option's probability in an answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptionProbability {
-    /// The option value, or the level label for a score.
     pub value: String,
     pub probability: f64,
 }
 
-/// One question's answer, in the question's position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum DecisionAnswer {
@@ -401,11 +309,8 @@ pub enum DecisionAnswer {
         name: String,
         measured_by: MeasuredBy,
         pick: String,
-        /// [`choice_confidence`]: the provider's when it reports one, else
-        /// computed from `probabilities`. Absent when neither was reported.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confidence: Option<f64>,
-        /// Every option's probability, in option order, when reported.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         probabilities: Vec<OptionProbability>,
     },
@@ -413,27 +318,19 @@ pub enum DecisionAnswer {
     Predicate {
         name: String,
         measured_by: MeasuredBy,
-        /// The probability that the answer is yes.
         probability_yes: f64,
     },
     #[serde(rename_all = "camelCase")]
     Score {
         name: String,
         measured_by: MeasuredBy,
-        /// The probability-weighted mean of the level indexes, from 0.
         score: f64,
-        /// The most probable level's label, else the level nearest `score`.
         pick: String,
-        /// [`score_confidence`]: the provider's when it reports one, else
-        /// computed from `probabilities`. Absent when neither was reported.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confidence: Option<f64>,
-        /// Every level's probability, lowest level first, when reported.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         probabilities: Vec<OptionProbability>,
     },
-    /// The model declined this question. Never an option, never a
-    /// probability of 0: no pick exists.
     #[serde(rename_all = "camelCase")]
     Refusal {
         name: String,
@@ -462,8 +359,6 @@ impl DecisionAnswer {
         }
     }
 
-    /// The selected answer: an option value, a level label, or `yes`/`no`.
-    /// `None` exactly when the model refused.
     pub fn pick(&self) -> Option<&str> {
         match self {
             Self::Choice { pick, .. } | Self::Score { pick, .. } => Some(pick),
@@ -474,10 +369,6 @@ impl DecisionAnswer {
         }
     }
 
-    /// How concentrated the answer's distribution is, from 0 (an even
-    /// spread) to 1 (all probability on the pick), when it can be stated.
-    /// See [`choice_confidence`], [`score_confidence`], and
-    /// [`predicate_confidence`].
     pub fn confidence(&self) -> Option<f64> {
         match self {
             Self::Choice { confidence, .. } | Self::Score { confidence, .. } => *confidence,
@@ -500,18 +391,8 @@ impl DecisionAnswer {
     }
 }
 
-// Confidence is the statistic OpenAI's Decisions API and TypeSafe's Jev both
-// return (https://docs.typesafe.ai/confidence#how-confidence-is-calculated),
-// computed here so an answer measured any other way lands on the same scale and
-// a threshold means one thing whatever answered. Unlike the pick's raw
-// probability, it does not drift with the number of options: an even split is
-// 0 whether a choice has two options or ten.
-
-/// The index of the most probable answer in declared order, the first on a
-/// tie (as the providers' reference does). The canonical pick wherever Cairn
-/// picks from a distribution: a score's confidence depends on which tied peak
-/// is the pick, so every route must break ties the same way, over the declared
-/// order rather than the order a reply listed them in.
+// WHY: the first declared option wins a tie, and every route must pick through this:
+// a score's confidence depends on which tied peak is the pick.
 pub fn most_probable(probabilities: &[f64]) -> Option<usize> {
     probabilities
         .iter()
@@ -526,29 +407,14 @@ pub fn most_probable(probabilities: &[f64]) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-/// A choice's confidence: how far the pick's probability sits above an even
-/// split over the `options` the question declared, rescaled so the even split
-/// is 0 and certainty is 1.
-///
-/// `options` is the declared count, not however many probabilities a route
-/// reported: an option a route left out had probability 0, and still counted
-/// toward the even split.
-pub fn choice_confidence(pick_probability: f64, options: usize) -> f64 {
-    if options <= 1 {
+pub fn choice_confidence(pick_probability: f64, declared_options: usize) -> f64 {
+    if declared_options <= 1 {
         return 1.0;
     }
-    let even = 1.0 / options as f64;
+    let even = 1.0 / declared_options as f64;
     ((pick_probability - even) / (1.0 - even)).clamp(0.0, 1.0)
 }
 
-/// A score's confidence: one minus the probability-weighted distance, in
-/// levels, from the picked level, relative to the same distance for an even
-/// spread measured from the middle level; floored at 0.
-///
-/// `level_probabilities` holds every declared level's probability, lowest
-/// first, and `pick` is the picked level's index. Because levels are ordered,
-/// probability on a neighbouring level costs less than the same probability at
-/// the far end.
 pub fn score_confidence(level_probabilities: &[f64], pick: usize) -> f64 {
     let levels = level_probabilities.len();
     if levels <= 1 {
@@ -559,12 +425,10 @@ pub fn score_confidence(level_probabilities: &[f64], pick: usize) -> f64 {
         .enumerate()
         .map(|(level, probability)| probability * level.abs_diff(pick) as f64)
         .sum();
-    (1.0 - spread / even_spread(levels)).clamp(0.0, 1.0)
+    (1.0 - spread / even_spread_mean_distance(levels)).clamp(0.0, 1.0)
 }
 
-/// The mean distance from the middle level of an even spread over `levels`
-/// (the formula's MAD_unif).
-fn even_spread(levels: usize) -> f64 {
+fn even_spread_mean_distance(levels: usize) -> f64 {
     let middle = (levels - 1) as f64 / 2.0;
     (0..levels)
         .map(|level| (level as f64 - middle).abs())
@@ -572,35 +436,19 @@ fn even_spread(levels: usize) -> f64 {
         / levels as f64
 }
 
-/// A predicate's confidence, `|2p - 1|`: the choice formula for two options.
-/// The Decisions APIs return none for a predicate, so this is what puts a
-/// predicate on the scale its siblings use.
 pub fn predicate_confidence(probability_yes: f64) -> f64 {
     choice_confidence(probability_yes.max(1.0 - probability_yes), 2)
 }
 
-/// What one `decide` call answered: the answers in question order, the model
-/// that gave them, and what the call consumed. This is the record a consumer
-/// keeps.
-///
-/// It serializes as `inputTokens`, `cachedInputTokens` and `cost` beside the
-/// answers, the shape consumers already read, rather than as the usage it
-/// holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(into = "DecisionRecord", from = "DecisionRecord")]
 pub struct Decision {
-    /// The provider that answered, as its backend key.
     pub provider: String,
-    /// The model that answered, as the provider reported it.
     pub model: String,
     pub answers: Vec<DecisionAnswer>,
-    /// The whole prompt exactly as the provider reported it, cached or not.
-    /// Kept apart from `usage`, whose meters split it for pricing and cannot
-    /// give back a total that was never sent, or one below its cache reads.
+    // WHY: the provider's whole-prompt figure; usage's meters split it for pricing and
+    // cannot give back a total that was never sent, or one below its cache reads.
     pub prompt_tokens: Option<i64>,
-    /// The input it was billed for (decisions generate no output), split into
-    /// the uncached part and the cache reads, and what the provider said the
-    /// call cost when it said (OpenRouter's `usage.cost`); never estimated.
     pub usage: MeteredUsage,
 }
 
@@ -609,28 +457,21 @@ impl Decision {
         self.answers.iter().find(|answer| answer.name() == name)
     }
 
-    /// The whole prompt the call was billed for, cached or not, when reported.
     pub fn input_tokens(&self) -> Option<i64> {
         self.prompt_tokens
     }
 
-    /// The part of [`Self::input_tokens`] the provider read from its prompt
-    /// cache, when it reported one.
     pub fn cached_input_tokens(&self) -> Option<i64> {
         self.usage
             .quantity(Charge::CacheRead, BillingUnit::Tokens)
             .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX))
     }
 
-    /// What the provider said the call cost, in USD, when it said.
     pub fn cost_usd(&self) -> Option<f64> {
         self.usage.cost_usd
     }
 }
 
-/// A decision's usage: the whole prompt with its cache reads inside it, each
-/// measured only when reported, and the provider's stated cost. Decisions
-/// generate no output worth billing, so none is measured.
 pub fn decision_usage(
     prompt_tokens: Option<i64>,
     cached_input_tokens: Option<i64>,
@@ -645,15 +486,6 @@ pub fn decision_usage(
     )
 }
 
-/// [`Decision`] as it is serialized. `inputTokens` is the whole prompt and
-/// `cachedInputTokens` the part of it read from cache; both serialize as null
-/// when unreported, as complete's usage does.
-///
-/// The uncached input is ordinarily the one less the other, and is not
-/// written. A decision answered over several requests that reported unevenly
-/// (one its prompt, another only its cache reads) was priced per request,
-/// which the totals cannot rebuild, so `uncachedInputTokens` carries the
-/// input it was priced on.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DecisionRecord {
@@ -664,6 +496,8 @@ struct DecisionRecord {
     input_tokens: Option<i64>,
     #[serde(default)]
     cached_input_tokens: Option<i64>,
+    // WHY: written only when the priced input cannot be rebuilt from the totals (a
+    // decision over requests that reported unevenly); stored records depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uncached_input_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -715,14 +549,10 @@ impl From<DecisionRecord> for Decision {
     }
 }
 
-/// A decision node: the shared definition a recipe's `decision` node and a
-/// route's decision node both wrap.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionNode {
     pub questions: Vec<DecisionQuestion>,
-    /// The allotment the decision is answered from. Unset takes the
-    /// workspace's `decisionModel`, else the best decision-capable offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<crate::allotment::AllotmentEntry>>,
     #[serde(default, skip_serializing_if = "Thresholds::is_empty")]
@@ -730,7 +560,6 @@ pub struct DecisionNode {
 }
 
 impl DecisionNode {
-    /// A recipe condition's question and ports as a decision node.
     pub fn port_choice(
         question: &str,
         ports: &[String],
@@ -743,8 +572,6 @@ impl DecisionNode {
         }
     }
 
-    /// The node's one routing question and its options, when the node is the
-    /// port-choice shape a recipe can route on: exactly one `choice` question.
     pub fn port_question(&self) -> Result<(&DecisionQuestion, &[DecisionOption]), String> {
         match self.questions.as_slice() {
             [question] => match &question.kind {
@@ -775,17 +602,12 @@ impl DecisionNode {
         }
     }
 
-    /// The port names a recipe edge may leave this node by.
     pub fn ports(&self) -> Vec<String> {
         self.port_question()
             .map(|(_, options)| options.iter().map(|option| option.value.clone()).collect())
             .unwrap_or_default()
     }
 
-    /// Every structural problem with this definition as authored, as
-    /// sentences naming the question at fault. Empty means valid. A choice
-    /// may still name an option source here; [`question_problems`] is the
-    /// check for questions about to be asked.
     pub fn problems(&self) -> Vec<String> {
         let mut problems = questions_problems(&self.questions, Form::Authored);
         for (method, value) in [
@@ -804,17 +626,12 @@ impl DecisionNode {
     }
 }
 
-/// Which form of a question list is being checked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
-    /// As written: a choice may draw its options from a source.
     Authored,
-    /// About to be asked: every option is listed.
     Asked,
 }
 
-/// Every structural problem with a question list, as sentences naming the
-/// question at fault. Empty means the list can be asked.
 pub fn question_problems(questions: &[DecisionQuestion]) -> Vec<String> {
     questions_problems(questions, Form::Asked)
 }
@@ -1006,23 +823,17 @@ mod tests {
             assert!(close(choice_confidence(even, options), 0.0), "{options}");
             assert!(close(choice_confidence(1.0, options), 1.0), "{options}");
         }
-        // A lone option is certain.
         assert_eq!(choice_confidence(1.0, 1), 1.0);
     }
 
     #[test]
     fn score_confidence_charges_distance_from_the_picked_level() {
-        // TypeSafe's worked examples: torn between neighbours, then between ends.
         assert!(close(score_confidence(&[0.0, 0.5, 0.5], 1), 0.25));
         assert!(close(score_confidence(&[0.5, 0.0, 0.5], 0), 0.0));
         assert!(close(score_confidence(&[0.0, 0.0, 1.0], 2), 1.0));
-        // An even spread is floored at 0, not driven negative.
         assert_eq!(score_confidence(&[0.2; 5], 0), 0.0);
     }
 
-    /// Which tied peak is the pick changes a score's confidence: level 0 of
-    /// (0.4, 0.4, 0.2) gives 0, level 1 gives 0.1. The first, as TypeSafe's
-    /// reference picks it.
     #[test]
     fn the_most_probable_answer_is_the_first_of_a_tie() {
         let tied = [0.4, 0.4, 0.2];
@@ -1033,9 +844,6 @@ mod tests {
         assert_eq!(most_probable(&[]), None);
     }
 
-    /// The published provider examples: OpenAI's guide (a four-option choice
-    /// at 0.95 reporting 0.93; a three-level score reporting 0.55) and
-    /// TypeSafe's (`bug_severity`, reporting about 0.35).
     #[test]
     fn the_formulas_reproduce_the_providers_published_values() {
         let round = |value: f64| (value * 100.0).round() / 100.0;
@@ -1067,12 +875,10 @@ mod tests {
         thresholds
             .admit(&choice("yes", Some(0.8), MeasuredBy::Logprobs))
             .unwrap_err();
-        // No floor for a method, no check.
         assert_eq!(
             Thresholds::default().admit(&choice("no", None, MeasuredBy::Native)),
             Ok("no")
         );
-        // A floor that cannot be shown to hold does not hold.
         assert!(thresholds
             .admit(&choice("no", None, MeasuredBy::Native))
             .unwrap_err()
@@ -1135,25 +941,21 @@ mod tests {
     #[test]
     fn admit_top_admits_runner_ups_while_they_clear_the_floor() {
         let declared = ["a", "b", "c", "d"];
-        // a: 0.5 -> 0.33, b: 0.4 -> 0.2, c: 0.1 -> 0, d: 0.
         let answer = spread("a", &[("a", 0.5), ("b", 0.4), ("c", 0.1), ("d", 0.0)]);
         let floor = Thresholds {
             native: Some(0.15),
             logprobs: None,
         };
         assert_eq!(floor.admit_top(&answer, &declared, 3), Ok(vec!["a", "b"]));
-        // A higher floor stops at the runner-up.
         let strict = Thresholds {
             native: Some(0.3),
             logprobs: None,
         };
         assert_eq!(strict.admit_top(&answer, &declared, 3), Ok(vec!["a"]));
-        // With no floor, a runner-up must sit above an even split.
         assert_eq!(
             Thresholds::default().admit_top(&answer, &declared, 5),
             Ok(vec!["a", "b"])
         );
-        // k bounds the list.
         assert_eq!(
             Thresholds::default().admit_top(&answer, &declared, 1),
             Ok(vec!["a"])
@@ -1311,7 +1113,6 @@ mod tests {
         assert_eq!(value["cachedInputTokens"], json!(null));
         assert_eq!(value["cost"], json!(0.000004));
         assert!(value.get("usage").is_none(), "{value}");
-        // A record kept before cost was reported reads back with none.
         let older: Decision = serde_json::from_value(json!({
             "provider": "custom:acc_1", "model": "jev", "answers": [], "inputTokens": 40
         }))
@@ -1368,10 +1169,6 @@ mod tests {
         assert_eq!(value["cachedInputTokens"], json!(null));
     }
 
-    /// The whole prompt is the provider's figure, never one rebuilt from the
-    /// billing split: a cached count without a prompt total leaves the total
-    /// unreported, and a cached count above the total leaves both as sent.
-    /// Either way the record reads back to the same decision.
     #[test]
     fn partial_usage_round_trips_as_the_provider_reported_it() {
         let decision = |prompt, cached| Decision {
@@ -1397,9 +1194,6 @@ mod tests {
         );
     }
 
-    /// Requests that reported unevenly were priced on a split the totals
-    /// cannot rebuild: one reported a 100-token prompt, another only 60
-    /// cache reads. The record carries the input it was priced on.
     #[test]
     fn a_split_the_totals_cannot_rebuild_is_kept_in_the_record() {
         let uneven = Decision {

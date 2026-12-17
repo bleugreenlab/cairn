@@ -1,23 +1,3 @@
-//! Model pools, the capability ladder, and allotments.
-//!
-//! A **pool** is a named set of models the user owns. A *band* pool is one
-//! rung of the **ladder**: an unordered set of models the operator considers
-//! equally capable. Bands are ranked by where they appear in `pools`, highest
-//! first, and by nothing else; inside a band selection takes the cheapest
-//! supply. A *set* pool is hand-picked. `sm`, `md` and `lg` are seeded band
-//! pools, not built-in meanings: the user may rename or delete them.
-//!
-//! An **allotment** is what a definition or recipe node names: any union of
-//! pools and specific `provider/model` pairs (`models: [sm, md, lg]`,
-//! `models: [lg, claude/fable]`). Selection chooses inside it; a model named
-//! directly is a statement of intent and is never replaced by another.
-//!
-//! This module is configuration only: the shapes, their grammar and
-//! validation, how an allotment expands into candidates on bands, and the
-//! conversions from the shapes it replaced (the tier x provider preset grid,
-//! and numeric ladder levels). Choosing among candidates (requirement,
-//! constraints, supply) belongs to cairn-core.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -25,24 +5,15 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Model, ModelSelection, Preset, PresetOptionValue, RuntimeExtras};
 
-/// The `models` settings key.
-///
-/// Reading it converts the retired numeric shape (band pools with
-/// `band: {min}` and ladder entries with a `level`), so every reader sees
-/// bands; see [`read_models`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "ModelsFile")]
 pub struct ModelsConfig {
-    /// Band pools, highest first, and set pools.
     #[serde(default)]
     pub pools: Vec<Pool>,
     #[serde(default)]
     pub ladder: Vec<Rung>,
-    /// The allotment of a definition that names none.
     #[serde(default = "default_default_models")]
     pub default_models: Vec<AllotmentEntry>,
-    /// What the one-time conversion from tiers could not carry over exactly,
-    /// shown once on the Models page until the user dismisses it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conversion_notes: Vec<String>,
 }
@@ -89,20 +60,16 @@ impl TryFrom<ModelsFile> for ModelsConfig {
     }
 }
 
-/// A named set of models.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "PoolFile", into = "PoolFile")]
 pub struct Pool {
     pub id: String,
-    /// What the Models page calls it (`Large` for `lg`); the id when unset.
-    /// Renaming changes this alone, so definitions naming the id still read.
     pub name: Option<String>,
     pub description: String,
     pub kind: PoolKind,
 }
 
 impl Pool {
-    /// The name a person reads: `name`, else the id.
     pub fn label(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
     }
@@ -110,10 +77,7 @@ impl Pool {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PoolKind {
-    /// The ladder entries whose `band` is this pool's id. Its rank is its
-    /// place among the band pools.
     Band,
-    /// Hand-picked models.
     Set { members: Vec<ModelSelection> },
 }
 
@@ -131,7 +95,6 @@ struct PoolFile {
     members: Option<Vec<String>>,
 }
 
-/// `band: true`, or the retired `band: {min: ..}` a `models` read converts.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum BandFile {
@@ -199,10 +162,6 @@ impl From<Pool> for PoolFile {
     }
 }
 
-/// One model's band and how it launches.
-///
-/// A rung carries no effort: effort is a property of the work, so a launch
-/// takes its requirement's effort, else the provider's default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rung {
@@ -211,17 +170,13 @@ pub struct Rung {
         deserialize_with = "deserialize_model_ref"
     )]
     pub model: ModelSelection,
-    /// The band pool it belongs to. `None` keeps the entry's launch options
-    /// without putting it in any band.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub band: Option<String>,
-    /// Launch options other than effort (`serviceTier`, `fastMode`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, PresetOptionValue>,
 }
 
 impl Rung {
-    /// The non-effort launch options as the runtime bag a launch reads.
     pub fn option_extras(&self) -> RuntimeExtras {
         Preset {
             model: self.model.model.clone(),
@@ -245,14 +200,12 @@ struct RungFile {
     model: ModelSelection,
     #[serde(default)]
     band: Option<String>,
-    /// The retired numeric position a `models` read converts to a band.
     #[serde(default)]
     level: Option<RetiredLevel>,
     #[serde(default)]
     options: BTreeMap<String, PresetOptionValue>,
 }
 
-/// A retired ladder level: a bare number, or `{value, source?, from?}`.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RetiredLevel {
@@ -268,27 +221,10 @@ impl RetiredLevel {
     }
 }
 
-/// Where a level fell when no band of the file being read says: equal
-/// spacing over the seeded bands, which is the spacing seeded workspaces had.
 const SEED_LEVEL_MINS: &[(&str, f64)] = &[("xl", 0.75), ("lg", 0.5), ("md", 0.25), ("sm", 0.0)];
 
-/// Ladder entries whose retired numeric `level` could not yet be placed in a
-/// band, kept with that level for [`ModelsOverlay::resolve_retired_levels`].
 type RetiredLevels = Vec<(ModelSelection, f64)>;
 
-/// Pools and ladder entries as read, with the retired numeric shape
-/// converted: band pools that carried `band: {min}` are ordered by it,
-/// highest first, and become `band: true` (a seeded id gains its name); a
-/// ladder entry's `level` becomes the band whose `[min, next min)` holds it,
-/// a level below every min going to the lowest band. An entry's own `band`
-/// wins over its level, and no entry is ever dropped.
-///
-/// The mins come from this file's retired bands. A workspace file with none
-/// spaces its own band pools evenly, else uses [`SEED_LEVEL_MINS`]. A project
-/// overlay with none (one that only moved models) cannot know the band table
-/// it was written against, so with `defer` its levels come back unresolved,
-/// for [`ModelsOverlay::resolve_retired_levels`] to place against the
-/// workspace's.
 fn read_models(
     pools: Vec<PoolFile>,
     ladder: Vec<RungFile>,
@@ -366,8 +302,6 @@ fn read_models(
     Ok((pools, ladder, deferred))
 }
 
-/// The band whose `[min, next min)` holds `level` in `mins` (highest first),
-/// a level below every min falling to the lowest band.
 fn band_in(mins: &[(String, f64)], level: f64) -> Option<String> {
     mins.iter()
         .find(|(_, min)| level >= *min)
@@ -375,10 +309,6 @@ fn band_in(mins: &[(String, f64)], level: f64) -> Option<String> {
         .map(|(id, _)| id.clone())
 }
 
-/// Whether a `models` value (workspace key or project overlay) still holds
-/// the retired numeric shape: a band pool with `band: {min}`, or a ladder
-/// entry with a `level`. Reading converts it either way; this is what says
-/// the file on disk should be rewritten, or a write refused.
 pub fn holds_retired_levels(models: &serde_json::Value) -> bool {
     let listed = |key: &str| {
         models
@@ -391,7 +321,6 @@ pub fn holds_retired_levels(models: &serde_json::Value) -> bool {
         || listed("ladder").any(|rung| rung.get("level").is_some())
 }
 
-/// One entry of an allotment: a pool, or one model on one provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AllotmentEntry {
     Pool(String),
@@ -399,10 +328,6 @@ pub enum AllotmentEntry {
 }
 
 impl AllotmentEntry {
-    /// Parse one entry. An entry with a `/` is `provider/model`, split at the
-    /// first `/` (so `openrouter/anthropic/claude-sonnet-4.5` names an
-    /// OpenRouter model); one without is a pool id. Whether the pool exists is
-    /// [`ModelsConfig::check_allotment`]'s question.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -438,13 +363,8 @@ impl<'de> Deserialize<'de> for AllotmentEntry {
     }
 }
 
-/// The definition keys `models` replaced. Each is refused by name rather than
-/// ignored, because an ignored `tier: lg` would quietly run on the workspace
-/// default.
 pub const RETIRED_MODEL_KEYS: &[&str] = &["tier", "model", "backend"];
 
-/// The instruction for a definition that still names a retired model key, or
-/// `None` when `key` is not one.
 pub fn retired_model_key(key: &str) -> Option<String> {
     let instruction = match key {
         "tier" => "`tier:` was replaced by `models: [...]`, a list of pools (sm, md, lg) and provider/model pairs",
@@ -457,13 +377,6 @@ pub fn retired_model_key(key: &str) -> Option<String> {
     ))
 }
 
-/// A recipe node's constraints on its own selection, each naming an upstream
-/// agent node whose stored selection it reads.
-///
-/// `differentMakerFrom` is absolute: a model by the same maker, or by a maker
-/// that is unknown (a difference that cannot be proven), is never chosen.
-/// `sameBandAs` may be relaxed within the node's allotment, to the nearest
-/// band above and then below, and every relaxation is written into provenance.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeConstraints {
@@ -478,7 +391,6 @@ impl NodeConstraints {
         self.same_band_as.is_none() && self.different_maker_from.is_none()
     }
 
-    /// Every node this one depends on, each once.
     pub fn references(&self) -> Vec<&str> {
         let mut nodes: Vec<&str> = Vec::new();
         for node in [&self.same_band_as, &self.different_maker_from]
@@ -492,7 +404,6 @@ impl NodeConstraints {
         nodes
     }
 
-    /// Refuse a constraint naming anything but an upstream agent node.
     pub fn check_references(
         &self,
         node: &str,
@@ -514,8 +425,6 @@ impl NodeConstraints {
     }
 }
 
-/// Parse an authored allotment. An empty list is refused: it would select
-/// nothing, and "use the workspace default" is said by omitting the key.
 pub fn parse_allotment<S: AsRef<str>>(raw: &[S]) -> Result<Vec<AllotmentEntry>, String> {
     if raw.is_empty() {
         return Err(
@@ -528,7 +437,6 @@ pub fn parse_allotment<S: AsRef<str>>(raw: &[S]) -> Result<Vec<AllotmentEntry>, 
         .collect()
 }
 
-/// `provider/model`, split at the first `/`.
 pub fn parse_model_ref(raw: &str) -> Result<ModelSelection, String> {
     match raw.trim().split_once('/') {
         Some((provider, model)) if !provider.is_empty() && !model.is_empty() => Ok(
@@ -558,65 +466,46 @@ fn deserialize_model_ref<'de, D: Deserializer<'de>>(
     parse_model_ref(&raw).map_err(serde::de::Error::custom)
 }
 
-/// One band of the ladder.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Band {
     pub id: String,
-    /// What a person reads: the pool's `name`, else its id.
     pub name: String,
 }
 
-/// How a candidate came to be in its band.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BandSource {
-    /// Its ladder entry names the band.
     Ladder,
-    /// It has no ladder band, and the shipped benchmark fit suggested one.
-    /// Never stored: a suggestion places a candidate for one selection only.
     Benchmarks,
 }
 
-/// One model an allotment can run, where it sits, and how it launches.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
     #[serde(serialize_with = "serialize_model_ref")]
     pub model: ModelSelection,
-    /// Its band. `None` for a model in no band, which counts as the top of
-    /// the allotment that names it.
     pub band: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub band_source: Option<BandSource>,
-    /// Named directly in the allotment rather than reached through a pool.
     pub named: bool,
     #[serde(skip)]
     pub rung: Option<Rung>,
 }
 
-/// An allotment expanded against the workspace's pools and ladder.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpandedAllotment {
     pub entries: Vec<AllotmentEntry>,
-    /// Every model the allotment can run, each once: models in no band
-    /// first, then by band, highest first, then by `provider/model`.
     pub candidates: Vec<Candidate>,
-    /// The bands its candidates occupy, highest first.
     pub bands: Vec<Band>,
 }
 
 impl ExpandedAllotment {
-    /// The allotment's highest band, `None` when no candidate is in a band
-    /// (every candidate is then the top).
     pub fn top(&self) -> Option<&Band> {
         self.bands.first()
     }
 
-    /// The candidates in `band` (an allotment band id, or `None` for the
-    /// top when no candidate is in a band). Models in no band belong to the
-    /// top.
     pub fn in_band(&self, band: Option<&str>) -> Vec<&Candidate> {
         let top = self.top().map(|top| top.id.as_str());
         self.candidates
@@ -629,8 +518,6 @@ impl ExpandedAllotment {
             .collect()
     }
 
-    /// The bands to try after `band` when nothing in it satisfies a
-    /// constraint: each nearer band above, then each nearer band below.
     pub fn relaxations_from(&self, band: &str) -> Vec<&Band> {
         let Some(index) = self.bands.iter().position(|known| known.id == band) else {
             return Vec::new();
@@ -641,8 +528,6 @@ impl ExpandedAllotment {
     }
 }
 
-/// The suggestion lookup for [`ModelsConfig::expand`] when nothing beyond
-/// the ladder suggests bands.
 pub fn unplaced(_: &ModelSelection) -> Option<String> {
     None
 }
@@ -652,7 +537,6 @@ impl ModelsConfig {
         self.pools.iter().find(|pool| pool.id == id)
     }
 
-    /// The band pools, highest first.
     pub fn bands(&self) -> Vec<Band> {
         self.pools
             .iter()
@@ -664,7 +548,6 @@ impl ModelsConfig {
             .collect()
     }
 
-    /// Whether `id` is a band pool.
     pub fn is_band(&self, id: &str) -> bool {
         self.pool(id)
             .is_some_and(|pool| pool.kind == PoolKind::Band)
@@ -674,7 +557,6 @@ impl ModelsConfig {
         self.ladder.iter().find(|rung| rung.model == *model)
     }
 
-    /// Refuse an allotment naming a pool this workspace does not have.
     pub fn check_allotment(&self, allotment: &[AllotmentEntry]) -> Result<(), String> {
         if allotment.is_empty() {
             return parse_allotment::<&str>(&[]).map(|_| ());
@@ -693,13 +575,6 @@ impl ModelsConfig {
         Ok(())
     }
 
-    /// Expand an allotment into its candidates and bands.
-    ///
-    /// A model's band is its ladder entry's. `suggest` names a band for a
-    /// model the allotment reaches by name or through a set pool that has no
-    /// ladder band (the shipped benchmark fit); a ladder band always wins,
-    /// and band pools grow only from the ladder itself. Pass [`unplaced`]
-    /// when nothing suggests bands.
     pub fn expand(
         &self,
         allotment: &[AllotmentEntry],
@@ -774,7 +649,6 @@ impl ModelsConfig {
         })
     }
 
-    /// Refuse a config whose pools or ladder cannot be read one way.
     pub fn validate(&self) -> Result<(), String> {
         let mut ids: Vec<&str> = Vec::new();
         for pool in &self.pools {
@@ -815,10 +689,6 @@ impl ModelsConfig {
             .map_err(|error| format!("defaultModels: {error}"))
     }
 
-    /// Lay a project overlay over this workspace config: pools merge by id
-    /// and ladder entries by model, the overlay winning; a band pool the
-    /// workspace lacks ranks below its bands. A `defaultModels` the overlay
-    /// sets replaces the workspace's.
     pub fn overlay(&mut self, overlay: &ModelsOverlay) {
         for pool in &overlay.pools {
             match self.pools.iter_mut().find(|known| known.id == pool.id) {
@@ -841,8 +711,6 @@ impl ModelsConfig {
         }
     }
 
-    /// Drop every ladder entry and set-pool member on `provider`, returning
-    /// what was dropped as `provider/model` strings.
     pub fn drop_provider(&mut self, provider: &str) -> Vec<String> {
         let mut dropped: Vec<String> = Vec::new();
         self.ladder.retain(|rung| {
@@ -867,7 +735,6 @@ impl ModelsConfig {
     }
 }
 
-/// A project's `models` key: additions and replacements over the workspace's.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "ModelsOverlayFile")]
 pub struct ModelsOverlay {
@@ -877,9 +744,6 @@ pub struct ModelsOverlay {
     pub ladder: Vec<Rung>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_models: Option<Vec<AllotmentEntry>>,
-    /// Retired levels the overlay's own file could not place, having no band
-    /// mins of its own; their entries are in `ladder` with no band until
-    /// [`Self::resolve_retired_levels`] places them. Never written.
     #[serde(skip)]
     pub retired_levels: RetiredLevels,
 }
@@ -914,11 +778,7 @@ impl ModelsOverlay {
         self.pools.is_empty() && self.ladder.is_empty() && self.default_models.is_none()
     }
 
-    /// Place the retired levels this overlay could not place alone, against
-    /// the band table it was written over: `archived` (the workspace's band
-    /// mins from before levels were retired, as (band id, min)) restricted to
-    /// bands that still exist, else the workspace's and this overlay's bands
-    /// spaced evenly, highest first. Call it before [`ModelsConfig::overlay`].
+    // WHY: call before ModelsConfig::overlay, or the overlay's retired levels land unbanded.
     pub fn resolve_retired_levels(&mut self, workspace: &ModelsConfig, archived: &[(String, f64)]) {
         if self.retired_levels.is_empty() {
             return;
@@ -954,11 +814,6 @@ impl ModelsOverlay {
         }
     }
 
-    /// The overlay that turns `base` into `target` under
-    /// [`ModelsConfig::overlay`]: every pool and ladder entry that differs or
-    /// is new. An overlay cannot delete, so an entry `base` has and `target`
-    /// lacks comes back with its band cleared, which takes it out of every
-    /// band while keeping how it launches.
     pub fn between(base: &ModelsConfig, target: &ModelsConfig) -> Self {
         let pools = target
             .pools
@@ -991,11 +846,6 @@ impl ModelsOverlay {
     }
 }
 
-// === Seeded pools ===
-
-/// The pools a workspace starts with, and that the tiers of the same names
-/// convert to, as (id, name, description). Seeds only: the user owns them
-/// from the first save.
 pub const SEED_BANDS: &[(&str, &str, &str)] = &[
     (
         "sm",
@@ -1014,8 +864,6 @@ pub const SEED_BANDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The display name of a seeded band id (`lg` is `Large`), including `xl`,
-/// which a four-tier grid converted to.
 pub fn seed_band_name(id: &str) -> Option<&'static str> {
     if id == "xl" {
         return Some("XL");
@@ -1026,42 +874,19 @@ pub fn seed_band_name(id: &str) -> Option<&'static str> {
         .map(|(_, name, _)| *name)
 }
 
-// === One-time conversion from the tier x provider grid ===
-
-/// The retired tier configuration, as the effective (shipped defaults merged
-/// with the user's file) grid a workspace resolved against.
 pub struct LegacyTiers<'a> {
     pub tiers: &'a [String],
     pub tier_defaults: &'a HashMap<String, String>,
     pub backends: &'a HashMap<String, HashMap<String, Preset>>,
 }
 
-/// The outcome of converting a tier grid.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conversion {
     pub models: ModelsConfig,
-    /// The converted `decisionModel`, when there was one.
     pub decision_model: Option<String>,
-    /// Everything that did not carry over exactly, in plain sentences.
     pub notes: Vec<String>,
 }
 
-/// Convert a tier grid into pools and ladder entries.
-///
-/// - A grid's `tiers` list was always an ordered capability list, lowest
-///   first, so every tier becomes a band pool and the pools list them
-///   highest first. A seeded id (`sm`, `md`, `lg`, `xl`) carries the seeded
-///   name, and `sm`, `md` and `lg` the seeded description; any other tier
-///   says what it was converted from and which tier it sat above. Nothing in
-///   a grid expresses a reserved model, so no set pool is produced.
-/// - Every cell on an installed provider becomes a ladder entry in its
-///   tier's band; a model in several tiers keeps the highest tier's band and
-///   options.
-/// - A cell's `reasoningEffort` is not carried over: effort comes from the
-///   work a launch is for, else the provider's default. Other options move
-///   across unchanged.
-/// - A `decisionModel` naming a tier becomes that pool; `provider/tier`
-///   becomes the model of that cell.
 pub fn convert_tiers(
     legacy: &LegacyTiers<'_>,
     enabled: &[String],
@@ -1101,7 +926,6 @@ pub fn convert_tiers(
             .collect()
     };
 
-    // Lowest tier first, so a higher tier's cell replaces a lower one's.
     let mut ladder: Vec<(usize, Rung, Vec<String>)> = Vec::new();
     for (rank, tier) in tiers.iter().enumerate() {
         for backend in enabled {
@@ -1183,9 +1007,6 @@ pub fn convert_tiers(
     }
 }
 
-/// The description of the band a tier converts to: the seeded one for a
-/// seeded id, else where the tier came from and what it sat above, for the
-/// operator to rewrite.
 fn band_description(tier: &str, below: Option<&str>) -> String {
     if let Some((_, _, seeded)) = SEED_BANDS.iter().find(|(id, _, _)| *id == tier) {
         return seeded.to_string();
@@ -1196,8 +1017,6 @@ fn band_description(tier: &str, below: Option<&str>) -> String {
     }
 }
 
-/// A `decisionModel` in the vocabulary of `pools`: a pool id stays, a
-/// `provider/tier` becomes that cell's model, anything else is unchanged.
 pub fn convert_decision_model(raw: &str, legacy: &LegacyTiers<'_>, pools: &[Pool]) -> String {
     if pools.iter().any(|pool| pool.id == raw) {
         return raw.to_string();
@@ -1300,8 +1119,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Bands rank by their place in `pools`, highest first, with set pools
-    /// between them counting for nothing; a band reads as its name.
     #[test]
     fn bands_rank_by_their_place_in_pools() {
         let mut models = config();
@@ -1348,7 +1165,6 @@ mod tests {
     #[test]
     fn a_suggested_band_places_only_a_model_with_no_ladder_band() {
         let models = config();
-        // Every model would be suggested into lg: only the band-less one is.
         let everywhere = |_: &ModelSelection| Some("lg".to_string());
         let expanded = models
             .expand(&entries(&["pinned", "claude/sonnet"]), &everywhere)
@@ -1366,11 +1182,9 @@ mod tests {
         let sonnet = by("claude/sonnet");
         assert_eq!(sonnet.band.as_deref(), Some("md"));
         assert_eq!(sonnet.band_source, Some(BandSource::Ladder));
-        // A band pool grows only from the ladder: a suggestion adds nobody to lg.
         let lg = models.expand(&entries(&["lg"]), &everywhere).unwrap();
         let members: Vec<String> = lg.candidates.iter().map(|c| model_ref(&c.model)).collect();
         assert_eq!(members, ["claude/opus", "codex/gpt-5.6-sol"]);
-        // A suggestion naming no band places nothing.
         let nowhere = |_: &ModelSelection| Some("pinned".to_string());
         let fable = models.expand(&entries(&["pinned"]), &nowhere).unwrap();
         assert_eq!(fable.candidates[0].band, None);
@@ -1449,14 +1263,10 @@ defaultModels: [sm]
         assert_eq!(again, parsed);
         let both = "pools: [{id: x, band: true, members: [claude/opus]}]";
         assert!(serde_yaml::from_str::<ModelsConfig>(both).is_err());
-        // A lone pool in the retired shape is refused with the new one named.
         let retired = serde_yaml::from_str::<Pool>("{id: x, band: {min: 0.5}}").unwrap_err();
         assert!(retired.to_string().contains("band: true"), "{retired}");
     }
 
-    /// The operator's shape: four band pools with mins, levels bare and
-    /// sourced, options. Every model is kept, in the band its level fell in,
-    /// and what is written back holds no number.
     #[test]
     fn retired_levels_read_as_bands_and_nothing_is_lost() {
         let yaml = r#"
@@ -1511,7 +1321,6 @@ defaultModels: [md]
         assert_eq!(band("claude/sonnet").as_deref(), Some("md"));
         assert_eq!(band("claude/haiku").as_deref(), Some("sm"));
         assert_eq!(band("local/tiny").as_deref(), Some("sm"));
-        // An entry's own band wins over a level it still carries.
         assert_eq!(band("or/kimi").as_deref(), Some("md"));
         assert_eq!(band("or/loose"), None);
         let sol = models
@@ -1527,17 +1336,12 @@ defaultModels: [md]
         assert!(!written.contains("min"), "{written}");
         let rewritten: serde_json::Value = serde_yaml::from_str(&written).unwrap();
         assert!(!holds_retired_levels(&rewritten));
-        // Reading the converted shape again changes nothing.
         assert_eq!(
             serde_yaml::from_str::<ModelsConfig>(&written).unwrap(),
             models
         );
     }
 
-    /// An overlay that only moved models by level has no band table of its
-    /// own: its levels wait for the workspace's, then resolve against the
-    /// workspace's archived mins (custom ids and thresholds), else its bands
-    /// spaced evenly. An overlay with mins of its own resolves alone.
     #[test]
     fn an_overlay_of_levels_alone_resolves_against_the_workspaces_bands() {
         let yaml = "ladder:\n- {model: claude/opus, level: 0.7}\n- {model: claude/haiku, level: 0.3}\n- {model: claude/sonnet, band: routine, level: 0.9}\n";
@@ -1567,13 +1371,11 @@ defaultModels: [md]
             .unwrap();
         assert_eq!(model_ref(&expert.candidates[0].model), "claude/opus");
 
-        // No archive: the workspace's bands, evenly spaced (expert from 0.5).
         let mut spaced = overlay.clone();
         spaced.resolve_retired_levels(&workspace, &[]);
         assert_eq!(spaced.ladder[0].band.as_deref(), Some("expert"));
         assert_eq!(spaced.ladder[1].band.as_deref(), Some("routine"));
 
-        // Mins of its own: resolved as it is read.
         let own: ModelsOverlay = serde_yaml::from_str(
             "pools:\n- {id: hi, band: {min: 0.8}}\n- {id: lo, band: {min: 0.0}}\nladder:\n- {model: claude/opus, level: 0.7}\n",
         )
@@ -1599,7 +1401,6 @@ defaultModels: [md]
         });
         assert_eq!(base.pool("md").unwrap().description, "project md");
         assert_eq!(base.pools.len(), 5);
-        // A band the workspace lacks ranks below its own.
         let bands: Vec<String> = base.bands().into_iter().map(|band| band.id).collect();
         assert_eq!(bands, ["lg", "md", "sm", "xs"]);
         assert_eq!(
@@ -1626,8 +1427,6 @@ defaultModels: [md]
         assert_eq!(model_ref(&overlay.ladder[0].model), "claude/opus");
         assert_eq!(overlay.ladder[0].band, None);
     }
-
-    // === Conversion fixtures ===
 
     fn preset(model: &str, effort: Option<&str>) -> Preset {
         let mut options = HashMap::new();
@@ -1694,8 +1493,6 @@ defaultModels: [md]
             .collect()
     }
 
-    /// MD defaults to OpenCode Go's glm while MD/Anthropic still says sonnet,
-    /// plus a MYTH tier above LG.
     #[test]
     fn every_md_cell_lands_in_the_md_band() {
         let converted = convert(
@@ -1739,12 +1536,10 @@ defaultModels: [md]
             band_models(models, "lg"),
             ["claude/opus", "codex/gpt-5.6-sol"]
         );
-        // OpenRouter is not installed, so its cell is not carried over.
         assert!(models
             .ladder
             .iter()
             .all(|rung| rung.model.backend != "openrouter"));
-        // MYTH is the band above LG, and fable sits in it.
         assert_eq!(band_models(models, "myth"), ["claude/fable"]);
         let bands: Vec<(String, String)> = models
             .bands()
@@ -1785,9 +1580,6 @@ defaultModels: [md]
         assert_eq!(sonnet.band.as_deref(), Some("lg"));
     }
 
-    /// Effort belongs to the work, not the model: a cell's effort, on or off
-    /// its model's scale, leaves nothing on the ladder entry and needs no
-    /// note, while the cell's other options carry over.
     #[test]
     fn a_cells_effort_is_not_carried_onto_the_ladder() {
         let mut backends = grid(&[

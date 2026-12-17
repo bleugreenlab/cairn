@@ -1,16 +1,5 @@
-//! Turn types — semantic work units between host interaction points.
-//!
-//! A Turn represents the period where an agent has the floor — from receiving
-//! input to either completing, failing, or yielding back to the host.
-
 use serde::{Deserialize, Serialize};
 
-/// Why work is entering an agent. Addressed work never waits for focus.
-/// There is deliberately no default: every ingress must name its cause.
-///
-/// ```compile_fail
-/// let _: cairn_domain::WakeCause = Default::default();
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeCause {
@@ -18,7 +7,15 @@ pub enum WakeCause {
     System,
 }
 
-/// A turn — a semantic unit of agent work within a session.
+const _: () = {
+    trait AmbiguousIfDefault<A> {
+        fn assert_no_default() {}
+    }
+    impl<T: ?Sized> AmbiguousIfDefault<()> for T {}
+    impl<T: Default> AmbiguousIfDefault<u8> for T {}
+    let _ = <WakeCause as AmbiguousIfDefault<_>>::assert_no_default;
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Turn {
@@ -38,9 +35,6 @@ pub struct Turn {
     pub updated_at: i64,
 }
 
-/// Turn lifecycle state.
-///
-/// Transitions are validated by `transitions::turn`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum TurnState {
@@ -54,7 +48,6 @@ pub enum TurnState {
 }
 
 impl TurnState {
-    /// Whether the turn is in a terminal state.
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
@@ -98,7 +91,6 @@ impl std::str::FromStr for TurnState {
     }
 }
 
-/// Reason a turn yielded back to the host.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnYieldReason {
@@ -106,9 +98,7 @@ pub enum TurnYieldReason {
     Permission,
     DependencyWait,
     Wait,
-    /// Historical: written only by the Codex repeat circuit breaker, which #4293
-    /// removed. Nothing writes it now; it stays so persisted turns still parse,
-    /// and it is not a self-suspend reason, so such a turn holds no message.
+    // WHY: nothing writes this; it stays so persisted turns still parse.
     SafetyPause,
     ProviderLimit,
 }
@@ -142,7 +132,6 @@ impl std::str::FromStr for TurnYieldReason {
     }
 }
 
-/// Notable reason a terminal turn ended. `None` means natural completion.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnEndReason {
@@ -153,74 +142,26 @@ pub enum TurnEndReason {
     IssueDone,
     Crash,
     OrphanedPending,
-    /// The provider account serving the turn was depleted. The turn produced
-    /// no finished work and resumes on an explicit continuation.
     ProviderDepleted,
-    /// A launch created this turn and was then refused before it attached to
-    /// a run; the launch guard cancelled it.
     LaunchRefused,
-    /// The turn's execution was superseded while the turn was live.
     Superseded,
-    /// A permission answer minted this turn to continue the job in, and the
-    /// job refused to continue; nothing ever served it.
     PermissionResumeRefused,
-    /// A question answer minted this turn to continue the job in, and the job
-    /// refused to continue; nothing ever served it.
     QuestionResumeRefused,
-    /// The operator compacted the session while the turn was live: its process
-    /// was killed and the job continued on a fresh session from the digest.
     OperatorCompact,
-    /// The host restarted under the turn: the boot sweep settled the run the
-    /// turn was bound to. Marks the job for its one automatic resume after
-    /// boot, and tells that resume to warn the agent that any tool call in
-    /// flight has an unknown outcome.
     HostRestart,
-    /// The provider ended the turn with an error (a capacity refusal, a fatal
-    /// turn error) while its process stayed alive. The turn produced no
-    /// finished work, the native conversation is intact, and the job resumes
-    /// on that same process. Distinct from [`Self::Crash`], which claims the
-    /// process itself failed.
     ProviderFailure,
-    /// Cairn's provider-silence watchdog interrupted the turn, or killed the
-    /// process serving it. The turn was cut off, not finished; the native
-    /// conversation is intact and the job continues, through the provider's
-    /// own goal or a successor turn the recovery starts on the same session.
-    /// Not a failure.
     WatchdogRecovery,
-    /// An inherited turn was cut off while the runner was unavailable.
     RunnerOutageRecovery,
-    /// The provider aborted the turn (Codex `interrupted`, `replaced` or
-    /// `review_ended`) with no interrupt Cairn had asked for. The turn was cut
-    /// off; nothing continues it automatically. Not a failure.
     ProviderInterrupt,
-    /// A terminal provider retry failure. Standing jobs rest until explicitly continued.
     ProviderRetryTerminal,
-    /// The turn was parked on its sub-agent tasks, and a steered message set
-    /// that wait aside: the tasks run on, their results reach the job as a
-    /// notice, and the job continues with the message.
     SetAsideForMessage,
-    /// The shared Codex app-server serving the turn's pooled thread was lost
-    /// (it exited, or stopped answering and was killed). The session resumes
-    /// on a successor server; whether a turn follows on its own is the
-    /// recovery's call (none while a tool call was outstanding).
     CodexServerLost,
-    /// [`Self::CodexServerLost`] while a tool call was outstanding, so whether
-    /// it took effect is unknown. Only an explicit Continue (or closing the
-    /// job) ends the wait; no system continuation may follow it.
     CodexServerLostToolOutstanding,
-    /// The watchdog interrupted a pooled Codex turn on a server that still
-    /// answers, and no terminal evidence followed. Its thread was let go and
-    /// the job waits for an explicit Continue.
     CodexPooledInterruptUnconfirmed,
-    /// A pooled Codex session could not be resumed on a successor after its
-    /// server was lost. The job waits for an explicit Continue.
     CodexPooledResumeFailed,
 }
 
 impl TurnEndReason {
-    /// A turn that was cut off mid-work by something other than an operator:
-    /// its work is unfinished, so the job rests resumable instead of either
-    /// completing (and firing downstream) or being claimed afresh.
     pub fn truncates_work(&self) -> bool {
         matches!(
             self,
@@ -235,9 +176,6 @@ impl TurnEndReason {
         )
     }
 
-    /// A turn after which only an explicit continuation (an addressed message
-    /// or the operator's Continue) may start the job again: nothing the system
-    /// raises on its own.
     pub fn awaits_explicit_continue(&self) -> bool {
         matches!(
             self,
@@ -248,13 +186,6 @@ impl TurnEndReason {
         )
     }
 
-    /// A turn whose work was cut off unfinished and which the cut-turn resume
-    /// owes a relaunch: a restart's cut (`HostRestart`, and `OrphanedPending`
-    /// for a runless pending turn), a process that died while its host lived
-    /// (`Crash`), and a provider that failed the turn while its process lived
-    /// on (`ProviderFailure`). That resume is such a job's one relauncher: DAG
-    /// advancement never claims a job whose head, counting back over refused
-    /// launches, is one of these.
     pub fn is_cut(&self) -> bool {
         matches!(
             self,
@@ -336,7 +267,6 @@ impl std::str::FromStr for TurnEndReason {
     }
 }
 
-/// Durable Codex retry settlements, stored in the run's exit reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodexRetryTerminal {
     ServerOverloaded,
@@ -375,7 +305,6 @@ impl CodexRetryTerminal {
     }
 }
 
-/// Reason a turn was created.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStartReason {
@@ -387,14 +316,7 @@ pub enum TurnStartReason {
     ManagerWake,
     DependencyUnblock,
     WaitResolved,
-    /// Created by the boot restart pass to deliver again a message correction
-    /// whose interrupted turn chain no model is known to have answered. The
-    /// reason is the turn's durable ownership of that correction.
     CorrectionRecovery,
-    /// A completed work turn a launch recorded for a seeded node, which never
-    /// ran: the node's output was supplied (`execution::seeding` in cairn-core).
-    /// It is the seeded node's provenance, and it projects as the completed
-    /// work turn it stands in for.
     Seeded,
 }
 

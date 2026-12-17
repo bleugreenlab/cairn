@@ -1,48 +1,10 @@
-//! Session model — durable backend conversation identity.
-//!
-//! A Session represents the backend conversation (e.g. Claude CLI's `--session-id`).
-//! Its status describes whether the conversation is **resumable**, not whether
-//! a process is currently running.
-//!
-//! ## Lifecycle
-//!
-//! ```text
-//! Open → Open     (runs start/exit/crash — no status change)
-//! Open → Closed   (intentional: user closes issue, ends chat)
-//! Open → Closed   (superseded: the job rotated onto a successor session)
-//! Open → Failed   (positive evidence: backend rejected session token)
-//! ```
-//!
-//! ## What the status does not say
-//!
-//! It is not a reading of the job that owns it. A job whose status is `failed`
-//! keeps its current session Open on purpose: job status is a projection of the
-//! latest turn, `Failed → Running` is an ordinary edge, and an operator reply or
-//! an automatic retry resumes that same conversation. Closing a session because
-//! its job failed would turn every recoverable node into "start a new
-//! execution".
-//!
-//! The rows a rotation leaves behind are the opposite case, and are why this
-//! distinction is worth stating: nothing can ever resume through a session the
-//! job no longer points at, so rotation closes its predecessor with a reason
-//! naming the rotation (CAIRN-4613). A reader asking "could a turn still run
-//! here" gets an honest answer from the row; a reader asking "is this node's
-//! work alive" must ask the job.
-
 use std::fmt;
 use std::str::FromStr;
 
-/// Session status — conversation identity health, not runtime state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionStatus {
-    /// Conversation identity is valid and resumable.
-    /// Clean process exit leaves session Open.
     Open,
-    /// Intentionally ended — not resumable.
-    /// Only set by user action (close issue, end chat).
     Closed,
-    /// Conversation identity is known bad — backend rejected session token.
-    /// Not resumable.
     Failed,
 }
 
@@ -69,14 +31,12 @@ impl FromStr for SessionStatus {
     }
 }
 
-/// Durable backend conversation identity.
 #[derive(Debug, Clone)]
 pub struct Session {
     pub id: String,
     pub job_id: Option<String>,
     pub chat_id: Option<String>,
     pub backend: String,
-    /// Provider account selected for this conversation. None for unpinned sessions.
     pub account_id: Option<String>,
     pub status: SessionStatus,
     pub parent_session_id: Option<String>,
@@ -86,9 +46,6 @@ pub struct Session {
     pub created_at: i64,
     pub closed_at: Option<i64>,
     pub updated_at: i64,
-    /// Backend conversation ID — Claude session ID or Codex thread ID.
-    /// Set after the backend starts (Claude: prescribed as session.id, Codex: from thread/start response).
-    /// Used for resume; never used to index events.
     pub backend_id: Option<String>,
 }
 

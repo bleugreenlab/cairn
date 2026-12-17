@@ -1,11 +1,8 @@
-//! Action configuration types for reusable action definitions.
-
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// Variable type for template parsing
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum VariableType {
@@ -41,7 +38,6 @@ impl std::str::FromStr for VariableType {
     }
 }
 
-/// A variable extracted from a command template
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateVariable {
@@ -50,7 +46,6 @@ pub struct TemplateVariable {
     required: bool,
 }
 
-/// Action configuration - a reusable action definition
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionConfig {
@@ -69,7 +64,6 @@ pub struct ActionConfig {
     pub tool_description: Option<String>,
 }
 
-/// Input for creating an action config
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateActionConfig {
@@ -82,7 +76,6 @@ pub struct CreateActionConfig {
     pub project_id: Option<String>,
 }
 
-/// Input for updating an action config
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateActionConfig {
@@ -93,18 +86,9 @@ pub struct UpdateActionConfig {
     pub output_schema: Option<serde_json::Value>,
 }
 
-// Regex for parsing template variables: {{name:type}} or {{?name:type}}
 static TEMPLATE_VAR_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{(\?)?([a-zA-Z_][a-zA-Z0-9_]*):([a-zA-Z\[\]]+)\}\}").unwrap());
 
-/// Parse a command template to extract variables.
-///
-/// Template syntax:
-/// - `{{name:type}}` - required variable
-/// - `{{?name:type}}` - optional variable
-/// - Types: string, string[], number, boolean
-///
-/// Example: `gh pr create --title {{title:string}} --body {{?body:string}}`
 pub fn parse_template(template: &str) -> Vec<TemplateVariable> {
     TEMPLATE_VAR_REGEX
         .captures_iter(template)
@@ -123,7 +107,6 @@ pub fn parse_template(template: &str) -> Vec<TemplateVariable> {
         .collect()
 }
 
-/// Generate a JSON Schema from template variables.
 pub fn generate_input_schema(vars: &[TemplateVariable]) -> serde_json::Value {
     let mut properties = serde_json::Map::new();
     let mut required = Vec::new();
@@ -151,10 +134,6 @@ pub fn generate_input_schema(vars: &[TemplateVariable]) -> serde_json::Value {
     })
 }
 
-/// Interpolate a command template with input values.
-///
-/// Replaces `{{name:type}}` and `{{?name:type}}` with actual values.
-/// For arrays, joins with spaces. For optional missing values, removes the placeholder.
 pub fn interpolate_template(template: &str, inputs: &HashMap<String, serde_json::Value>) -> String {
     TEMPLATE_VAR_REGEX
         .replace_all(template, |caps: &regex::Captures| {
@@ -179,10 +158,7 @@ pub fn interpolate_template(template: &str, inputs: &HashMap<String, serde_json:
         .to_string()
 }
 
-/// Escape a string for safe shell usage.
 fn shell_escape(s: &str) -> String {
-    // If the string contains special characters, wrap in single quotes
-    // and escape any single quotes within
     if s.chars()
         .any(|c| c.is_whitespace() || "\"'`$\\!&|;()<>".contains(c))
     {
@@ -192,16 +168,11 @@ fn shell_escape(s: &str) -> String {
     }
 }
 
-/// Action run status
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ActionRunStatus {
     Pending,
     Running,
-    /// The action ran but is holding the DAG open pending external resolution
-    /// (e.g. a `pr` node: the PR is open and awaits merge/close). Drives the
-    /// `NeedsApproval` attention the same way a blocked job does, but without
-    /// being a job. Resolves to `Complete` (or `Failed`) when the wait ends.
     Blocked,
     Complete,
     Failed,
@@ -234,7 +205,6 @@ impl std::str::FromStr for ActionRunStatus {
     }
 }
 
-/// An action run - tracks execution of an action node
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionRun {
@@ -252,10 +222,7 @@ pub struct ActionRun {
     pub completed_at: Option<i64>,
     pub created_at: i64,
     pub parent_job_id: Option<String>,
-    /// Stable URI segment used to address this action node via cairn:// (e.g.
-    /// `pr`). Allocated at insert time, deduped across jobs + action_runs for
-    /// the execution. `None` only for rows that predate the column and could
-    /// not be backfilled.
+    // WHY: None on rows that predate the column and could not be backfilled.
     pub uri_segment: Option<String>,
 }
 

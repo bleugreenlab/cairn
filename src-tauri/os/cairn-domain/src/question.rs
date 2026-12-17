@@ -1,16 +1,11 @@
-//! Question values shared by callback payloads and attention facts, and the
-//! answers a prompt's questions receive.
 use serde::{Deserialize, Serialize};
 
-/// A single option for a question
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionOption {
     pub label: String,
     #[serde(default)]
     pub description: String,
-    /// The asker's recommendation, which an answer form preselects so that
-    /// accepting it is one click. At most one per single-select question.
     #[serde(default, skip_serializing_if = "is_false")]
     pub recommended: bool,
 }
@@ -19,8 +14,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Refuse questions no form can show coherently: a single-select question
-/// recommending more than one option.
 pub fn validate_questions(questions: &[Question]) -> Result<(), String> {
     for (index, question) in questions.iter().enumerate() {
         let recommended = question.options.iter().filter(|o| o.recommended).count();
@@ -34,23 +27,17 @@ pub fn validate_questions(questions: &[Question]) -> Result<(), String> {
     Ok(())
 }
 
-/// A single question to ask the user
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Question {
     pub question: String,
     pub header: Option<String>,
-    /// Empty (or omitted) makes the question free-form: the answer is typed
-    /// text rather than a selection.
     #[serde(default)]
     pub options: Vec<QuestionOption>,
     #[serde(default)]
     pub multi_select: bool,
 }
 
-/// One question's answer, keyed by the question's zero-based index in its
-/// prompt. The rendered answer includes any rationale; explicit selections stay
-/// structured so consumers never have to recover a choice from prose.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnswer {
     pub index: usize,
@@ -59,33 +46,18 @@ pub struct QuestionAnswer {
     pub selections: Vec<String>,
 }
 
-/// Every question in one prompt answered exactly once, sorted by index.
-///
-/// The only constructors validate against the prompt's question count, so a
-/// value of this type cannot hold a missing, duplicate, out-of-range, or empty
-/// answer. It is stored as a JSON array ([`PromptAnswers::to_stored`]) and
-/// shown to people through [`PromptAnswers::render`]; rendered text is never
-/// parsed back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptAnswers {
     question_count: usize,
     answers: Vec<QuestionAnswer>,
 }
 
-/// The condition whose coming true closed a question as moot by itself: the
-/// `ask_conditions` row and its rendered clauses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MootCondition {
     pub id: String,
     pub reason: String,
 }
 
-/// A question resolved without an answer: the operator did the thing outside
-/// Cairn (`handled`), or it no longer needs one (`moot`), by the operator's
-/// hand or by its `moot_when` coming true (`condition`).
-///
-/// Stored in `prompts.response` as an object tagged by `form`, beside the
-/// answer array, so `response IS NULL` still means exactly "unresolved".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "form", rename_all = "snake_case")]
 pub enum Closure {
@@ -122,7 +94,6 @@ impl Closure {
         }
     }
 
-    /// One line a reader sees in place of an answer.
     pub fn render(&self) -> String {
         let head = match self {
             Closure::Handled { .. } => "Handled".to_string(),
@@ -139,8 +110,6 @@ impl Closure {
     }
 }
 
-/// How a question was resolved. Every resolution is recorded in
-/// `prompts.response` and delivered to the asker through one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptResolution {
     Answered(PromptAnswers),
@@ -157,7 +126,6 @@ impl PromptResolution {
         }
     }
 
-    /// `answered`, `handled` or `moot`: the question's state once resolved.
     pub fn form(&self) -> &'static str {
         match self {
             PromptResolution::Answered(_) => "answered",
@@ -180,21 +148,13 @@ impl PromptResolution {
     }
 }
 
-/// A stored `prompts.response` (or claim-ledger answer) as read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoredAnswer {
-    /// The canonical indexed form.
     Answers(PromptAnswers),
-    /// Resolved without an answer: handled or moot.
     Closed(Closure),
-    /// A value written before answers were stored by index: bare text, the
-    /// old `Question N: answer` lines, or a desktop JSON object keyed by
-    /// question text. It is shown verbatim and never reinterpreted, except
-    /// where an unresolved claim from before the change still has to run.
     Legacy(String),
 }
 
-/// `Question 2` for index 1: the numbering people see.
 fn question_label(index: usize) -> String {
     format!("Question {}", index + 1)
 }
@@ -216,9 +176,6 @@ fn excerpt(line: &str) -> String {
 }
 
 impl PromptAnswers {
-    /// Validate `answers` against a prompt of `question_count` questions:
-    /// every index in range, answered once, none missing, none empty. Answer
-    /// text is kept byte-for-byte; `trim` only decides emptiness.
     pub fn new(question_count: usize, mut answers: Vec<QuestionAnswer>) -> Result<Self, String> {
         if question_count == 0 {
             return Err("this prompt has no questions to answer".to_string());
@@ -259,16 +216,6 @@ impl PromptAnswers {
         })
     }
 
-    /// Parse a human-typed answer against a prompt of `question_count`
-    /// questions. This is the only place the `Question N: ` line format is
-    /// read.
-    ///
-    /// With one question the whole text, byte for byte, is the answer, even a
-    /// line that looks like a header. With several, line 1 must begin
-    /// `Question 1: `, and only a line beginning `Question k: ` with `k` the
-    /// next expected number opens the next answer; every other line belongs to
-    /// the answer it follows. Bodies are sliced from the original text, so the
-    /// only bytes dropped are the headers and the newline before each one.
     pub fn parse_typed(question_count: usize, text: &str) -> Result<Self, String> {
         if question_count == 1 {
             return Self::new(
@@ -316,13 +263,10 @@ impl PromptAnswers {
         Self::new(question_count, answers)
     }
 
-    /// The stored encoding: indexed display answers with optional explicit selections.
     pub fn to_stored(&self) -> String {
         serde_json::to_string(&self.answers).expect("question answers always serialize")
     }
 
-    /// Read a stored value back: the canonical array, a [`Closure`] object,
-    /// or anything else as [`StoredAnswer::Legacy`], kept verbatim.
     pub fn decode_stored(stored: &str) -> StoredAnswer {
         if let Some(answers) = serde_json::from_str::<Vec<QuestionAnswer>>(stored)
             .ok()
@@ -336,9 +280,6 @@ impl PromptAnswers {
         }
     }
 
-    /// What a person reads: one answer verbatim, or for several questions a
-    /// `Q{n}. {question}` block per answer with the answer on the next line,
-    /// blocks separated by a blank line.
     pub fn render(&self, questions: &[Question]) -> String {
         if self.question_count == 1 {
             return self.answers[0].answer.clone();
@@ -372,9 +313,6 @@ impl PromptAnswers {
 }
 
 impl StoredAnswer {
-    /// Recover answers that still have to be acted on: the canonical form as
-    /// stored, or a legacy value through the typed-input parser, which is how
-    /// every legacy value was written.
     pub fn into_answers(self, question_count: usize) -> Result<PromptAnswers, String> {
         match self {
             StoredAnswer::Answers(answers) if answers.question_count() == question_count => {
@@ -393,8 +331,6 @@ impl StoredAnswer {
         }
     }
 
-    /// The resolution a stored value records, recovering a legacy answer
-    /// through the typed-input parser as [`StoredAnswer::into_answers`] does.
     pub fn into_resolution(self, question_count: usize) -> Result<PromptResolution, String> {
         match self {
             StoredAnswer::Closed(closure) => Ok(PromptResolution::Closed(closure)),
@@ -404,7 +340,6 @@ impl StoredAnswer {
         }
     }
 
-    /// `answered`, `handled` or `moot`.
     pub fn form(&self) -> &'static str {
         match self {
             StoredAnswer::Closed(closure) => closure.form(),
@@ -412,8 +347,6 @@ impl StoredAnswer {
         }
     }
 
-    /// What a person reads: the canonical form rendered, a closure as its
-    /// line, a legacy value verbatim.
     pub fn render(&self, questions: &[Question]) -> String {
         match self {
             StoredAnswer::Answers(answers) => answers.render(questions),

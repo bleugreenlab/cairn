@@ -1,5 +1,3 @@
-//! Agent configuration types.
-
 use serde::{Deserialize, Serialize};
 
 use super::allotment::AllotmentEntry;
@@ -7,36 +5,22 @@ use super::common::{ModelSelection, RuntimeExtras};
 use super::permissions::{Fence, LegacyOnEscape, LegacySandbox};
 use super::recipe::ConfirmPolicy;
 
-/// Output schema for an agent - either a preset name or custom JSON Schema
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum OutputSchema {
-    /// Preset schema name: "document", "plan", "review", "checklist"
     Preset(String),
-    /// Custom JSON Schema object
     Custom(serde_json::Value),
 }
 
-/// Output schema with optional custom tool name and description.
-/// Bundles the schema definition with metadata for the output tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputSchemaInfo {
-    /// The schema defining the output structure
     pub schema: OutputSchema,
-    /// The artifact's canonical name — the agent writes its output to
-    /// `cairn:~/<artifact_name>`. Taken from the producing node's own output
-    /// schema name (independent of where the field shape is inherited from).
     pub artifact_name: Option<String>,
-    /// Whether the produced artifact auto-confirms or waits for a human. Drives
-    /// the gating language injected into the agent's prompt.
     pub confirm_policy: ConfirmPolicy,
-    /// Custom tool name (e.g., "write_plan", "create_pr") - defaults to "return" if None
     pub tool_name: Option<String>,
-    /// Tool description shown to the agent
     pub description: Option<String>,
 }
 
-/// Agent configuration for API responses
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfig {
@@ -44,34 +28,22 @@ pub struct AgentConfig {
     pub name: String,
     pub description: String,
     pub prompt: String,
-    /// The pools and models this agent selects within; empty means the
-    /// workspace's default allotment.
     #[serde(default)]
     pub models: Vec<AllotmentEntry>,
     pub workspace_id: Option<String>,
     pub project_id: Option<String>,
     pub created_at: i32,
     pub updated_at: i32,
-    /// Skills to inject into the prompt
     pub skills: Option<Vec<String>>,
-    /// Worktree fence behavior for sandbox escapes.
     pub fence: Option<Fence>,
-    /// Optional lucide icon name (kebab-case) giving the agent a compact visual
-    /// identity. `None`/absent means no icon (a `Bot` fallback renders in the UI).
     #[serde(default)]
     pub icon: Option<String>,
-    /// The backend+model this agent's job runs on: its launch pin, or the
-    /// selection stored on the job when it launched. The runtime uses it
-    /// verbatim. `None` for authoring/display configs that never run a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ModelSelection>,
-    /// Backend-specific runtime parameters (effort, thinking) that go with
-    /// `selection`, carried to session start instead of being recomputed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extras: Option<RuntimeExtras>,
 }
 
-/// Input for creating an agent config
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateAgentConfig {
@@ -93,7 +65,6 @@ pub struct CreateAgentConfig {
     pub icon: Option<String>,
 }
 
-/// Input for updating an agent config
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAgentConfig {
@@ -102,9 +73,7 @@ pub struct UpdateAgentConfig {
     pub prompt: Option<String>,
     pub models: Option<Vec<AllotmentEntry>>,
     pub skills: Option<Option<Vec<String>>>,
-    /// New scope: workspace_id = Some("default") for workspace, None for project
     pub workspace_id: Option<Option<String>>,
-    /// New scope: project_id = Some(id) for project, None for workspace
     pub project_id: Option<Option<String>>,
     pub fence: Option<Option<Fence>>,
     pub icon: Option<Option<String>>,

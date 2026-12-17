@@ -1,8 +1,5 @@
-//! Documentation types.
-
 use serde::{Deserialize, Serialize};
 
-/// Represents a documentation file or directory in the repo
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocFile {
@@ -13,7 +10,6 @@ pub struct DocFile {
     pub children: Option<Vec<DocFile>>,
 }
 
-/// Link between a documentation file and an issue
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocReference {
@@ -23,7 +19,6 @@ pub struct DocReference {
     pub created_at: i64,
 }
 
-/// Content of a documentation file
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocContent {

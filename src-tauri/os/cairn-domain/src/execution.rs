@@ -1,29 +1,15 @@
-//! Execution types - instances of recipes running for issues/projects.
-
 use serde::{Deserialize, Serialize};
 
 use crate::{ActionRun, Job};
 
-/// Execution lifecycle status (recomputed from job states, stored for query
-/// efficiency).
-///
-/// The canonical derivation logic is in `transitions::recompute_execution_status`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExecutionStatus {
     #[default]
     Running,
-    /// Filed with unmet `after:` gates and not yet released: no jobs, no
-    /// admission request, no slot. Derived from "has gates AND `released_at` IS
-    /// NULL" exactly as `Running` is derived from "has non-terminal jobs" — a
-    /// held execution has ZERO jobs, so without this the job counts fall
-    /// through to the terminal arms and call it `Complete`.
     Held,
-    /// Fenced before any agent run or action recorded work; not successful completion.
     Superseded,
-    /// Explicitly withdrawn while held, before work started.
     Withdrawn,
-    /// All work was withdrawn before any run or action completed.
     Cancelled,
     Complete,
     Failed,
@@ -61,28 +47,15 @@ impl std::str::FromStr for ExecutionStatus {
     }
 }
 
-/// One `after:` gate: a predicate an execution waits on before it starts.
-///
-/// The row shape, not a rendering. "Never true in practice" is the median case
-/// for some predicates, so `last_outcome` is what lets a census say *which*
-/// state each gate is in rather than only that the execution is waiting — a
-/// gate that is merely quiet is indistinguishable from one that is invisible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionGate {
     pub id: String,
     pub execution_id: String,
-    /// Authored order, so a census renders gates the way their filer wrote them.
     pub seq: i64,
-    /// One canonicalized `TriggerClause`.
     pub predicate_json: String,
-    /// Latched the first time the predicate resolved true; never cleared, so
-    /// release stays a one-way door.
     pub satisfied_at: Option<i64>,
-    /// The most recent resolution: `satisfied` | `refuted` | `no_evidence`.
     pub last_outcome: Option<String>,
-    /// Latched when the predicate became permanently unsatisfiable. Foreclosure
-    /// holds; it does not release or cancel.
     pub foreclosed_at: Option<i64>,
     pub foreclosed_reason: Option<String>,
     pub created_at: i64,
@@ -98,38 +71,24 @@ impl ExecutionGate {
     }
 }
 
-/// Where one gate's evidence stands, in the terms every census uses.
-///
-/// `Foreclosed` outranks the stored `last_outcome`: a gate that can never be
-/// satisfied must say so rather than repeat its last quiet resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateEvidenceState {
-    /// Nothing has borne on the predicate yet — including a gate no sweep has
-    /// resolved at all.
     NoEvidence,
-    /// The fact reached a value that contradicts the predicate.
     Refuted,
-    /// No future event can satisfy the predicate.
     Foreclosed,
-    /// Latched true.
     Satisfied,
 }
 
-/// One gate as a census shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GateCensusEntry {
     pub gate_id: String,
-    /// The predicate in prose, e.g. `check rust-tests passed on cairn://p/cairn/4724`.
     pub predicate: String,
     pub state: GateEvidenceState,
-    /// The evidence-state phrase, e.g. `no verdict yet`, `evidence says no`, or
-    /// `can never be satisfied: <reason>`.
     pub evidence: String,
 }
 
-/// Who released a held execution early, and when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseOverride {
@@ -137,81 +96,41 @@ pub struct ReleaseOverride {
     pub at: Option<i64>,
 }
 
-/// An execution's `after:` gates, rendered for display.
-///
-/// Produced by exactly one renderer — `cairn-core`'s
-/// `execution::gates::census` — and carried on DTOs, so no surface (Rust
-/// resource or React view) turns a predicate into words on its own. Two
-/// renderers would drift, and a held execution that reads differently in two
-/// places is half as visible as one that reads the same everywhere.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionGateCensus {
-    /// Waiting to start: gated, not yet released, and still live — exactly the
-    /// set the gate sweep would release. Only these are held.
     pub held: bool,
-    /// Present when the execution is gated and unreleased but can never start:
-    /// why, e.g. `superseded by exec 3` or `cairn/4724 merged`. Such an
-    /// execution is not held, and no surface may show it as waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wont_start: Option<String>,
-    /// The authored-gate evidence summary, or the recorded release.
     pub summary: String,
-    /// Every gate in authored order, satisfied ones included.
     pub gates: Vec<GateCensusEntry>,
-    /// Present only when someone released this execution without waiting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_override: Option<ReleaseOverride>,
-    /// When the gate sweep last evaluated this held execution, in unix
-    /// seconds. Process-local: stamped only by the operator's surfaces, and
-    /// absent after a restart until the first pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluated_at: Option<i64>,
 }
 
-/// A gated, unreleased execution as an issue-level surface lists it: waiting
-/// to start when `census.held`, never starting when `census.wont_start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldExecution {
     pub execution_id: String,
     pub seq: Option<i64>,
-    /// The line every text surface prints for it: `exec N — <summary>`.
     pub line: String,
     pub census: ExecutionGateCensus,
 }
 
-/// Whether an execution owns its issue's current attempt.
-///
-/// Deliberately separate from [`ExecutionStatus`], which answers "how did this
-/// attempt turn out" and is RECOMPUTED from job states. Lifecycle answers "does
-/// this attempt own the issue" and is written only by the two supersession
-/// operations in `execution::canonical`; nothing derives it. Sharing one column
-/// is exactly how cairn/4658's superseded execution came back reading `running`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExecutionLifecycle {
-    /// Owns the issue's current attempt. At most one per issue, enforced by a
-    /// partial unique index.
     #[default]
     Canonical,
-    /// Fenced: no turn starts, no tool effect lands, no durable output.
     Superseded,
-    /// A declared alternative. Runs freely, never claims to be the issue's
-    /// implementation, and is never fenced by a successor.
     Parallel,
-    /// Filed HELD as the issue's next attempt, and not yet released. It stays
-    /// out of the canonical slot while it waits, so filing it fences nothing:
-    /// release takes the attempt, superseding whatever owns it AT THAT MOMENT,
-    /// in the same transaction that mints its jobs. "Re-run after X merges"
-    /// must not stop the run that is still going.
     Pending,
-    /// Explicitly withdrawn before release. Permanently refuses turns and effects.
     Withdrawn,
 }
 
 impl ExecutionLifecycle {
-    /// Whether this lifecycle refuses turns and effects.
     pub fn is_fenced(self) -> bool {
         matches!(
             self,
@@ -247,29 +166,12 @@ impl std::str::FromStr for ExecutionLifecycle {
     }
 }
 
-/// Resolver key stored on the execution record. Captures the initiating user
-/// so auto-started DAG jobs and cold resumes can re-resolve credentials from
-/// the local identity store.
-///
-/// Not identity persistence — just a `(sub, org_id)` key.
-///
-/// Note: the `executions.initiator_auth_mode` column that once backed a removed
-/// `auth_mode` field is intentionally left dormant (nullable, unwritten) rather
-/// than dropped. `executions` is a ProjectScoped synced replica table, and
-/// dropping a column from one is forbidden by sync-safety canon (see the
-/// `shared_tail_jobs_child_base` precedent in cairn-core's migrations).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Initiator {
-    /// JWT `sub` claim — the user who initiated this execution.
     pub sub: String,
-    /// Organization ID (empty string for personal accounts).
     pub org_id: String,
 }
 
-/// An execution - an instance of a recipe running for an issue or project.
-///
-/// The relationship is like model:series - the recipe is the template,
-/// executions are instances that follow it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Execution {
@@ -280,52 +182,26 @@ pub struct Execution {
     pub status: ExecutionStatus,
     pub started_at: i64,
     pub completed_at: Option<i64>,
-    /// 1-indexed sequence number within an issue (1, 2, 3...).
-    /// None for executions not associated with an issue.
     pub seq: Option<i32>,
-    /// Resolver key for the user who initiated this execution.
-    /// Used to re-resolve credentials for auto-started DAG jobs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initiator: Option<Initiator>,
-    /// How this execution was triggered (manual, schedule, job_ended, skill_called).
     pub triggered_by: TriggerType,
-    /// Stable per-machine device id that OWNS this execution (CAIRN-2629). Only
-    /// the owning machine claims and runs its jobs; the UI shows it as the runner
-    /// and renders "waiting for <device>" when it is a peer. `None` for legacy
-    /// executions, which the ownership guard treats as "anyone may run".
     pub runner_device_id: Option<String>,
-    /// Whether this execution owns its issue's current attempt (CAIRN-4665).
-    /// Written only by `execution::canonical`; never recomputed.
     #[serde(default)]
     pub lifecycle: ExecutionLifecycle,
-    /// When this execution's `after:` gates released it. `None` while held.
-    /// Together with "has at least one gate" this is the whole held predicate,
-    /// and the guarded transition on it is the exactly-once release primitive.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub released_at: Option<i64>,
-    /// Set only on a manual early release: `{principal, at}`. Its presence is
-    /// what distinguishes "the predicates came true" from "someone decided not
-    /// to wait".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_override_json: Option<String>,
-    /// The rendered gate census, for an execution filed with `after:` gates.
-    /// Hydrated by `cairn-core` at the read boundary; `None` both for an
-    /// ungated execution and for one read below that boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_census: Option<ExecutionGateCensus>,
 }
 
-/// What a condition evaluation did.
-///
-/// Stored as free text in `condition_evaluations.outcome` with no CHECK, so a
-/// new outcome is a new variant here rather than a table rebuild.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConditionOutcome {
-    /// Routed to a port; downstream edges on that port may fire.
     #[default]
     Routed,
-    /// Routed nowhere. The node stays parked until it is re-evaluated.
     Blocked,
 }
 
@@ -356,7 +232,6 @@ impl std::str::FromStr for ConditionOutcome {
     }
 }
 
-/// A condition evaluation - result of evaluating a condition node during execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConditionEvaluation {
@@ -364,14 +239,12 @@ pub struct ConditionEvaluation {
     pub execution_id: String,
     pub recipe_node_id: String,
     pub outcome: ConditionOutcome,
-    /// The port that fired. `None` unless `outcome` is `Routed`.
     pub result_port: Option<String>,
     pub raw_result: Option<String>,
     pub error_message: Option<String>,
     pub evaluated_at: i64,
 }
 
-/// Trigger type for executions
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerType {
@@ -408,7 +281,6 @@ impl std::str::FromStr for TriggerType {
     }
 }
 
-/// Execution list item for the Executions view
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionListItem {
@@ -424,20 +296,14 @@ pub struct ExecutionListItem {
     pub completed_at: Option<i64>,
     pub jobs_total: i64,
     pub jobs_complete: i64,
-    /// 1-indexed sequence number within an issue (1, 2, 3...).
-    /// None for executions not associated with an issue.
     pub seq: Option<i32>,
-    /// Owning machine's device id (CAIRN-2629); drives the owner/waiting badge.
     pub runner_device_id: Option<String>,
-    /// Canonical/superseded/parallel standing (CAIRN-4665).
     #[serde(default)]
     pub lifecycle: ExecutionLifecycle,
-    /// See [`Execution::gate_census`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_census: Option<ExecutionGateCensus>,
 }
 
-/// A lightweight execution record for the triggered-execution indicator on job rows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggeredExecution {
@@ -447,12 +313,10 @@ pub struct TriggeredExecution {
     pub triggered_by: TriggerType,
     pub started_at: i64,
     pub completed_at: Option<i64>,
-    /// See [`Execution::gate_census`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_census: Option<ExecutionGateCensus>,
 }
 
-/// Filters for listing executions
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionFilters {
@@ -461,7 +325,6 @@ pub struct ExecutionFilters {
     pub project_id: Option<String>,
 }
 
-/// Paginated result for executions
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionListResult {
@@ -470,7 +333,6 @@ pub struct ExecutionListResult {
     pub has_more: bool,
 }
 
-/// Full execution detail with related data
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionDetail {
@@ -483,8 +345,6 @@ pub struct ExecutionDetail {
     pub project_name: Option<String>,
     pub jobs: Vec<Job>,
     pub action_runs: Vec<ActionRun>,
-    /// The `after:` gates this execution was filed with, in authored order.
-    /// Empty for every execution filed without them.
     pub gates: Vec<ExecutionGate>,
 }
 
@@ -496,9 +356,6 @@ mod tests {
         assert!(lifecycle.is_fenced());
     }
 
-    // =========================================================================
-    // TriggerType tests
-    // =========================================================================
     use super::TriggerType;
 
     #[test]
