@@ -342,7 +342,13 @@ mod tests {
         let question = prompt
             .find("`cairn:~/questions` append")
             .expect("the question");
-        assert!(request < question, "a run request is the first move");
+        let direct = prompt
+            .find("if your own `run` would run the command, Cairn runs it directly")
+            .expect("requests that need no approval run directly");
+        assert!(
+            request < direct && direct < question,
+            "a run request is the first move"
+        );
         assert!(prompt.contains("Never write the operator a list of shell commands"));
     }
 

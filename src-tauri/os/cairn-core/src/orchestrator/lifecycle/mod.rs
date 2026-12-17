@@ -185,6 +185,8 @@ mod dead_air_tests;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod handoff_followup_tests;
 #[cfg(test)]
+mod operator_command_handoff_tests;
+#[cfg(test)]
 mod watchdog_recovery_tests;
 
 /// CAIRN-3104: the decide-and-record half of the crashed-resume digest-reseed

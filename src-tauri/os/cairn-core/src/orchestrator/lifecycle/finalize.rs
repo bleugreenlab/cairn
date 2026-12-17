@@ -433,6 +433,13 @@ pub(super) fn run_turn_end_tail(orch: &Orchestrator, order: &TailOrder) -> TailR
                 settle_missing_handoff(orch, job_id, run_id)
             });
         }
+        if tail_may_run(&mut tail, orch, job_id, turn_id, "operator_command_nudge") {
+            tail.fallible_step(orch, "operator_command_nudge", || {
+                turn_id.is_none_or(|turn_id| {
+                    settle_operator_command_nudge(orch, job_id, run_id, turn_id)
+                })
+            });
+        }
         if tail.pending("goal_reconcile") {
             // The head check and the goal request share launch authority, so a
             // warm delivery (which lifts a paused goal under the same lock)
@@ -824,6 +831,34 @@ fn settle_missing_return(orch: &Orchestrator, job_id: &str, run_id: &str) -> boo
         }
     }
     true
+}
+
+fn settle_operator_command_nudge(
+    orch: &Orchestrator,
+    job_id: &str,
+    run_id: &str,
+    turn_id: &str,
+) -> bool {
+    use crate::execution::operator_command_handoff::{
+        settle_operator_command_handoff, CommandHandoff,
+    };
+
+    match settle_operator_command_handoff(orch, job_id, run_id, turn_id) {
+        Ok(CommandHandoff::Nudged) => {
+            log::info!("Queued operator command nudge for job {job_id}, turn {turn_id}");
+            let _ = orch.services.emitter.emit(
+                "db-change",
+                serde_json::json!({"table": "messages", "action": "insert"}),
+            );
+            orch.notifier.emit_change("attention_pushes");
+            true
+        }
+        Ok(CommandHandoff::NotApplicable) => true,
+        Err(error) => {
+            log::warn!("Failed to settle operator command nudge for turn {turn_id}: {error}");
+            false
+        }
+    }
 }
 
 /// A recipe node owes its declared terminal artifact: settle a turn end that

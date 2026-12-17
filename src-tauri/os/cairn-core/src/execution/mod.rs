@@ -57,6 +57,7 @@ pub(crate) mod lint_baseline;
 pub mod main_incidents_store;
 pub mod missing_output;
 pub mod model_selection;
+pub(crate) mod operator_command_handoff;
 pub mod operator_compact;
 pub mod pacing;
 pub mod placement;

@@ -677,6 +677,7 @@ async fn a_slow_tail_is_recorded_with_every_step() {
         "recompute",
         "missing_return",
         "missing_handoff",
+        "operator_command_nudge",
         "goal_reconcile",
         "idle_flush",
         "parent_resume",
