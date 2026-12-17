@@ -1,13 +1,3 @@
-//! macOS sandbox: Seatbelt SBPL profile generation + `sandbox-exec` wrapping.
-//!
-//! The profile uses last-matching-rule-wins semantics to express:
-//!   - allow everything by default (so the toolchain's broad reads/execs work),
-//!   - deny all filesystem writes,
-//!   - re-allow writes under the worktree, the spawn's `$TMPDIR`, toolchain
-//!     caches, the account's own temp directory, granted crossings, /dev,
-//!   - deny reads of the sensitive denylist,
-//!   - and, last, the operator credential and rebuild-state floor, which nothing re-allows.
-
 use super::{
     escape_sbpl, Confinement, NestedSandboxWriteProbe, OperatorCredentialFloor, SandboxPolicy,
 };
@@ -23,15 +13,11 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The account's own temp directory, `confstr(_CS_DARWIN_USER_TEMP_DIR)`, or
-/// `None` when the system cannot name one. See [`crate::account_temp_grant`].
 pub(crate) fn darwin_user_temp_dir() -> Option<PathBuf> {
     const CS_DARWIN_USER_TEMP_DIR: libc::c_int = 65537;
     darwin_user_dir(CS_DARWIN_USER_TEMP_DIR)
 }
 
-/// Resolve the existing system cache parent before appending the possibly
-/// absent Metal leaf: Seatbelt matches canonical paths, not `/var` aliases.
 pub(crate) fn darwin_user_metal_cache_dir() -> Option<PathBuf> {
     const CS_DARWIN_USER_CACHE_DIR: libc::c_int = 65538;
     metal_cache_leaf(&darwin_user_dir(CS_DARWIN_USER_CACHE_DIR)?)
@@ -43,7 +29,6 @@ fn metal_cache_leaf(parent: &Path) -> Option<PathBuf> {
 
 fn darwin_user_dir(name: libc::c_int) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt as _;
-    // <unistd.h>; not exported by the libc crate.
     extern "C" {
         fn confstr(name: libc::c_int, buf: *mut libc::c_char, len: libc::size_t) -> libc::size_t;
     }
@@ -63,23 +48,10 @@ pub(crate) fn current_process_is_confined() -> bool {
     process_confinement().unwrap_or(true)
 }
 
-/// Whether this process runs under an inherited profile, or `None` when the
-/// question could not be asked because `sandbox-exec` did not launch.
-///
-/// A profile cannot be removed from a running process, so the answer holds for
-/// the life of the process and is measured once.
 pub(crate) fn process_confinement() -> Option<bool> {
     static CONFINED: OnceLock<Option<bool>> = OnceLock::new();
     *CONFINED.get_or_init(|| {
-        // Seatbelt profiles are inherited and cannot be replaced. Applying an
-        // allow-default profile in a disposable child therefore succeeds only
-        // when the parent is unconfined; a child of a sandboxed process exits
-        // because sandbox_apply is not permitted.
-        //
-        // Do not use the private sandbox_check API here. On current macOS it
-        // reports the platform's baseline policy as well as an inherited
-        // process profile: even an ordinary shell receives "denied" for a
-        // file-create query it can perform successfully.
+        // WHY: sandbox_check reports the platform baseline as denied even for writes a shell can make, so it cannot tell whether a profile is inherited.
         Command::new("/usr/bin/sandbox-exec")
             .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
             .stdin(Stdio::null())
@@ -91,12 +63,6 @@ pub(crate) fn process_confinement() -> Option<bool> {
     })
 }
 
-/// Spawn a command exactly as a spawn under `outer` is wrapped, and inside it
-/// apply a nested profile exactly as a fenced agent command is wrapped, then
-/// attempt a write that nested profile permits.
-///
-/// That is what a sandbox test running under `outer` does, so this measures
-/// the workload's own path rather than this process's.
 pub(crate) fn probe_nested_sandbox_write_under(outer: &Confinement) -> NestedSandboxWriteProbe {
     let outcome = tempfile::tempdir().map(|dir| {
         let root = dir
@@ -148,8 +114,6 @@ pub(crate) fn probe_nested_sandbox_write_under(outer: &Confinement) -> NestedSan
     })
 }
 
-/// Generate the SBPL profile string for a policy, closed by the operator
-/// credential boundary `floor` describes.
 pub(crate) fn sbpl_profile(policy: &SandboxPolicy, floor: &OperatorCredentialFloor) -> String {
     sbpl_profile_with_metal_leaf(policy, floor, crate::account_metal_cache_grant().as_deref())
 }
@@ -163,15 +127,9 @@ fn sbpl_profile_with_metal_leaf(
     let mut out = String::new();
     out.push_str("(version 1)\n");
     out.push_str("(allow default)\n");
-    // Every fence deny carries the spawn's tag into the violation log, which is
-    // how a denial made by any descendant is found again (see `ViolationTag`).
     let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
-    // Confine writes: deny everything, then re-allow the writable set.
     out.push_str(&format!("(deny file-write* (subpath \"/\") {report})\n"));
-    // A probe a toolchain tolerates is refused as before, but untagged, so it
-    // never becomes the spawn's denial evidence. Each quiet rule restates part
-    // of the reported deny just above it and sits before every allow, so every
-    // allow still wins exactly as before.
+    // WHY: a quiet deny must precede every allow, so each allow wins over it exactly as it wins over the reported deny.
     let quiet = match &policy.reach.reads {
         crate::ReadScope::Withholding { quiet, .. } => quiet.as_slice(),
         _ => &[],
@@ -204,12 +162,8 @@ fn sbpl_profile_with_metal_leaf(
     }
 
     let mut writable: Vec<PathBuf> = policy.writable_paths();
-    // /dev is I/O plumbing (tty, null, fd) and must stay writable.
     writable.push(PathBuf::from("/dev"));
 
-    // Combine concrete subpath grants with any regex grants (service sandboxes
-    // express cross-worktree scopes like `{worktrees}/**/target/**` as regexes
-    // because the matching dirs do not all exist at profile-build time).
     let writable_rules = join_rules(
         &subpath_rules(&writable),
         &regex_rules(&policy.writable_regex),
@@ -220,19 +174,11 @@ fn sbpl_profile_with_metal_leaf(
 
     match &policy.reach.reads {
         crate::ReadScope::Broad => {
-            // Hard-deny reads of the sensitive denylist.
             let deny_rules = subpath_rules(&policy.deny_read);
             if !deny_rules.is_empty() {
                 out.push_str(&format!("(deny file-read* {deny_rules} {report})\n"));
             }
 
-            // Re-allow reads of the readable set LAST (last-match-wins) so a
-            // denylist entry (e.g. a user-configured one covering a prefix of
-            // the worktree) can never block the agent from reading its own
-            // source. The readable set keeps the worktree even for a
-            // read-only-checkout policy, whose writable set drops it — so a
-            // non-worktree live checkout stays readable while its writes are
-            // denied. Regex write scopes are re-allowed for reads too.
             let mut readable: Vec<PathBuf> = policy.readable_paths();
             readable.push(PathBuf::from("/dev"));
             let read_allow_rules = join_rules(
@@ -244,11 +190,7 @@ fn sbpl_profile_with_metal_leaf(
             }
         }
         crate::ReadScope::Allowlist { roots } => {
-            // Closed by default; metadata stays visible so the loader can
-            // resolve paths, and the root node itself is readable because
-            // bun opens `/` at startup and aborts when refused (measured by
-            // `bun_starts_under_the_isolated_profile_live`). It shows the
-            // names of the top-level directories and nothing in them.
+            // WHY: bun opens / at startup and aborts when refused, so the root node stays readable while its children stay closed.
             out.push_str(&format!("(deny file-read* (subpath \"/\") {report})\n"));
             out.push_str("(allow file-read-metadata)\n");
             out.push_str("(allow file-read* (literal \"/\"))\n");
@@ -270,9 +212,6 @@ fn sbpl_profile_with_metal_leaf(
                 "(deny file-read* {} {report})\n",
                 subpath_rules(withheld)
             ));
-            // Only a subtree that resolves beneath a withheld root is quieted
-            // for reads: anywhere else the policy allows its reads, and a
-            // quiet deny would close them.
             let roots: Vec<PathBuf> = withheld
                 .iter()
                 .map(|root| canonicalize_best_effort(root))
@@ -293,17 +232,10 @@ fn sbpl_profile_with_metal_leaf(
                     subpath_rules(&quiet_reads)
                 ));
             }
-            // Metadata stays visible everywhere, as the page-call profile
-            // keeps it: a tool walking up for a config file must hear "not
-            // found", not "not permitted" (bun install aborts on the second),
-            // and rustup's proxies stat their way down to the toolchain. What
-            // a file holds stays withheld.
             out.push_str("(allow file-read-metadata)\n");
             let mut readable: Vec<PathBuf> = carved.clone();
             readable.extend(policy.writable_paths());
-            // The directories inside a listable root that lead down to an
-            // opened path can be listed (names only): bun reads its working
-            // directory's ancestors.
+            // WHY: bun reads its working directory's ancestors, so each directory down to an opened path stays listable by name.
             let ancestors = withheld_ancestors(&readable, listable);
             if !ancestors.is_empty() {
                 out.push_str(&format!("(allow file-read* {ancestors})\n"));
@@ -317,11 +249,6 @@ fn sbpl_profile_with_metal_leaf(
     }
 
     if let crate::NetworkScope::Loopback { ports } = &policy.reach.network {
-        // Loopback on the preview's own ports: it binds and accepts there,
-        // and dials only itself or a sibling preview process. Nothing else,
-        // so no host, no other loopback server (the operator's runner
-        // included), no unix socket and no Mach service: the keychain is a
-        // Mach service.
         out.push_str(&format!("(deny network* {report})\n"));
         for port in ports {
             out.push_str(&format!(
@@ -332,27 +259,16 @@ fn sbpl_profile_with_metal_leaf(
             ));
         }
         out.push_str(&format!("(deny mach-lookup {report})\n"));
-        // One Mach service back: the network configuration daemon, which
-        // serves interfaces, DNS and proxy settings and holds no credential.
-        // Every reqwest client asks it for the system proxy at build, and
-        // the SystemConfiguration binding panics when the store is refused,
-        // so without it the preview runner cannot start. The keychain
-        // (securityd) and every other service stay refused.
         out.push_str(
             "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n",
         );
     }
 
     if let crate::NetworkScope::RelayOnly { port } = policy.reach.network {
-        // One socket: a TCP connection to the executor's relay. Every other
-        // socket, unix ones included, and every Mach service lookup is refused,
-        // which is what keeps the runner's loopback API out of reach.
         out.push_str(&format!("(deny network* {report})\n"));
         out.push_str(&format!(
             "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
         ));
-        // Executor control endpoints are opened individually, never by their
-        // parent directory: other sockets remain outside the network grant.
         for socket in &policy.control_sockets {
             out.push_str(&format!(
                 "(allow network-outbound (remote unix-socket (path-literal \"{}\")))\n",
@@ -362,24 +278,7 @@ fn sbpl_profile_with_metal_leaf(
         out.push_str(&format!("(deny mach-lookup {report})\n"));
     }
 
-    // A page-call batch shares its uid with every other batch and resident on
-    // the machine, and each of those carries its own relay capability in its
-    // environment. `(allow default)` leaves the process table open, so the
-    // page-call profile refuses `process-info*` (`proc_pidinfo` and friends)
-    // and `signal` against every process but the batch's own. The filter is
-    // `(require-not (target self))` because `(target others)` matches nothing:
-    // under it a sibling is still signalled and still inspected. One cost is
-    // that a batch cannot signal its own children, which a page call never
-    // needs, because it is stopped from outside. Scoped to the allow-list read
-    // shape, which is the page-call policy and nothing else, so an ordinary
-    // batch still finds and stops its own dev server with `pgrep` and `kill`.
-    //
-    // No rule here closes `KERN_PROCARGS2`/`KERN_PROCARGS`, which return a
-    // same-uid process's whole argument and environment block: Seatbelt does
-    // not gate them, under `(deny sysctl-read)` or even `(deny default)`, so a
-    // sysctl rule would only claim a closure it does not make. The page-call
-    // probe's process-table crossing measures that read on every machine and
-    // refuses page calls wherever it leaks.
+    // WHY: Seatbelt's (target others) matches nothing, so the filter is (require-not (target self)).
     if matches!(policy.reach.reads, crate::ReadScope::Allowlist { .. }) {
         out.push_str(&format!(
             "(deny process-info* (require-not (target self)) {report})\n"
@@ -389,9 +288,6 @@ fn sbpl_profile_with_metal_leaf(
         ));
     }
 
-    // The operator's signed-in logins go after every read and write allow
-    // above, so no worktree, readable extra, or approved crossing can reopen
-    // them. They carry the spawn's tag, so the denial is recovered and named.
     if let Some(home) = floor.os_home() {
         let withheld: Vec<PathBuf> = policy
             .withheld_login_paths(home)
@@ -406,14 +302,12 @@ fn sbpl_profile_with_metal_leaf(
         }
     }
 
-    // The operator credential boundary goes after every allow above, so no
-    // worktree, grant, or read re-allow can reopen it.
+    // WHY: Seatbelt applies the last matching rule, so the floor must follow every allow or a grant can reopen it.
     out.push_str(&floor.sbpl_rules());
 
     out
 }
 
-/// Join two space-separated SBPL clause runs, dropping empties.
 fn join_rules(a: &str, b: &str) -> String {
     match (a.is_empty(), b.is_empty()) {
         (true, true) => String::new(),
@@ -423,9 +317,6 @@ fn join_rules(a: &str, b: &str) -> String {
     }
 }
 
-/// Build a space-joined run of `(regex #"...")` clauses. The patterns are
-/// already anchored regex strings (see `super::glob_to_regex`); only the SBPL
-/// string delimiter `"` is escaped — backslashes are intentional regex escapes.
 fn regex_rules(patterns: &[String]) -> String {
     let mut seen: Vec<String> = Vec::new();
     for p in patterns {
@@ -438,10 +329,6 @@ fn regex_rules(patterns: &[String]) -> String {
     seen.join(" ")
 }
 
-/// Rewrite argv to run under `sandbox-exec` with the generated profile.
-///
-/// A spawn whose denials will be read back holds a [`ViolationLease`] from
-/// before it spawns (see [`detect_violation`]); wrapping starts nothing.
 pub(crate) fn wrap_argv(
     program: &str,
     args: &[String],
@@ -454,7 +341,6 @@ pub(crate) fn wrap_argv(
     )
 }
 
-/// Rewrite argv to run under an already-generated SBPL profile.
 pub(crate) fn wrap_argv_with_profile(
     program: &str,
     args: &[String],
@@ -465,15 +351,9 @@ pub(crate) fn wrap_argv_with_profile(
     ("/usr/bin/sandbox-exec".to_string(), wrapped)
 }
 
-/// Build a space-joined run of `(subpath "...")` clauses for canonicalized
-/// paths, each literal escaped for SBPL. A path that does not exist yet still
-/// gets a clause: the rule is inert until something appears there, and emitting
-/// it is what lets a confined process create a path the policy has granted.
 fn subpath_rules_with_metal_leaf(paths: &[PathBuf], metal_leaf: Option<&Path>) -> String {
     let mut seen: Vec<String> = Vec::new();
     for p in paths {
-        // The system cache parent was canonicalized before appending this
-        // exact leaf. Following a leaf symlink would authorize its destination.
         let canonical = if metal_leaf == Some(p.as_path()) {
             p.clone()
         } else {
@@ -488,8 +368,6 @@ fn subpath_rules_with_metal_leaf(paths: &[PathBuf], metal_leaf: Option<&Path>) -
     seen.join(" ")
 }
 
-/// `(literal ...)` clauses for each path, canonicalized as `subpath_rules`
-/// canonicalizes, each once.
 fn literal_rules(paths: &[PathBuf]) -> String {
     let mut seen: Vec<String> = Vec::new();
     for path in paths {
@@ -504,8 +382,6 @@ fn literal_rules(paths: &[PathBuf]) -> String {
     seen.join(" ")
 }
 
-/// `(literal ...)` clauses for every directory strictly between a withheld root
-/// (inclusive) and a path opened beneath it, each once.
 fn withheld_ancestors(opened: &[PathBuf], withheld: &[PathBuf]) -> String {
     let roots: Vec<PathBuf> = withheld
         .iter()
@@ -527,34 +403,16 @@ fn withheld_ancestors(opened: &[PathBuf], withheld: &[PathBuf]) -> String {
     seen.join(" ")
 }
 
-/// Canonicalize a path if it exists; otherwise return it unchanged. SBPL
-/// `subpath` matches the literal prefix, so a stable absolute path is what
-/// matters — canonicalization mainly resolves macOS `/tmp` → `/private/tmp`
-/// and `/var` → `/private/var` symlinks so the rule matches the real path the
-/// kernel reports.
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// A sandbox violation recovered from the unified log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxViolation {
     pub(crate) operation: String,
     pub(crate) path: PathBuf,
 }
 
-/// Recover the denied path for a violation that carries `tag`, made since
-/// `since`. Best-effort: `None` when no violation stream is running or none
-/// arrives in time (the caller then falls back to a command-scoped denial).
-///
-/// The kernel logs a violation as process 0, naming the process that made the
-/// denied call only inside the message, so the spawned pid cannot select it;
-/// the tag the spawn's profile attached to its deny rules does. `since` keeps
-/// apart spawns that share one policy, and so one tag.
-///
-/// A stream started now could not have seen the denial, so only one already
-/// running is asked: the caller holds a [`ViolationLease`] from before the
-/// spawn until this returns.
 pub(crate) fn detect_violation(
     tag: &crate::ViolationTag,
     since: SystemTime,
@@ -563,10 +421,6 @@ pub(crate) fn detect_violation(
     stream.await_tagged(tag.as_str(), since, VIOLATION_ARRIVAL_WAIT)
 }
 
-/// Every distinct violation carrying `tag` made since `since`, waiting as
-/// [`detect_violation`] does for the first and then [`VIOLATION_SETTLE`] for
-/// the rest. Empty when no violation stream is running or none arrives in
-/// time.
 pub(crate) fn detect_violations(
     tag: &crate::ViolationTag,
     since: SystemTime,
@@ -584,46 +438,12 @@ pub(crate) fn detect_violations(
         .unwrap_or_default()
 }
 
-/// How long the rest of an attempt's violations are waited for once its first
-/// has arrived. The kernel logs each denial as its own entry, so a later one
-/// can land just after the first; the answer to the whole attempt depends on
-/// all of them.
 const VIOLATION_SETTLE: Duration = Duration::from_millis(250);
 
-/// How long a denial waits for its violation to arrive on the stream. The
-/// kernel's entry normally lands well inside this; waiting is paid only by a
-/// failed command whose output already reads as a permission denial.
 const VIOLATION_ARRIVAL_WAIT: Duration = Duration::from_millis(1500);
 
-/// What the kernel's Seatbelt extension is logged as sending from.
 const KERNEL_SANDBOX_SENDER: &str = "/Sandbox";
 
-/// A command that runs `argv` and stops it when this process exits, or when
-/// the wrapper is sent SIGTERM.
-///
-/// macOS has no parent-death signal, so a long-lived child such as `log stream`
-/// would outlive this process until its next matching entry. The wrapper ties
-/// it to this process's lifetime instead: a background reader blocks on the
-/// wrapper's stdin, which the caller must keep open and never write, and kills
-/// the command when that pipe closes. The command's stdout and stderr are the
-/// wrapper's, so a command that exits on its own still closes the caller's end
-/// and a refusal it prints reaches the caller; the killer's own output goes to
-/// /dev/null.
-///
-/// The pipe closes only when every copy of its write end does, and std makes
-/// a pipe on macOS with `pipe` then `FD_CLOEXEC` in two steps, so a process
-/// another thread spawns between them inherits one. A caller stopping the
-/// command on purpose therefore signals the wrapper as well: its TERM trap
-/// kills the command and the reader, so nothing waits on the pipe. Whichever
-/// way the command ends, the reader goes with it.
-///
-/// When the command is `sudo`, the kill lands on sudo, because the root `log`
-/// beneath it is not this account's to signal, and sudo relays it. sudo drops
-/// a signal sent from a process group that sudo or its command leads, so a
-/// command cannot kill itself through it (`exec_nopty.c`, sudo 1.9.17). The
-/// killer is in neither: without job control the wrapper starts the command in
-/// the caller's own group, which sudo does not lead. Starting the command with
-/// `set -m` or in a group of its own would make the kill silently inert.
 fn tied_to_this_process(argv: &[&str]) -> Command {
     const WRAPPER: &str = r#"exec 3<&0
 "$@" </dev/null &
@@ -641,7 +461,6 @@ kill "$k" 2>/dev/null"#;
     command
 }
 
-/// How this account reaches `log stream`.
 fn stream_access() -> ViolationStreamAccess {
     if account_is_admin() {
         ViolationStreamAccess::Admin
@@ -650,16 +469,7 @@ fn stream_access() -> ViolationStreamAccess {
     }
 }
 
-/// Whether this process's effective user is in `admin`, as the directory
-/// service answers now.
-///
-/// Not this process's own group list: the kernel fixes that when the process
-/// tree's login began, so an account taken out of `admin` keeps it in every
-/// process a running daemon starts, while `log` asks the directory service and
-/// refuses. Membership that cannot be read counts as not admin, and the sudo
-/// path then either works or says why it did not.
 fn account_is_admin() -> bool {
-    // <membership.h>, in libSystem.
     extern "C" {
         fn mbr_uid_to_uuid(uid: libc::uid_t, uu: *mut u8) -> libc::c_int;
         fn mbr_gid_to_uuid(gid: libc::gid_t, uu: *mut u8) -> libc::c_int;
@@ -701,13 +511,6 @@ fn group_id(name: &std::ffi::CStr) -> Option<libc::gid_t> {
     }
 }
 
-/// Why the violation stream did not start, in words an operator can act on.
-///
-/// A non-admin account's stream is refused in two places that need different
-/// remedies. Inside a Seatbelt profile the kernel refuses sudo's setuid exec
-/// before any rule is consulted (`sh` reports `Operation not permitted` and
-/// exits 126), and no rule can fix that; outside one, sudo itself refuses a
-/// command no installed rule names, which the operator's setup script fixes.
 fn refusal_reason(
     access: ViolationStreamAccess,
     spawned: &str,
@@ -750,40 +553,22 @@ fn refusal_reason(
     }
 }
 
-/// One `log stream` of tagged kernel Seatbelt violations.
-///
-/// A stream rather than a `log show` query afterwards: the persisted log does
-/// not hold these entries. Asked for a spawn's denials moments later, `log
-/// show` returns nothing, top-level process or descendant alike, while a live
-/// stream receives them as the kernel emits them. So a stream must already be
-/// running when a denial is made; [`Watchers`] decides when one runs.
 pub(crate) struct ViolationStream {
     seen: Mutex<Seen>,
     arrived: Condvar,
     alive: AtomicBool,
     access: ViolationStreamAccess,
-    /// The command line, for a person reading what recovered a denial.
     spawned: String,
-    /// The wrapper, until the reader reaps it. [`Self::stop`] signals it only
-    /// while it is held here unreaped, so its pid cannot name another process.
     wrapper: Mutex<Option<std::process::Child>>,
-    /// Held, never written. Closing it, on [`Self::stop`] or when this process
-    /// exits, makes the wrapper in [`tied_to_this_process`] stop `log stream`.
     lifeline: Mutex<Option<std::process::ChildStdin>>,
 }
 
 #[derive(Default)]
 struct Seen {
     violations: VecDeque<(SystemTime, String, SandboxViolation)>,
-    /// Inventory fixtures must not mistake a truncated buffer for no denials.
     #[cfg(test)]
     violation_evictions: u64,
-    /// Every tagged kernel denial as `operation target`, path or not (a
-    /// `mach-lookup` names a service). For telling a person what a profile
-    /// refused; never a crossing's scope, which only `violations` supplies.
     denials: VecDeque<(SystemTime, String, String)>,
-    /// Tagged lines that were not kernel violations, kept for a failing live
-    /// test to show.
     #[cfg(test)]
     rejected: VecDeque<String>,
 }
@@ -834,7 +619,6 @@ impl RecoveryMeasurement {
     }
 }
 
-/// A start that failed: how it was attempted, when, and what refused it.
 #[derive(Clone)]
 struct StreamRefusal {
     access: ViolationStreamAccess,
@@ -859,39 +643,22 @@ enum StreamSlot {
     Refused(StreamRefusal),
 }
 
-/// What the stream's reader saw first.
 enum StreamStart {
     Announced,
-    /// The stream ended before printing anything, with its exit code.
     Ended(Option<i32>),
 }
 
 const STREAM_RETRY_AFTER: Duration = Duration::from_secs(60);
-/// How long a stream outlives the last lease on it, so a run of fenced spawns
-/// shares one `log` process instead of starting one each.
 const STREAM_LINGER: Duration = Duration::from_secs(60);
 const STREAM_READY_WAIT: Duration = Duration::from_secs(2);
-/// How long a stream that has exited gets to finish handing over its stderr.
 const COMPLAINT_WAIT: Duration = Duration::from_millis(500);
 const COMPLAINT_LIMIT: usize = 4096;
 const KEPT_VIOLATIONS: usize = 1024;
 const VIOLATION_RETENTION: Duration = Duration::from_secs(600);
 
-/// This process's violation stream, and how many holders need it.
-///
-/// `log stream` filters every unified-log message and costs a few percent of a
-/// core for as long as it runs, so it runs only while something will read a
-/// denial back: a fenced spawn, from before it spawns until it has read its
-/// denials, and the recovery canary. Each holds a [`ViolationLease`]. The first
-/// lease starts the stream, later ones share it, and it is stopped
-/// [`STREAM_LINGER`] after the last is released, so an idle process runs none.
 pub(crate) struct Watchers {
     state: Mutex<WatchState>,
-    /// The last recovery measurement. It outlives the stream it was made on:
-    /// a canary that came back says how this process's streams recover until
-    /// a start is refused.
     recovery: Mutex<Option<RecoveryMeasurement>>,
-    /// Wrappers started and not yet reaped: this process's live watchers.
     live: Arc<AtomicUsize>,
     linger: Duration,
     access: fn() -> ViolationStreamAccess,
@@ -900,20 +667,12 @@ pub(crate) struct Watchers {
 
 #[derive(Default)]
 struct WatchState {
-    /// The running stream, or why the last start failed, so a process that
-    /// cannot stream (a sandboxed one: `log` refuses to run there) does not pay
-    /// a spawn attempt for every fenced command, and can say why it is blind.
     slot: Option<StreamSlot>,
     leases: usize,
-    /// When the last lease was released, while none is held.
     idle_since: Option<Instant>,
-    /// Whether a linger thread is counting down `idle_since`.
     lingering: bool,
 }
 
-/// Keeps this process's violation stream running while held. Dropping it, on
-/// whatever path its holder leaves by (a panic or a cancelled task included),
-/// releases it.
 pub struct ViolationLease {
     watchers: Arc<Watchers>,
     stream: Result<Arc<ViolationStream>, StreamRefusal>,
@@ -956,8 +715,6 @@ impl Watchers {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// A lease on the running stream, starting one when there is none. Blocks
-    /// for up to [`STREAM_READY_WAIT`] when it starts one.
     fn lease(self: &Arc<Self>) -> ViolationLease {
         let mut state = self.state();
         state.leases += 1;
@@ -982,9 +739,6 @@ impl Watchers {
             }
             _ => {}
         }
-        // Asked per start rather than per spawn: membership is a directory
-        // service query, and an account moving in or out of `admin` reaches
-        // the next start, which a refused stream makes within a minute.
         let access = (self.access)();
         let started = ViolationStream::start(access, (self.argv)(access), &self.live);
         state.slot = Some(match &started {
@@ -1019,8 +773,6 @@ impl Watchers {
         }
     }
 
-    /// Wait out [`Self::linger`] from the last release, then stop the stream
-    /// unless a lease was taken meanwhile. One such thread at a time.
     fn linger_then_stop(&self) {
         let mut state = self.state();
         while let Some(idle_since) = state.idle_since.filter(|_| state.leases == 0) {
@@ -1053,22 +805,10 @@ impl Watchers {
         }
     }
 
-    /// Wrappers this process has started and not yet reaped.
     fn live(&self) -> usize {
         self.live.load(Ordering::Acquire)
     }
 
-    /// Whether a fenced spawn's denial is recovered by path on this machine,
-    /// measured by recovering one.
-    ///
-    /// A stream that started is not yet evidence: one whose access or predicate
-    /// matched nothing would start just the same. So the first ask takes a
-    /// lease, denies a canary write under a fresh tag, and waits for it to come
-    /// back with its path. A canary that came back holds until a later start
-    /// is refused, so asking again starts no stream; one that did not, and a
-    /// refused start, are retried after [`STREAM_RETRY_AFTER`]. That retry is
-    /// what turns this Measured on the next liveness pass after the operator
-    /// installs the sudo rule, with no restart.
     fn recovery(self: &Arc<Self>) -> ViolationRecoveryEvidence {
         let mut held = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
         let refused = match self.state().slot.as_ref() {
@@ -1149,7 +889,7 @@ impl ViolationStream {
                 let mut ready = Some(ready);
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { break };
-                    // `log stream` announces its filter before any entry.
+                    // WHY: log stream prints its filter line before any entry, so that line is the readiness signal.
                     if let Some(ready) = ready.take() {
                         let _ = ready.send(StreamStart::Announced);
                     }
@@ -1192,9 +932,6 @@ impl ViolationStream {
         }
     }
 
-    /// Stop `log stream` now. The lifeline is closed, and the wrapper is sent
-    /// SIGTERM as well, because a copy of the lifeline another process
-    /// inherited would keep the pipe open (see [`tied_to_this_process`]).
     fn stop(&self) {
         drop(
             self.lifeline
@@ -1214,8 +951,6 @@ impl ViolationStream {
         }
     }
 
-    /// Wait for the wrapper, once its output has closed, and give back its
-    /// exit code.
     fn reap(&self) -> Option<i32> {
         let wrapper = self
             .wrapper
@@ -1285,8 +1020,6 @@ impl ViolationStream {
         }
     }
 
-    /// The distinct violations tagged `tag` since `since`, waiting up to `wait`
-    /// for the first to arrive and then `settle` for any that follow it.
     fn tagged_violations(
         &self,
         tag: &str,
@@ -1321,8 +1054,6 @@ impl ViolationStream {
         }
     }
 
-    /// The distinct denials tagged `tag` since `since`, waiting up to `wait`
-    /// for the first to arrive.
     fn tagged_denials(&self, tag: &str, since: SystemTime, wait: Duration) -> Vec<String> {
         let deadline = Instant::now() + wait;
         let Ok(mut seen) = self.seen.lock() else {
@@ -1365,8 +1096,6 @@ impl ViolationStream {
     }
 }
 
-/// Collect what the stream prints on stderr, bounded, and hand it over once the
-/// stream closes it: a refusal's own words are the most specific reason there is.
 fn complaint_of(stderr: std::process::ChildStderr) -> std::sync::mpsc::Receiver<String> {
     let (complaint, received) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -1387,17 +1116,10 @@ fn complaint_of(stderr: std::process::ChildStderr) -> std::sync::mpsc::Receiver<
     received
 }
 
-/// Whether a fenced spawn's denial is recovered by path on this machine; see
-/// [`Watchers::recovery`].
 pub(crate) fn violation_recovery() -> ViolationRecoveryEvidence {
     watchers().recovery()
 }
 
-/// Deny one write the way a fenced spawn's is denied, then recover it from
-/// `stream` the way a fenced spawn's caller does.
-///
-/// The target sits in a sibling temp directory with nothing writable granted
-/// beside the worktree, so the profile denies it, and nothing is ever written.
 fn recover_a_canary_denial(stream: &ViolationStream) -> ViolationRecoveryOutcome {
     let unmeasured = |reason: String| ViolationRecoveryOutcome::Unmeasured { reason };
     let (worktree, outside) = match (tempfile::tempdir(), tempfile::tempdir()) {
@@ -1471,20 +1193,6 @@ fn recover_a_canary_denial(stream: &ViolationStream) -> ViolationRecoveryOutcome
     }
 }
 
-/// Parse one `log stream --style ndjson` entry into the spawn tag it carries
-/// and the violation it reports, if it is a tagged kernel Seatbelt violation.
-///
-/// A tagged violation message is the kernel's line with the rule's message
-/// after it, on the same line or the next:
-///   `Sandbox: touch(1234) deny(1) file-write-create /Users/x/escape.txt`
-///   `cairn-fence-…`
-/// The path is what follows the `deny(N) <operation>` prefix on the first line.
-///
-/// Only the kernel's own entries count. Any process in the tree can log text
-/// shaped like a violation, tag included, but not as process 0 from the
-/// Seatbelt extension, and the path parsed here becomes a crossing's scope.
-/// The tag is the message's last one, because the rule's message is appended
-/// after the path and a path can itself be named to look like a tag.
 fn parse_violation_entry(line: &str) -> Option<(String, SandboxViolation)> {
     static DENY: OnceLock<regex::Regex> = OnceLock::new();
     let deny = DENY.get_or_init(|| regex::Regex::new(r"deny\(\d+\)\s+(\S+)\s+(/.+)$").unwrap());
@@ -1499,7 +1207,6 @@ fn parse_violation_entry(line: &str) -> Option<(String, SandboxViolation)> {
     ))
 }
 
-/// A tagged kernel denial as `operation target`, whatever the target is.
 fn parse_denial_summary(line: &str) -> Option<(String, String)> {
     static DENY: OnceLock<regex::Regex> = OnceLock::new();
     let deny = DENY.get_or_init(|| regex::Regex::new(r"deny\(\d+\)\s+(\S+)(?:\s+(.+))?$").unwrap());
@@ -1513,9 +1220,6 @@ fn parse_denial_summary(line: &str) -> Option<(String, String)> {
     Some((tag, summary))
 }
 
-/// The tag and the violation text of a kernel Seatbelt entry, with the tag
-/// removed; `None` for anything not logged by the kernel's extension as
-/// process 0. Both parsers above stand on this check.
 fn tagged_kernel_violation(line: &str) -> Option<(String, String)> {
     static TAG: OnceLock<regex::Regex> = OnceLock::new();
     let tag_re = TAG.get_or_init(|| {
@@ -1526,7 +1230,6 @@ fn tagged_kernel_violation(line: &str) -> Option<(String, String)> {
         .unwrap()
     });
     let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    // The field is numeric in ndjson output.
     if value.get("processID")?.as_u64()? != 0 {
         return None;
     }
@@ -1548,15 +1251,10 @@ fn tagged_kernel_violation(line: &str) -> Option<(String, String)> {
     Some((tag.as_str().to_string(), violation.trim().to_string()))
 }
 
-/// A lease on this process's violation stream, starting it if it is not
-/// running, so a spawn made while it is held can have its denials read back.
-/// Best-effort: a stream that cannot start leaves recovery command-scoped.
 pub(crate) fn watch_violations() -> ViolationLease {
     watchers().lease()
 }
 
-/// The distinct denials a profile tagged `tag` made since `since`, waiting up
-/// to `wait` for the first; empty when no stream is running.
 pub(crate) fn denials_since(
     tag: &crate::ViolationTag,
     since: SystemTime,
@@ -1633,8 +1331,6 @@ mod tests {
         )));
     }
 
-    /// Apply the same argv and pre-exec seam as an executor spawn, with its
-    /// normal cache environment but without session grants.
     fn metal_fixture_spawn(
         policy: &SandboxPolicy,
         program: &str,
@@ -1688,8 +1384,6 @@ mod tests {
     }
 
     fn metal_fixture_build_swift(root: &Path) -> PathBuf {
-        // Build outside the measured fence. The executable is unbundled; its
-        // per-process source has a fresh function name and constant.
         let swift = root.join("metal.swift");
         std::fs::write(&swift, r#"
 import Foundation
@@ -1736,8 +1430,6 @@ print("Swift GPU output correct")
         binary
     }
 
-    /// Intentionally ignored: check lanes inherit a Seatbelt floor and cannot
-    /// measure a first profile. Failure to measure is not a passing skip.
     #[test]
     #[ignore = "requires an unsandboxed macOS shell; scripts/test-metal-cache-macos.sh"]
     fn metal_cache_opt_in_live_boundary() {
@@ -1748,7 +1440,6 @@ print("Swift GPU output correct")
         let leaf =
             crate::account_metal_cache_grant().expect("UNMEASURED: confstr cache unavailable");
         std::fs::create_dir_all(&leaf).expect("UNMEASURED: cannot prepare Metal leaf");
-        // TempDir owns only its unique namespace, never the shared shader data.
         let owned = tempfile::Builder::new()
             .prefix("cairn-boundary-")
             .tempdir_in(&leaf)
@@ -1757,8 +1448,6 @@ print("Swift GPU output correct")
             .prefix("cairn-metal-sibling-")
             .tempdir_in(leaf.parent().unwrap())
             .unwrap();
-        // Own the parent probe before a potentially broken policy writes it,
-        // so cleanup still runs if an assertion fails.
         let parent_owned = tempfile::NamedTempFile::new_in(leaf.parent().unwrap()).unwrap();
         let parent_probe = parent_owned.path();
         let inside = metal_fixture_write(&policy, &root.join("positive"));
@@ -1770,8 +1459,6 @@ print("Swift GPU output correct")
             inside && metal && !other && !parent,
             "live Metal boundary mismatch"
         );
-        // The real shared leaf is never replaced. Exercise the same profile
-        // builder with an already-resolved, exclusively owned stand-in leaf.
         let stand_in = tempfile::Builder::new()
             .prefix("cairn-metal-symlink-")
             .tempdir_in(leaf.parent().unwrap())
@@ -1900,8 +1587,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             .prefix("cairn-metal-control-")
             .tempdir_in(cache_base)
             .unwrap();
-        // Positive control proves both readiness and path recovery, not just a
-        // log process being alive. It has a tag no workload ever uses.
         let control = |label: &str| {
             let policy = SandboxPolicy::for_run(&root, &[], Vec::new());
             let path = sibling.path().join(label);
@@ -1939,9 +1624,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 } else {
                     metal_fixture_spawn(&policy, &python, &[mlx.to_string_lossy().into_owned()])
                 };
-                // Drain a full arrival window rather than returning after the
-                // first denial; report every recovered path, including optional
-                // cache writes from an otherwise successful workload.
                 std::thread::sleep(Duration::from_secs(2));
                 assert!(
                     stream.alive.load(Ordering::Acquire),
@@ -2024,9 +1706,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(!profile.contains("(remote unix-socket (subpath"));
     }
 
-    /// The page-call profile closes reads by default and opens only its roots,
-    /// its own directory and `/dev`; it permits one socket, the relay; and the
-    /// credential floor still closes it. An ordinary fence does none of that.
     #[test]
     fn a_page_call_profile_reads_only_its_allowlist_and_reaches_only_the_relay() {
         let policy = SandboxPolicy::for_page_call(
@@ -2061,10 +1740,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:4321\"))"));
     }
 
-    /// The preview profile withholds whole roots and reopens only what it
-    /// carves and writes, with the directories down to them visible by
-    /// metadata alone; it serves and dials only its own loopback ports; and
-    /// the credential floor still closes it.
     #[test]
     fn a_preview_profile_withholds_its_roots_and_reaches_only_its_own_ports() {
         let policy = SandboxPolicy::for_preview_on(
@@ -2127,12 +1802,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(profile.rfind("(allow file-read*").unwrap() < floor_at);
     }
 
-    /// A preview's quiet probes are restated untagged right after the reported
-    /// deny they cover and before the first allow that follows, so the
-    /// writable set, metadata and carved reads still win. A subtree probe is
-    /// quiet for writes and, beneath a withheld root, for reads; an attribute
-    /// probe only for setting an attribute on that one path, so any other
-    /// refused write to the registry is still tagged.
     #[test]
     fn a_preview_profile_refuses_its_quiet_probes_without_tagging_them() {
         let policy = SandboxPolicy::for_preview_on(
@@ -2162,8 +1831,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         let quiet_write = "(deny file-write* (subpath \"/Users/tester/.cargo/.package-cache\") (subpath \"/opt/cargo/.package-cache\") (with no-report))";
         let quiet_xattr =
             "(deny file-write-xattr (literal \"/Users/tester/.cargo/registry\") (with no-report))";
-        // Reads outside every withheld root are allowed, so only the probe
-        // beneath the home is quiet for reads.
         let quiet_read =
             "(deny file-read* (subpath \"/Users/tester/.cargo/.package-cache\") (with no-report))";
         assert_eq!(at(quiet_write), at("(deny file-write* (subpath \"/\")") + 1);
@@ -2186,9 +1853,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert_eq!(profile.matches("no-report").count(), 3, "{profile}");
     }
 
-    /// A preview process that names no port (the dependency install, the
-    /// runner build) is refused every socket: the network deny stands with no
-    /// allow after it, loopback included.
     #[test]
     fn a_portless_preview_profile_allows_no_network_at_all() {
         let policy = SandboxPolicy::for_preview_on(
@@ -2238,8 +1902,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             profile.contains(&format!("(subpath \"/home/x/.aws\") {report})")),
             "the read denylist reports the spawn's tag too:\n{profile}"
         );
-        // deny-read appears after the writable allow (last-match-wins ordering),
-        // and the worktree read re-allow appears after deny-read so it wins.
         let write_idx = profile.find("(allow file-write*").unwrap();
         let deny_idx = profile.find("(deny file-read*").unwrap();
         let read_allow_idx = profile.rfind("(allow file-read*").unwrap();
@@ -2252,9 +1914,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
 
     #[test]
     fn the_operator_credential_boundary_closes_every_profile() {
-        // A worktree inside a Cairn home and a session grant of the home itself
-        // are both re-allowed for reads; the boundary must still come after
-        // them, because Seatbelt applies the last matching rule.
         let policy = SandboxPolicy::for_run(
             Path::new("/Users/tester/.cairn/scratch/job"),
             &["/Users/tester/.cairn-dev-x".to_string()],
@@ -2273,7 +1932,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(profile.contains("/mcp_auth_secret$"));
     }
 
-    /// The withheld-login rule as a profile built on [`test_floor`] spells it.
     fn withheld_github_rule(policy: &SandboxPolicy) -> String {
         let paths: Vec<String> = cairn_common::signed_in_tool::GITHUB_CLI
             .home_paths
@@ -2343,8 +2001,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// A readable or writable extra covering the whole home is re-allowed
-    /// before the rule, so the login stays withheld under it.
     #[test]
     fn a_readable_grant_cannot_reopen_a_withheld_login() {
         let mut policy = SandboxPolicy::for_run(Path::new("/work/wt"), &[], vec![]);
@@ -2366,10 +2022,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// What cairn/9088's `github` grant does to a policy, `lift_login`, must
-    /// give exactly the profile of a policy that withholds nothing, and what one
-    /// entry adds must be exactly its paths. A change to the constant or to the
-    /// lift that breaks either fails here.
     #[test]
     fn lifting_github_gives_the_profile_with_nothing_withheld() {
         use cairn_common::signed_in_tool::GITHUB_CLI;
@@ -2420,8 +2072,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert_eq!(args[4], "echo hi");
     }
 
-    /// A floor pinned to a fixed home, so a profile's text does not depend on
-    /// the machine running the test.
     fn test_floor() -> OperatorCredentialFloor {
         OperatorCredentialFloor::new(Some(PathBuf::from("/Users/tester")), [])
     }
@@ -2429,8 +2079,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
     const TAG: &str = "cairn-fence-0123abcd";
     const KERNEL: &str = r#""processID":0,"senderImagePath":"/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox""#;
 
-    /// The first violation tagged `tag` among `ndjson`'s stream entries, the
-    /// way [`ViolationStream`] selects it.
     fn parse_violation(ndjson: &str, tag: &str) -> Option<SandboxViolation> {
         ndjson
             .lines()
@@ -2439,9 +2087,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             .map(|(_, violation)| violation)
     }
 
-    /// A path named to look like another spawn's tag cannot claim that spawn:
-    /// the kernel appends the rule's message after the path, so the last tag
-    /// is the one the profile attached.
     #[test]
     fn parse_violation_takes_the_rule_tag_not_a_tag_shaped_path() {
         let ndjson = format!(
@@ -2454,8 +2099,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert_eq!(parse_violation(&ndjson, "cairn-fence-victim"), None);
     }
 
-    /// A denial without a path (a mach service, a network operation) is kept
-    /// for display, and never becomes a violation a crossing could be scoped to.
     #[test]
     fn a_denial_without_a_path_is_shown_but_never_a_crossing() {
         let ndjson = format!(
@@ -2473,8 +2116,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
 
     #[test]
     fn parse_violation_path_extracts_denied_path() {
-        // The rule's message follows the kernel's line; the process named in
-        // the message is a child of the spawn, which no pid filter could find.
         let ndjson = format!(
             r#"{{{KERNEL},"eventMessage":"Sandbox: touch(1235) deny(1) file-write-create /Users/x/escape.txt\n{TAG}"}}
 {{{KERNEL},"eventMessage":"some unrelated log line"}}"#
@@ -2510,8 +2151,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert_eq!(parse_violation(&ndjson, TAG), None);
     }
 
-    /// The parsed path becomes a crossing's scope, and a process in the tree
-    /// can log a line shaped like a violation, tag and all.
     #[test]
     fn parse_violation_path_ignores_entries_the_kernel_did_not_write() {
         let ndjson = format!(
@@ -2528,22 +2167,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert_eq!(escape_sbpl("a\\b"), "a\\\\b");
     }
 
-    // Live end-to-end: spawn real commands under the generated profile via
-    // sandbox-exec and assert the kernel enforces the policy. Runs only on
-    // macOS, where sandbox-exec is present.
-    //
-    // macOS sandboxes do not nest: inside an outer sandbox a nested
-    // `sandbox-exec` cannot write even where its own profile permits it, so there
-    // is no policy left to observe. That refusal IS the behavior here, which makes
-    // these the one family of tests a skip legitimately belongs to — but the skip
-    // has to state a measured fact rather than a guess about the environment.
-    // Reading `CAIRN_SANDBOXED` was such a guess, and it was wrong in both
-    // directions: inherited down a spawn chain where no sandbox existed, and
-    // absent where one did (CAIRN-3164). So each live test PROBES the capability
-    // and records a skip naming it, declared in `src-tauri/skip-manifest.toml`,
-    // through the one predicate every guard shares
-    // ([`crate::skip_without_nested_sandbox`]), measured once per test process.
-
     #[test]
     fn enforces_write_confinement_and_read_denylist_live() {
         if crate::skip_without_nested_sandbox("enforces_write_confinement_and_read_denylist_live") {
@@ -2555,9 +2178,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         std::fs::create_dir_all(&secret).unwrap();
         std::fs::write(secret.join("token"), "s3cr3t").unwrap();
 
-        // Empty writable_extra so the sibling temp dir is genuinely outside the
-        // writable set. (In production temp dirs are writable, but a real
-        // escape targets $HOME or a sibling worktree, not the temp tree.)
         let policy = SandboxPolicy {
             worktree: wt.path().to_path_buf(),
             writable_extra: vec![],
@@ -2577,13 +2197,11 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             Command::new(program).args(args).output().unwrap()
         };
 
-        // In-worktree write succeeds.
         let inside_file = wt.path().join("ok.txt");
         let out = run(&format!("echo hi > {}", inside_file.display()));
         assert!(out.status.success(), "in-worktree write should succeed");
         assert!(inside_file.exists());
 
-        // Out-of-worktree write is blocked by the kernel.
         let escape = outside.path().join("escape.txt");
         let out = run(&format!("echo x > {}", escape.display()));
         assert!(
@@ -2592,20 +2210,15 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
         assert!(!escape.exists(), "escape file must not be created");
 
-        // Denylisted read is blocked even though reads are otherwise broad.
         let out = run(&format!("cat {}", secret.join("token").display()));
         assert!(!out.status.success(), "denylisted read must be denied");
 
-        // A non-denylisted read outside the worktree still works (read-broad).
         let public = outside.path().join("public.txt");
         std::fs::write(&public, "hello").unwrap();
         let out = run(&format!("cat {}", public.display()));
         assert!(out.status.success(), "non-denylisted reads stay allowed");
     }
 
-    // Live: even when a (user-configured) denylist covers a prefix of the
-    // worktree, the worktree stays readable via the final writable re-allow,
-    // while a sensitive sibling under the same denied base is blocked.
     #[test]
     fn worktree_under_denied_prefix_stays_readable_live() {
         if crate::skip_without_nested_sandbox("worktree_under_denied_prefix_stays_readable_live") {
@@ -2620,7 +2233,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         let policy = SandboxPolicy {
             worktree: wt.clone(),
             writable_extra: vec![],
-            deny_read: vec![base.path().to_path_buf()], // a broad denylist entry
+            deny_read: vec![base.path().to_path_buf()],
             writable_regex: vec![],
             worktree_writable: true,
             socket_resolvable: vec![],
@@ -2635,13 +2248,11 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             Command::new(program).args(args).output().unwrap()
         };
 
-        // Worktree nested under the denied base is still readable.
         let out = run(&format!("cat {}", wt.join("src/lib.rs").display()));
         assert!(
             out.status.success(),
             "worktree under a denied prefix must stay readable"
         );
-        // A sensitive sibling under the denied base is blocked.
         let out = run(&format!("cat {}", base.path().join("secret").display()));
         assert!(
             !out.status.success(),
@@ -2649,10 +2260,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
     }
 
-    // The interactive-shell grant has two properties worth proving at the
-    // kernel rather than in the derivation: a shell can create its own state on
-    // a home that has never run it, and nothing else under the same XDG base
-    // becomes writable in the process.
     #[test]
     fn interactive_shell_state_grant_creates_shell_paths_but_not_neighbours_live() {
         if crate::skip_without_nested_sandbox(
@@ -2663,7 +2270,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         let wt = tempdir().unwrap();
         let home = tempdir().unwrap();
         let data = home.path().join(".local/share");
-        // The host ensures the base exists; the shell's own dir does not yet.
         std::fs::create_dir_all(&data).unwrap();
         let neighbour = data.join("some-other-app");
         std::fs::create_dir_all(&neighbour).unwrap();
@@ -2711,15 +2317,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
     }
 
-    /// What a read-only-checkout profile actually costs, at the kernel. Dropping
-    /// the checkout from the writable set also drops every carve-out that
-    /// contains it, so the writable set narrows to the explicit grants: the
-    /// checkout's own build directory and any Cairn state directory beside it
-    /// (a jj store, a sibling cell) become unwritable while both stay readable.
-    ///
-    /// That is the mechanism behind every specimen denial in CAIRN-3227. Which
-    /// spawns receive this profile is the fence dial's decision and lives in
-    /// `cairn-core`; what the profile does once applied is this.
     #[test]
     fn readonly_checkout_profile_denies_the_checkout_and_neighbouring_state_live() {
         if crate::skip_without_nested_sandbox(
@@ -2732,11 +2329,8 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         let build_dir = checkout.join("target");
         std::fs::create_dir_all(&build_dir).unwrap();
         std::fs::write(checkout.join("Cargo.toml"), "[package]").unwrap();
-        // Stands in for `~/.cairn/jj-stores/<store>`: Cairn's own state, beside
-        // the checkout and in nobody's writable set.
         let store = base.path().join("cairn-home/jj-stores/store");
         std::fs::create_dir_all(&store).unwrap();
-        // Stands in for the per-job scratch the executor grants explicitly.
         let scratch = base.path().join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
 
@@ -2774,9 +2368,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             "an explicit grant stays writable"
         );
 
-        // The control is the whole point of the dial: with no policy applied —
-        // what every spawn surface produces for a `fence: allow` agent — the same
-        // three operations are ordinary filesystem writes.
         std::fs::remove_file(&scratch_probe).unwrap();
         for path in [&build_probe, &store_probe, &scratch_probe] {
             let out = Command::new("/bin/bash")
@@ -2791,9 +2382,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// Run `script` under `policy` and recover its denial the way a fenced
-    /// spawn's caller does, with what the violation stream saw attached for a
-    /// failure to show.
     fn denial_under(
         policy: &SandboxPolicy,
         script: String,
@@ -2825,8 +2413,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
     }
 
     fn outside_write_policy(worktree: &Path) -> SandboxPolicy {
-        // Empty writable_extra so a sibling temp dir is genuinely outside the
-        // writable set.
         SandboxPolicy {
             worktree: worktree.to_path_buf(),
             writable_extra: vec![],
@@ -2842,11 +2428,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// What an approved crossing does at the kernel: the rerun keeps the denied
-    /// attempt's policy plus the one path, so the write to A that was refused
-    /// lands, and a write to B beside it is still refused. The denial is
-    /// recovered the way a fenced spawn's caller recovers it, so the path the
-    /// grant names is the kernel's own record.
     #[test]
     fn an_approved_write_crossing_opens_that_path_and_nothing_beside_it_live() {
         if crate::skip_without_nested_sandbox(
@@ -2900,8 +2481,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
     }
 
-    /// An approved read reopens that one file to reads: it stays unwritable,
-    /// and its sibling under the same denylist entry stays unreadable.
     #[test]
     fn an_approved_read_crossing_reopens_one_file_for_reads_only_live() {
         if crate::skip_without_nested_sandbox(
@@ -2951,8 +2530,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert_eq!(std::fs::read_to_string(&known).unwrap(), "host");
     }
 
-    /// Two spawns denied in the same window each recover their own path, never
-    /// the other's: the tag, not the time window, is what attributes a denial.
     #[test]
     fn concurrent_spawns_recover_only_their_own_denials_live() {
         if crate::skip_without_nested_sandbox(
@@ -2983,10 +2560,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
     }
 
-    /// The stream must not outlive the process that started it. Closing the
-    /// lifeline is what this process's exit does to it, so a stand-in command
-    /// that would otherwise run for ten minutes has to stop within moments, and
-    /// the wrapper only exits once its command has.
     #[test]
     fn a_tied_command_stops_when_its_lifeline_closes() {
         let mut child = tied_to_this_process(&["/bin/sleep", "600"])
@@ -3011,8 +2584,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// A stand-in for `log stream` that appends its pid to `pids`, announces
-    /// itself the way `log` does, and would otherwise run for ten minutes.
     fn stand_in_watchers(linger: Duration, pids: &Path) -> Arc<Watchers> {
         let pids = pids.to_path_buf();
         Watchers::new(
@@ -3046,12 +2617,10 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// Wait for every watcher to be reaped and every stand-in to have exited.
     fn assert_none_survive(watchers: &Watchers, pids: &Path, when: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let live = watchers.live();
-            // A null signal: ESRCH once the process is gone and reaped.
             let running: Vec<_> = recorded_pids(pids)
                 .into_iter()
                 .filter(|pid| {
@@ -3071,8 +2640,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// Holders share one stream, a held lease keeps it, and once the last is
-    /// released nothing it started survives. Twice, as liveness passes ask.
     #[test]
     fn a_stream_runs_only_while_a_lease_is_held() {
         let dir = tempdir().unwrap();
@@ -3091,8 +2658,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert_eq!(recorded_pids(&pids).len(), 2, "each round started its own");
     }
 
-    /// A spawn soon after a release reuses the lingering stream, and the
-    /// stream stops once the linger runs out with nothing holding it.
     #[test]
     fn a_released_stream_lingers_for_the_next_spawn_then_stops() {
         let dir = tempdir().unwrap();
@@ -3108,8 +2673,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert_none_survive(&watchers, &pids, "after the linger");
     }
 
-    /// The recovery probe takes its own lease and leaves nothing running once
-    /// it has measured, however often it is asked.
     #[test]
     fn the_recovery_probe_leaves_no_watcher_behind() {
         let dir = tempdir().unwrap();
@@ -3129,8 +2692,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// A copy of the lifeline another process inherited keeps the pipe open,
-    /// so stopping a stream must not rest on the pipe closing.
     #[test]
     fn a_stream_stops_even_when_its_lifeline_was_inherited() {
         use std::os::fd::AsRawFd as _;
@@ -3151,7 +2712,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         unsafe { libc::close(inherited) };
     }
 
-    /// Why the last start failed, for a failing live test to show.
     fn last_refusal() -> String {
         match watchers().state().slot.as_ref() {
             Some(StreamSlot::Refused(refusal)) => refusal.reason.clone(),
@@ -3160,10 +2720,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// The access decision rests on the directory service's membership, which
-    /// is what `log` consults and what `dsmemberutil` reports, not on this
-    /// process's own group list, which stays stale after an account leaves
-    /// `admin`.
     #[test]
     fn admin_membership_is_the_directory_services_answer() {
         // SAFETY: geteuid has no preconditions.
@@ -3181,11 +2737,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert_eq!(account_is_admin(), member, "dsmemberutil said {said:?}");
     }
 
-    /// Through sudo, the lifeline's kill reaches sudo, and sudo relays it to
-    /// the root `log` only when the sender is in no process group that sudo or
-    /// its command leads. The killer shares the wrapper's group, so the tied
-    /// command must not lead a group of its own, or the kill is silently
-    /// dropped and a root `log stream` outlives its executor.
     #[test]
     fn a_tied_command_leads_no_process_group_so_sudo_relays_the_lifeline_kill() {
         let mut child = tied_to_this_process(&["/bin/sh", "-c", "echo $$; exec /bin/sleep 600"])
@@ -3220,9 +2771,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// Recovery is reported measured only when a real denial came back with
-    /// its path, and otherwise names what stopped it: never a stream that
-    /// merely started, never a blank.
     #[test]
     fn violation_recovery_is_measured_by_a_recovered_canary_or_names_its_refusal_live() {
         if crate::skip_without_nested_sandbox(
@@ -3255,8 +2803,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// A host spawn's `$TMPDIR` is its own directory under Cairn's scratch
-    /// root: the profile grants that directory and never the root.
     #[test]
     fn a_granted_tmpdir_under_the_scratch_root_is_writable_and_the_root_is_not() {
         let base = tempdir().unwrap();
@@ -3291,9 +2837,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    /// Live: under a policy granting only the worktree and one directory under
-    /// a scratch root, the kernel lets a spawn write that directory and refuses
-    /// a sibling beside it.
     #[test]
     fn a_granted_tmpdir_is_writable_live_and_its_sibling_is_refused() {
         if crate::skip_without_nested_sandbox(
@@ -3339,11 +2882,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
     }
 
-    /// Live, under the default policy a batch is built from: the spawn's own
-    /// `$TMPDIR` takes a write, `mktemp` still works (it prefers the account's
-    /// temp directory to `$TMPDIR`), and no other host temp root takes one,
-    /// through either spelling, including the account's caches directory beside
-    /// its temp directory.
     #[test]
     fn a_default_policy_writes_its_tmpdir_and_no_host_temp_live() {
         if crate::skip_without_nested_sandbox(
@@ -3407,19 +2945,15 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
 
     #[test]
     fn readonly_checkout_profile_reads_but_does_not_write_cwd() {
-        // A non-worktree live-checkout policy keeps the checkout readable but
-        // drops it from the write-allow, so a kernel write into it is denied.
         let checkout = PathBuf::from("/project/live");
         let policy = SandboxPolicy::for_readonly_checkout(&checkout, &[], vec![]);
         let profile = sbpl_profile(&policy, &test_floor());
 
-        // The checkout appears in the final read re-allow.
         let read_allow = profile.rfind("(allow file-read*").unwrap();
         assert!(
             profile[read_allow..].contains("/project/live"),
             "read-only checkout must stay readable:\n{profile}"
         );
-        // ... but NOT in the write-allow line.
         let write_allow_line = profile
             .lines()
             .find(|l| l.starts_with("(allow file-write*"))
@@ -3454,15 +2988,12 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
         let profile = sbpl_profile(&policy, &test_floor());
         assert!(profile.contains("(allow file-write*"));
-        // The worktrees-target glob is emitted as an anchored SBPL regex.
         assert!(
             profile.contains("(regex #\"^/home/u/\\.cairn/worktrees/.*/target/.*\")"),
             "profile missing worktrees-target regex allow:\n{profile}"
         );
     }
 
-    /// A throwaway OS home holding a normal Cairn home and a dev-instance home,
-    /// each with both secrets, plus a same-named fixture outside any home.
     struct CredentialFixture {
         _dir: tempfile::TempDir,
         root: PathBuf,
@@ -3536,8 +3067,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(profile[floor_start..].contains("rebuilds(/|$)"));
     }
 
-    /// The same final floor closes both unfenced/allowAll work and a policy
-    /// widened by an executor's approved relayed-crossing rerun.
     #[test]
     fn rebuild_floor_refuses_child_writes_even_after_an_approved_crossing_live() {
         if crate::skip_without_nested_sandbox(
@@ -3545,7 +3074,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         ) {
             return;
         }
-        // Never use a real Cairn home, rebuild tree, or launchd job.
         let dir = crate::approved_crossing::outside_cairn_state();
         let root = dir.path().canonicalize().unwrap();
         let os_home = root.join("home");
@@ -3563,9 +3091,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             floor,
         };
         let mut policy = SandboxPolicy::for_run(&root, &[], vec![]);
-        // This is the exact mutator used by the relayed crossing executor.
-        // Its grant is deliberately eligible (the home is a temp fixture),
-        // proving that even a granted write cannot reopen the final floor.
         policy
             .grant_crossing(
                 &rebuilds,
@@ -3633,7 +3158,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 );
                 assert_eq!(std::fs::read_to_string(&journal).unwrap(), "original");
             }
-            // The parent fixture may create future roots; the child may not.
             let new_home = fixture.os_home.join(".cairn-new");
             if new_home.exists() {
                 std::fs::remove_dir(&new_home).unwrap();
@@ -3681,8 +3205,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         String::from_utf8_lossy(&out.stdout).contains(SECRET_MARKER)
     }
 
-    // Live: every way of naming a Cairn home's operator credential that the
-    // boundary exists to refuse, under the floor an unfenced agent spawn gets.
     #[test]
     fn operator_credential_boundary_refuses_every_spelling_live() {
         if crate::skip_without_nested_sandbox(
@@ -3777,9 +3299,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
     }
 
-    // Live: the boundary takes nothing else. The MCP secret beside it, the
-    // home's other files, a new dev-instance home, and a same-named fixture in a
-    // temp directory all behave exactly as they do with no profile at all.
     #[test]
     fn operator_credential_boundary_leaves_ordinary_work_alone_live() {
         if crate::skip_without_nested_sandbox(
@@ -3825,9 +3344,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         }
     }
 
-    // Live: the machine secret is refused under the floor alone, for reads and
-    // writes both. A dev-instance home's stays readable to the agent that
-    // launched the instance, and is still never writable.
     #[test]
     fn the_machine_secret_is_refused_under_the_floor_live() {
         if crate::skip_without_nested_sandbox("the_machine_secret_is_refused_under_the_floor_live")
@@ -3849,9 +3365,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(leaked(&out), "{} must stay readable", dev.display());
     }
 
-    // Live: a family home that is a symlink to a directory elsewhere is read
-    // through its real location, which the family pattern never spells; the
-    // discovered floor covers it there. And no agent may plant such a link.
     #[test]
     fn a_relocated_home_and_a_planted_link_are_both_refused_live() {
         if crate::skip_without_nested_sandbox(
@@ -3888,8 +3401,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(out.status.success(), "creating a real home stays allowed");
     }
 
-    // Live: a fenced profile whose worktree and grants cover a Cairn home still
-    // refuses its credential, because the boundary is the profile's last word.
     #[test]
     fn a_fenced_profile_cannot_reopen_the_operator_credential_live() {
         if crate::skip_without_nested_sandbox(
@@ -3922,8 +3433,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(out.status.success(), "the worktree itself stays readable");
     }
 
-    // Live: a fenced spawn opening a planted GitHub login is refused, beside a
-    // control file it reads, even with the home in its writable set.
     #[test]
     fn a_fenced_spawn_cannot_read_a_planted_github_login_live() {
         if crate::skip_without_nested_sandbox(
@@ -3963,8 +3472,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(leaked(&out), "lifting the login reopens it");
     }
 
-    // Live: the real `gh`, signed in outside the fence, is not signed in inside
-    // it. Skipped where `gh` is absent or not signed in.
     #[test]
     fn gh_auth_status_fails_inside_the_fence_and_succeeds_outside_live() {
         if crate::skip_without_nested_sandbox(
@@ -4002,9 +3509,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
     }
 
-    // Live: a service sandbox writes worktree `target/` trees (the cross-worktree
-    // grant) and its own state dir, but NOT worktree source or arbitrary paths.
-    // This is the regression guard for the Managed Build Services fix.
     #[test]
     fn service_sandbox_permits_worktree_target_writes_only_live() {
         if crate::skip_without_nested_sandbox(
@@ -4013,8 +3517,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             return;
         }
         let base = tempdir().unwrap();
-        // Canonicalize so the glob's literal prefix matches the path the kernel
-        // reports (macOS /var/folders -> /private/var/folders).
         let root = base.path().canonicalize().unwrap();
         let worktrees = root.join("worktrees");
         let wt = worktrees.join("CAIRN-1").join("src-tauri");
@@ -4024,10 +3526,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         std::fs::create_dir_all(&state).unwrap();
 
         let glob = format!("{}/**/target/**", worktrees.display());
-        // Build the policy with only the state dir writable (no blanket temp
-        // carve-out) so the test isolates the regex grant: the worktree source
-        // lives under the temp tree, which `for_service` would otherwise make
-        // writable in production. The regex is the mechanism under test.
         let policy = SandboxPolicy {
             worktree: state.clone(),
             writable_extra: vec![state.clone()],
@@ -4046,7 +3544,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             Command::new(program).args(args).output().unwrap()
         };
 
-        // Write into a worktree target tree: allowed via the regex grant.
         let target_file = wt.join("target/release/deps/x.d");
         let out = run(&format!("echo x > {}", target_file.display()));
         assert!(
@@ -4055,7 +3552,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
         assert!(target_file.exists());
 
-        // Write into worktree SOURCE: denied (it is not a target dir).
         let src_file = wt.join("src/evil.rs");
         let out = run(&format!("echo x > {}", src_file.display()));
         assert!(
@@ -4064,12 +3560,10 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         );
         assert!(!src_file.exists());
 
-        // Write into the service's own state dir: allowed.
         let state_file = state.join("cache.bin");
         let out = run(&format!("echo x > {}", state_file.display()));
         assert!(out.status.success(), "service must write its own state dir");
 
-        // Write to an arbitrary sibling outside all grants: denied.
         let escape = root.join("escape.txt");
         let out = run(&format!("echo x > {}", escape.display()));
         assert!(
