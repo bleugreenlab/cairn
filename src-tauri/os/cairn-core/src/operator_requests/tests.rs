@@ -6233,6 +6233,41 @@ mod secret_slot_supply {
         );
     }
 
+    // WHY: A check of a destination not yet saved signs only for the origin the
+    // slot's grant binds: a slot granted for one origin, named beside another,
+    // is refused and no connection reaches the other.
+    #[tokio::test]
+    async fn a_candidate_check_never_sends_a_slot_to_an_origin_it_is_not_granted_for() {
+        let orch = installed().await;
+        let name = "s3.candidate";
+        let filed = file_slot(&orch, name, false).await;
+        supply(&orch, &filed.request, SECRET).await.unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings: crate::config::storage::StorageSettings =
+            serde_json::from_value(serde_json::json!({"backend": {
+                "kind": "s3", "endpoint": format!("http://127.0.0.1:{port}"), "region": "r",
+                "bucket": "cairn", "pathStyle": true, "credentials": {"slot": name},
+            }}))
+            .unwrap();
+        let checked = crate::object_storage::check(
+            orch.db.local.clone(),
+            &settings,
+            crate::object_storage::StorageCause::orchestrator("candidate-test"),
+        )
+        .await;
+        let error = checked.expect_err("a slot granted for another origin is refused");
+        assert!(
+            !error.contains(SECRET) && !error.contains(ACCESS),
+            "{error}"
+        );
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "nothing connected to the unbound origin"
+        );
+    }
+
     /// While this Mac's key is active a fresh device-owner timestamp supplies
     /// nothing and stores nothing; once the key is removed the same supply
     /// stores the values.

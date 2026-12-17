@@ -75,8 +75,17 @@ depth. Both commands have the `InForce` floor rule: the runner compares the
 saved settings in force with the proposed section, and only an edit that
 raises needs an act. Which edits raise is in
 [Settings](../settings.md#storage-settings-from-the-desktop). `from` and `to`
-are descriptors of the in-force and proposed section, and the summary repeats
-them verbatim.
+are descriptors of the in-force and proposed section. The
+`storage.backup.reduce` summary repeats them verbatim. The
+`storage.backend.set` summary reads `Move storage from <from> to <to>`. `to`
+is `Local` or `host/bucket[/prefix] (region, path-style|virtual-hosted, slot
+S[, project P])`: every field the descriptor binds. `from` names its location
+and only the qualifiers that differ from `to`'s, all of them when `to` is
+Local. Every value, the endpoint included, is escaped as the descriptor
+escapes it, and the endpoint's scheme is dropped only when it is `https://`,
+so a cleartext endpoint always shows `http://`. When the in-force file does not parse, or the words
+exceed the summary bound, the summary names the descriptors instead; it is
+never truncated.
 
 A descriptor is canonical, complete and injective. It is space-separated
 `key=value` pairs in a fixed key order. Every byte of a value outside RFC 3986
