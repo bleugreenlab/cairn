@@ -31,6 +31,7 @@ interface Sample {
   namedLabel: string;
   surface: string;
   canonical: string;
+  home: string | null;
 }
 interface Fixture {
   named: string;
@@ -57,6 +58,7 @@ describe("cairn-uri-wasm parity with the native grammar", () => {
     expect(grammar.label(uri, fixture.named)).toBe(sample.namedLabel);
     expect(grammar.surface(uri)).toBe(sample.surface);
     expect(grammar.canonical(uri)).toBe(sample.canonical);
+    expect(grammar.home(uri) ?? null).toBe(sample.home);
   });
 
   test("addresses that name nothing resolve to nothing", () => {
@@ -65,6 +67,7 @@ describe("cairn-uri-wasm parity with the native grammar", () => {
       expect(grammar.label(uri), uri).toBeUndefined();
       expect(grammar.surface(uri), uri).toBeUndefined();
       expect(grammar.canonical(uri), uri).toBeUndefined();
+      expect(grammar.home(uri), uri).toBeUndefined();
     }
   });
 

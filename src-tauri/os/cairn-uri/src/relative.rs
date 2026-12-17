@@ -12,6 +12,7 @@
 //! `cairn://`, but every canonical URI climbs to it.
 
 use super::parse::parse_uri;
+use crate::CairnResource;
 
 /// The workspace root: the empty segment path under the cairn scheme.
 pub const ROOT_URI: &str = "cairn://";
@@ -89,6 +90,35 @@ pub fn nearest_ancestor(uri: &str) -> Option<String> {
             return Some(candidate);
         }
     }
+}
+
+/// The agent home `uri` belongs to: the node, sub-agent task or thread that
+/// owns it, as its canonical address. This is what `cairn:~` names in text that
+/// agent wrote, so a reader of the text can anchor it. `None` for an address no
+/// agent owns (an issue, a project, a post).
+///
+/// The home is the longest enclosing address that resolves to a node, a task or
+/// a thread itself, so nested tasks and a thread's tasks answer with the task,
+/// and the judgement of what each prefix is stays with the parser.
+pub fn owning_home(uri: &str) -> Option<String> {
+    let resolved = crate::delegate_thread_descendant(parse_uri(uri)?).ok()?;
+    let mut segments = uri_segments(&resolved.to_uri()).ok()?;
+    while !segments.is_empty() {
+        let candidate = join(&segments);
+        if let Some(raw) = parse_uri(&candidate) {
+            let is_thread =
+                crate::thread_home_path(&raw).is_some_and(|(_, _, rest)| rest.is_empty());
+            match crate::delegate_thread_descendant(raw) {
+                Ok(home @ (CairnResource::Node { .. } | CairnResource::Task { .. })) => {
+                    return Some(home.to_uri())
+                }
+                Ok(home) if is_thread => return Some(home.to_uri()),
+                _ => {}
+            }
+        }
+        segments.pop();
+    }
+    None
 }
 
 /// Walk `path`'s segments onto `base`, honoring `.` and `..`.

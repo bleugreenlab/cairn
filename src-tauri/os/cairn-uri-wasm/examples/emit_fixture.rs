@@ -14,7 +14,7 @@
 
 use cairn_uri::samples::{every_resource_variant, execution_output_variants};
 use cairn_uri_wasm::{
-    canonical, label_with, parse, parse_query_with, resolve, surface, thread_uri_with,
+    canonical, home, label_with, parse, parse_query_with, resolve, surface, thread_uri_with,
 };
 use serde_json::json;
 
@@ -51,6 +51,7 @@ fn main() {
                 "namedLabel": label_with(&uri, Some(NAMED)).unwrap().expect("resolved above"),
                 "surface": surface(&uri).expect("resolved above"),
                 "canonical": canonical(&uri).expect("resolved above"),
+                "home": home(&uri),
             })
         })
         .collect();

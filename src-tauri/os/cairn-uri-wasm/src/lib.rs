@@ -85,6 +85,14 @@ pub fn thread_home(uri: &str) -> Option<String> {
     Some(serde_json::to_string(&home).expect("a home always serializes"))
 }
 
+/// The agent home `uri` belongs to (its node, sub-agent task or thread) as a
+/// canonical address, or `undefined` when no agent owns it: what `cairn:~`
+/// names in text written there.
+#[wasm_bindgen]
+pub fn home(uri: &str) -> Option<String> {
+    cairn_uri::owning_home(uri)
+}
+
 /// The canonical address of the thread at `home_json` in `project`, the
 /// inverse of [`thread_home`]. `home_json` is `{"name", "child"}`; throws for
 /// a malformed home or a name no thread could take.
