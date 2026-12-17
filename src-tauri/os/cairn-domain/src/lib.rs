@@ -2,7 +2,6 @@ mod action;
 mod agent;
 pub mod allotment;
 mod artifact;
-mod camp;
 mod common;
 mod context_tokens;
 mod docs;
@@ -61,14 +60,9 @@ pub use issue::{
     IssueStatus, SidebarActiveIssue, UpdateIssue,
 };
 pub use label::{CreateLabel, Label, UpdateLabel};
-pub use post::{CreatePost, CreatePostComment, Post, PostCamp, PostComment, PostRouting};
+pub use post::{CreatePost, CreatePostComment, Post, PostComment, PostRouting};
 
 pub use thread::{CreateThread, Thread, ThreadStatus, UpdateThread};
-
-pub use camp::{
-    validate_camp_slug, Camp, CampKind, CampMember, CampStatus, CampSubject, BASE_CAMP_SLUG,
-    CAMP_SLUG_MAX_LEN, OPERATOR_MEMBER_KEY,
-};
 
 pub use job::{Job, JobStatus};
 

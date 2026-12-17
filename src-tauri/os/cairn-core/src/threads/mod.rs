@@ -206,8 +206,9 @@ pub struct OpenThread {
 
 /// The project's oldest open top-level thread, whatever it is called: the one
 /// answer to "which thread takes what is owed to this project but addressed
-/// to none of its threads". It is base camp's longest-standing member, read
-/// through the same query. `None` when the project has no open thread; a
+/// to none of its threads". It is the longest-standing member of the
+/// audience a project-wide notice reaches, read through the same query.
+/// `None` when the project has no open thread; a
 /// caller reports that and never creates or reopens one.
 pub async fn oldest_open_thread(
     db: &cairn_core_base::storage::LocalDb,

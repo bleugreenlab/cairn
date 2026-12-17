@@ -144,23 +144,13 @@ pub(super) async fn corpus_page(
         Ok(Some(project_id)) => {
             posts_page(
                 &orch.db.local,
-                Some(orch),
                 PostScope::VisibleTo(&project_id),
                 params,
                 limits,
             )
             .await
         }
-        Ok(None) => {
-            posts_page(
-                &orch.db.local,
-                Some(orch),
-                PostScope::Corpus,
-                params,
-                limits,
-            )
-            .await
-        }
+        Ok(None) => posts_page(&orch.db.local, PostScope::Corpus, params, limits).await,
         Err(error) => Err(format!(
             "Failed to read posts: this request carries a run identity Cairn cannot resolve to a \
              project, so the corpus window it may see is unknown. A read is not widened to the \
@@ -171,12 +161,11 @@ pub(super) async fn corpus_page(
 
 pub(super) async fn read_posts(
     db: &LocalDb,
-    orch: Option<&Orchestrator>,
     scope: PostScope<'_>,
     params: &[QueryParam],
     limits: ReadLimits,
 ) -> Result<String, String> {
-    posts_page(db, orch, scope, params, limits)
+    posts_page(db, scope, params, limits)
         .await
         .map(|page| page.body)
 }
@@ -186,7 +175,6 @@ pub(super) async fn read_posts(
 /// scope; an unlimited one is every post past `offset`.
 pub(super) async fn posts_page(
     db: &LocalDb,
-    orch: Option<&Orchestrator>,
     scope: PostScope<'_>,
     params: &[QueryParam],
     limits: ReadLimits,
@@ -212,7 +200,7 @@ pub(super) async fn posts_page(
     } else if posts.is_empty() {
         ("# Posts\n\nNo posts found.".to_string(), Some(Vec::new()))
     } else {
-        let context = PostContext::resolve(db, orch, &posts).await;
+        let context = PostContext::resolve(db, &posts).await;
         let mut body = "# Posts\n\n".to_string();
         let mut ends = Vec::with_capacity(shown);
         for (index, post) in posts.iter().enumerate() {
@@ -262,7 +250,7 @@ pub async fn read_post(
     if json {
         return Ok(serde_json::json!({"post": post, "comments": comments}).to_string());
     }
-    let context = PostContext::resolve(db, orch, std::slice::from_ref(&post)).await;
+    let context = PostContext::resolve(db, std::slice::from_ref(&post)).await;
     let mut post = post;
     if let Some(orch) = orch {
         cairn_core::posts::attach_routing(orch, std::slice::from_mut(&mut post)).await;
@@ -283,7 +271,7 @@ pub async fn read_post(
         .collect();
     let mut output = format!("# {}\n\n{}\n\n- Post: cairn://posts/{id}\n- Scope: {}\n- Author: {}\n- Created: {}\n{routing}\n## Comments\n",
         post.title.as_deref().unwrap_or("Untitled"), post.content,
-        context.scope(post.project_id.as_deref(), post.camp_id.as_deref()),
+        context.scope(post.project_id.as_deref()),
         context.author(&post.author, &post.appearance), cairn_core::internal::clock::age(post.created_at));
     if comments.is_empty() {
         output.push_str("\nNo comments.\n");
@@ -316,7 +304,7 @@ pub(super) async fn read_post_comment(
         }
         Err(error) => return Err(error),
     };
-    let context = PostContext::resolve(db, None, std::slice::from_ref(&post)).await;
+    let context = PostContext::resolve(db, std::slice::from_ref(&post)).await;
     Ok(format!(
         "# On [{}](cairn://posts/{post_id})\n\n{}",
         post.title.as_deref().unwrap_or("Untitled"),
@@ -387,7 +375,6 @@ mod tests {
         let (author, appearance) = agent();
         db.create_post(CreatePost {
             project_id: project_id.map(str::to_string),
-            camp_id: None,
             title: Some(title.to_string()),
             content: format!("{title} body"),
             author,

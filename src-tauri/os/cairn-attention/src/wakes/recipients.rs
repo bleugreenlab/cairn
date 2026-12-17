@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_db::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
-use cairn_domain::{Camp, CampSubject};
 use serde::{Deserialize, Serialize};
 
 use crate::push::Wake;
@@ -60,9 +59,7 @@ pub enum Reason {
         #[serde(default)]
         muted: bool,
     },
-    Camp {
-        camp: String,
-    },
+    Project,
     Trigger {
         consumer: String,
     },
@@ -76,7 +73,7 @@ pub enum Reason {
 
 impl Reason {
     fn is_jurisdictional(&self) -> bool {
-        matches!(self, Self::Camp { .. } | Self::Addressed { .. })
+        matches!(self, Self::Project | Self::Addressed { .. })
     }
 }
 
@@ -195,7 +192,7 @@ pub struct FactAudience {
     pub project_id: Option<String>,
     pub source: Option<SourceRef>,
     pub fact_kind: String,
-    pub camps: Vec<String>,
+    pub project: Option<String>,
     pub watcher_level: Wake,
     pub parent_level: Wake,
     pub offered: Vec<(StableRecipient, Reason, Wake)>,
@@ -209,7 +206,7 @@ impl FactAudience {
             project_id: None,
             source: None,
             fact_kind: fact_kind.to_string(),
-            camps: Vec::new(),
+            project: None,
             watcher_level,
             parent_level,
             offered: Vec::new(),
@@ -279,8 +276,17 @@ pub async fn resolve_recipients_conn(
             subject_issue_id = Some(issue_id);
         }
     }
-    for camp_id in &audience.camps {
-        camp_census_conn(conn, camp_id, audience.watcher_level, &mut found).await?;
+    if let Some(project_id) = &audience.project {
+        for thread_id in
+            cairn_db::storage::project_threads::open_top_level_threads_conn(conn, project_id)
+                .await?
+        {
+            found.offer(
+                StableRecipient::Thread(thread_id),
+                Reason::Project,
+                Wake::Passive,
+            );
+        }
     }
     for (recipient, reason, level) in &audience.offered {
         found.offer(recipient.clone(), reason.clone(), *level);
@@ -485,42 +491,6 @@ async fn parent_recipient_conn(
     )
 }
 
-async fn camp_census_conn(
-    conn: &TrackedConnection,
-    camp_id: &str,
-    watcher_level: Wake,
-    found: &mut Audience,
-) -> DbResult<()> {
-    let Some(camp) = cairn_db::storage::camps::camp_by_id_conn(conn, camp_id).await? else {
-        return Ok(());
-    };
-    if camp.is_archived() {
-        return Ok(());
-    }
-    for member in cairn_db::storage::camps::camp_members_conn(conn, &camp).await? {
-        let CampSubject::Thread { thread_id } = &member.subject else {
-            continue;
-        };
-        let (reason, level) = camp_reason(&camp, watcher_level);
-        found.offer(StableRecipient::Thread(thread_id.clone()), reason, level);
-    }
-    Ok(())
-}
-
-fn camp_reason(camp: &Camp, watcher_level: Wake) -> (Reason, Wake) {
-    let level = if camp.is_base() {
-        Wake::Passive
-    } else {
-        watcher_level
-    };
-    (
-        Reason::Camp {
-            camp: camp.id.clone(),
-        },
-        level,
-    )
-}
-
 pub async fn revalidate_reasons_conn(
     conn: &TrackedConnection,
     recipient: &StableRecipient,
@@ -528,32 +498,21 @@ pub async fn revalidate_reasons_conn(
 ) -> DbResult<Vec<Reached>> {
     let mut kept = Vec::with_capacity(reasons.len());
     for reached in reasons {
-        let camp_id = match &reached.reason {
-            Reason::Camp { camp } => camp.clone(),
-            _ => {
-                kept.push(reached);
-                continue;
-            }
-        };
+        if reached.reason != Reason::Project {
+            kept.push(reached);
+            continue;
+        }
         let StableRecipient::Thread(thread_id) = recipient else {
             continue;
         };
-        let Some(camp) = cairn_db::storage::camps::camp_by_id_conn(conn, &camp_id).await? else {
-            continue;
-        };
-        if camp.is_archived() {
-            continue;
-        }
-        let member = CampSubject::Thread {
-            thread_id: thread_id.clone(),
-        };
-        if !cairn_db::storage::camps::is_camp_member_conn(conn, &camp, &member).await? {
+        if !cairn_db::storage::project_threads::is_open_top_level_thread_conn(conn, thread_id)
+            .await?
+        {
             continue;
         }
-        let (reason, level) = camp_reason(&camp, reached.level);
         kept.push(Reached {
-            reason,
-            level: level.min(reached.level),
+            reason: Reason::Project,
+            level: Wake::Passive,
         });
     }
     Ok(kept)
@@ -751,8 +710,6 @@ mod tests {
              INSERT INTO jobs(id,project_id,issue_id,status,current_session_id,started_at,created_at,updated_at) VALUES('coord','p','i1','running','s',1,1,1);
              INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at) VALUES('lead','p','lead','active','none',1,1),('waker','p','waker','active','none',1,1),('quiet','p','quiet','active','none',1,1),('gone','p','gone','closed','none',1,1);
              INSERT INTO jobs(id,project_id,thread_id,uri_segment,status,created_at,updated_at) VALUES('lead-session','p','lead','thread','idle',1,1),('waker-session','p','waker','thread','idle',1,1),('quiet-session','p','quiet','thread','idle',1,1);
-             INSERT INTO camps(id,project_id,slug,title,kind,status,created_at,updated_at) VALUES('c1','p','work','Work','camp','active',1,1),('b','p','base','Base camp','base','active',1,1);
-             INSERT INTO wake_subscriptions(id,source_kind,camp_id,subject_key,subject_json,created_at,updated_at) VALUES('cl','camp','c1','lead','{}',1,1),('cw','camp','c1','waker','{}',1,1),('co','camp','c1','operator','{}',1,1),('cg','camp','c1','gone','{}',1,1);
              INSERT INTO issues(id,project_id,number,title,status,progress,attention,parent_issue_id,created_at,updated_at) VALUES('i2','p',2,'Child','active','active','none','i1',2,2);",
         )
         .await
@@ -779,53 +736,41 @@ mod tests {
         StableRecipient::Thread(id.into())
     }
 
-    fn addressing(camp: &str) -> FactAudience {
+    fn addressing_the_project() -> FactAudience {
         let mut audience = audience("question");
-        audience.camps.push(camp.into());
+        audience.project = Some("p".into());
         audience
     }
 
     #[tokio::test]
-    async fn a_camp_wakes_its_members_and_base_camp_reaches_every_open_thread_passively() {
+    async fn a_project_notice_reaches_every_open_top_level_thread_passively() {
         let db = fixture().await;
-        let coord = (StableRecipient::Job("coord".into()), Wake::Wake);
         assert_eq!(
-            resolve(&db, &addressing("c1")).await,
-            vec![
-                (thread("lead"), Wake::Wake),
-                (thread("waker"), Wake::Wake),
-                coord.clone(),
-            ],
-            "the operator and a closed thread receive nothing"
-        );
-        assert_eq!(
-            resolve(&db, &addressing("b")).await,
+            resolve(&db, &addressing_the_project()).await,
             vec![
                 (thread("lead"), Wake::Passive),
                 (thread("quiet"), Wake::Passive),
                 (thread("waker"), Wake::Passive),
-                coord.clone(),
-            ]
+                (StableRecipient::Job("coord".into()), Wake::Wake),
+            ],
+            "a closed thread hears nothing, and no thread is woken"
         );
-
-        db.execute(
-            "UPDATE camps SET status='archived', archived_at=2 WHERE id='c1'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            resolve(&db, &addressing("c1")).await,
-            vec![coord],
-            "an archived camp reaches no one; the parent edge still delivers"
+        let mut from_lead = addressing_the_project();
+        from_lead.exclude.jobs.push("lead-session".into());
+        assert!(
+            !resolve(&db, &from_lead)
+                .await
+                .iter()
+                .any(|(recipient, _)| *recipient == thread("lead")),
+            "the sender is not told its own notice"
         );
     }
 
     #[tokio::test]
-    async fn a_queued_camp_reason_is_withdrawn_once_its_member_or_camp_is_gone() {
+    async fn a_queued_project_reason_is_withdrawn_once_its_thread_closes() {
         let db = fixture().await;
-        let reached = |camp: &str| Reached {
-            reason: Reason::Camp { camp: camp.into() },
+        let reached = || Reached {
+            reason: Reason::Project,
             level: Wake::Wake,
         };
         let revalidate = |recipient: &'static str, reasons: Vec<Reached>| {
@@ -841,53 +786,44 @@ mod tests {
                 .unwrap()
             }
         };
-        let kept = revalidate("waker", vec![reached("c1"), reached("b")]).await;
         assert_eq!(
-            kept.iter().map(|r| r.level).collect::<Vec<_>>(),
-            vec![Wake::Wake, Wake::Passive],
-            "base camp re-levels to passive at delivery"
+            revalidate("waker", vec![reached()]).await,
+            vec![Reached {
+                reason: Reason::Project,
+                level: Wake::Passive
+            }],
+            "a project reason is never delivered above passive"
         );
-        assert!(revalidate("quiet", vec![reached("c1")]).await.is_empty());
-        db.execute(
-            "UPDATE camps SET status='archived', archived_at=2 WHERE id='c1'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert!(revalidate("waker", vec![reached("c1")]).await.is_empty());
+        db.execute("UPDATE threads SET status='closed' WHERE id='waker'", ())
+            .await
+            .unwrap();
+        assert!(revalidate("waker", vec![reached()]).await.is_empty());
     }
 
     #[tokio::test]
-    async fn a_child_thread_hears_no_base_camp_notice_but_keeps_what_it_asked_for() {
+    async fn a_child_thread_hears_no_project_notice_but_keeps_what_it_asked_for() {
         let db = fixture().await;
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,status,attention,parent_thread_id,created_at,updated_at) VALUES('kid','p','kid','active','none','lead',2,2);
-             INSERT INTO jobs(id,project_id,thread_id,uri_segment,status,created_at,updated_at) VALUES('kid-session','p','kid','thread','idle',2,2);
-             INSERT INTO wake_subscriptions(id,source_kind,camp_id,subject_key,subject_json,created_at,updated_at) VALUES('ck','camp','c1','kid','{}',2,2);",
+             INSERT INTO jobs(id,project_id,thread_id,uri_segment,status,created_at,updated_at) VALUES('kid-session','p','kid','thread','idle',2,2);",
         )
         .await
         .unwrap();
-        let census = resolve(&db, &addressing("b")).await;
+        let census = resolve(&db, &addressing_the_project()).await;
         assert!(
             census
                 .iter()
                 .all(|(recipient, _)| *recipient != thread("kid")),
-            "a base-camp fact never reaches a child: {census:?}"
+            "a project notice never reaches a child: {census:?}"
         );
         assert!(
             census.contains(&(thread("lead"), Wake::Passive)),
             "its parent still hears it"
         );
-        assert!(
-            resolve(&db, &addressing("c1"))
-                .await
-                .contains(&(thread("kid"), Wake::Wake)),
-            "a named camp the child joined still wakes it"
-        );
 
         let queued = vec![
             Reached {
-                reason: Reason::Camp { camp: "b".into() },
+                reason: Reason::Project,
                 level: Wake::Passive,
             },
             Reached {
@@ -912,18 +848,18 @@ mod tests {
                 },
                 level: Wake::Wake,
             }],
-            "only the implicit base-camp reason is withdrawn"
+            "only the implicit project reason is withdrawn"
         );
     }
 
     #[test]
-    fn a_migrated_camp_reason_reads_with_its_leftover_role() {
-        let stored = r#"[{"kind":"camp","camp":"cb","role":"watch","level":"passive"}]"#;
+    fn a_migrated_project_reason_reads_with_its_leftover_camp() {
+        let stored = r#"[{"kind":"project","camp":"cb","level":"passive"}]"#;
         let reasons: Vec<Reached> = serde_json::from_str(stored).unwrap();
         assert_eq!(
             reasons,
             vec![Reached {
-                reason: Reason::Camp { camp: "cb".into() },
+                reason: Reason::Project,
                 level: Wake::Passive,
             }]
         );
@@ -938,7 +874,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut audience = addressing("b");
+        let mut audience = addressing_the_project();
         audience.offered.push((
             thread("quiet"),
             Reason::Addressed {
@@ -955,7 +891,7 @@ mod tests {
         assert_eq!(
             quiet.level,
             Wake::Wake,
-            "a passive camp line or a mute never lowers a wake"
+            "a passive project line or a mute never lowers a wake"
         );
         let reasons: Vec<_> = quiet
             .reasons
@@ -972,7 +908,7 @@ mod tests {
                     },
                     Wake::Passive
                 ),
-                (Reason::Camp { camp: "b".into() }, Wake::Passive),
+                (Reason::Project, Wake::Passive),
                 (
                     Reason::Addressed {
                         field: "mentions".into()
@@ -1031,19 +967,19 @@ mod tests {
     async fn a_retried_push_delivers_nothing_and_a_recurrence_delivers_again() {
         let db = fixture().await;
         let mut audience = audience("resolved");
-        audience.camps.push("c1".into());
+        audience.project = Some("p".into());
         let first = push_to_audience(Arc::new(Host), &db, &audience, &push("resolved#a"))
             .await
             .unwrap();
-        assert_eq!(first.len(), 3);
+        assert_eq!(first.len(), 4);
         assert!(first.iter().all(|delivery| delivery.fresh));
-        assert_eq!(pushes(&db).await, 3);
+        assert_eq!(pushes(&db).await, 4);
 
         let retry = push_to_audience(Arc::new(Host), &db, &audience, &push("resolved#a"))
             .await
             .unwrap();
         assert!(retry.iter().all(|delivery| !delivery.fresh));
-        assert_eq!(pushes(&db).await, 3, "the same fact is never pushed twice");
+        assert_eq!(pushes(&db).await, 4, "the same fact is never pushed twice");
 
         let again = push_to_audience(Arc::new(Host), &db, &audience, &push("resolved#b"))
             .await

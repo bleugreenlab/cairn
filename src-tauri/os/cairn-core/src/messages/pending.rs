@@ -205,6 +205,11 @@ async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> Option<Pendi
         return Some(item);
     };
     let sender = message.sender_name.trim();
+    let sender = if cairn_attention::message_render::is_retired_address(sender) {
+        cairn_attention::message_render::SYSTEM_SENDER
+    } else {
+        sender
+    };
     if sender.starts_with("cairn://") {
         // The chip beside the headline renders the sender's label and links to
         // it, completing the sentence; the URI label grammar lives in one place,
@@ -522,6 +527,43 @@ mod tests {
             items[0].detail.as_deref(),
             Some("Rebase onto main before review.")
         );
+    }
+
+    #[tokio::test]
+    async fn a_retired_camp_sender_card_names_system_without_a_link() {
+        let db = seeded_direct_db("pending-direct-retired.db").await;
+        db.execute(
+            "INSERT INTO messages (id, channel_type, channel_id, sender_run_id, sender_name,
+                                   content, created_at, urgency)
+             VALUES ('msg-1', 'direct', NULL, NULL, 'cairn://p/proj/camps/base',
+                     'From camp base: Cairn was rebuilt.', 1, 'queue')",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO message_recipients (message_id, position, recipient_job_id, recipient_run_id, created_at)
+             VALUES ('msg-1', 0, 'job-1', 'run-1', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        attention_push::push(
+            &db,
+            "job-1",
+            "cairn://p/proj/1/1/builder",
+            attention_push::Wake::Wake,
+            attention_push::Boundary::Event,
+            &attention_push::direct_push_key("msg-1", None),
+        )
+        .await
+        .unwrap();
+
+        let items = list_pending_deliveries(&db, "job-1").await.unwrap();
+
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].headline, "Message from system");
+        assert_eq!(items[0].uri, None);
     }
 
     /// A coalescing system direct names its message only through the push

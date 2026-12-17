@@ -12,7 +12,7 @@
 //! for an undirected sink.
 //!
 //! A source may also declare **addressee** fields: URIs naming who a row is
-//! for (a post's mentions, a commented post's author, a camp, an issue). The
+//! for (a post's mentions, a commented post's author, a project, an issue). The
 //! index lane hands them and the matching clause consumers to the one
 //! recipient resolver (`cairn_attention::wakes::recipients`), which merges
 //! every route by stable recipient (a thread, never one of its sessions) at
@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use cairn_attention::message_render::{render_camp_line, render_wake_lines};
+use cairn_attention::message_render::{render_project_line, render_wake_lines};
 use cairn_attention::push::Wake;
 use cairn_attention::runtime::{DeliveryOutcome, DeliveryRequest};
 use cairn_attention::wakes::{
@@ -52,7 +52,7 @@ use super::{matches, Fact, FactRegistry, RouteContext};
 use crate::models::DeliveryUrgency;
 use crate::orchestrator::wakes::{
     render_rebuild_firing, Addressed, MutedDelivery, WakeSubscriptionState,
-    ADDRESSED_FACT_REF_PREFIX, PASSIVE_CAMP_FACT_REF_PREFIX, REBUILD_WAKE_KEY_PREFIX,
+    ADDRESSED_FACT_REF_PREFIX, PASSIVE_PROJECT_FACT_REF_PREFIX, REBUILD_WAKE_KEY_PREFIX,
     SOURCE_KIND_FACT,
 };
 use crate::orchestrator::Orchestrator;
@@ -393,10 +393,9 @@ async fn index_row(
     let host: std::sync::Arc<dyn cairn_attention::runtime::RecipientHost> =
         std::sync::Arc::new(crate::attention_host::CoreRecipients);
     let mut recipients = cairn_attention::wakes::Audience::default();
-    // The addressee field that first reached each recipient, and the field
-    // that named each camp: what the recipient's wake reads as.
+    // The addressee field that first reached each recipient: what the
+    // recipient's wake reads as.
     let mut via: BTreeMap<StableRecipient, &'static str> = BTreeMap::new();
-    let mut camp_fields: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut unresolved = Vec::new();
     for field in spec.addressees {
         for uri in addressee_uris(&stored.fields, field) {
@@ -406,11 +405,15 @@ async fn index_row(
                     audience.source = Some(SourceRef::issue(&uri));
                     db
                 }
-                Ok(Addressed::Camp { db, camp_id }) => {
-                    camp_fields.entry(camp_id.clone()).or_insert(field);
-                    audience.camps.push(camp_id);
+                // Only a project-wide notice reaches the whole project; any
+                // other row that names its `/all` address is citing it.
+                Ok(Addressed::Project { db, project_id })
+                    if row.source == crate::project_notice::PROJECT_NOTICE =>
+                {
+                    audience.project = Some(project_id);
                     db
                 }
+                Ok(Addressed::Project { .. }) => continue,
                 Ok(Addressed::Home(recipient)) => {
                     audience.offered.push((
                         recipient,
@@ -466,7 +469,8 @@ async fn index_row(
     // Standing triggers: each consumer has already applied its own `project`
     // test (`ThreadConsumer::admits`), so its reason is not jurisdictional.
     let mut triggered = fact_audience(&row, &actors);
-    for consumer in &threads {
+    let census_only = row.source == crate::project_notice::PROJECT_NOTICE;
+    for consumer in threads.iter().filter(|_| !census_only) {
         if !matches(std::slice::from_ref(&consumer.clause), &candidate) {
             continue;
         }
@@ -498,7 +502,6 @@ async fn index_row(
             &row.source,
             &candidate,
             via.get(&candidate.recipient).copied(),
-            &camp_fields,
         );
         let field = via.get(&candidate.recipient).copied();
         fold_wake(
@@ -637,24 +640,25 @@ async fn apply_clause_rows(
     (!candidate.reasons.is_empty()).then_some(candidate)
 }
 
+fn is_project_notice_receipt(receipt: &Receipt) -> bool {
+    receipt
+        .fact_key
+        .strip_prefix("fact_log:")
+        .and_then(|rest| rest.strip_prefix(crate::project_notice::PROJECT_NOTICE))
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
 /// The clause a recipient's wake reads as: its loudest reason, an addressee
-/// field before a camp before a subscription or the parent edge before a
+/// field before the project before a subscription or the parent edge before a
 /// trigger on a tie, so the delivered line names the most specific route.
 ///
-/// A camp member is addressed under the camp's field like a direct addressee,
-/// except that base camp's lines take [`PASSIVE_CAMP_FACT_REF_PREFIX`] so a
-/// node can mute base camp on its own. A camp reason is passive exactly when
-/// its camp is base camp (`camp_reason` in the resolver), so the level names
-/// the namespace here; the namespace never names the level.
-fn wake_clause(
-    source: &str,
-    candidate: &Candidate,
-    field: Option<&str>,
-    camp_fields: &BTreeMap<String, &'static str>,
-) -> String {
+/// A project-wide notice's thread takes [`PASSIVE_PROJECT_FACT_REF_PREFIX`]
+/// under the field that named the project, so a node can mute project-wide
+/// notices on their own.
+fn wake_clause(source: &str, candidate: &Candidate, field: Option<&str>) -> String {
     let rank = |reason: &Reason| match reason {
         Reason::Addressed { .. } => 0,
-        Reason::Camp { .. } => 1,
+        Reason::Project => 1,
         Reason::Subscription { .. } => 2,
         Reason::Parent { .. } => 3,
         Reason::Trigger { .. } => 4,
@@ -666,7 +670,6 @@ fn wake_clause(
             .then(rank(&b.reason).cmp(&rank(&a.reason)))
     });
     let field = field.unwrap_or("addressee");
-    let camp_field = |camp: &str| camp_fields.get(camp).copied().unwrap_or(field);
     match loudest {
         Some(Reached {
             reason: Reason::Trigger { consumer },
@@ -677,16 +680,9 @@ fn wake_clause(
             ..
         }) => format!("{ADDRESSED_FACT_REF_PREFIX}{source}.{field}"),
         Some(Reached {
-            reason: Reason::Camp { camp },
-            level,
-        }) => {
-            let prefix = if *level == Wake::Passive {
-                PASSIVE_CAMP_FACT_REF_PREFIX
-            } else {
-                ADDRESSED_FACT_REF_PREFIX
-            };
-            format!("{prefix}{source}.{}", camp_field(camp))
-        }
+            reason: Reason::Project,
+            ..
+        }) => format!("{PASSIVE_PROJECT_FACT_REF_PREFIX}{source}.{field}"),
         Some(Reached {
             reason: Reason::Backfilled { clause },
             ..
@@ -1046,8 +1042,8 @@ fn urgency_for(level: Wake) -> DeliveryUrgency {
 ///
 /// 1. A receipt already bound to a message (an attempt a crash or a failure
 ///    left unsettled) re-settles exactly that message first, alone.
-/// 2. Each queued receipt's camp reasons are re-validated against the camp
-///    as it stands now; a receipt left with no reason is withdrawn.
+/// 2. Each queued receipt's project reasons are re-validated against the
+///    recipient as it stands now; a receipt left with no reason is withdrawn.
 /// 3. The recipient's current session is resolved now, never at indexing.
 /// 4. The existing gates refuse a closed, fenced, cancelled or resolved
 ///    recipient, whose receipts are dropped and never resurrected.
@@ -1118,6 +1114,14 @@ async fn deliver_wake(
                 return retry;
             }
         };
+        let reasons = if is_project_notice_receipt(&receipt) {
+            reasons
+                .into_iter()
+                .filter(|reached| reached.reason == Reason::Project)
+                .collect()
+        } else {
+            reasons
+        };
         if reasons.is_empty() {
             let _ = cairn_attention::wakes::close_receipts(
                 db,
@@ -1146,7 +1150,7 @@ async fn deliver_wake(
         return finished("withdrawn", None);
     }
     // A receipt for a row this recipient was already told about at least as
-    // loudly (a firing delivered beside its camp fact, then the camp fact
+    // loudly (a firing delivered beside its project notice, then the notice
     // indexed) was carried by that message; it is settled, not sent again.
     let mut uncovered = Vec::with_capacity(owed.len());
     for receipt in owed {
@@ -1412,8 +1416,9 @@ pub(crate) fn wake_deferral(
 /// What one wake says, and who says it.
 struct WakeText {
     message: String,
-    /// The camp's URI when every line is that camp's: the direct is persisted
-    /// from the camp, so every surface leads with its camp line.
+    /// The writer, when every line is a project-wide notice one writer sent:
+    /// the direct is persisted from them, so every surface names who wrote
+    /// it. `None` sends it as the system's.
     sender: Option<String>,
 }
 
@@ -1421,13 +1426,12 @@ struct WakeText {
 /// (a recipient's receipts for one row are one fact, at their loudest), then
 /// the writing the newest post row points at.
 ///
-/// A fact a camp reached the recipient through reads as the camp's line, and
-/// so does a rebuild firing beside its boot's camp fact. A firing with no camp
-/// fact reads in its own words,
-/// and any other row as an `[Event]` line. Past
+/// A project-wide notice that reached the recipient through its project reads
+/// as a project line, and so does a rebuild firing beside its boot's rebuild
+/// notice. A firing with no notice reads in its own words, and any other row
+/// as an `[Event]` line. Past
 /// [`cairn_attention::message_render::MAX_WAKE_LINES`] the rest is counted and
-/// pointed at: the camp when one camp said everything, otherwise the events
-/// view holding the wake's rows.
+/// pointed at: the events view holding the wake's rows.
 async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]) -> WakeText {
     use crate::orchestrator::wakes::{POST_COMMENTED, POST_CREATED};
     let mut groups: Vec<(Option<i64>, Vec<&Receipt>)> = Vec::new();
@@ -1441,8 +1445,8 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
         }
     }
     let mut lines = Vec::with_capacity(groups.len());
-    let mut camps = std::collections::BTreeSet::new();
-    let mut all_camp = !groups.is_empty();
+    let mut authors = std::collections::BTreeSet::new();
+    let mut all_notices = !groups.is_empty();
     let mut backfilled = false;
     let mut newest_post: Option<FactRow> = None;
     for (row_id, group) in &groups {
@@ -1465,7 +1469,7 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
             None => None,
         };
         let Some(row) = row else {
-            all_camp = false;
+            all_notices = false;
             lines.push(firing.unwrap_or_else(|| {
                 format!("[Event] {} (no longer in the event log)", group[0].fact_key)
             }));
@@ -1473,14 +1477,20 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
         };
         let uri = fact_row_uri(project_key(orch, &row).await.as_deref(), row.id);
         let summary = row.summary.as_deref().unwrap_or(row.identity.as_str());
-        let framed = firing.is_some() || camp_reached(group);
-        match row_camp(&row) {
-            Some((camp, slug)) if framed => {
-                lines.push(render_camp_line(&slug, summary, &uri));
-                camps.insert(camp);
+        let framed = firing.is_some() || project_reached(group);
+        match row_notice(&row) {
+            Some(notice) if framed => {
+                lines.push(render_project_line(
+                    &notice.project,
+                    &notice.kind,
+                    notice.author.as_deref(),
+                    summary,
+                    &uri,
+                ));
+                authors.insert(notice.author);
             }
             _ => {
-                all_camp = false;
+                all_notices = false;
                 lines.push(
                     firing.unwrap_or_else(|| format!("[Event] {summary} ({}): {uri}", row.source)),
                 );
@@ -1491,13 +1501,13 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
             newest_post = Some(row);
         }
     }
-    let camp = (all_camp && camps.len() == 1)
-        .then(|| camps.into_iter().next())
-        .flatten();
-    let more_link = match &camp {
-        Some(camp) => camp.clone(),
-        None => events_range_uri(orch, wake).await,
-    };
+    // Only an address is a sender: a notice the operator sent names them in
+    // its line and is delivered as the system's, never as operator input.
+    let sender = (all_notices && authors.len() == 1)
+        .then(|| authors.into_iter().next().flatten())
+        .flatten()
+        .filter(|author| author.starts_with("cairn://"));
+    let more_link = events_range_uri(orch, wake).await;
     // A wake pending before receipts carries its rows under one receipt.
     let hidden = if backfilled {
         usize::try_from(wake.count)
@@ -1514,49 +1524,48 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
             message = format!("{message}\n\n{body}");
         }
     }
-    WakeText {
-        message,
-        sender: camp,
-    }
+    WakeText { message, sender }
 }
 
-/// Whether a camp is what reaches the recipient with a fact's receipts, as
-/// loudly as anything. Not when a louder route reached it, or a direct address
-/// at the same level, so the line names the route that actually woke it.
-fn camp_reached(receipts: &[&Receipt]) -> bool {
+/// Whether the project is what reaches the recipient with a fact's receipts,
+/// as loudly as anything. Not when a louder route reached it, or a direct
+/// address at the same level, so the line names the route that actually woke
+/// it.
+fn project_reached(receipts: &[&Receipt]) -> bool {
     let reasons = || receipts.iter().flat_map(|receipt| receipt.reasons.iter());
     let Some(loudest) = reasons().map(|reached| reached.level).max() else {
         return false;
     };
-    let mut camp = false;
+    let mut project = false;
     for reached in reasons().filter(|reached| reached.level == loudest) {
         match &reached.reason {
             Reason::Addressed { .. } => return false,
-            Reason::Camp { .. } => camp = true,
+            Reason::Project => project = true,
             _ => {}
         }
     }
-    camp
+    project
 }
 
-/// The camp a row names, as (canonical URI, slug): its `camp` field, or else
-/// the first camp URI any field holds, a list field (`mentions`) included.
-fn row_camp(row: &FactRow) -> Option<(String, String)> {
-    fn camp_of(value: &Value) -> Option<(String, String)> {
-        if let Value::Array(values) = value {
-            return values.iter().find_map(camp_of);
-        }
-        let uri = value.as_str()?;
-        match cairn_uri::parse_uri(uri)? {
-            cairn_uri::CairnResource::ProjectCamp { slug, .. } => Some((uri.to_string(), slug)),
-            _ => None,
-        }
+/// What a project-wide notice row says about itself.
+struct RowNotice {
+    project: String,
+    kind: String,
+    author: Option<String>,
+}
+
+/// The project-wide notice a row is, when its source is `project_notice`.
+fn row_notice(row: &FactRow) -> Option<RowNotice> {
+    if row.source != crate::project_notice::PROJECT_NOTICE {
+        return None;
     }
     let fields: BTreeMap<String, Value> = serde_json::from_str(&row.fields_json).ok()?;
-    fields
-        .get("camp")
-        .and_then(camp_of)
-        .or_else(|| fields.values().find_map(camp_of))
+    let text = |key: &str| fields.get(key).and_then(Value::as_str).map(str::to_owned);
+    Some(RowNotice {
+        project: text("project")?,
+        kind: text("kind")?,
+        author: text("author"),
+    })
 }
 
 /// The events view holding every row a wake folded.
@@ -1706,11 +1715,13 @@ pub async fn addressed_via(
                     audience.source = Some(SourceRef::issue(&uri));
                     db
                 }
-                Addressed::Camp { db, camp_id } => {
-                    audience.camps.push(camp_id);
+                Addressed::Project { db, project_id }
+                    if row.source == crate::project_notice::PROJECT_NOTICE =>
+                {
+                    audience.project = Some(project_id);
                     db
                 }
-                Addressed::Nothing => continue,
+                Addressed::Project { .. } | Addressed::Nothing => continue,
             };
             let found =
                 cairn_attention::wakes::resolve_recipients(host.clone(), &db, &audience).await?;
@@ -2157,7 +2168,6 @@ pub mod posts_testing {
             .local
             .create_post(CreatePost {
                 project_id: project.map(str::to_owned),
-                camp_id: None,
                 title: Some(title.to_string()),
                 content: content.to_string(),
                 author,

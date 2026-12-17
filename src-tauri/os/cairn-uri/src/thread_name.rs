@@ -1,8 +1,11 @@
 pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "actions",
     "agents",
+    "all",
     "attachments",
     "browser",
+    // WHY: retired, and reserved for good: stored history still holds
+    // `cairn://p/<P>/camps/base`, which must never parse as a thread.
     "camps",
     "chat",
     "check-observations",
@@ -19,6 +22,7 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "messages",
     "metrics",
     "pages",
+    "posts",
     "previews",
     "publish",
     "pull-requests",

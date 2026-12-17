@@ -3468,8 +3468,7 @@ macro_rules! messages_select {
                 NULL,
                 CASE
                     WHEN m.sender_name IN ('system', 'main cadence', 'default-branch watch')
-                      OR m.sender_name LIKE 'route:%'
-                      OR m.sender_name LIKE '%/camps/%' THEN 'system'
+                      OR m.sender_name LIKE 'route:%' THEN 'system'
                     WHEN m.sender_name IN ('operator', 'external')
                       OR m.sender_name LIKE 'operator via %' THEN 'operator'
                     ELSE 'agent'

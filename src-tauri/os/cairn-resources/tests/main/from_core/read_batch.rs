@@ -180,7 +180,6 @@ async fn a_failed_read_is_its_error_whole_under_any_projection_with_its_affordan
         ("rebuilds", "cairn://rebuilds/no-such-rebuild"),
         ("channels", "cairn://channels"),
         ("operator", "cairn://operator"),
-        ("camps", "cairn://p/rb/camps/no-such-camp"),
         ("headlines", "cairn://p/no-such-project/headlines"),
         ("packs", "cairn://packs/no-such-pack"),
         (

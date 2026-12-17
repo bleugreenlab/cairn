@@ -524,26 +524,11 @@ pub enum CairnResource {
         project: String,
         key: String,
     },
-    /// A project's camps: base camp first, then the active camps, then the
-    /// archived ones, which stay readable.
-    ProjectCamps {
+    /// The project as one audience: an append is a passive notice to every
+    /// open top-level thread of the project. Write-only; nothing is stored
+    /// under it but the fact each append mints.
+    ProjectAll {
         project: String,
-    },
-    /// One camp by slug (`base` is the project's base camp): its members and
-    /// its conversation.
-    ProjectCamp {
-        project: String,
-        slug: String,
-    },
-    /// A camp's members, where a member adds another or leaves.
-    ProjectCampMembers {
-        project: String,
-        slug: String,
-    },
-    /// A camp's posts, newest first; a member posts to the camp here.
-    ProjectCampPosts {
-        project: String,
-        slug: String,
     },
     /// A project's promoted pages: the latest version of each thread-owned page
     /// whose owning thread set `promoted`.
@@ -1815,10 +1800,7 @@ impl CairnResource {
             Self::ProjectPosts { .. } => ResourceKind::ProjectPosts,
             Self::ProjectTenets { .. } => ResourceKind::ProjectTenets,
             Self::ProjectTenet { .. } => ResourceKind::ProjectTenet,
-            Self::ProjectCamps { .. } => ResourceKind::ProjectCamps,
-            Self::ProjectCamp { .. } => ResourceKind::ProjectCamp,
-            Self::ProjectCampMembers { .. } => ResourceKind::ProjectCampMembers,
-            Self::ProjectCampPosts { .. } => ResourceKind::ProjectCampPosts,
+            Self::ProjectAll { .. } => ResourceKind::ProjectAll,
             Self::ProjectPages { .. } => ResourceKind::ProjectPages,
             Self::ProjectCodemap { .. } => ResourceKind::ProjectCodemap,
             Self::ProjectMap { .. } => ResourceKind::ProjectMap,

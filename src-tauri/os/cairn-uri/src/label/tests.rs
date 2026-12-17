@@ -118,36 +118,7 @@ fn the_frontend_labels_are_reproduced() {
             plain.clone(),
             "cairn / dev",
         ),
-        (
-            "cairn://p/CAIRN/camps".into(),
-            plain.clone(),
-            "cairn / camps",
-        ),
-        (
-            "cairn://p/CAIRN/camps/base".into(),
-            plain.clone(),
-            "cairn / base camp",
-        ),
-        (
-            "cairn://p/CAIRN/camps/rebuild".into(),
-            plain.clone(),
-            "cairn / camp rebuild",
-        ),
-        (
-            "cairn://p/CAIRN/camps/rebuild/members".into(),
-            plain.clone(),
-            "cairn / camp rebuild / members",
-        ),
-        (
-            "cairn://p/CAIRN/camps/rebuild/posts".into(),
-            plain.clone(),
-            "cairn / rebuild camp posts",
-        ),
-        (
-            "cairn://p/CAIRN/camps/base/posts".into(),
-            plain.clone(),
-            "cairn / base camp posts",
-        ),
+        ("cairn://p/CAIRN/all".into(), plain.clone(), "cairn / all"),
         ("cairn://posts".into(), plain.clone(), "Posts"),
         ("cairn://posts/25".into(), plain.clone(), "Post 25"),
         ("cairn://requests".into(), plain.clone(), "Requests"),

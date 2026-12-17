@@ -2,7 +2,6 @@
 pub use super::fixture::*;
 pub use super::posts_testing::*;
 use super::*;
-use crate::models::CreatePost;
 use cairn_core_base::storage::{LocalDb, RowExt};
 async fn delivered(db: &LocalDb, job: &str) -> Vec<(String, i64)> {
     db.query_all(
@@ -98,15 +97,14 @@ async fn a_post_citing_an_issue_wakes_each_watcher_once_and_never_its_author() {
     assert_eq!(events_received(&db, "watcher2-run").await.len(), 1);
     assert!(events_received(&db, "writer-run").await.is_empty());
 }
-/// `addressed` is true exactly when a post names someone: a home (thread,
-/// node, or qualified `project/thread`), a camp it cites, or the camp it is
-/// posted to. A post that cites only an issue or another post named no one.
+/// `addressed` is true exactly when a post names a home (thread, node, or
+/// qualified `project/thread`). A post that cites only an issue, another post
+/// or the project's `/all` address named no one.
 #[tokio::test]
-async fn addressed_is_true_exactly_when_a_post_names_a_home_or_a_camp() {
+async fn addressed_is_true_exactly_when_a_post_names_a_home() {
     let temp = tempfile::tempdir().unwrap();
     let (orch, db) = orchestrator(temp.path(), &[]).await;
     homes(&db).await;
-    db.ensure_base_camp("p", 1).await.unwrap();
     let cases = [
         ("Nothing named here.", false),
         ("See cairn://posts/1 for context.", false),
@@ -114,7 +112,7 @@ async fn addressed_is_true_exactly_when_a_post_names_a_home_or_a_camp() {
         ("For cairn://p/cairn/ui to decide.", true),
         ("For cairn://p/cairn/42/1/builder to decide.", true),
         ("Ask cairn/other about it.", true),
-        ("For cairn://p/cairn/camps/base to hear.", true),
+        ("For cairn://p/cairn/all to hear.", false),
     ];
     for (content, addressed) in cases {
         let written = post(&orch, Some("p"), "Case", content, human(), None).await;
@@ -124,37 +122,6 @@ async fn addressed_is_true_exactly_when_a_post_names_a_home_or_a_camp() {
             "{content}"
         );
     }
-
-    let camp_id = db
-        .query_opt_text("SELECT id FROM camps WHERE slug = 'base'", ())
-        .await
-        .unwrap()
-        .expect("base camp");
-    let (author, appearance) = human();
-    let camp_post = orch
-        .db
-        .local
-        .create_post(CreatePost {
-            project_id: Some("p".into()),
-            camp_id: Some(camp_id),
-            title: Some("To the camp".into()),
-            content: "Nothing named in the text.".into(),
-            author,
-            appearance,
-        })
-        .await
-        .unwrap();
-    crate::orchestrator::wakes::mint_post_created(&orch, &camp_post, None)
-        .await
-        .unwrap()
-        .expect("a camp post mints a row");
-    let row = fields(&row_of(&db, &post_uri(&camp_post)).await);
-    assert_eq!(row["camp"], "cairn://p/cairn/camps/base");
-    assert_eq!(
-        row["addressed"],
-        serde_json::json!(true),
-        "a camp post is addressed"
-    );
 }
 /// Acceptance 3, as the worker's rule over post rows: a project post reaches no
 /// home outside its project by mention or by watch; a workspace post reaches
@@ -531,29 +498,27 @@ async fn a_rotated_author_home_is_not_woken_by_its_own_post() {
     assert_eq!(woke(&db, &post_uri(&own)).await, vec![job("reader", None)]);
     assert!(events_received(&db, "watcher-b-run").await.is_empty());
 }
-/// A post that names base camp reaches every open thread passively, and a
-/// thread it also names directly is woken: base camp's passive line never
-/// lowers what a direct mention gives it.
+/// A post that names the project's `/all` address is not a broadcast: it
+/// reaches only the thread it names directly, and no other thread through the
+/// project.
 #[tokio::test]
-async fn a_post_naming_base_camp_reaches_every_thread_passively_and_a_mention_outranks_it() {
+async fn a_post_naming_the_project_audience_reaches_only_whom_it_names() {
     let temp = tempfile::tempdir().unwrap();
     let (orch, db) = orchestrator(temp.path(), &[]).await;
     homes(&db).await;
-    // `other` (watcher2), `ui` (watcher) and `feed` (reader) are base camp's.
-    db.ensure_base_camp("p", 1).await.unwrap();
 
     post(
         &orch,
         Some("p"),
         "Rebuild interface",
-        "For cairn://p/cairn/camps/base, and cairn://p/cairn/ui specifically.",
+        "For cairn://p/cairn/all, and cairn://p/cairn/ui specifically.",
         agent(WRITER_HOME),
         Some("writer"),
     )
     .await;
     drain_fact_log(&orch).await;
 
-    let mut clauses = db
+    let clauses = db
         .query_all(
             "SELECT job_id, clause_ref FROM fact_log_wakes WHERE source = 'post_created'",
             (),
@@ -561,58 +526,12 @@ async fn a_post_naming_base_camp_reaches_every_thread_passively_and_a_mention_ou
         )
         .await
         .unwrap();
-    clauses.sort();
     assert_eq!(
         clauses,
-        vec![
-            (
-                "reader".to_string(),
-                "camp-passive:post_created.mentions".to_string()
-            ),
-            (
-                "watcher".to_string(),
-                "addressed:post_created.mentions".to_string()
-            ),
-            (
-                "watcher2".to_string(),
-                "camp-passive:post_created.mentions".to_string()
-            ),
-        ],
-        "one wake per thread, at the highest level any route reached it"
-    );
-    assert!(
-        !clauses
-            .iter()
-            .any(|(job, _)| job == "outsider" || job == "writer"),
-        "another project's thread and the writer itself are never reached"
-    );
-
-    // A base camp member reads the camp's line, from the camp, with the
-    // author's words quoted beneath it; the mentioned thread, reached louder
-    // by its mention, reads an event.
-    let (sender, told) = db
-        .query_opt(
-            "SELECT sender_name, content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = 'reader-run') ORDER BY rowid DESC LIMIT 1",
-            (),
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
-        .await
-        .unwrap()
-        .expect("the base camp member was told");
-    assert_eq!(sender, "cairn://p/cairn/camps/base");
-    assert!(
-        told.starts_with("From camp base: Rebuild interface \u{2014} "),
-        "{told}"
-    );
-    assert!(
-        told.contains("> For cairn://p/cairn/camps/base, and cairn://p/cairn/ui specifically."),
-        "{told}"
-    );
-    let mentioned = events_received(&db, "watcher-run").await;
-    assert!(
-        mentioned
-            .iter()
-            .any(|line| line.starts_with("[Event] Rebuild interface (post_created): ")),
-        "{mentioned:?}"
+        vec![(
+            "watcher".to_string(),
+            "addressed:post_created.mentions".to_string()
+        )],
+        "only the mentioned thread hears the post"
     );
 }

@@ -1,32 +1,13 @@
-//! The Claude Code CLI entry: Anthropic's native per-platform builds, each a
-//! single bare executable served by version from its release bucket (the
-//! source `claude.ai/install.sh` installs from).
-
 use std::path::Path;
 use std::sync::OnceLock;
 
 use super::pin::ToolPin;
 use super::spec::{Artifact, ToolSpec};
 
-/// The stream-json launch contract this build speaks: the argument vector and
-/// environment Cairn starts `claude` with, the input frames it writes, and
-/// the output it parses.
-///
-/// Increment it only when Cairn's own Claude client code changes to follow a
-/// CLI change (a renamed flag, a reshaped frame, a new required field). The
-/// bump PR that makes those changes increments `integration` in
-/// `claude-pin.json` to match, so it publishes under a new
-/// `claude-integration-v{N}` tag and builds that predate the changes keep the
-/// last pin published for their own `N`. A version bump that needs no Cairn
-/// change leaves it alone.
 pub const CLAUDE_INTEGRATION: u32 = 1;
 
-/// Where Anthropic publishes Claude Code builds, by version and platform. A
-/// pin chooses only a version and its digests; the host is fixed here.
 const CLAUDE_RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
 
-/// Every platform Anthropic publishes a Claude Code build for, spelled as its
-/// release manifest spells them.
 pub const CLAUDE_TARGETS: [&str; 8] = [
     "darwin-arm64",
     "darwin-x64",
@@ -54,10 +35,8 @@ pub static CLAUDE: ToolSpec = ToolSpec {
         file: executable_name,
     },
     probe_env: hardening_env,
-    // No `<cairn_home>/bin/claude` forwarder. Codex's shim is safe because
-    // Codex has no self-updater; a forwarder to the managed Claude on agent
-    // PATH would run it without Cairn's launch environment, and so with its
-    // self-updater live, which manages the user's own `~/.local/bin/claude`.
+    // WHY: a forwarder on agent PATH would run claude without the launch env,
+    // leaving its self-updater live.
     shim: false,
 };
 
@@ -69,7 +48,6 @@ fn executable_name(target: &str) -> &'static str {
     }
 }
 
-/// Where Anthropic serves `target`'s build of `pin`'s version.
 pub fn package_url(pin: &ToolPin, target: &str) -> String {
     format!(
         "{CLAUDE_RELEASES}/{}/{target}/{}",
@@ -78,8 +56,6 @@ pub fn package_url(pin: &ToolPin, target: &str) -> String {
     )
 }
 
-/// Anthropic's manifest for Claude Code `version`: the version and every
-/// platform's checksum and size.
 pub fn release_manifest_url(version: &str) -> String {
     format!("{CLAUDE_RELEASES}/{version}/manifest.json")
 }
@@ -97,8 +73,6 @@ fn download_file_name(target: &str, version: &str) -> String {
     format!("claude-{target}-{version}{extension}")
 }
 
-/// Anthropic's builds are addressed by version alone; a Claude pin carries
-/// no tag.
 fn check_tag(pin: &ToolPin) -> Result<(), String> {
     match &pin.tag {
         None => Ok(()),
@@ -112,9 +86,6 @@ fn hardening_env() -> Vec<(&'static str, &'static str)> {
     crate::session::claude::CLAUDE_HARDENING_ENV.to_vec()
 }
 
-/// This host's Claude Code platform, or `None` where Anthropic publishes
-/// none. On Linux the C library is detected at runtime: the musl build fails
-/// to start on glibc, and the glibc build on musl.
 pub fn host_target() -> Option<&'static str> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some("darwin-arm64")
@@ -158,8 +129,6 @@ pub(super) fn host_is_musl() -> bool {
     })
 }
 
-/// `install.sh`'s rule: a musl loader under `/lib`, or `ldd /bin/ls`
-/// mentioning musl on either stream.
 fn libc_is_musl(exists: &dyn Fn(&Path) -> bool, ldd: &dyn Fn() -> Option<String>) -> bool {
     exists(Path::new("/lib/libc.musl-x86_64.so.1"))
         || exists(Path::new("/lib/libc.musl-aarch64.so.1"))

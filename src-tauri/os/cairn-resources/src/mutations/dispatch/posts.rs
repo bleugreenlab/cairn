@@ -93,30 +93,7 @@ async fn own_project_id(
         .map_err(|error| build_failure(index, item, error))
 }
 
-/// The camp a `camp:` value or a camp posts collection names, which must be a
-/// camp of the caller's own project.
-async fn camp_target(
-    orch: &Orchestrator,
-    own_project: &str,
-    camp_project: &str,
-    slug: &str,
-    index: usize,
-    item: &ChangeItem,
-) -> ResourceMutationResult<PostTarget> {
-    if cairn_uri::canonical_project(camp_project) != cairn_uri::canonical_project(own_project) {
-        return Err(build_failure(
-            index,
-            item,
-            "a post addresses a camp of your own project only",
-        ));
-    }
-    let project_id = own_project_id(orch, own_project, index, item).await?;
-    cairn_core::posts::camp_target(orch, &project_id, slug)
-        .await
-        .map_err(|error| build_failure(index, item, error.to_string()))
-}
-
-/// Where an append to `cairn://posts` files its post, from `scope` and `camp`.
+/// Where an append to `cairn://posts` files its post, from `scope`.
 async fn corpus_target(
     orch: &Orchestrator,
     payload: &serde_json::Value,
@@ -132,37 +109,11 @@ async fn corpus_target(
                 .ok_or_else(|| build_failure(index, item, "payload.scope must be a string"))?,
         ),
     };
-    let camp = payload.get("camp");
-    match (scope, camp) {
-        (Some("camp"), Some(camp)) => {
-            let uri = camp.as_str().map(str::trim).unwrap_or_default();
-            let Some(CairnResource::ProjectCamp { project, slug }) = cairn_uri::parse_uri(uri)
-            else {
-                return Err(build_failure(
-                    index,
-                    item,
-                    format!(
-                        "payload.camp must be a canonical camp URI like {}",
-                        cairn_uri::build_project_camp_uri(own_project, "SLUG")
-                    ),
-                ));
-            };
-            camp_target(orch, own_project, &project, &slug, index, item).await
-        }
-        (Some("camp"), None) => Err(build_failure(
-            index,
-            item,
-            "scope:\"camp\" needs payload.camp, the canonical URI of a camp of your project",
-        )),
-        (_, Some(_)) => Err(build_failure(
-            index,
-            item,
-            "payload.camp is only accepted with scope:\"camp\"",
-        )),
-        (None, None) => Ok(PostTarget::Workspace),
-        (Some(scope), None) => {
+    match scope {
+        None => Ok(PostTarget::Workspace),
+        Some(scope) => {
             if scope != "project" && !scope.eq_ignore_ascii_case(own_project) {
-                return Err(build_failure(index, item, "payload.scope may only be \"project\", the authenticated caller's own project key, or \"camp\""));
+                return Err(build_failure(index, item, "payload.scope may only be \"project\" or the authenticated caller's own project key"));
             }
             Ok(PostTarget::Project {
                 project_id: own_project_id(orch, own_project, index, item).await?,
@@ -198,8 +149,7 @@ pub(super) async fn dispatch(
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
-        (CairnResource::Posts, ChangeMode::Append)
-        | (CairnResource::ProjectCampPosts { .. }, ChangeMode::Append) => {
+        (CairnResource::Posts, ChangeMode::Append) => {
             let payload = append_payload(index, item)?;
             let content = content(index, item, payload)?;
             let title = title(index, item, payload)?;
@@ -208,12 +158,7 @@ pub(super) async fn dispatch(
             } else {
                 let (author, appearance, own_project, job_id) =
                     identity(orch, request, index, item).await?;
-                let target = match resource {
-                    CairnResource::ProjectCampPosts { project, slug } => {
-                        camp_target(orch, &own_project, project, slug, index, item).await?
-                    }
-                    _ => corpus_target(orch, payload, &own_project, index, item).await?,
-                };
+                let target = corpus_target(orch, payload, &own_project, index, item).await?;
                 let published = cairn_core::posts::publish_post(
                     orch,
                     PublishPost {

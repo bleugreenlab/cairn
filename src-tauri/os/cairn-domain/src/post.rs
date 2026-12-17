@@ -13,10 +13,6 @@ pub struct Post {
     pub appearance: AppearanceSnapshot,
     #[serde(default)]
     pub author_display: Option<PrincipalDisplay>,
-    #[serde(default)]
-    pub camp_id: Option<String>,
-    #[serde(default)]
-    pub camp: Option<PostCamp>,
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routing: Vec<PostRouting>,
@@ -30,17 +26,9 @@ pub struct PostRouting {
     pub event: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PostCamp {
-    pub slug: String,
-    pub title: String,
-}
-
 #[derive(Debug, Clone)]
 pub struct CreatePost {
     pub project_id: Option<String>,
-    pub camp_id: Option<String>,
     pub title: Option<String>,
     pub content: String,
     pub author: PrincipalRef,

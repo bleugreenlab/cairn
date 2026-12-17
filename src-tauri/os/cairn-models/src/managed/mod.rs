@@ -1,38 +1,3 @@
-//! Managed CLIs: the command-line tools Cairn installs from a pinned release
-//! into `<cairn_home>/tools/<name>`, verifies, and resolves by absolute path.
-//! A CLI on the user's `PATH` is never consulted. One engine,
-//! [`ManagedTool`], serves every tool; a [`ToolSpec`] names only what
-//! differs ([`codex::CODEX`], [`claude::CLAUDE`], [`agy::AGY`]).
-//!
-//! Layout under a tool's root:
-//!
-//! - `<version>-<target>/`: one release. A [`spec::Artifact::TarGzTree`]
-//!   package is unpacked as its publisher lays it out; an
-//!   [`spec::Artifact::Executable`] or [`spec::Artifact::TarGzExecutable`] is
-//!   the binary plus [`RELEASE_MARKER`].
-//! - `current.json`: which release is active. It is replaced by a rename, so a
-//!   reader sees the old release or the new one, never neither.
-//! - `pin.json`: the last published pin that validated, and its ETag.
-//! - `downloads/<file>`: where a package is downloaded to, and where an
-//!   operator may drop one by hand; it is used if its digest matches the pin.
-//!
-//! Nothing installs a missing CLI except an explicit install
-//! ([`ManagedTool::ensure`], [`ManagedTool::update`], or
-//! [`ManagedTool::retry_if_idle`], which the operator's Install click and the
-//! follow loop of an already installed tool reach). A launch that finds
-//! nothing installed waits on an install in progress, and otherwise refuses
-//! with [`InstallFailure::NotInstalled`]. An install in progress can be
-//! cancelled ([`ManagedTool::cancel`]), which leaves the tool not installed
-//! and records no refusal. A network fault during the download is retried
-//! inside the install, so waiters stay waiting rather than fail. The follow
-//! loop retries for as long as the fault lasts; an operator's install gives up
-//! after [`EXPLICIT_INSTALL_RETRIES`] and stands as a refusal they can Retry,
-//! so an unreachable release host reads as a failure, not a stalled download. A genuine
-//! failure (an unsupported platform, a digest mismatch, a wrong version, a
-//! refused download) is refused once and not fetched again until the pin
-//! changes, the operator retries, a file appears at the manual-install path,
-//! or the process restarts.
-
 pub mod agy;
 pub mod claude;
 pub mod codex;
@@ -54,22 +19,14 @@ use crate::interface::session::Cli;
 pub use pin::{ToolPackage, ToolPin};
 pub use spec::{Artifact, ToolLabel, ToolSpec, RELEASE_MARKER};
 
-/// How often a running host checks the published pins.
 pub const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// How long an installed CLI may take to report its version.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A staging dir this old belongs to an install that died.
 const STALE_STAGING: Duration = Duration::from_secs(60 * 60);
 
-/// How many network faults an explicit install ([`ManagedTool::ensure`],
-/// [`ManagedTool::retry_if_idle`]) retries past before it settles as a
-/// refusal: with [`TRANSIENT_BACKOFF`], about a minute and a half of waiting.
 pub const EXPLICIT_INSTALL_RETRIES: usize = 3;
 
-/// The waits before each retry of a download a network fault interrupted;
-/// the last repeats for as long as the fault lasts.
 pub const TRANSIENT_BACKOFF: [Duration; 5] = [
     Duration::from_secs(10),
     Duration::from_secs(30),
@@ -78,10 +35,7 @@ pub const TRANSIENT_BACKOFF: [Duration; 5] = [
     Duration::from_secs(300),
 ];
 
-/// Fetches the published pin document.
 pub trait PinSource: Send + Sync {
-    /// The document, or [`PinFetch::NotModified`] when it still carries
-    /// `etag`.
     fn fetch(&self, etag: Option<&str>) -> Result<PinFetch, String>;
 }
 
@@ -90,13 +44,9 @@ pub enum PinFetch {
     Body { text: String, etag: Option<String> },
 }
 
-/// Why a download did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchError {
     pub reason: String,
-    /// A network fault worth retrying: connect, DNS, a timeout, a stall or a
-    /// reset mid-body, HTTP 5xx or 429. Anything else (403, 404, 410, a body
-    /// past its pinned size, a local file error) is genuine.
     pub transient: bool,
 }
 
@@ -128,11 +78,7 @@ impl fmt::Display for FetchError {
     }
 }
 
-/// Downloads a package.
 pub trait Fetch: Send + Sync {
-    /// Write `url`'s body to `dest`, failing once it exceeds `max_bytes`, and
-    /// giving up between chunks once `stop` is set (the attempt was
-    /// cancelled, or the host is shutting down).
     fn download(
         &self,
         url: &str,
@@ -142,16 +88,11 @@ pub trait Fetch: Send + Sync {
     ) -> Result<(), FetchError>;
 }
 
-/// Which pin an install followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PinOrigin {
-    /// The pin CI published for this build's integration.
     Published,
-    /// The last published pin that validated, while the publication is
-    /// unreachable.
     Cached,
-    /// The pin this build was compiled with.
     Embedded,
 }
 
@@ -165,19 +106,15 @@ impl fmt::Display for PinOrigin {
     }
 }
 
-/// The active release of a managed CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
-    /// The release's entrypoint, absolute.
     pub path: PathBuf,
     pub version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    /// The effective pin is already active.
     Current(Resolved),
-    /// A new release was installed and is now active.
     Installed {
         resolved: Resolved,
         previous: Option<String>,
@@ -192,20 +129,14 @@ pub enum ManagedToolStatus {
     },
     Installing {
         version: String,
-        /// Bytes of the package downloaded so far.
         downloaded: u64,
-        /// The package's pinned size.
         total: u64,
-        /// The network fault the install is retrying past, if any.
         last_error: Option<String>,
     },
-    /// Nothing is installed, and the last attempt was refused with this
-    /// text.
     Failed(String),
     NotInstalled,
 }
 
-/// Where an install stands, as a launch waiting on it is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallProgress {
     pub tool: ToolLabel,
@@ -216,7 +147,6 @@ pub struct InstallProgress {
 }
 
 impl InstallProgress {
-    /// The one line a waiting launch writes to its transcript.
     pub fn waiting_message(&self) -> String {
         let megabytes = |bytes: u64| (bytes + 500_000) / 1_000_000;
         let phase = if self.total > 0 && self.downloaded >= self.total {
@@ -242,7 +172,6 @@ impl InstallProgress {
     }
 }
 
-/// What a refusal tells the operator to do by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualRoute {
     pub version: String,
@@ -250,19 +179,15 @@ pub struct ManualRoute {
     pub url: String,
     pub sha256: String,
     pub size: u64,
-    /// Where a hand-downloaded package is picked up.
     pub archive: PathBuf,
 }
 
-/// Why Cairn has no managed CLI to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolInstallError {
     pub tool: ToolLabel,
     pub failure: InstallFailure,
 }
 
-/// The step that failed. Routes are boxed to keep the error small enough to
-/// return by value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallFailure {
     UnsupportedPlatform {
@@ -272,7 +197,6 @@ pub enum InstallFailure {
     Download {
         route: Box<ManualRoute>,
         reason: String,
-        /// See [`FetchError::transient`].
         transient: bool,
     },
     Integrity {
@@ -288,32 +212,21 @@ pub enum InstallFailure {
         route: Box<ManualRoute>,
         found: Option<String>,
     },
-    /// The wait or the install was abandoned, not refused: the host is
-    /// shutting down, the operator cancelled the install, or the launch
-    /// waiting on it no longer wants it. Never stands as a refusal.
-    Cancelled { reason: String },
-    /// Nothing is installed and no install is running. Only the operator
-    /// installs a missing CLI, so a launch, a sign-in or a usage probe
-    /// refuses with this rather than starting a download. Never stands as a
-    /// refusal.
+    Cancelled {
+        reason: String,
+    },
     NotInstalled,
 }
 
-/// Why an install or a wait on one was given up.
 const SHUTTING_DOWN: &str = "Cairn is shutting down";
 
-/// Why an install the operator cancelled ended.
 const CANCELLED: &str = "the install was cancelled";
 
 impl ToolInstallError {
-    /// The install or the wait was abandoned rather than refused.
     pub fn is_cancelled(&self) -> bool {
         matches!(self.failure, InstallFailure::Cancelled { .. })
     }
 
-    /// A network fault the install retries by itself. Every other failure is
-    /// genuine: refused once, and not attempted again for the same pin
-    /// until something changes.
     pub fn is_transient(&self) -> bool {
         matches!(
             self.failure,
@@ -338,8 +251,6 @@ impl ToolInstallError {
 }
 
 impl ToolSpec {
-    /// This host's package target, or the refusal for a host the publisher
-    /// ships nothing for. Static: it needs no [`ManagedTool`].
     pub fn host_supported(&self) -> Result<&'static str, ToolInstallError> {
         (self.host_target)().ok_or_else(|| ToolInstallError {
             tool: self.label(),
@@ -351,7 +262,6 @@ impl ToolSpec {
     }
 }
 
-/// When a refused install is attempted again.
 const RETRIES: &str = "Choose Retry in its provider section to try again.";
 
 fn abbreviate(digest: &str) -> String {
@@ -431,20 +341,14 @@ impl fmt::Display for ToolInstallError {
 
 impl std::error::Error for ToolInstallError {}
 
-/// `current.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Current {
     version: String,
     target: String,
-    /// The tool's integration in the build that installed it. A release from
-    /// another integration is never launched: after an upgrade or a
-    /// rollback it is as good as not installed.
     integration: u32,
     pin_source: PinOrigin,
 }
 
-/// The fields of a release's manifest (the publisher's, or
-/// [`RELEASE_MARKER`]) a completeness check reads.
 #[derive(Debug, Deserialize)]
 struct PackageManifest {
     version: String,
@@ -452,7 +356,6 @@ struct PackageManifest {
     entrypoint: String,
 }
 
-/// [`RELEASE_MARKER`], as the engine writes it.
 #[derive(Debug, Serialize)]
 struct ReleaseMarker<'a> {
     version: &'a str,
@@ -461,23 +364,17 @@ struct ReleaseMarker<'a> {
     sha256: &'a str,
 }
 
-/// An install in progress.
 struct Installing {
     version: String,
     total: u64,
-    /// The download being written, while one is.
     partial: Option<PathBuf>,
-    /// Bytes known downloaded once the download is done.
     downloaded: u64,
     last_error: Option<String>,
 }
 
-/// A genuine failure standing for the pin it was for.
 struct Refusal {
     version: String,
     error: ToolInstallError,
-    /// The modification time of the file at the manual-install path when it
-    /// was last considered, so a dropped file is hashed once.
     drop_seen: Option<SystemTime>,
 }
 
@@ -487,8 +384,6 @@ struct State {
     refused: Option<Refusal>,
 }
 
-/// Installs, follows, and resolves one managed CLI. One per tool per host;
-/// share it.
 pub struct ManagedTool {
     spec: &'static ToolSpec,
     root: PathBuf,
@@ -499,35 +394,19 @@ pub struct ManagedTool {
     fetch: Arc<dyn Fetch>,
     prefer_embedded: bool,
     backoff: Vec<Duration>,
-    /// Held for the length of an install or update. Its holder publishes
-    /// `State::installing` the moment it takes it ([`InstallGuard`]), so a
-    /// launch that finds it held is always told where the install stands.
     lock: Mutex<()>,
     state: Mutex<State>,
-    /// Signalled whenever `state` changes in a way a waiter cares about: an
-    /// install began or ended, or the host began shutting down.
     changed: Condvar,
-    /// Set once by [`Self::shutdown`]: no new attempt starts, a backoff wait
-    /// ends at once, every waiter returns, and a transfer stops at its next
-    /// chunk.
     shutting_down: Arc<AtomicBool>,
-    /// Set to stop the attempt in progress: by [`Self::cancel`], which
-    /// leaves the tool able to try again, and by [`Self::shutdown`]. Cleared
-    /// whenever an attempt begins.
     stop_attempt: Arc<AtomicBool>,
 }
 
-/// The package an install would download now, read without the network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedPackage {
     pub version: String,
-    /// The package's size for this host, in bytes.
     pub size: u64,
 }
 
-/// The install lock, held, with the install it covers published in the
-/// tool's state for as long as it is held. Dropping it clears the record and
-/// wakes every waiter.
 struct InstallGuard<'a> {
     tool: &'a ManagedTool,
     _lock: MutexGuard<'a, ()>,
@@ -535,8 +414,6 @@ struct InstallGuard<'a> {
 
 impl<'a> InstallGuard<'a> {
     fn new(tool: &'a ManagedTool, lock: MutexGuard<'a, ()>) -> Self {
-        // Until the effective pin is known (a published-pin lookup can take a
-        // while), the install is reported as the embedded pin's.
         let total = tool
             .target
             .and_then(|target| tool.embedded.package(target))
@@ -564,9 +441,6 @@ impl Drop for InstallGuard<'_> {
 }
 
 impl ManagedTool {
-    /// `spec`'s CLI installed under `root`, with its forwarder (if the tool
-    /// has one) in `bin_dir`, following `pins` and downloading through
-    /// `fetch`.
     pub fn new(
         spec: &'static ToolSpec,
         root: impl Into<PathBuf>,
@@ -592,10 +466,6 @@ impl ManagedTool {
         }
     }
 
-    /// The host is shutting down: an install retrying past a network fault
-    /// stops at its next wait, a transfer stops at its next chunk (a stalled
-    /// one within [`HttpFetch`]'s one-minute read bound), no new attempt
-    /// starts, and every launch waiting on an install returns.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.stop_attempt.store(true, Ordering::SeqCst);
@@ -603,13 +473,6 @@ impl ManagedTool {
         self.changed.notify_all();
     }
 
-    /// Stop the install in progress, if there is one, and answer whether
-    /// there was. The transfer stops at its next chunk (a backoff wait at
-    /// once), its partial download and staging are removed, nothing is
-    /// installed, and no refusal is recorded, so the tool reads
-    /// [`ManagedToolStatus::NotInstalled`] and the next install starts
-    /// afresh. Unlike [`Self::shutdown`] it ends only this attempt. An install
-    /// already placing its release finishes.
     pub fn cancel(&self) -> bool {
         let state = self.state_guard();
         if state.installing.is_none() {
@@ -620,8 +483,6 @@ impl ManagedTool {
         true
     }
 
-    /// The cancellation that ends the attempt in progress, if one was asked
-    /// for.
     fn check_attempt(&self) -> Result<(), ToolInstallError> {
         self.check_not_shutting_down()?;
         if self.stop_attempt.load(Ordering::SeqCst) {
@@ -645,12 +506,10 @@ impl ManagedTool {
         }
     }
 
-    /// Take the install lock, blocking, and publish the install it covers.
     fn begin_install(&self) -> InstallGuard<'_> {
         InstallGuard::new(self, self.install_lock())
     }
 
-    /// [`Self::begin_install`], unless an install already holds the lock.
     fn try_begin_install(&self) -> Option<InstallGuard<'_>> {
         let lock = match self.lock.try_lock() {
             Ok(guard) => guard,
@@ -660,12 +519,6 @@ impl ManagedTool {
         Some(InstallGuard::new(self, lock))
     }
 
-    /// This host's managed `spec`: `<cairn_home>/tools/<name>`, following
-    /// the published pin, except outside production, where the embedded pin
-    /// wins so a branch's bump is what its dev instance runs.
-    ///
-    /// Test builds get a per-process scratch root and sources that refuse, so
-    /// no test can download a CLI or touch the real Cairn home.
     pub fn for_host(spec: &'static ToolSpec) -> Self {
         #[cfg(any(test, feature = "test-utils"))]
         {
@@ -697,26 +550,21 @@ impl ManagedTool {
         }
     }
 
-    /// Follow the embedded pin and never the published one.
     pub fn prefer_embedded(mut self, prefer: bool) -> Self {
         self.prefer_embedded = prefer;
         self
     }
 
-    /// Install for `target` instead of this host's (`None`: unsupported).
     pub fn with_target(mut self, target: Option<&'static str>) -> Self {
         self.target = target;
         self
     }
 
-    /// Treat `pin` as the one this build was compiled with.
     pub fn with_embedded_pin(mut self, pin: ToolPin) -> Self {
         self.embedded = pin;
         self
     }
 
-    /// Wait `backoff` between retries of an interrupted download instead of
-    /// [`TRANSIENT_BACKOFF`].
     pub fn with_backoff(mut self, backoff: Vec<Duration>) -> Self {
         self.backoff = backoff;
         self
@@ -734,23 +582,18 @@ impl ManagedTool {
         &self.root
     }
 
-    /// This host's package target, if the publisher ships one.
     pub fn target(&self) -> Option<&'static str> {
         self.target
     }
 
-    /// Whether the publisher ships a package for this host.
     pub fn supported(&self) -> bool {
         self.target.is_some()
     }
 
-    /// The refusal for a host the publisher ships nothing for, or `Ok`.
     pub fn check_supported(&self) -> Result<(), ToolInstallError> {
         self.require_target().map(|_| ())
     }
 
-    /// The active release, if one is installed and complete and was
-    /// installed for this build's integration. Never touches the network.
     pub fn installed(&self) -> Option<Resolved> {
         let target = self.target?;
         let current = self.read_current()?;
@@ -765,17 +608,10 @@ impl ManagedTool {
         })
     }
 
-    /// Whether `current.json` names a release, whether or not that release
-    /// can launch in this build. A release on disk is the operator's consent
-    /// to keep the tool on its pin, so the follow loop updates it; a tool
-    /// with none is installed only by an explicit install.
     pub fn has_release_on_disk(&self) -> bool {
         self.read_current().is_some()
     }
 
-    /// The version and size an install would download now: the cached
-    /// published pin when it is still valid, else the embedded one. Never
-    /// touches the network, so a status read can show it.
     pub fn pinned_package(&self) -> Option<PinnedPackage> {
         let target = self.target?;
         let cached = (!self.prefer_embedded)
@@ -792,10 +628,6 @@ impl ManagedTool {
         })
     }
 
-    /// The CLI, installing it on this thread if nothing is installed (behind
-    /// any install already running). This is an explicit install: only the
-    /// operator's Install and the contract lanes' own fetch call it. A launch
-    /// resolves through [`Self::resolve_waiting`], which never installs.
     pub fn ensure(&self) -> Result<Resolved, ToolInstallError> {
         let target = self.require_target()?;
         if let Some(resolved) = self.installed() {
@@ -819,27 +651,6 @@ impl ManagedTool {
         })
     }
 
-    /// The CLI to launch: whatever is installed, even if it is behind the pin
-    /// (a launch never waits on a version check). It never installs.
-    ///
-    /// With nothing installed, an install already running (one the operator
-    /// started) is waited on: `on_wait` is called once, before blocking, with
-    /// where it stands, and the call is woken when it ends. The installer
-    /// publishes that the moment it takes the install lock, so a launch
-    /// arriving while it still looks up the published pin is told too. A
-    /// network fault is retried inside the install, so it keeps the call
-    /// waiting. With no install running, the call refuses at once: with the
-    /// refusal standing for the pin, or else with
-    /// [`InstallFailure::NotInstalled`].
-    ///
-    /// A waiting call asks `still_wanted` at least once a second: once it
-    /// answers false (the launch was stopped), the call detaches with a
-    /// [`InstallFailure::Cancelled`] and the install goes on.
-    /// [`Self::shutdown`] ends every wait.
-    ///
-    /// A worker of a multi-thread tokio runtime hands its queue off before it
-    /// waits, so a launch held by an install costs the runtime one thread,
-    /// never a worker.
     pub fn resolve_waiting(
         &self,
         on_wait: impl FnOnce(InstallProgress),
@@ -883,7 +694,6 @@ impl ManagedTool {
         })
     }
 
-    /// Name the pin the install in progress is for, once it is known.
     fn record_installing(&self, pin: &ToolPin, target: &str) {
         if let Some(installing) = self.state_guard().installing.as_mut() {
             installing.version = pin.version.clone();
@@ -892,9 +702,6 @@ impl ManagedTool {
         self.changed.notify_all();
     }
 
-    /// Follow the effective pin: install it beside the active release and
-    /// swap to it if it differs. A failure keeps the active release; a pin
-    /// already refused is not attempted again.
     pub fn update(&self) -> Result<UpdateOutcome, ToolInstallError> {
         let target = self.require_target()?;
         self.check_not_shutting_down()?;
@@ -902,8 +709,6 @@ impl ManagedTool {
         self.update_locked(target, None)
     }
 
-    /// `retries` bounds the network faults the download retries past; `None`
-    /// retries for as long as they last.
     fn update_locked(
         &self,
         target: &'static str,
@@ -923,8 +728,6 @@ impl ManagedTool {
         Ok(UpdateOutcome::Installed { resolved, previous })
     }
 
-    /// [`Self::update`], unless an install or update is already running, in
-    /// which case `None`.
     pub fn update_if_idle(&self) -> Option<Result<UpdateOutcome, ToolInstallError>> {
         self.update_if_idle_with(None)
     }
@@ -944,17 +747,11 @@ impl ManagedTool {
         Some(self.update_locked(target, retries))
     }
 
-    /// Forget a standing refusal and try again, unless an install is already
-    /// running. The operator's Install and Retry land here, so a network
-    /// fault is retried only [`EXPLICIT_INSTALL_RETRIES`] times.
     pub fn retry_if_idle(&self) -> Option<Result<UpdateOutcome, ToolInstallError>> {
         self.forget_refusal();
         self.update_if_idle_with(Some(EXPLICIT_INSTALL_RETRIES))
     }
 
-    /// Drop the standing refusal, so [`Self::status`] stops reporting it.
-    /// The operator's Install calls it before handing the attempt to a
-    /// worker, so no status read after the click returns the old failure.
     pub fn forget_refusal(&self) {
         self.state_guard().refused = None;
     }
@@ -987,7 +784,6 @@ impl ManagedTool {
         }
     }
 
-    /// Where the install in progress stands, if one is.
     pub fn progress(&self) -> Option<InstallProgress> {
         let state = self.state_guard();
         let installing = state.installing.as_ref()?;
@@ -1031,11 +827,6 @@ impl ManagedTool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The refusal standing for `version` (any version when `None`), unless
-    /// a file has appeared at its manual-install path since it was last
-    /// considered and its digest matches the pin, in which case the refusal
-    /// is lifted so the install picks the file up. A dropped file is hashed
-    /// once.
     fn standing_refusal(&self, version: Option<&str>) -> Option<ToolInstallError> {
         let (error, route) = {
             let mut state = self.state_guard();
@@ -1071,8 +862,6 @@ impl ManagedTool {
         Some(error)
     }
 
-    /// `<root>/<version>-<target>`, refusing a version that would name
-    /// anything else.
     fn release_dir(&self, version: &str, target: &str) -> Option<PathBuf> {
         let name = format!("{version}-{target}");
         let mut components = Path::new(&name).components();
@@ -1086,9 +875,6 @@ impl ManagedTool {
         serde_json::from_slice(&std::fs::read(self.root.join("current.json")).ok()?).ok()
     }
 
-    /// The pin to follow, by [`follow::Follow`]'s rule: the published one
-    /// when it validates for this build and carries a package for this host,
-    /// else the last published one that did, else the embedded one.
     fn effective_pin(&self) -> (ToolPin, PinOrigin) {
         let name = format!("managed {}", self.spec.name);
         follow::Follow {
@@ -1131,9 +917,6 @@ impl ManagedTool {
         }
     }
 
-    /// Install `pin` and make it active. Runs under an [`InstallGuard`],
-    /// which publishes and clears the install record. A genuine failure
-    /// stands as the refusal for `pin`; an abandoned install does not.
     fn install(
         &self,
         pin: &ToolPin,
@@ -1186,14 +969,11 @@ impl ManagedTool {
             self.remove_stale_staging();
             let archive = self.obtain_archive_retrying(&route, package, retries)?;
             if let Err(cancelled) = self.check_attempt() {
-                // A cancelled install leaves nothing it downloaded behind.
                 let _ = std::fs::remove_file(&archive);
                 return Err(cancelled);
             }
             self.place(&archive, &release, &pin.version, target, &package.sha256)
                 .map_err(extract)?;
-            // The package is not needed once its release is in place (an
-            // executable was moved into it already).
             let _ = std::fs::remove_file(&archive);
         }
         let entrypoint = complete_release(self.spec, &release, &pin.version, target)
@@ -1237,10 +1017,6 @@ impl ManagedTool {
         })
     }
 
-    /// [`Self::obtain_archive`], retrying a network fault after each
-    /// [`Self::with_backoff`] wait, up to `retries` times (for as long as it
-    /// lasts when `None`), so the launches waiting on this install wait rather
-    /// than fail.
     fn obtain_archive_retrying(
         &self,
         route: &ManualRoute,
@@ -1276,8 +1052,6 @@ impl ManagedTool {
                     if let Some(installing) = state.installing.as_mut() {
                         installing.last_error = Some(reason);
                     }
-                    // Woken early only by a cancel or a shutdown, which the
-                    // loop's head then reports.
                     let deadline = Instant::now() + wait;
                     while !self.stop_attempt.load(Ordering::SeqCst) {
                         let left = deadline.saturating_duration_since(Instant::now());
@@ -1296,8 +1070,6 @@ impl ManagedTool {
         }
     }
 
-    /// The package at the route's path, if its digest matches; else a fresh
-    /// download, checked before it is moved there.
     fn obtain_archive(
         &self,
         route: &ManualRoute,
@@ -1373,8 +1145,6 @@ impl ManagedTool {
         result.map(|()| archive.clone())
     }
 
-    /// Lay the package out in a staging dir as the tool's [`Artifact`] says,
-    /// then rename it to `release`.
     fn place(
         &self,
         archive: &Path,
@@ -1412,8 +1182,6 @@ impl ManagedTool {
                 ));
             }
             if release.exists() {
-                // Another process may have installed it meanwhile; a
-                // complete one is accepted, anything else is replaced.
                 if complete_release(self.spec, release, version, target).is_some() {
                     return Ok(());
                 }
@@ -1430,7 +1198,6 @@ impl ManagedTool {
         result
     }
 
-    /// Remove staging dirs an install that died left behind.
     fn remove_stale_staging(&self) {
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return;
@@ -1452,9 +1219,6 @@ impl ManagedTool {
         }
     }
 
-    /// Keep the active release and the one before it (sessions may still be
-    /// running from it); remove every other release for `target`. Best
-    /// effort: a release still in use on Windows is retried next time.
     fn prune(&self, target: &str, active: &str, previous: Option<String>) {
         let keep: Vec<String> = std::iter::once(active.to_string())
             .chain(previous)
@@ -1479,18 +1243,14 @@ impl ManagedTool {
     }
 }
 
-/// Every managed CLI on one host.
 #[derive(Clone)]
 pub struct ManagedTools {
     pub codex: Arc<ManagedTool>,
     pub claude: Arc<ManagedTool>,
-    /// Antigravity's CLI. Not a [`Cli`]: it is resolved only through
-    /// [`crate::interface::session::SessionHost::resolve_agy`].
     pub agy: Arc<ManagedTool>,
 }
 
 impl ManagedTools {
-    /// This host's managed CLIs ([`ManagedTool::for_host`]).
     pub fn for_host() -> Self {
         Self {
             codex: Arc::new(ManagedTool::for_host(&codex::CODEX)),
@@ -1510,7 +1270,6 @@ impl ManagedTools {
         [(Cli::Codex, &self.codex), (Cli::Claude, &self.claude)]
     }
 
-    /// [`ManagedTool::shutdown`] for every tool.
     pub fn shutdown(&self) {
         for (_, tool) in self.all() {
             tool.shutdown();
@@ -1519,8 +1278,6 @@ impl ManagedTools {
     }
 }
 
-/// The modification time of a file of the pinned size at the route's
-/// manual-install path, if one is there.
 fn drop_stamp(route: &ManualRoute) -> Option<SystemTime> {
     let meta = std::fs::metadata(&route.archive).ok()?;
     if !meta.is_file() || meta.len() != route.size {
@@ -1529,8 +1286,6 @@ fn drop_stamp(route: &ManualRoute) -> Option<SystemTime> {
     Some(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
 }
 
-/// The entrypoint of the release at `dir`, if its manifest names `version`
-/// for `target` and the entrypoint exists inside it.
 fn complete_release(spec: &ToolSpec, dir: &Path, version: &str, target: &str) -> Option<PathBuf> {
     let manifest = match spec.artifact {
         Artifact::TarGzTree { manifest } => manifest,
@@ -1549,9 +1304,6 @@ fn complete_release(spec: &ToolSpec, dir: &Path, version: &str, target: &str) ->
     path.is_file().then_some(path)
 }
 
-/// Move the digest-checked executable (the download itself, or the member
-/// unpacked from it) into `staging` as `file`, make it executable, and write
-/// the [`RELEASE_MARKER`] naming it. `sha256` is the download's.
 fn place_executable(
     archive: &Path,
     staging: &Path,
@@ -1581,7 +1333,6 @@ fn place_executable(
     )
 }
 
-/// Whether a relative path names something inside the dir it is joined to.
 fn stays_inside(path: &Path) -> bool {
     let mut depth = 0usize;
     for component in path.components() {
@@ -1595,8 +1346,6 @@ fn stays_inside(path: &Path) -> bool {
     depth > 0
 }
 
-/// Unpack a `.tar.gz` into `dest`, refusing any entry that would land outside
-/// it.
 fn unpack_archive(archive: &Path, dest: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive)
         .map_err(|error| format!("cannot open {}: {error}", archive.display()))?;
@@ -1623,7 +1372,7 @@ fn unpack_archive(archive: &Path, dest: &Path) -> Result<(), String> {
             .link_name()
             .map_err(|error| format!("an entry has an unreadable link: {error}"))?
         {
-            // A hard link names a path from the archive's root; a symlink, one
+            // WHY: a hard link names a path from the archive's root; a symlink, one
             // from its own directory.
             let resolved = if entry.header().entry_type().is_hard_link() {
                 link.to_path_buf()
@@ -1668,8 +1417,6 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Write `value` as `<dir>/<name>` by renaming a temp file over it, which
-/// replaces it atomically on every platform without symlink privileges.
 fn write_json_atomically(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
@@ -1687,17 +1434,12 @@ fn write_json_atomically(dir: &Path, name: &str, value: &impl Serialize) -> Resu
     })
 }
 
-/// The version a managed CLI reports: the first token of `--version`'s
-/// output that starts with a digit (`codex-cli 0.153.3` → `0.153.3`,
-/// `2.1.311 (Claude Code)` → `2.1.311`).
 pub fn parse_cli_version(output: &str) -> Option<&str> {
     output
         .split_whitespace()
         .find(|token| token.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// Run `<entrypoint> --version` under `env` and return the version it
-/// reports.
 fn probe_version(entrypoint: &Path, env: &[(&str, &str)]) -> Option<String> {
     let mut child = std::process::Command::new(entrypoint)
         .arg("--version")
@@ -1726,10 +1468,8 @@ fn probe_version(entrypoint: &Path, env: &[(&str, &str)]) -> Option<String> {
     parse_cli_version(&output).map(str::to_string)
 }
 
-/// Run `wait` where blocking is allowed: a worker of a multi-thread runtime
-/// hands its queue off with `block_in_place` first. `block_in_place` panics
-/// on a current-thread runtime, so that flavor and plain threads run it
-/// directly.
+// WHY: block_in_place panics on a current-thread runtime, so that flavor runs
+// the wait directly.
 fn wait_off_runtime<T>(wait: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -1739,13 +1479,8 @@ fn wait_off_runtime<T>(wait: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Run `work` on its own thread: a `reqwest::blocking` client must never be
-/// built or dropped on a tokio worker, and callers here may be on one.
-///
-/// A worker of a multi-thread runtime hands its queue off with
-/// `block_in_place` before it joins, as `cairn_db::storage::run_db_blocking`
-/// does, so a download costs the runtime one thread rather than one worker for
-/// its whole length.
+// WHY: a reqwest::blocking client must never be built or dropped on a tokio
+// worker.
 fn off_runtime<T: Send + 'static, E: Send + 'static + From<String>>(
     work: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T, E> {
@@ -1756,7 +1491,6 @@ fn off_runtime<T: Send + 'static, E: Send + 'static + From<String>>(
     })
 }
 
-/// Whether a failed request is a network fault worth retrying.
 fn classify(error: reqwest::Error) -> FetchError {
     match error.status() {
         Some(status) => FetchError {
@@ -1764,7 +1498,6 @@ fn classify(error: reqwest::Error) -> FetchError {
             reason: error.to_string(),
         },
         None if error.is_builder() => FetchError::refused(error.to_string()),
-        // Connect, DNS, a timeout, or the body cut off.
         None => FetchError::transient(error.to_string()),
     }
 }
@@ -1773,13 +1506,11 @@ fn user_agent(tool: &str) -> String {
     format!("cairn-managed-{tool}/{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Downloads over HTTPS.
 pub struct HttpFetch {
     user_agent: String,
 }
 
 impl HttpFetch {
-    /// Downloads for the managed `tool`, named in the user agent.
     pub fn new(tool: &str) -> Self {
         Self {
             user_agent: user_agent(tool),
@@ -1787,10 +1518,8 @@ impl HttpFetch {
     }
 }
 
-/// How long one read may wait for bytes. `reqwest::blocking` applies its
-/// `timeout` to each operation (the send, and every body read), not to the
-/// transfer, so this cuts off a stalled transfer after a minute without
-/// bounding a slow one that keeps making progress.
+// WHY: reqwest::blocking applies its timeout per operation, so this cuts a
+// stalled transfer without bounding a slow one.
 const READ_STALL: Duration = Duration::from_secs(60);
 
 impl Fetch for HttpFetch {
@@ -1827,8 +1556,6 @@ impl Fetch for HttpFetch {
                 if stop.load(Ordering::SeqCst) {
                     return Err(FetchError::transient("the download was stopped"));
                 }
-                // A read error mid-body is the connection stalling or
-                // resetting.
                 let read = response
                     .read(&mut buffer)
                     .map_err(|error| FetchError::transient(error.to_string()))?;
@@ -1850,7 +1577,6 @@ impl Fetch for HttpFetch {
     }
 }
 
-/// The pin CI publishes for this build's integration.
 pub struct PublishedPin {
     url: String,
     user_agent: String,
@@ -1899,7 +1625,6 @@ impl PinSource for PublishedPin {
     }
 }
 
-/// Refuses every fetch: what test builds install with.
 pub struct RefusingSource;
 
 const REFUSED: &str = "downloads are disabled in this build";

@@ -20,10 +20,7 @@ impl CairnResource {
             | ProjectPosts { project, .. }
             | ProjectTenets { project, .. }
             | ProjectTenet { project, .. }
-            | ProjectCamps { project, .. }
-            | ProjectCamp { project, .. }
-            | ProjectCampMembers { project, .. }
-            | ProjectCampPosts { project, .. }
+            | ProjectAll { project, .. }
             | ProjectPages { project, .. }
             | ProjectCodemap { project, .. }
             | ProjectQueue { project, .. }
@@ -168,10 +165,7 @@ impl CairnResource {
             | Self::ProjectPosts { project }
             | Self::ProjectTenets { project }
             | Self::ProjectTenet { project, .. }
-            | Self::ProjectCamps { project }
-            | Self::ProjectCamp { project, .. }
-            | Self::ProjectCampMembers { project, .. }
-            | Self::ProjectCampPosts { project, .. }
+            | Self::ProjectAll { project }
             | Self::ProjectPages { project }
             | Self::ProjectCodemap { project }
             | Self::ProjectQueue { project }
@@ -510,10 +504,7 @@ impl CairnResource {
             | Self::ProjectPosts { .. }
             | Self::ProjectTenets { .. }
             | Self::ProjectTenet { .. }
-            | Self::ProjectCamps { .. }
-            | Self::ProjectCamp { .. }
-            | Self::ProjectCampMembers { .. }
-            | Self::ProjectCampPosts { .. }
+            | Self::ProjectAll { .. }
             | Self::ProjectPages { .. }
             | Self::ProjectCodemap { .. }
             | Self::ProjectQueue { .. }

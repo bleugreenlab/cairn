@@ -475,8 +475,6 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "branch_regenerations",
             "cached_result_slimming_state",
             "cairn_schema_migrations",
-            "camp_read_cursors",
-            "camps",
             "channel_ask_action",
             "channel_ask_resolution",
             "channel_conversation_binding",

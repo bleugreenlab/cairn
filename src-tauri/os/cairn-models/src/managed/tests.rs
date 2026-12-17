@@ -1,8 +1,3 @@
-//! The engine, once per artifact kind: every test that installs runs against
-//! the Codex spec (an unpacked archive), the Claude spec (a bare executable)
-//! and the Antigravity spec (an archive of one executable), with packages
-//! served from memory.
-
 use super::agy::{AGY, AGY_TARGETS};
 use super::claude::{CLAUDE, CLAUDE_TARGETS};
 use super::codex::{CODEX, CODEX_TARGETS};
@@ -15,9 +10,6 @@ const SPECS: [&ToolSpec; 3] = [&CODEX, &CLAUDE, &AGY];
 
 const RETRY_TEXT: &str = "Choose Retry in its provider section to try again.";
 
-/// With one worker, a plain spawn-and-join from a runtime task would park
-/// the only worker with its core, and no timer or other task would run
-/// until the download returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_download_from_a_worker_leaves_the_runtime_running() {
     let ticks = Arc::new(AtomicUsize::new(0));
@@ -30,8 +22,8 @@ async fn a_download_from_a_worker_leaves_the_runtime_running() {
             }
         }
     });
-    // Spawned, not awaited in the test body: the body runs inside
-    // `block_on`, not on the worker this needs to occupy.
+    // WHY: the test body runs inside `block_on`, not on the worker this needs to
+    // occupy.
     let ticked_during_call = tokio::spawn(async move {
         off_runtime(move || {
             let before = ticks.load(Ordering::SeqCst);
@@ -76,9 +68,6 @@ fn tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     builder.into_inner().unwrap().finish().unwrap()
 }
 
-/// A package for `spec` whose CLI answers `--version` as `reports` would:
-/// an OpenAI-shaped archive for Codex, a bare script for Claude, and a
-/// Google-shaped archive holding only `antigravity` for agy.
 fn package(spec: &ToolSpec, version: &str, reports: &str) -> Vec<u8> {
     if spec.name == "agy" {
         let script = format!("#!/bin/sh\necho '{reports}'\n");
@@ -104,9 +93,6 @@ fn package(spec: &ToolSpec, version: &str, reports: &str) -> Vec<u8> {
     }
 }
 
-/// A managed Codex under `dir` whose active release's `bin/codex` runs
-/// `script` (a `/bin/sh` body that must answer `--version` with
-/// `version`), installed the way an operator's hand-dropped archive is.
 #[cfg(unix)]
 pub(crate) fn installed_script(dir: &Path, version: &str, script: &str) -> ManagedTool {
     let spec = &CODEX;
@@ -149,7 +135,6 @@ fn pin_for(spec: &ToolSpec, version: &str, archive: &[u8]) -> ToolPin {
     pin_with_digest(spec, version, &sha256(archive), archive.len() as u64)
 }
 
-/// A valid pin for `spec`: every target carries the same digest.
 fn pin_with_digest(spec: &ToolSpec, version: &str, sha256: &str, size: u64) -> ToolPin {
     ToolPin {
         integration: spec.integration,
@@ -173,7 +158,6 @@ fn pin_with_digest(spec: &ToolSpec, version: &str, sha256: &str, size: u64) -> T
     }
 }
 
-/// Holds every download at its midpoint until opened.
 #[derive(Default)]
 struct Gate {
     state: Mutex<(bool, usize)>,
@@ -186,7 +170,6 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    /// Block until a download is held at the gate.
     fn wait_for_a_download(&self) {
         let state = self.state.lock().unwrap();
         let (_state, timeout) = self
@@ -208,7 +191,6 @@ impl Gate {
 struct Served {
     archives: Mutex<HashMap<String, Vec<u8>>>,
     downloads: Mutex<Vec<String>>,
-    /// Failures returned, in order, before anything is served.
     failures: Mutex<VecDeque<FetchError>>,
     gate: Mutex<Option<Arc<Gate>>>,
 }
@@ -297,14 +279,10 @@ impl PinSource for Published {
         self.etags.lock().unwrap().push(etag.map(str::to_string));
         match &*self.reply.lock().unwrap() {
             Reply::Unreachable => Err("connection refused".to_string()),
-            Reply::Body(text) => {
-                // Always a fresh body; `a_cached_pin_is_revalidated_with_its_etag`
-                // covers the not-modified answer.
-                Ok(PinFetch::Body {
-                    text: text.clone(),
-                    etag: Some(format!("\"{}\"", sha256(text.as_bytes()))),
-                })
-            }
+            Reply::Body(text) => Ok(PinFetch::Body {
+                text: text.clone(),
+                etag: Some(format!("\"{}\"", sha256(text.as_bytes()))),
+            }),
         }
     }
 }
@@ -374,8 +352,6 @@ impl Fixture {
         self.bin.join(self.spec.name)
     }
 
-    /// Everything under the root other than releases, `current.json`,
-    /// `pin.json`, and an empty `downloads`.
     fn leftovers(&self) -> Vec<String> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(&self.root)
@@ -416,10 +392,8 @@ fn a_digest_mismatch_is_refused_and_installs_nothing() {
         let fixture = Fixture::new(spec);
         let good = fixture.package("9.1.0", "9.1.0");
         let tampered = fixture.package("9.1.0", "6.6.6");
-        // The two archives compress to lengths that differ by build (the
-        // workspace can unify a different flate2 backend in), so the pinned
-        // size covers both: the download completes and only the checksum can
-        // refuse it.
+        // WHY: compressed length differs with the flate2 backend the workspace
+        // unifies, so the size covers both.
         let size = good.len().max(tampered.len()) as u64;
         let pin = fixture.pin_with_digest("9.1.0", &sha256(&good), size);
         fixture.serve(&pin, tampered.clone());
@@ -439,9 +413,6 @@ fn a_digest_mismatch_is_refused_and_installs_nothing() {
     }
 }
 
-/// The pinned size bounds the download: a package past it is refused as a
-/// failed download, even one whose checksum would have matched, and nothing
-/// is installed.
 #[test]
 fn an_archive_larger_than_its_pinned_size_is_refused_and_installs_nothing() {
     for spec in SPECS {
@@ -497,9 +468,6 @@ fn a_failed_update_keeps_the_working_release() {
     }
 }
 
-/// After an upgrade (or a rollback) that changes the integration, the
-/// release the other build installed is never launched, even when the
-/// install for this integration fails.
 #[cfg(unix)]
 #[test]
 fn a_release_installed_for_another_integration_is_refused_not_launched() {
@@ -511,12 +479,10 @@ fn a_release_installed_for_another_integration_is_refused_not_launched() {
             fixture.serve(&old_pin, archive);
             let installed = fixture.managed(&old_pin).ensure().unwrap();
             assert!(installed.path.is_file());
-            // Rewrite the record as the other build left it.
             let mut current = fixture.managed(&old_pin).read_current().unwrap();
             current.integration = other;
             write_json_atomically(&fixture.root, "current.json", &current).unwrap();
 
-            // This build's pin cannot be fetched.
             let new_pin = fixture.pin_with_digest("9.2.0", &"c".repeat(64), 100);
             let managed = fixture.managed(&new_pin);
             assert_eq!(managed.installed(), None, "integration {other}");
@@ -807,8 +773,6 @@ fn a_matching_archive_dropped_by_hand_installs_without_a_download() {
     }
 }
 
-/// The executable is moved into its release, made executable, and named by
-/// the marker the engine writes beside it.
 #[cfg(unix)]
 #[test]
 fn an_executable_release_is_the_binary_and_its_marker() {
@@ -840,10 +804,6 @@ fn an_executable_release_is_the_binary_and_its_marker() {
     );
 }
 
-/// An archive of one executable is unpacked, its member placed under the
-/// name the publisher's installer gives it with its bytes unchanged, and
-/// named by the marker the engine writes beside it, which records the
-/// archive's digest.
 #[cfg(unix)]
 #[test]
 fn an_archived_executable_is_placed_byte_for_byte_under_its_installed_name() {
@@ -877,7 +837,6 @@ fn an_archived_executable_is_placed_byte_for_byte_under_its_installed_name() {
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
 }
 
-/// An archive without the executable the spec names installs nothing.
 #[test]
 fn an_archive_without_its_executable_is_refused() {
     let fixture = Fixture::new(&AGY);
@@ -895,8 +854,6 @@ fn an_archive_without_its_executable_is_refused() {
     assert!(!fixture.release("9.1.0").exists());
 }
 
-/// A release missing its marker, naming another version, or missing its
-/// binary is not launched, and the next install replaces it.
 #[cfg(unix)]
 #[test]
 fn an_incomplete_release_is_not_launched() {
@@ -987,8 +944,6 @@ fn the_version_is_read_from_version_output() {
     assert_eq!(parse_cli_version(""), None);
 }
 
-/// A launch issued while the first install is mid-download waits on it,
-/// is told once where it stands, and starts on the release it lands.
 #[cfg(unix)]
 #[test]
 fn launch_during_staged_install_waits_then_starts() {
@@ -1051,8 +1006,6 @@ fn launch_during_staged_install_waits_then_starts() {
     }
 }
 
-/// A network fault is progress, not a terminal refusal: a launch arriving
-/// after the retries is told about the interruption and waits for its CLI.
 #[cfg(unix)]
 #[test]
 fn transient_failures_keep_waiters_waiting() {
@@ -1098,9 +1051,6 @@ fn transient_failures_keep_waiters_waiting() {
     }
 }
 
-/// A digest mismatch is refused once: the next launch for the same pin is
-/// refused at once with the same typed error, without another download,
-/// until onboarding asks again or the pin changes.
 #[cfg(unix)]
 #[test]
 fn digest_mismatch_refuses_typed_once() {
@@ -1130,11 +1080,9 @@ fn digest_mismatch_refuses_typed_once() {
         assert_eq!(managed.update(), Err(first.clone()), "the follow loop too");
         assert_eq!(fixture.served.count(), 1, "never fetched again");
 
-        // The operator's Retry tries once more.
         assert_eq!(managed.retry_if_idle(), Some(Err(first.clone())));
         assert_eq!(fixture.served.count(), 2);
 
-        // A new pin is a new attempt.
         let next = fixture.package("9.2.0", "9.2.0");
         let next_pin = fixture.pin_for("9.2.0", &next);
         fixture.serve(&next_pin, next);
@@ -1148,9 +1096,6 @@ fn digest_mismatch_refuses_typed_once() {
     }
 }
 
-/// A package saved by hand at the manual-install path after a refusal is
-/// picked up by the next launch, with no download; one that does not match
-/// leaves the refusal standing.
 #[cfg(unix)]
 #[test]
 fn a_manual_drop_after_a_refusal_installs_without_a_download() {
@@ -1161,8 +1106,6 @@ fn a_manual_drop_after_a_refusal_installs_without_a_download() {
         let size = good.len().max(tampered.len()) as u64;
         let mut padded = good.clone();
         if matches!(spec.artifact, Artifact::Executable { .. }) {
-            // A shell script tolerates trailing blank lines; pad both to the
-            // pinned size so the drop is the size the pin names.
             padded.resize(size as usize, b'\n');
         }
         let pin = fixture.pin_with_digest("9.1.0", &sha256(&padded), padded.len() as u64);
@@ -1194,7 +1137,6 @@ fn a_manual_drop_after_a_refusal_installs_without_a_download() {
     }
 }
 
-/// A refused download (HTTP 404) is genuine: refused once, not retried.
 #[test]
 fn refused_download_is_genuine() {
     for spec in SPECS {
@@ -1219,7 +1161,6 @@ fn refused_download_is_genuine() {
     }
 }
 
-/// A transient fault that never clears: the network is down for good.
 struct Offline {
     attempts: AtomicUsize,
 }
@@ -1239,10 +1180,6 @@ impl Fetch for Offline {
     }
 }
 
-/// The operator's install against an unreachable release host gives up after
-/// its bounded retries and stands as a refusal, so the status reads failed
-/// (the provider section's Retry) rather than a download that never moves;
-/// Retry forgets it and tries again.
 #[test]
 fn an_explicit_install_settles_to_a_refusal_when_the_host_stays_unreachable() {
     for spec in SPECS {
@@ -1285,9 +1222,6 @@ fn an_explicit_install_settles_to_a_refusal_when_the_host_stays_unreachable() {
     }
 }
 
-/// An offline first install retries forever while the host lives, but a
-/// shutdown ends it, and every launch waiting on it, at once; nothing is
-/// recorded as a refusal, so the next process start tries again.
 #[test]
 fn shutdown_ends_an_offline_install_and_its_waiters() {
     for spec in SPECS {
@@ -1306,7 +1240,6 @@ fn shutdown_ends_an_offline_install_and_its_waiters() {
             )
             .with_target(Some(target(spec)))
             .with_embedded_pin(pin)
-            // Long enough that only a shutdown can end the wait in time.
             .with_backoff(vec![Duration::from_secs(600)]),
         );
         let installer = std::thread::spawn({
@@ -1345,8 +1278,6 @@ fn shutdown_ends_an_offline_install_and_its_waiters() {
     }
 }
 
-/// A launch stopped while it waits behind another's install detaches at
-/// once; the install goes on and lands for everyone else.
 #[cfg(unix)]
 #[test]
 fn a_waiter_no_longer_wanted_detaches_and_the_install_lands() {
@@ -1383,9 +1314,6 @@ fn a_waiter_no_longer_wanted_detaches_and_the_install_lands() {
     }
 }
 
-/// The published-pin lookup that opens an install is part of it: a launch
-/// arriving during the lookup is told it waits, rather than blocking
-/// silently through the whole install.
 #[cfg(unix)]
 #[test]
 fn a_launch_during_the_pin_lookup_is_told_it_waits() {
@@ -1456,9 +1384,6 @@ fn a_launch_during_the_pin_lookup_is_told_it_waits() {
     }
 }
 
-/// A launch, sign-in or usage probe that finds nothing installed and no
-/// install running refuses at once as not installed, and downloads nothing:
-/// only an explicit install puts a CLI on disk.
 #[test]
 fn a_launch_with_nothing_installed_refuses_and_downloads_nothing() {
     for spec in SPECS {
@@ -1499,16 +1424,12 @@ fn a_launch_with_nothing_installed_refuses_and_downloads_nothing() {
             "not installed is not a refusal"
         );
 
-        // The pinned package it would install is known without the network.
         let pinned = managed.pinned_package().unwrap();
         assert_eq!(pinned.version, "9.1.0");
         assert_eq!(pinned.size, pin.package(target(spec)).unwrap().size);
     }
 }
 
-/// A cancelled install stops mid-download, leaves no release, download or
-/// staging behind, records no refusal and starts nothing by itself; the
-/// next explicit install starts afresh and lands.
 #[cfg(unix)]
 #[test]
 fn a_cancelled_install_leaves_nothing_and_a_retry_lands() {
@@ -1530,7 +1451,6 @@ fn a_cancelled_install_leaves_nothing_and_a_retry_lands() {
             )
             .with_target(Some(target(spec)))
             .with_embedded_pin(pin.clone())
-            // Long enough that only the cancel can end the wait in time.
             .with_backoff(vec![Duration::from_secs(600)]),
         );
         assert!(!managed.cancel(), "nothing to cancel yet");
@@ -1543,8 +1463,6 @@ fn a_cancelled_install_leaves_nothing_and_a_retry_lands() {
             assert!(Instant::now() < deadline, "the install never began");
             std::thread::sleep(Duration::from_millis(5));
         }
-        // A launch waiting on the operator's install is released by the
-        // cancel with the not-installed refusal.
         let waiter = std::thread::spawn({
             let managed = managed.clone();
             move || managed.resolve_waiting(|_| {}, &|| true)
@@ -1579,8 +1497,6 @@ fn a_cancelled_install_leaves_nothing_and_a_retry_lands() {
     }
 }
 
-/// A cancel that arrives while the download is held completes the transfer
-/// but installs nothing: the verified package is removed rather than placed.
 #[cfg(unix)]
 #[test]
 fn a_cancel_during_the_transfer_installs_nothing() {

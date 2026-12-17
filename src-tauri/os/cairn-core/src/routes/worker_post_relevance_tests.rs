@@ -283,7 +283,6 @@ async fn publish_minted(orch: &Orchestrator, author: &str) -> Published {
         .local
         .create_post(crate::models::CreatePost {
             project_id: Some("p".into()),
-            camp_id: None,
             title: Some("Release notes".into()),
             content: UNADDRESSED.into(),
             author: principal,

@@ -251,7 +251,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("thread_headlines", "threads"),
     owned("thread_grant_writes", "threads"),
     owned("thread_objects", "threads"),
-    keep("camps", SKELETON),
     keep("merge_requests", SKELETON),
     // About 0.15 GB once snapshots name their skills' prompts by sha256
     // (cairn/7805); 1.66 GB on the 11-29 store before the sharing walk.
@@ -905,7 +904,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("executor_enrollment_grants", IDENTITY),
     keep("executor_enrollments", IDENTITY),
     keep("operator_notification_dismissals", IDENTITY),
-    keep("camp_read_cursors", IDENTITY),
     keep("disclosure_incidents", SECURITY),
     keep("disclosure_actions", SECURITY),
     keep("disclosure_affected_records", SECURITY),

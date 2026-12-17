@@ -693,7 +693,12 @@ fn strip_turn_machinery(content: &str) -> String {
         body.replace_range(start..end + "</system-reminder>".len(), "");
     }
     let mut rest = body.trim();
-    while rest.starts_with('[') && !rest.starts_with("[Direct message from ") {
+    // A project-wide notice's head names who sent it, so it is the message's,
+    // not machinery to strip.
+    while rest.starts_with('[')
+        && !rest.starts_with("[Direct message from ")
+        && cairn_attention::message_render::project_line(rest).is_none()
+    {
         match rest.find(']') {
             Some(end) => rest = rest[end + 1..].trim_start(),
             None => break,
@@ -711,9 +716,17 @@ fn attribute_user_input(body: &str) -> (String, String) {
     if body.starts_with("Attention update (") {
         return ("Cairn (an attention update)".into(), body.to_string());
     }
-    // A camp's wake is the camp's, never the operator's.
-    if let Some(slug) = cairn_attention::message_render::camp_line_slug(body) {
-        return (format!("camp {slug} (a camp notice)"), body.to_string());
+    // A project-wide notice is Cairn's, or its writer's, never the operator's;
+    // so is a line a retired camp delivered.
+    if let Some(line) = cairn_attention::message_render::project_line(body) {
+        let from = match line.author {
+            Some(author) => format!("{author} (a project-wide notice)"),
+            None => "Cairn (a project-wide notice)".to_string(),
+        };
+        return (from, body.to_string());
+    }
+    if body.starts_with(cairn_attention::message_render::RETIRED_CAMP_LINE_PREFIX) {
+        return ("Cairn (a project-wide notice)".into(), body.to_string());
     }
     ("the operator".into(), body.to_string())
 }
@@ -798,7 +811,6 @@ async fn post_comment_quotation(
             .ok()??;
     let context = cairn_core::internal::resource_support::posts::PostContext::resolve(
         db,
-        None,
         std::slice::from_ref(&post),
     )
     .await;

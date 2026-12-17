@@ -205,7 +205,6 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     owned("thread_services", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("wake_schedules", &[owner(OwnerSet::Threads, "home_kind = 'thread' AND home_id IN {ids}")]),
     owned("wake_conditions", &[owner(OwnerSet::Threads, "home_kind = 'thread' AND home_id IN {ids}")]),
-    spec("camps", "project_id = ?1"),
     spec("issues", "project_id = ?1"),
     spec("issue_criteria", "project_id = ?1"),
     owned("thread_db_grants", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
@@ -300,7 +299,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("action_runs", "project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1) OR parent_job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("pr_publish_attempts", "action_run_id IN (SELECT id FROM action_runs WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1) OR parent_job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("pr_node_port_fires", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
-    spec("wake_subscriptions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR camp_id IN (SELECT id FROM camps WHERE project_id = ?1)"),
+    spec("wake_subscriptions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("suppressed_wakes", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR subscription_id IN (SELECT id FROM wake_subscriptions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("todos", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("workflow_progress", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
@@ -355,7 +354,6 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("replay_cost_samples", "project_id = ?1"),
     spec("replay_timeout_blockers", "project_id = ?1"),
     spec("posts", "project_id = ?1"),
-    spec("camp_read_cursors", "camp_id IN (SELECT id FROM camps WHERE project_id = ?1)"),
     spec("post_comments", "post_id IN (SELECT id FROM posts WHERE project_id = ?1)"),
     spec("landing_allocations", "project_id = ?1"),
     spec("service_log", "project_id = ?1"),
@@ -666,10 +664,6 @@ pub(super) mod tests {
               VALUES ('skill-config-delete', 'skill', 'prompt', 'project-delete', 1, 1);
             INSERT INTO threads(id, project_id, name, created_at, updated_at)
               VALUES ('thread-delete', 'project-delete', 'thread', 1, 1);
-            INSERT INTO camps(id, project_id, slug, title, kind, created_at, updated_at)
-              VALUES ('camp-delete', 'project-delete', 'talk', 'Talk', 'camp', 1, 1);
-            INSERT INTO wake_subscriptions(id, job_id, source_kind, created_at, updated_at, camp_id, subject_key, subject_json)
-              VALUES ('camp-subscription-delete', NULL, 'camp', 1, 1, 'camp-delete', 'thread-delete', '{}');
             INSERT INTO issues(id, project_id, number, title, created_at, updated_at, parent_thread_id)
               VALUES ('issue-delete', 'project-delete', 1, 'Issue', 1, 1, 'thread-delete');
             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
@@ -752,8 +746,8 @@ pub(super) mod tests {
               VALUES ('merge-event-delete', 'attempt', 1, 'project-delete', 'merge-delete', 'job-delete', 'succeeded', 'main', 'source', '{}', 1);
             INSERT INTO human_base_merge_policy_events(event_id, project_id, prior_policy_json, policy_json, actor_principal_json, appearance_snapshot_json, created_at)
               VALUES ('merge-policy-event-delete', 'project-delete', '{}', '{}', '{}', '{}', 1);
-            INSERT INTO posts(project_id, camp_id, content, author_principal_json, appearance_snapshot_json)
-              VALUES ('project-delete', 'camp-delete', 'post', '{}', '{}');
+            INSERT INTO posts(project_id, content, author_principal_json, appearance_snapshot_json)
+              VALUES ('project-delete', 'post', '{}', '{}');
             INSERT INTO post_comments(post_id, content, author_principal_json, appearance_snapshot_json)
               VALUES ((SELECT id FROM posts WHERE project_id = 'project-delete'), 'comment', '{}', '{}');
             INSERT INTO comments(id, thread_id, content, source, created_at)

@@ -1,52 +1,28 @@
-//! The pin document: which release of a managed CLI Cairn runs, with which
-//! checksums, for which launch contract.
-//!
-//! `<name>-pin.json` (beside this crate's `Cargo.toml`) is the one place a
-//! managed CLI's version is written. This build embeds it; CI republishes it
-//! on every merge to `main` as the rolling `<name>-integration-v{N}` release,
-//! which [`super::ManagedTool`] follows at runtime, so a compatible bump
-//! reaches existing installs without an app release (see `docs/backends.md`,
-//! "Managed CLIs").
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::spec::ToolSpec;
 
-/// One release of a managed CLI, as its pin file records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPin {
-    /// The tool's integration this pin was verified against.
     pub integration: u32,
-    /// What `<cli> --version` reports, without any product prefix.
     pub version: String,
-    /// The publisher's release tag, where the tool has one
-    /// ([`ToolSpec::check_tag`] says whether it must).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
-    /// Why this version was chosen.
     pub reason: String,
-    /// Releases a bump must never select: the rollback hold for an upstream
-    /// version found broken after it was published. A pin's own `version` is
-    /// never in it.
     #[serde(default)]
     pub skip: Vec<String>,
-    /// The release's package, by target.
     pub packages: BTreeMap<String, ToolPackage>,
 }
 
-/// One target's package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPackage {
-    /// Lowercase hex SHA-256 of the package as downloaded.
     pub sha256: String,
-    /// Its size in bytes; a download is cut off past it.
     pub size: u64,
 }
 
 impl ToolPin {
-    /// Parse and [`validate`](Self::validate) a pin document for `spec`.
     pub fn parse(spec: &ToolSpec, text: &str) -> Result<Self, String> {
         let pin: Self = serde_json::from_str(text)
             .map_err(|error| format!("not a {} pin: {error}", spec.display_name))?;
@@ -54,10 +30,6 @@ impl ToolPin {
         Ok(pin)
     }
 
-    /// Refuse a pin this build cannot install from: another integration, a
-    /// version or tag that could steer the package URL anywhere but the
-    /// publisher's release for that version, a target missing, or a
-    /// malformed digest.
     pub fn validate(&self, spec: &ToolSpec) -> Result<(), String> {
         if self.integration != spec.integration {
             return Err(format!(
@@ -112,9 +84,6 @@ impl ToolPin {
     }
 }
 
-/// A version as the publishers tag it: a leading digit, then ASCII letters,
-/// digits, dots and dashes, so it can never steer a package URL off the
-/// release.
 pub fn is_well_formed_version(version: &str) -> bool {
     version.starts_with(|c: char| c.is_ascii_digit())
         && version
@@ -165,8 +134,6 @@ mod tests {
         }
     }
 
-    /// Rust and the TypeScript pin tooling agree: a pin covers every target
-    /// the tool supports, never a subset.
     #[test]
     fn a_pin_missing_a_target_is_refused() {
         for spec in [&CODEX, &CLAUDE, &AGY] {
@@ -218,9 +185,6 @@ mod tests {
         assert!(pin.skip.is_empty());
     }
 
-    /// Runners on builds older than the managed-tool mechanism parse the
-    /// published Codex pin with a required `tag`; a re-serialized Codex pin
-    /// keeps it, and a Claude pin never grows one.
     #[test]
     fn the_tag_round_trips_only_where_it_exists() {
         let codex: serde_json::Value = serde_json::to_value(CODEX.embedded()).expect("serializes");

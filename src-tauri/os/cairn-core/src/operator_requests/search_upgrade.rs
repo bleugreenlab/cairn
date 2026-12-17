@@ -2,7 +2,7 @@
 //! search index onto the schema the running build serves.
 //!
 //! The request is install-scoped and filed by Cairn itself
-//! ([`RequestKind::filed_by_cairn`]): at boot, and when base camps are told
+//! ([`RequestKind::filed_by_cairn`]): at boot, and when projects are told
 //! about a rebuild, only while [`DbState::search_upgrade_pending`] holds. Its
 //! target is [`DbState::SEARCH_UPGRADE_TARGET`], which is also its coalescing
 //! key, so every filing for one target is one card. Ordinary search keeps

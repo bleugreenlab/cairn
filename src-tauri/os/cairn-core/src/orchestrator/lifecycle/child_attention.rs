@@ -30,8 +30,7 @@ pub(crate) struct ChildFact<'a> {
 /// node currently driving the parent, resolved live on every call
 /// (CAIRN-3293), so a parent issue that gained a new coordinator execution
 /// inherits its children's facts with no hand-off step and a superseded
-/// coordinator stops hearing them; explicit subscriptions; and the issue's
-/// camp. Jobs on the child's own issue are excluded: a node cannot act on its
+/// coordinator stops hearing them; and explicit subscriptions. Jobs on the child's own issue are excluded: a node cannot act on its
 /// own death.
 pub(crate) async fn tell_child_watchers(
     db: &LocalDb,

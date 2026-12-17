@@ -156,18 +156,12 @@ fn skip_instruction(uri: &str, total: i64) -> String {
 
 /// A feed page renders its posts exactly as every other posts surface does, so
 /// it resolves the same rendering context first rather than printing stored ids.
-async fn render_markdown(
-    db: &LocalDb,
-    orch: Option<&Orchestrator>,
-    uri: &str,
-    page: &FeedPage,
-) -> String {
+async fn render_markdown(db: &LocalDb, uri: &str, page: &FeedPage) -> String {
     let Some(token) = page.token.as_deref() else {
         return format!("# Feed\n\n`{uri}`\n\n{}\n", header(0, 0));
     };
     let context =
-        cairn_core::internal::resource_support::posts::PostContext::resolve(db, orch, &page.posts)
-            .await;
+        cairn_core::internal::resource_support::posts::PostContext::resolve(db, &page.posts).await;
     let skip = if page.remaining > 0 {
         skip_instruction(uri, page.posts.len() as i64 + page.remaining)
     } else {
@@ -244,7 +238,7 @@ pub(super) async fn read_home_feed(
     Ok(if json {
         render_json(&uri, &page)
     } else {
-        render_markdown(&orch.db.local, Some(orch), &uri, &page).await
+        render_markdown(&orch.db.local, &uri, &page).await
     })
 }
 
@@ -309,7 +303,6 @@ mod tests {
         let appearance = AppearanceSnapshot::new(author.clone(), evidence, vec![], None).unwrap();
         db.create_post(CreatePost {
             project_id: project_id.map(str::to_string),
-            camp_id: None,
             title: Some("A post".to_string()),
             content: content.to_string(),
             author,
@@ -483,7 +476,7 @@ mod tests {
         assert_eq!(json["acknowledged_through"], serde_json::json!(0));
         assert_eq!(json["posts"][0]["content"], serde_json::json!("first"));
 
-        let queued = render_markdown(&db, None, uri, &page).await;
+        let queued = render_markdown(&db, uri, &page).await;
         assert!(
             queued.contains("1 of 2 new posts, oldest first."),
             "{queued}"
@@ -493,7 +486,7 @@ mod tests {
         assert!(queued.contains("skipToNow:true"), "{queued}");
 
         let whole = db.issue_feed_page(&thread, Some(10)).await.unwrap();
-        let complete = render_markdown(&db, None, uri, &whole).await;
+        let complete = render_markdown(&db, uri, &whole).await;
         assert!(
             complete.contains("2 new posts, oldest first."),
             "{complete}"
@@ -504,7 +497,7 @@ mod tests {
             .await
             .unwrap();
         let empty = db.issue_feed_page(&thread, Some(10)).await.unwrap();
-        let nothing = render_markdown(&db, None, uri, &empty).await;
+        let nothing = render_markdown(&db, uri, &empty).await;
         assert!(
             nothing.contains("No new posts. All posts: cairn://posts."),
             "{nothing}"

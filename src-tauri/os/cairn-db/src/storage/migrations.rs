@@ -6078,7 +6078,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod camps_conversations_migration_tests {
+mod rebuild_migration_tests {
     use super::*;
     use crate::storage::{LocalDb, MigrationRunner, RowExt};
 
@@ -6090,21 +6090,21 @@ mod camps_conversations_migration_tests {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or_default()
     }
 
-    /// A database as the camps of cairn/6255 left it (a led base camp with
-    /// seated threads, a pitched camp with a wake thread and a human, an issue
-    /// joined to it, a queued receipt with a role reason, a pending wake on a
-    /// `camp-watch:` ref and a node's mute row on one) migrates to the
-    /// conversations shape with every one of those carried or retired.
+    /// A database with base camp and a named camp, a camp post and an
+    /// ordinary post (each with a comment), a camp membership row, a job's
+    /// subscription with a suppressed wake, a read cursor and a queued receipt
+    /// owed for a camp: the camps go, the posts and the job's rows survive
+    /// intact, and the queued receipt names the project reason.
     #[tokio::test]
-    async fn camps_migrate_to_conversations_and_keep_their_mutes() {
+    async fn dropping_camps_keeps_posts_and_job_subscriptions() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.keep().join("camps-conversations.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.keep().join("drop-camps.db"))
             .await
             .unwrap();
         let at = TURSO_MIGRATIONS
             .iter()
-            .position(|migration| migration.name() == "camps_conversations")
-            .expect("the camps conversations migration is registered");
+            .position(|migration| migration.name() == "drop_camps")
+            .expect("the drop camps migration is registered");
         MigrationRunner::new(TURSO_MIGRATIONS[..at].to_vec())
             .run(&db)
             .await
@@ -6113,28 +6113,31 @@ mod camps_conversations_migration_tests {
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);
              INSERT INTO threads(id, project_id, name, status, created_at, updated_at)
-               VALUES ('ta', 'p', 'alpha', 'active', 1, 1), ('tb', 'p', 'beta', 'active', 1, 1);
+               VALUES ('ta', 'p', 'alpha', 'active', 1, 1);
              INSERT INTO jobs(id, project_id, status, created_at, updated_at)
                VALUES ('j1', 'p', 'running', 1, 1);
-             INSERT INTO camps(id, project_id, slug, title, kind, lead_thread_id, status, created_at, updated_at)
-               VALUES ('cb', 'p', 'base', 'Base camp', 'base', 'ta', 'pitched', 1, 1),
-                      ('cx', 'p', 'x', 'X', 'camp', 'ta', 'pitched', 2, 2);
-             INSERT INTO camp_events(camp_id, policy_epoch, kind, created_at) VALUES ('cx', 0, 'pitched', 2);
-             INSERT INTO wake_subscriptions(id, source_kind, camp_id, subject_key, subject_json, camp_level, reason, created_at, updated_at)
-               VALUES ('b-ta', 'camp', 'cb', 'ta', '{}', 'watch', 'seated', 1, 1),
-                      ('b-tb', 'camp', 'cb', 'tb', '{}', 'watch', 'seated', 1, 1),
-                      ('x-tb', 'camp', 'cx', 'tb', '{}', 'wake', 'owns it', 3, 3),
-                      ('x-h', 'camp', 'cx', 'human:issuer' || char(31) || 'op', '{}', 'wake', 'watching', 4, 4);
+             INSERT INTO camps(id, project_id, slug, title, kind, status, created_at, updated_at)
+               VALUES ('cb', 'p', 'base', 'Base camp', 'base', 'active', 1, 1),
+                      ('cx', 'p', 'x', 'X', 'camp', 'active', 2, 2);
+             INSERT INTO wake_subscriptions(id, source_kind, camp_id, subject_key, subject_json, created_at, updated_at)
+               VALUES ('member', 'camp', 'cx', 'ta', '{}', 3, 3);
              INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, state, created_by, created_at, updated_at)
-               VALUES ('mute', 'j1', 'fact', 'camp-watch:post_created.camp@watch', 'muted', 'agent', 5, 5);
-             INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at, camp_id)
-               VALUES ('i1', 'p', 1, 'Joined', 'active', 1, 1, 'cx');
+               VALUES ('watch', 'j1', 'issue', 'cairn://p/prj/1', 'muted', 'agent', 4, 4);
+             INSERT INTO suppressed_wakes(id, subscription_id, job_id, source_kind, created_at, updated_at)
+               VALUES ('kept', 'watch', 'j1', 'issue', 5, 5),
+                      ('orphan', 'member', 'j1', 'camp', 5, 5);
+             INSERT INTO posts(id, project_id, content, author_principal_json, appearance_snapshot_json, created_at, camp_id)
+               VALUES (1, 'p', 'to camp x', '{}', '{}', 6, 'cx'),
+                      (2, 'p', 'to the project', '{}', '{}', 7, NULL);
+             INSERT INTO post_comments(post_id, content, author_principal_json, appearance_snapshot_json)
+               VALUES (1, 'on the camp post', '{}', '{}'), (2, 'on the plain post', '{}', '{}');
+             INSERT INTO camp_read_cursors(reader, camp_id, seen_through_post_id, seen_at)
+               VALUES ('operator', 'cx', 1, 8);
              INSERT INTO delivery_receipts(id, fact_key, recipient_kind, recipient_id, project_id, fact_row_id, level, reasons_json, state, created_at, updated_at)
-               VALUES ('r1', 'fact_log:post_created:1', 'thread', 'tb', 'p', 1, 'passive',
-                       '[{\"kind\":\"camp_role\",\"camp\":\"cb\",\"role\":\"watch\",\"level\":\"passive\"}]', 'queued', 1, 1);
-             INSERT INTO fact_log_wakes(recipient_key, level, source, clause_ref, project_id, first_row_id, last_row_id, count, opened_at, deliver_after)
-               VALUES ('thread:tb', 'passive', 'post_created', 'camp-watch:post_created.camp@watch', 'p', 1, 1, 1, 1, 1),
-                      ('thread:ta', 'wake', 'post_created', 'addressed:post_created.camp@lead', 'p', 1, 1, 1, 1, 1);",
+               VALUES ('queued', 'fact_log:camp_notice:1', 'thread', 'ta', 'p', 1, 'passive',
+                       '[{\"kind\":\"camp\",\"camp\":\"cb\",\"level\":\"passive\"}]', 'queued', 1, 1),
+                      ('history', 'fact_log:camp_notice:2', 'thread', 'ta', 'p', 2, 'passive',
+                       '[{\"kind\":\"camp\",\"camp\":\"cb\",\"level\":\"passive\"}]', 'delivered', 1, 1);",
         )
         .await
         .unwrap();
@@ -6144,77 +6147,88 @@ mod camps_conversations_migration_tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM camps WHERE status = 'active'").await,
-            2,
-            "base camp survives and a pitched camp is active"
-        );
-        assert_eq!(
-            count(
-                &db,
-                "SELECT COUNT(*) FROM wake_subscriptions WHERE camp_id = 'cb'"
-            )
-            .await,
-            0,
-            "base camp keeps no member rows"
-        );
-        let members = db
+        for gone in ["camps", "camp_read_cursors"] {
+            assert!(
+                db.query_opt_i64(format!("SELECT COUNT(*) FROM {gone}"), ())
+                    .await
+                    .is_err(),
+                "{gone} is dropped"
+            );
+        }
+        assert!(db
+            .query_opt_text("SELECT camp_id FROM posts", ())
+            .await
+            .is_err());
+        let posts = db
             .query_all(
-                "SELECT subject_key FROM wake_subscriptions WHERE camp_id = 'cx' ORDER BY subject_key",
+                "SELECT id, project_id, content FROM posts ORDER BY id",
                 (),
-                |row| row.text(0),
+                |row| Ok((row.i64(0)?, row.text(1)?, row.text(2)?)),
             )
             .await
             .unwrap();
         assert_eq!(
-            members,
-            ["operator", "ta", "tb"],
-            "the camp keeps its thread members and its lead, and its human is the operator"
+            posts,
+            [
+                (1, "p".to_string(), "to camp x".to_string()),
+                (2, "p".to_string(), "to the project".to_string())
+            ],
+            "a camp post stays an ordinary project post"
         );
-        assert!(
-            db.query_opt_text("SELECT camp_id FROM issues", ())
-                .await
-                .is_err(),
-            "issues.camp_id is gone"
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM post_comments").await, 2);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM wake_subscriptions").await,
+            1,
+            "only the job's subscription is left"
         );
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM issues").await, 1);
-        assert!(db
-            .query_opt_i64("SELECT COUNT(*) FROM camp_events", ())
-            .await
-            .is_err());
-        let reasons = text(
-            &db,
-            "SELECT reasons_json FROM delivery_receipts WHERE id = 'r1'",
-        )
-        .await
-        .unwrap();
-        assert!(reasons.contains("\"kind\":\"camp\""), "{reasons}");
-        assert!(!reasons.contains("camp_role"), "{reasons}");
         assert_eq!(
             text(
                 &db,
-                "SELECT source_ref FROM wake_subscriptions WHERE id = 'mute'"
+                "SELECT subscription_id FROM suppressed_wakes WHERE id = 'kept'"
             )
             .await
             .as_deref(),
-            Some("camp-passive:post_created.camp"),
-            "the node's mute names the ref base camp now delivers under"
+            Some("watch")
         );
-        let clauses = db
-            .query_all(
-                "SELECT clause_ref FROM fact_log_wakes ORDER BY recipient_key",
+        assert_eq!(
+            text(
+                &db,
+                "SELECT subscription_id FROM suppressed_wakes WHERE id = 'orphan'"
+            )
+            .await,
+            None
+        );
+        assert!(
+            db.execute(
+                "INSERT INTO wake_subscriptions(id, source_kind, created_at, updated_at)
+                 VALUES ('ownerless', 'fact', 1, 1)",
                 (),
-                |row| row.text(0),
             )
             .await
-            .unwrap();
-        assert_eq!(
-            clauses,
-            [
-                "addressed:post_created.camp",
-                "camp-passive:post_created.camp"
-            ]
+            .is_err(),
+            "every subscription belongs to a job"
         );
+        assert_eq!(
+            text(
+                &db,
+                "SELECT reasons_json FROM delivery_receipts WHERE id = 'queued'"
+            )
+            .await
+            .as_deref(),
+            Some(r#"[{"kind":"project","camp":"cb","level":"passive"}]"#)
+        );
+        assert!(text(
+            &db,
+            "SELECT reasons_json FROM delivery_receipts WHERE id = 'history'"
+        )
+        .await
+        .unwrap()
+        .contains("\"kind\":\"camp\""));
+        let violations = db
+            .query_all("PRAGMA foreign_key_check", (), |row| row.text(0))
+            .await
+            .unwrap();
+        assert!(violations.is_empty(), "{violations:?}");
     }
 
     /// `thread_address_aliases` folds the cutover's migrated issue numbers into

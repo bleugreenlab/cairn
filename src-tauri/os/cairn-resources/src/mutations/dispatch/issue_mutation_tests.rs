@@ -3338,10 +3338,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ProjectHeadlines => "cairn://p/cairn/headlines",
         K::ProjectNotices => "cairn://p/cairn/notices",
         K::ProjectTenet => "cairn://p/cairn/tenets/1",
-        K::ProjectCamps => "cairn://p/cairn/camps",
-        K::ProjectCamp => "cairn://p/cairn/camps/rebuild",
-        K::ProjectCampMembers => "cairn://p/cairn/camps/rebuild/members",
-        K::ProjectCampPosts => "cairn://p/cairn/camps/rebuild/posts",
+        K::ProjectAll => "cairn://p/cairn/all",
         K::Channels => "cairn://channels",
         K::ChannelsConversation => "cairn://channels/discord/cairn/general",
         K::ProjectEventFeedback => "cairn://p/cairn/events/feedback",
@@ -4265,7 +4262,6 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
     let original = params.clone();
     let rendered = crate::posts::read_posts(
         &orch.db.local,
-        None,
         PostScope::Corpus,
         &params,
         cairn_core::internal::resource_support::paging::ReadLimits::Paged,
@@ -4281,7 +4277,6 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
     // Searching posts is the search resources' job, and the refusal says where.
     let searched = crate::posts::read_posts(
         &orch.db.local,
-        None,
         PostScope::Corpus,
         &[cairn_common::query::QueryParam {
             key: "search".into(),
@@ -4394,7 +4389,6 @@ async fn seed_post(
         .local
         .create_post(cairn_core::models::CreatePost {
             project_id: project_id.map(str::to_string),
-            camp_id: None,
             title: Some(title.to_string()),
             content: content.to_string(),
             author,

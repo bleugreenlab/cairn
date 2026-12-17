@@ -2355,7 +2355,6 @@ fn newest_first(resource: &CairnResource) -> bool {
         resource,
         CairnResource::Posts
             | CairnResource::ProjectPosts { .. }
-            | CairnResource::ProjectCampPosts { .. }
             | CairnResource::ProjectEvents { .. }
             | CairnResource::WorkspaceEvents
             | CairnResource::ProjectPublish { .. }
@@ -2381,16 +2380,11 @@ async fn produce_record_page(
         CairnResource::ProjectPosts { project } => {
             super::posts::posts_page(
                 &orch.db.local,
-                Some(orch),
                 cairn_core_base::storage::PostScope::Project(project),
                 params,
                 limits,
             )
             .await
-        }
-        CairnResource::ProjectCampPosts { project, slug } => {
-            let db = orch.db.for_project(project).await;
-            super::camps::camp_posts_page(orch, &db, project, slug, params, limits).await
         }
         CairnResource::ProjectTenets { project } => {
             let db = orch.db.for_project(project).await;
@@ -3276,19 +3270,7 @@ async fn render_resource_body(
         CairnResource::ProjectPosts { project } => off_frame(|| async move {
             super::posts::read_posts(
                 &orch.db.local,
-                Some(orch),
                 cairn_core_base::storage::PostScope::Project(&project),
-                &params,
-                ReadLimits::for_request(request),
-            )
-            .await
-        }).await?,
-        CairnResource::ProjectCampPosts { project, slug } => off_frame(|| async move {
-            super::camps::read_camp_posts(
-                orch,
-                db,
-                &project,
-                &slug,
                 &params,
                 ReadLimits::for_request(request),
             )
@@ -3305,14 +3287,15 @@ async fn render_resource_body(
                 super::tenets::read_entity(db, &project, &key, &params).await
             }
         }).await?,
-        CairnResource::ProjectCamps { project } => off_frame(|| async move {
-            super::camps::read_camps(orch, db, &project, &params).await
-        }).await?,
-        CairnResource::ProjectCamp { project, slug } => off_frame(|| async move {
-            super::camps::read_camp(orch, db, &project, &slug, &params).await
-        }).await?,
-        CairnResource::ProjectCampMembers { project, slug } => off_frame(|| async move {
-            super::camps::read_members(orch, db, &project, &slug, &params).await
+        CairnResource::ProjectAll { project } => off_frame(|| async move {
+            match reject_query_params("project-wide notices", &params) {
+                Some(error) => Err(error),
+                None => Ok(format!(
+                    "# {all}\n\nThe project {project} as one audience. Append `content` here to send a passive notice to every open top-level thread of the project but your own: it rides along at each thread's next turn and never wakes one. A child thread is not told; its parent hears for it. Nothing is stored here to read; each notice is one fact in {events}.\n",
+                    all = cairn_uri::build_project_all_uri(&project),
+                    events = cairn_uri::build_project_events_uri(&project),
+                )),
+            }
         }).await?,
         CairnResource::ProjectCodemap { project } => off_frame(|| async move {
             super::codemap::read_codemap(orch, db, &project, &params).await
@@ -5718,7 +5701,6 @@ mod tests {
             ),
             ("channels.rs", include_str!("channels.rs")),
             ("operator.rs", include_str!("operator.rs")),
-            ("camps.rs", include_str!("camps.rs")),
             ("headlines.rs", include_str!("headlines.rs")),
             ("reporters.rs", include_str!("reporters.rs")),
             ("packs.rs", include_str!("packs.rs")),

@@ -79,6 +79,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::ProjectMap
         | K::ProjectHome
         | K::ProjectNotices
+        | K::ProjectAll
         | K::ProjectCheckResults
         | K::ProjectVcsDiff
         | K::ProjectVcsAncestry
@@ -112,9 +113,6 @@ fn status_source(kind: K) -> StatusSource {
         | K::Posts
         | K::ProjectPosts
         | K::ProjectTenets
-        | K::ProjectCamps
-        | K::ProjectCampMembers
-        | K::ProjectCampPosts
         | K::ProjectQueue
         | K::ProjectHeadlines
         | K::ProjectImages
@@ -234,7 +232,6 @@ fn status_source(kind: K) -> StatusSource {
         K::Project
         | K::Post
         | K::PostComment
-        | K::ProjectCamp
         | K::ProjectRequest
         | K::Thread
         | K::ThreadService

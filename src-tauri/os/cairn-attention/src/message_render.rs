@@ -1,28 +1,60 @@
 use crate::models::Message;
 
-pub const CAMP_LINE_PREFIX: &str = "From camp ";
+pub const SYSTEM_SENDER: &str = "system";
 
-pub fn render_camp_line(slug: &str, summary: &str, link: &str) -> String {
-    format!("{CAMP_LINE_PREFIX}{slug}: {summary} \u{2014} {link}")
+pub const BROADCAST_NOTICE_KIND: &str = "broadcast";
+
+pub fn notice_author_label(author: &str) -> String {
+    cairn_uri::parse_uri(author)
+        .map(|resource| resource.label(&cairn_uri::LabelContext::default()))
+        .unwrap_or_else(|| author.to_string())
 }
 
-// WHY: the charset is `cairn_domain::camp::validate_camp_slug`'s, so a slug
-// never holds the `: ` that ends it.
-pub fn camp_line_slug(text: &str) -> Option<&str> {
-    let (slug, _) = text.strip_prefix(CAMP_LINE_PREFIX)?.split_once(": ")?;
-    (!slug.is_empty()
-        && slug
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
-    .then_some(slug)
+pub fn render_project_line(
+    project: &str,
+    kind: &str,
+    author: Option<&str>,
+    summary: &str,
+    link: &str,
+) -> String {
+    let head = match author {
+        Some(author) => format!("{project} \u{b7} all, from {}", notice_author_label(author)),
+        None if kind == BROADCAST_NOTICE_KIND => format!("{project} \u{b7} all"),
+        None => format!("{project} \u{b7} {kind}"),
+    };
+    format!("[{head}] {summary} \u{2014} {link}")
 }
 
-pub fn is_camp_sender(sender_name: &str) -> bool {
-    matches!(
-        cairn_uri::parse_uri(sender_name),
-        Some(cairn_uri::CairnResource::ProjectCamp { .. })
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectLine<'a> {
+    pub project: &'a str,
+    pub author: Option<&'a str>,
 }
+
+pub fn project_line(text: &str) -> Option<ProjectLine<'_>> {
+    let (head, _) = text.strip_prefix('[')?.split_once("] ")?;
+    let (project, label) = head.split_once(" \u{b7} ")?;
+    let word = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    };
+    if !word(project) {
+        return None;
+    }
+    let author = match label.strip_prefix("all, from ") {
+        Some(author) if !author.is_empty() => Some(author),
+        Some(_) => return None,
+        None if word(label) => None,
+        None => return None,
+    };
+    Some(ProjectLine { project, author })
+}
+
+// WHY: stored transcripts still hold notices camps delivered before they were
+// retired, opening with this prefix; they are Cairn's, never the operator's.
+pub const RETIRED_CAMP_LINE_PREFIX: &str = "From camp ";
 
 pub const MAX_WAKE_LINES: usize = 8;
 
@@ -106,9 +138,15 @@ pub fn client_sender_hint(client: &cairn_domain::ClientSender) -> String {
 const EXTERNAL_REPLY_HINT: &str = "(Sent by an external session outside Cairn, which has no address to reply to. It reads replies from the conversation it wrote into — post your reply as an ordinary message here; on an issue, a message in that issue's /messages collection is what an external `cairn watch` driver surfaces.)";
 
 fn reply_to_uri(sender_name: &str) -> Option<String> {
-    sender_name
-        .starts_with("cairn://")
+    (sender_name.starts_with("cairn://") && !is_retired_address(sender_name))
         .then(|| format!("{sender_name}/messages"))
+}
+
+// WHY: stored messages keep senders the grammar no longer parses (retired
+// camps'). Only Cairn sent from one and nothing receives at it, so it reads as
+// the system with no reply address.
+pub fn is_retired_address(sender_name: &str) -> bool {
+    sender_name.starts_with("cairn://") && cairn_uri::parse_uri(sender_name).is_none()
 }
 
 const HEADER_PREFIX: &str = "[Direct message from ";
@@ -136,8 +174,14 @@ pub(crate) fn render_direct_message_with_range(
     msg: &Message,
     reader_job_id: &str,
 ) -> (String, std::ops::Range<usize>) {
-    if is_camp_sender(&msg.sender_name) && camp_line_slug(&msg.content).is_some() {
-        return (msg.content.clone(), 0..msg.content.len());
+    if let Some(line) = project_line(&msg.content) {
+        let from_its_writer = msg.sender_name == SYSTEM_SENDER
+            || line
+                .author
+                .is_some_and(|author| notice_author_label(&msg.sender_name) == author);
+        if from_its_writer {
+            return (msg.content.clone(), 0..msg.content.len());
+        }
     }
     let others: Vec<String> = msg
         .recipients
@@ -147,6 +191,7 @@ pub(crate) fn render_direct_message_with_range(
         .collect();
     let sender = match &msg.sender_client {
         Some(client) => client_sender_display(client),
+        None if is_retired_address(&msg.sender_name) => SYSTEM_SENDER.to_string(),
         None => msg.sender_name.clone(),
     };
     let mut head = if others.is_empty() {
@@ -451,33 +496,84 @@ mod tests {
     }
 
     #[test]
-    fn a_camp_line_names_its_camp_summary_and_link() {
-        let line = render_camp_line("base", "Cairn was rebuilt.", "cairn://p/cairn/events/7");
-        assert_eq!(
-            line,
-            "From camp base: Cairn was rebuilt. \u{2014} cairn://p/cairn/events/7"
+    fn a_project_line_names_its_project_and_kind_or_its_author() {
+        let rebuild = render_project_line(
+            "cairn",
+            "rebuild",
+            None,
+            "Cairn was rebuilt.",
+            "cairn://p/cairn/events/7",
         );
-        assert_eq!(camp_line_slug(&line), Some("base"));
-        assert_eq!(camp_line_slug("From camp fire tonight"), None);
-        assert_eq!(camp_line_slug("From camp fire tonight: who comes"), None);
+        assert_eq!(
+            rebuild,
+            "[cairn \u{b7} rebuild] Cairn was rebuilt. \u{2014} cairn://p/cairn/events/7"
+        );
+        assert_eq!(
+            project_line(&rebuild),
+            Some(ProjectLine {
+                project: "cairn",
+                author: None
+            })
+        );
+        let broadcast = render_project_line(
+            "cairn",
+            BROADCAST_NOTICE_KIND,
+            Some("cairn://p/cairn/harness"),
+            "Main is red.",
+            "cairn://p/cairn/events/8",
+        );
+        assert_eq!(
+            broadcast,
+            "[cairn \u{b7} all, from cairn/harness] Main is red. \u{2014} cairn://p/cairn/events/8"
+        );
+        assert_eq!(
+            project_line(&broadcast).and_then(|line| line.author),
+            Some("cairn/harness")
+        );
+        assert_eq!(project_line("[Event] x (y): z"), None);
+        assert_eq!(project_line("[Rebuild] x"), None);
     }
 
     #[test]
-    fn a_camp_sender_renders_as_its_camp_line() {
-        let content = render_camp_line("base", "Cairn was rebuilt.", "cairn://p/cairn/events/7");
-        let msg = direct_from("cairn://p/cairn/camps/base", &content);
-        assert!(is_camp_sender(&msg.sender_name));
-        assert_eq!(render_direct_message(&msg, READER), content);
-        assert!(!is_camp_sender("cairn://p/cairn/general"));
+    fn a_project_notice_renders_as_its_line_only_from_its_writer() {
+        let rebuild = render_project_line("cairn", "rebuild", None, "Rebuilt.", "cairn://x");
+        let msg = direct_from(SYSTEM_SENDER, &rebuild);
+        assert_eq!(render_direct_message(&msg, READER), rebuild);
+        let broadcast = render_project_line(
+            "cairn",
+            BROADCAST_NOTICE_KIND,
+            Some("cairn://p/cairn/harness"),
+            "Main is red.",
+            "cairn://x",
+        );
+        let msg = direct_from("cairn://p/cairn/harness", &broadcast);
+        assert_eq!(render_direct_message(&msg, READER), broadcast);
+        let spoofed = direct_from("cairn://p/cairn/general", &broadcast);
+        assert!(render_direct_message(&spoofed, READER)
+            .starts_with("[Direct message from cairn://p/cairn/general] "));
+    }
+
+    #[test]
+    fn a_stored_camp_sender_reads_as_the_system_with_no_reply_address() {
+        let msg = direct_from(
+            "cairn://p/cairn/camps/base",
+            "From camp base: Cairn was rebuilt. \u{2014} cairn://p/cairn/events/7",
+        );
+        let rendered = render_direct_message(&msg, READER);
+        assert!(
+            rendered.starts_with("[Direct message from system] From camp base:"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("camps/base/messages"), "{rendered}");
     }
 
     #[test]
     fn many_lines_are_bounded_with_a_count_and_a_link() {
         let lines: Vec<String> = (0..10).map(|n| format!("line {n}")).collect();
-        let rendered = render_wake_lines(&lines, 2, "cairn://p/cairn/camps/base");
+        let rendered = render_wake_lines(&lines, 2, "cairn://p/cairn/events");
         assert_eq!(rendered.lines().count(), MAX_WAKE_LINES + 1);
         assert!(
-            rendered.ends_with("+4 more \u{2014} cairn://p/cairn/camps/base"),
+            rendered.ends_with("+4 more \u{2014} cairn://p/cairn/events"),
             "{rendered}"
         );
         assert_eq!(render_wake_lines(&lines[..2], 0, "x"), "line 0\nline 1");

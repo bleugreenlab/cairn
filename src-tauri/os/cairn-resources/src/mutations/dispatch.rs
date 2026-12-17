@@ -52,7 +52,7 @@ mod queue;
 pub(crate) use queue::{asking_thread_id, queue_authority};
 mod rebase;
 pub(crate) use rebase::{acceptance_debt_section, rebase_authority};
-mod camps;
+mod broadcast;
 mod headlines;
 mod recipes;
 mod repls;
@@ -69,7 +69,7 @@ mod todos;
 mod wakes;
 
 #[cfg(test)]
-mod camp_mutation_tests;
+mod broadcast_tests;
 #[cfg(test)]
 mod check_request_cancel_tests;
 #[cfg(test)]
@@ -664,7 +664,7 @@ pub async fn dispatch_resource_change_under_store(
     {
         summary
     } else if let Some(summary) =
-        off_frame(|| camps::dispatch(orch, request, index, item, dry_run, &resource)).await?
+        off_frame(|| broadcast::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
     } else if let Some(summary) = {

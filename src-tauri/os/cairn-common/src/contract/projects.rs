@@ -702,6 +702,24 @@ pub(crate) const PROJECT_BROWSER_NETWORK_REQUEST_CONTRACT: ResourceContract = Re
     mutations: &[],
 };
 
+pub(crate) const PROJECT_ALL_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::ProjectAll,
+    uri_template: "cairn://p/{project}/all",
+    name: "Project-wide notice",
+    description: "The project as one audience. An append is a passive notice to every open top-level thread of the project except the writer's own: it rides along at each thread's next turn and never wakes one. A child thread is not told; its parent hears for it. To reach specific threads, message them (with `cc`) instead. Nothing is stored here to read: each notice is one fact in the project's event log, not a post.",
+    read_projections: NO_PROJECTIONS,
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Append,
+        required: &[CONTENT],
+        optional: &[],
+        authority: Authority::Anyone,
+        label: "Send a passive notice to every open top-level thread of this project; it never wakes a thread",
+        example: "write({changes:[{target:\"cairn:@/all\",mode:\"append\",payload:{content:\"...\"}}]})",
+    }],
+};
+
 pub(crate) const PROJECT_NOTICES_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectNotices,
     uri_template: "cairn://p/{project}/notices",

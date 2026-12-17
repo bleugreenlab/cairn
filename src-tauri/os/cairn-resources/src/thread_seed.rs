@@ -198,9 +198,6 @@ pub(crate) async fn compose_thread_seed_with_policy(
     let children = load_children(db, thread_id.as_deref(), observer)
         .await
         .map_err(|error| format!("Failed to resolve this thread's children: {error}"))?;
-    // The camps this thread takes part in ride with the store census: both are
-    // short generated lines, and both collapse with the census under budget.
-    let camps = camp_lines(db, thread_id.as_deref(), &coordinates.project_key).await;
     // The thread's own store is a second database, opened and counted after
     // every main read has released.
     let place = match thread_id.as_deref() {
@@ -212,7 +209,7 @@ pub(crate) async fn compose_thread_seed_with_policy(
         None => String::new(),
     };
     let store = format!(
-        "{place}{camps}{}{}",
+        "{place}{}{}",
         thread_store_census(thread_id, now).await,
         open_questions_census(db, job_id, &coordinates.base_uri, now).await
     );
@@ -1423,108 +1420,6 @@ async fn thread_store_census(thread_id: Option<String>, now: i64) -> String {
         return String::new();
     };
     render_thread_store_census(&census, now)
-}
-
-/// The most camps a seed names one by one; the rest are counted.
-const SEED_CAMPS: usize = 8;
-/// The most other members a camp line names; the rest are counted.
-const SEED_CAMP_MEMBERS: usize = 4;
-
-/// One generated line per active camp this thread is a member of: who else is
-/// in it and when it was last posted to, read from the camp's rows as the
-/// seed is composed. Base camp has no line: every open thread is in it.
-pub(crate) async fn camp_lines(db: &LocalDb, thread_id: Option<&str>, project_key: &str) -> String {
-    let Some(thread_id) = thread_id else {
-        return String::new();
-    };
-    let thread_id = thread_id.to_string();
-    let rows = db
-        .read(move |conn| {
-            let thread_id = thread_id.clone();
-            Box::pin(async move {
-                let camps =
-                    cairn_db::storage::camps::camps_for_member_conn(conn, &thread_id).await?;
-                let mut rows = Vec::with_capacity(camps.len());
-                for camp in camps {
-                    let mut others = Vec::new();
-                    for member in cairn_db::storage::camps::camp_members_conn(conn, &camp).await? {
-                        match member.subject.thread_id() {
-                            Some(id) if id == thread_id => {}
-                            Some(id) => {
-                                let mut names = conn
-                                    .query("SELECT name FROM threads WHERE id = ?1", params![id])
-                                    .await?;
-                                if let Some(row) = names.next().await? {
-                                    others.push(row.text(0)?);
-                                }
-                            }
-                            None => others.push("operator".to_string()),
-                        }
-                    }
-                    rows.push((camp, others));
-                }
-                Ok(rows)
-            })
-        })
-        .await;
-    let rows = match rows {
-        Ok(rows) if rows.is_empty() => return String::new(),
-        Ok(rows) => rows,
-        Err(error) => return format!("_Your camps could not be read: {error}_\n\n"),
-    };
-    // Posts live in the install's private database, which is `db` for a local
-    // project; a team replica holds no posts, and its camps' lines then say
-    // nothing about posts rather than guess.
-    let mut posts = std::collections::HashMap::new();
-    for project_id in rows
-        .iter()
-        .map(|(camp, ..)| camp.project_id.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        posts.extend(db.camp_post_stats(project_id).await.unwrap_or_default());
-    }
-    let mut out = String::from("## Camps\n\n");
-    let now = chrono::Utc::now().timestamp();
-    for (camp, others) in rows.iter().take(SEED_CAMPS) {
-        let with = if others.is_empty() {
-            " · no other members".to_string()
-        } else {
-            let mut named = others
-                .iter()
-                .take(SEED_CAMP_MEMBERS)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            if others.len() > SEED_CAMP_MEMBERS {
-                named.push_str(&format!(" +{}", others.len() - SEED_CAMP_MEMBERS));
-            }
-            format!(" · with {named}")
-        };
-        let last_post = posts
-            .get(&camp.id)
-            .map(|(_, at)| {
-                format!(
-                    " · last post {}",
-                    cairn_core::camps::view::coarse_ago(*at, now)
-                )
-            })
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "- `{}` {}{with}{last_post} → {}\n",
-            camp.slug,
-            one_line(&camp.title),
-            cairn_uri::build_project_camp_uri(project_key, &camp.slug),
-        ));
-    }
-    if rows.len() > SEED_CAMPS {
-        out.push_str(&format!(
-            "- … {} more at {}\n",
-            rows.len() - SEED_CAMPS,
-            cairn_uri::build_project_camps_uri(project_key)
-        ));
-    }
-    out.push('\n');
-    out
 }
 
 /// The thread a session job belongs to. Statements only.
@@ -6692,64 +6587,6 @@ mod tests {
 
         assert!(!seed.content.contains("EMBEDDED_PRIOR_SEED_BODY"));
         assert!(seed.content.contains("[prior context compacted]"));
-    }
-
-    /// A seed's camp line names who else is in the camp and when it was last
-    /// posted to. Base camp, which every open thread is in, has no line.
-    #[tokio::test]
-    async fn a_camp_line_names_the_other_members_and_the_last_post() {
-        let db = migrated_test_db("thread-seed-camp-line.db").await;
-        db.execute_script(
-            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES ('p', 'default', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);
-             INSERT INTO threads(id, project_id, name, status, created_at, updated_at)
-               VALUES ('t', 'p', 'general', 'active', 1, 1), ('d', 'p', 'devops', 'active', 2, 2);",
-        )
-        .await
-        .unwrap();
-        db.ensure_base_camp("p", 1).await.unwrap();
-        let camp = db
-            .write(|conn| {
-                Box::pin(async move {
-                    cairn_db::storage::camps::create_camp_conn(
-                        conn,
-                        &cairn_db::storage::camps::NewCamp {
-                            project_id: "p".into(),
-                            slug: "rebuild".into(),
-                            title: "Rebuild".into(),
-                        },
-                        &cairn_core::models::CampSubject::Thread {
-                            thread_id: "t".into(),
-                        },
-                        &[
-                            cairn_core::models::CampSubject::Thread {
-                                thread_id: "d".into(),
-                            },
-                            cairn_core::models::CampSubject::Operator,
-                        ],
-                        1,
-                    )
-                    .await
-                })
-            })
-            .await
-            .unwrap();
-        db.execute_script(format!(
-            "INSERT INTO posts(project_id, camp_id, content, author_principal_json, appearance_snapshot_json, created_at)
-               VALUES ('p', '{}', 'hello', '{{}}', '{{}}', unixepoch() - 7200);",
-            camp.id
-        ))
-        .await
-        .unwrap();
-
-        let lines = camp_lines(&db, Some("t"), "cairn").await;
-        assert!(
-            lines.contains(
-                "- `rebuild` Rebuild · with devops, operator · last post 2h ago → cairn://p/cairn/camps/rebuild"
-            ),
-            "{lines}"
-        );
-        assert!(!lines.contains("`base`"), "{lines}");
     }
 
     #[tokio::test]

@@ -11,7 +11,8 @@ const SOURCE_KIND_RESOURCE: &str = "resource";
 pub const SOURCE_KIND_CONDITION: &str = "condition";
 pub const SOURCE_KIND_FACT: &str = "fact";
 pub const ADDRESSED_FACT_REF_PREFIX: &str = "addressed:";
-pub const PASSIVE_CAMP_FACT_REF_PREFIX: &str = cairn_db::storage::PASSIVE_CAMP_FACT_REF_PREFIX;
+pub const PASSIVE_PROJECT_FACT_REF_PREFIX: &str =
+    cairn_db::storage::PASSIVE_PROJECT_FACT_REF_PREFIX;
 pub const SOURCE_KIND_ISSUE_COMMENT: &str = "issue_comment";
 pub const SOURCE_KIND_ISSUE_MESSAGE: &str = "issue_message";
 pub const SOURCE_KIND_RUN_BATCH: &str = "run_batch";
@@ -455,12 +456,12 @@ mod tests {
         let state = |clause_ref: &str, urgency| {
             addressed_fact_subscription("job", clause_ref, "post_created", urgency).state
         };
-        let base = format!("{PASSIVE_CAMP_FACT_REF_PREFIX}post_created.camp");
-        let direct = format!("{ADDRESSED_FACT_REF_PREFIX}post_created.camp");
+        let base = format!("{PASSIVE_PROJECT_FACT_REF_PREFIX}project_notice.project");
+        let direct = format!("{ADDRESSED_FACT_REF_PREFIX}post_created.mentions");
         assert_eq!(
             state(&base, DeliveryUrgency::Queue),
             WakeSubscriptionState::Active,
-            "a base camp ref delivered at wake wakes"
+            "a project ref delivered at wake wakes"
         );
         assert_eq!(
             state(&direct, DeliveryUrgency::Passive),

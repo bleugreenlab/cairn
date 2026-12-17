@@ -579,27 +579,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 key: (*key).to_string(),
             })
         }
-        [PROJECT_SCOPE, project, "camps"] => Some(CairnResource::ProjectCamps {
+        [PROJECT_SCOPE, project, "all"] => Some(CairnResource::ProjectAll {
             project: canonical_project(project),
         }),
-        [PROJECT_SCOPE, project, "camps", slug] if is_camp_slug(slug) => {
-            Some(CairnResource::ProjectCamp {
-                project: canonical_project(project),
-                slug: (*slug).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, "camps", slug, "members"] if is_camp_slug(slug) => {
-            Some(CairnResource::ProjectCampMembers {
-                project: canonical_project(project),
-                slug: (*slug).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, "camps", slug, "posts"] if is_camp_slug(slug) => {
-            Some(CairnResource::ProjectCampPosts {
-                project: canonical_project(project),
-                slug: (*slug).to_string(),
-            })
-        }
         [PROJECT_SCOPE, project, "pages"] => Some(CairnResource::ProjectPages {
             project: canonical_project(project),
         }),
@@ -1485,13 +1467,6 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         }
         _ => None,
     }
-}
-
-fn is_camp_slug(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 pub fn parse_transcript_event_uri(uri: &str) -> Option<CairnResource> {

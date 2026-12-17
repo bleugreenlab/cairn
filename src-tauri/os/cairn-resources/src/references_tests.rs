@@ -77,12 +77,15 @@ fn quotation(entry: &ReferenceEntry) -> (&str, &str, Option<i64>, &str, bool) {
     }
 }
 
-/// A camp's wake recorded as a turn's input reads as the camp's in a rebuilt
-/// transcript, the same line it was delivered as, never as the operator's.
+/// A project-wide notice recorded as a turn's input reads as Cairn's, or its
+/// writer's, in a rebuilt transcript, never as the operator's. So does a line
+/// a retired camp delivered.
 #[test]
-fn a_camp_line_in_a_transcript_is_the_camp_s_not_the_operator_s() {
-    let line = cairn_attention::message_render::render_camp_line(
-        "base",
+fn a_project_notice_in_a_transcript_is_never_the_operator_s() {
+    let line = cairn_attention::message_render::render_project_line(
+        "cairn",
+        "rebuild",
+        None,
         "Cairn was rebuilt.",
         "cairn://p/cairn/events/7",
     );
@@ -90,7 +93,23 @@ fn a_camp_line_in_a_transcript_is_the_camp_s_not_the_operator_s() {
     assert_eq!(body, line);
     assert_eq!(
         super::attribute_user_input(&body),
-        ("camp base (a camp notice)".to_string(), line)
+        ("Cairn (a project-wide notice)".to_string(), line)
+    );
+    let broadcast = cairn_attention::message_render::render_project_line(
+        "cairn",
+        "broadcast",
+        Some("cairn://p/cairn/harness"),
+        "Main is red.",
+        "cairn://p/cairn/events/8",
+    );
+    assert_eq!(
+        super::attribute_user_input(&broadcast).0,
+        "cairn/harness (a project-wide notice)"
+    );
+    let retired = "From camp base: Cairn was rebuilt. \u{2014} cairn://p/cairn/events/6";
+    assert_eq!(
+        super::attribute_user_input(retired).0,
+        "Cairn (a project-wide notice)"
     );
 }
 

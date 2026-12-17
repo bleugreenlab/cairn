@@ -1,5 +1,4 @@
 mod blocking;
-pub mod camps;
 pub mod check_in_risk;
 pub mod check_passes;
 pub mod check_promotions;
@@ -16,6 +15,7 @@ mod local_db;
 mod migration;
 mod migrations;
 mod posts;
+pub mod project_threads;
 mod response_invocations;
 mod route_firings;
 mod row;
@@ -96,7 +96,7 @@ pub use fact_log::{
     raise_wake_level_conn as raise_fact_wake_level_conn, recover_on_start as recover_fact_log,
     requeue_wake as requeue_fact_wake, route_state, set_index_outcome, FactFilter, FactRow,
     FactScope, FactWake, LogDedupe, NewFact, PruneSelector, Recovery, WakeMatch, WakeWindow,
-    PASSIVE_CAMP_FACT_REF_PREFIX,
+    PASSIVE_PROJECT_FACT_REF_PREFIX,
 };
 pub use failed_dependencies::{failed_dependency_candidates, failed_dependency_candidates_conn};
 pub use feed::{

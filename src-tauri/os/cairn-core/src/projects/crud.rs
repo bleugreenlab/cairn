@@ -254,11 +254,7 @@ async fn create_with_source(
         }
     }
 
-    // The store this call began, owned until the project is born: a later
-    // failure discards it before releasing the row, so the row keeps the ID
-    // exclusive throughout and a retry under the same ID finds it free. A
-    // store that already existed is never this call's, and is never touched.
-    let mut begun_store = None;
+    // A store that already existed is never this call's, and is never touched.
     if let NewConfigSource::Workspace { home, creator } = source {
         let home = home.to_path_buf();
         let creator = creator.clone();
@@ -292,45 +288,18 @@ async fn create_with_source(
         .await
         .map_err(|error| format!("workspace config store initialization task failed: {error}"))
         .and_then(|result| result);
-        match initialized {
-            Ok(store) => begun_store = Some(store),
-            Err(error) => {
-                if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
-                    return Err(CairnError::Internal(format!(
-                        "failed to initialize the workspace config store for project {}: {error}; additionally failed to roll back project row: {rollback_error}",
-                        db_project.key
-                    )));
-                }
+        if let Err(error) = initialized {
+            if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
                 return Err(CairnError::Internal(format!(
-                    "failed to initialize the workspace config store for project {}: {error}. The project row was rolled back",
+                    "failed to initialize the workspace config store for project {}: {error}; additionally failed to roll back project row: {rollback_error}",
                     db_project.key
                 )));
             }
-        }
-    }
-
-    // A project is born with its base camp, or not at all: a usable project
-    // without base camp would have nowhere to deliver a notice owed to all of
-    // its threads.
-    if let Err(error) = crate::camps::ensure_project_base_camp(db, &db_project.id).await {
-        let store_note = match begun_store {
-            Some(created) => tokio::task::spawn_blocking(move || discarded_note(created))
-                .await
-                .unwrap_or_else(|join| {
-                    format!("; the workspace config store it began may remain: {join}")
-                }),
-            None => String::new(),
-        };
-        if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
             return Err(CairnError::Internal(format!(
-                "failed to establish base camp for project {}: {error}{store_note}; additionally failed to roll back project row: {rollback_error}",
+                "failed to initialize the workspace config store for project {}: {error}. The project row was rolled back",
                 db_project.key
             )));
         }
-        return Err(CairnError::Internal(format!(
-            "failed to establish base camp for project {}: {error}{store_note}. The project row was rolled back",
-            db_project.key
-        )));
     }
 
     Ok(db_project)

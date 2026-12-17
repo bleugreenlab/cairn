@@ -312,20 +312,7 @@ impl CairnResource {
                     in_project(project, format!("tenet {key}"))
                 }
             }
-            Self::ProjectCamps { project } => in_project(project, "camps"),
-            Self::ProjectCamp { project, slug } if slug == "base" => {
-                in_project(project, "base camp")
-            }
-            Self::ProjectCamp { project, slug } => in_project(project, format!("camp {slug}")),
-            Self::ProjectCampMembers { project, slug } => {
-                in_project(project, format!("camp {slug} / members"))
-            }
-            Self::ProjectCampPosts { project, slug } if slug == "base" => {
-                in_project(project, "base camp posts")
-            }
-            Self::ProjectCampPosts { project, slug } => {
-                in_project(project, format!("{slug} camp posts"))
-            }
+            Self::ProjectAll { project } => in_project(project, "all"),
             Self::ProjectHome { project } => in_project(project, "home"),
             Self::ProjectHeadlines { project } => in_project(project, "headlines"),
             Self::ProjectNotices { project } => in_project(project, "notices"),

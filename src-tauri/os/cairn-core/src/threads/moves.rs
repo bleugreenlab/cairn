@@ -5,7 +5,7 @@
 //! the patch renames it too). Its id, session, private database, issues,
 //! tasks, pages, services and wakes are keyed by id and stay where they are.
 //! Everything that reads the tree reads the live edge (the reporting line,
-//! headline exclusion, camp membership, Project Threads), so those follow in
+//! headline exclusion, the project-wide notice audience, Project Threads), so those follow in
 //! the same transaction. What a move must hand over is what was stored
 //! against the old reader:
 //!

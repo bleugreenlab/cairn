@@ -2137,7 +2137,7 @@ mod tests {
             "turn-checks-held",
             "turn-checks-infrastructure",
             "measure",
-            "camp-passive",
+            "project-passive",
             "origin-divergence",
             "origin-fast-forward",
             "explicit-replay-closed",

@@ -497,17 +497,15 @@ impl Default for FactRegistry {
         // and mentions are home or resource URIs, resolved to a job only at
         // delivery, so a thread that rotated sessions receives on the new one.
         // A muted Posts watch is still told, quietly (CAIRN-1900).
-        // A camp post addresses its camp, which the lane fans out by role
-        // exactly as it does a camp notice. `addressed` is true when the post
-        // has a camp or `mentions` names a home (node, task or thread URI) or
-        // a camp; an issue, post, diff or file URI is a citation and does not
-        // count.
+        // `addressed` is true when `mentions` names a home (node, task or
+        // thread URI); an issue, post, diff or file URI is a citation and does
+        // not count.
         // `text` is the post as its wake renders it, hydrated from the post
         // record and never stored.
         let post_created = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: None,
-            addressees: &["camp", "mentions"],
+            addressees: &["mentions"],
             actor_home: Some("author"),
             engagement_signals: &[],
             whole_lists: true,
@@ -519,7 +517,6 @@ impl Default for FactRegistry {
                 ("author", Scalar, STORED),
                 ("scope", Scalar, STORED),
                 ("title", Scalar, STORED),
-                ("camp", Scalar, STORED),
                 ("mentions", List, STORED),
                 ("addressed", Scalar, STORED),
                 ("authorIssue", Scalar, STORED),
@@ -528,13 +525,13 @@ impl Default for FactRegistry {
                 ("text", Scalar, HYDRATED),
             ]),
         };
-        // A comment is not a feed event: it addresses the post's author, the
-        // post's camp, and whoever it names, and reaches anyone else only
+        // A comment is not a feed event: it addresses the post's author and
+        // whoever it names, and reaches anyone else only
         // through a trigger.
         let post_commented = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: None,
-            addressees: &["postAuthor", "camp", "mentions"],
+            addressees: &["postAuthor", "mentions"],
             actor_home: Some("author"),
             engagement_signals: &[],
             whole_lists: true,
@@ -546,7 +543,6 @@ impl Default for FactRegistry {
                 ("commentUri", Scalar, STORED),
                 ("author", Scalar, STORED),
                 ("postAuthor", Scalar, STORED),
-                ("camp", Scalar, STORED),
                 ("mentions", List, STORED),
             ]),
         };
@@ -627,23 +623,26 @@ impl Default for FactRegistry {
                 ("detailUri", Scalar, STORED),
             ]),
         };
-        // A notice addressed to a camp rather than to a list of threads: one
-        // row, which the index lane expands to the camp's members. Its writer
-        // is Cairn itself (a rebuild, a drain), so the summary is trusted, and
-        // a base camp member is told passively.
-        let camp_notice = SourceSpec {
+        // A notice addressed to a whole project rather than to a list of
+        // threads: one row, which the index lane expands to the project's
+        // open top-level threads, each told passively. `audience` is the
+        // project's `/all` address. A rebuild notice is Cairn's own words; a
+        // broadcast is a principal of the project writing (`author`, a thread
+        // URI or `operator`), whose own thread is not told.
+        let project_notice = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: None,
-            addressees: &["camp"],
-            actor_home: None,
+            addressees: &["audience"],
+            actor_home: Some("author"),
             engagement_signals: &[],
             whole_lists: false,
             muted: MutedDelivery::RideAlong,
             untrusted: None,
             fields: fields(&[
                 ("project", Scalar, STORED),
-                ("camp", Scalar, STORED),
+                ("audience", Scalar, STORED),
                 ("kind", Scalar, STORED),
+                ("author", Scalar, STORED),
                 ("detailUri", Scalar, STORED),
                 ("text", Scalar, STORED),
             ]),
@@ -656,7 +655,7 @@ impl Default for FactRegistry {
             ("post_commented", post_commented),
             ("ingress", ingress),
             ("channel_message", channel_message),
-            (crate::camps::CAMP_NOTICE, camp_notice),
+            (crate::project_notice::PROJECT_NOTICE, project_notice),
             (
                 crate::fleet::unreturned::EXECUTOR_UPDATE_UNRETURNED,
                 executor_update_unreturned,

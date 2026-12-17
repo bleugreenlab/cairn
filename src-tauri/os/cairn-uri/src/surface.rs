@@ -43,11 +43,6 @@ pub enum Surface {
     ProjectPages {
         project: String,
     },
-    /// One camp's page: its members and the conversation.
-    Camp {
-        project: String,
-        slug: String,
-    },
     ProjectTerminal {
         project: String,
         slug: String,
@@ -329,17 +324,8 @@ impl CairnResource {
                 slug: slug.clone(),
             },
             Self::ProjectImage { .. } => Surface::Inline,
-            Self::ProjectCamp { project, slug }
-            | Self::ProjectCampMembers { project, slug }
-            | Self::ProjectCampPosts { project, slug } => Surface::Camp {
-                project: project.clone(),
-                slug: slug.clone(),
-            },
-            Self::ProjectCamps { project } => Surface::Camp {
-                project: project.clone(),
-                slug: "base".to_string(),
-            },
-            Self::ProjectCodemap { .. }
+            Self::ProjectAll { .. }
+            | Self::ProjectCodemap { .. }
             | Self::ProjectMap { .. }
             | Self::ProjectQueue { .. }
             | Self::ProjectNotices { .. }

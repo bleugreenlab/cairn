@@ -229,20 +229,8 @@ pub fn build_project_tenet_uri(project: &str, key: &str) -> String {
     format!("{}/{key}", build_project_tenets_uri(project))
 }
 
-pub fn build_project_camps_uri(project: &str) -> String {
-    format!("{}/camps", build_project_uri(project))
-}
-
-pub fn build_project_camp_uri(project: &str, slug: &str) -> String {
-    format!("{}/{slug}", build_project_camps_uri(project))
-}
-
-pub fn build_project_camp_members_uri(project: &str, slug: &str) -> String {
-    format!("{}/members", build_project_camp_uri(project, slug))
-}
-
-pub fn build_project_camp_posts_uri(project: &str, slug: &str) -> String {
-    format!("{}/posts", build_project_camp_uri(project, slug))
+pub fn build_project_all_uri(project: &str) -> String {
+    format!("{}/all", build_project_uri(project))
 }
 
 pub fn build_project_pages_uri(project: &str) -> String {
@@ -1351,12 +1339,7 @@ impl CairnResource {
             Self::ProjectPosts { project } => build_project_posts_uri(project),
             Self::ProjectTenets { project } => build_project_tenets_uri(project),
             Self::ProjectTenet { project, key } => build_project_tenet_uri(project, key),
-            Self::ProjectCamps { project } => build_project_camps_uri(project),
-            Self::ProjectCamp { project, slug } => build_project_camp_uri(project, slug),
-            Self::ProjectCampMembers { project, slug } => {
-                build_project_camp_members_uri(project, slug)
-            }
-            Self::ProjectCampPosts { project, slug } => build_project_camp_posts_uri(project, slug),
+            Self::ProjectAll { project } => build_project_all_uri(project),
             Self::ProjectPages { project } => build_project_pages_uri(project),
             Self::ProjectCodemap { project } => build_project_codemap_uri(project),
             Self::ProjectQueue { project } => build_project_queue_uri(project),

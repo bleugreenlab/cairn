@@ -1107,6 +1107,25 @@ fn retired_procedure_and_automation_segments_stay_reserved() {
 }
 
 #[test]
+fn retired_camp_addresses_parse_as_nothing_and_never_as_a_thread() {
+    for uri in [
+        "cairn://p/cairn/camps",
+        "cairn://p/cairn/camps/base",
+        "cairn://p/cairn/camps/rebuild/posts",
+    ] {
+        assert!(
+            parse_uri(uri)
+                .as_ref()
+                .and_then(crate::thread_home_path)
+                .is_none(),
+            "{uri}"
+        );
+    }
+    assert_eq!(parse_uri("cairn://p/cairn/camps/base"), None);
+    assert!(crate::thread_name::validate_thread_name("camps").is_err());
+}
+
+#[test]
 fn numeric_and_reserved_segments_do_not_parse_as_thread_names() {
     assert!(matches!(
         parse_uri("cairn://p/cairn/3404"),
@@ -2318,37 +2337,25 @@ fn tenet_uris_parse_build_and_keep_a_slug_alias_as_written() {
 }
 
 #[test]
-fn camp_uris_parse_build_route_by_project_and_reserve_their_segment() {
-    let collection = parse_uri("cairn://p/CAIRN/camps").unwrap();
+fn the_project_audience_parses_builds_routes_by_project_and_reserves_its_segment() {
+    let all = parse_uri("cairn://p/CAIRN/all").unwrap();
     assert_eq!(
-        collection,
-        CairnResource::ProjectCamps {
+        all,
+        CairnResource::ProjectAll {
             project: "cairn".into()
         }
     );
-    assert_eq!(collection.to_uri(), "cairn://p/cairn/camps");
-    let base = parse_uri("cairn://p/cairn/camps/base").unwrap();
-    assert_eq!(base.kind(), ResourceKind::ProjectCamp);
-    assert_eq!(
-        base.project_key(),
-        Some("cairn"),
-        "a camp routes to the database that owns its project"
-    );
-    let members = parse_uri("cairn://p/cairn/camps/rebuild/members").unwrap();
-    assert_eq!(
-        members,
-        CairnResource::ProjectCampMembers {
-            project: "cairn".into(),
-            slug: "rebuild".into()
-        }
-    );
-    assert_eq!(members.to_uri(), "cairn://p/cairn/camps/rebuild/members");
-    assert_eq!(members.issue_number(), None);
-    assert_eq!(parse_uri("cairn://p/cairn/camps/Not_A_Slug"), None);
-    assert!(
-        crate::thread_name::validate_thread_name("camps").is_err(),
-        "a thread named `camps` would shadow the project's camps"
-    );
+    assert_eq!(all.to_uri(), "cairn://p/cairn/all");
+    assert_eq!(build_project_all_uri("CAIRN"), all.to_uri());
+    assert_eq!(all.kind(), ResourceKind::ProjectAll);
+    assert_eq!(all.project_key(), Some("cairn"));
+    assert_eq!(all.issue_number(), None);
+    for name in ["all", "posts", "camps"] {
+        assert!(
+            crate::thread_name::validate_thread_name(name).is_err(),
+            "a thread named `{name}` would shadow a project segment"
+        );
+    }
 }
 
 #[test]

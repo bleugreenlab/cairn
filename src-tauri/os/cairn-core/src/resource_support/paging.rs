@@ -153,7 +153,6 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::NodeRebase
         | K::Posts
         | K::ProjectPosts
-        | K::ProjectCampPosts
         | K::ProjectTenets
         | K::ProjectMessages
         | K::IssueMessages

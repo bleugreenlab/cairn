@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 
 use crate::models::{Post, PostComment};
-use crate::orchestrator::Orchestrator;
 use cairn_common::identity::display::PrincipalAliases;
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -22,14 +21,10 @@ pub struct PostContext {
     /// `projects.id` → that project's key. Left empty when no post in the pass
     /// carries a scope, since there is then nothing to name.
     project_keys: HashMap<String, String>,
-    /// Camp id → that camp's current slug, for the camp posts in the pass.
-    camps: HashMap<String, String>,
 }
 
 impl PostContext {
-    /// `orch`, when given, is where a camp post's camp is read from: the
-    /// database that owns its project, which for a team project is not `db`.
-    pub async fn resolve(db: &LocalDb, orch: Option<&Orchestrator>, posts: &[Post]) -> Self {
+    pub async fn resolve(db: &LocalDb, posts: &[Post]) -> Self {
         let project_keys = if posts.iter().any(|post| post.project_id.is_some()) {
             db.query_all("SELECT id, key FROM projects", (), |row| {
                 Ok((row.text(0)?, row.text(1)?))
@@ -44,39 +39,22 @@ impl PostContext {
         Self {
             aliases: cairn_core_base::identity::display::principal_aliases(db).await,
             project_keys,
-            camps: crate::posts::camps_for_posts(orch, db, posts)
-                .await
-                .into_iter()
-                .map(|(id, camp)| (id, camp.slug))
-                .collect(),
         }
     }
 
     /// How a post's scope reads: the readable word for the workspace-wide
-    /// corpus, or the project's key linked to that project's own collection,
-    /// followed for a camp post by the camp's slug linked to the camp.
+    /// corpus, or the project's key linked to that project's own collection.
     ///
     /// A scope whose project row this database cannot resolve renders as the id
     /// it actually holds — the same honesty an unresolved principal gets, since
-    /// a wrong name is worse than a raw id. So does an unresolved camp.
-    pub fn scope(&self, project_id: Option<&str>, camp_id: Option<&str>) -> String {
+    /// a wrong name is worse than a raw id.
+    pub fn scope(&self, project_id: Option<&str>) -> String {
         let Some(project_id) = project_id else {
             return "workspace".to_string();
         };
-        let key = self.project_keys.get(project_id);
-        let project = match key {
+        match self.project_keys.get(project_id) {
             Some(key) => format!("[{key}]({})", build_project_posts_uri(key)),
             None => project_id.to_string(),
-        };
-        let Some(camp_id) = camp_id else {
-            return project;
-        };
-        match (key, self.camps.get(camp_id)) {
-            (Some(key), Some(slug)) => format!(
-                "{project} · camp [{slug}]({})",
-                cairn_uri::build_project_camp_uri(key, slug)
-            ),
-            _ => format!("{project} · camp {camp_id}"),
         }
     }
 
@@ -157,7 +135,7 @@ pub fn render_post(post: &Post, context: &PostContext, form: PostForm) -> String
         ),
         PostForm::Read => format!(
             "## [{title}]({uri})\n\n{body}\n\n- Author: {author}\n- Scope: {}\n- Created: {}\n",
-            context.scope(post.project_id.as_deref(), post.camp_id.as_deref()),
+            context.scope(post.project_id.as_deref()),
             crate::clock::age(post.created_at)
         ),
     }
