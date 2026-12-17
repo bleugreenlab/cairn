@@ -1,8 +1,3 @@
-//! Recipe DAG readiness, job claims, state projection, and restart.
-//!
-//! `advance_execution_with_actions` reduces the DAG and drives the resulting
-//! effects. The host receives ready agent jobs and external workloads.
-
 use crate::db_records::{db_job_from_row, DbJob, DbRecipeEdge, DbRecipeNode, JOB_COLUMNS};
 use crate::models::{DelegatedSessionMode, ExecutionSnapshot, Job, JobStatus};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};

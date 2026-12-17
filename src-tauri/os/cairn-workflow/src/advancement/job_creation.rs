@@ -1,6 +1,5 @@
 use super::*;
 
-/// Stale launch and snapshot-edit callbacks must not mint work after a fence.
 async fn execution_is_fenced_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -14,24 +13,15 @@ async fn execution_is_fenced_conn(
     Ok(rows.next().await?.is_some())
 }
 
-/// A project's row as job creation reads it, inside the creating transaction.
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectDefaultBranchRow<'a> {
     pub project_id: &'a str,
     pub project_key: &'a str,
-    /// The registered checkout, blank when none is registered on this machine.
     pub checkout: &'a str,
-    /// The stored `projects.config_source`, unparsed: the host owns its meaning.
     pub config_source: &'a str,
     pub stored_default_branch: Option<&'a str>,
 }
 
-/// The host's resolution of a project's effective default branch through the
-/// configuration source its row selects: the checkout's live `.cairn/` for an
-/// InTree project, the config store's current HEAD for a Workspace one, either
-/// declaration winning over the stored column. The engine cannot select a
-/// source itself (the Workspace store lives in the host), so every job-creation
-/// entry point is handed this explicitly.
 #[async_trait::async_trait]
 pub trait ProjectDefaultBranches: Send + Sync {
     async fn effective_default_branch(
@@ -91,13 +81,6 @@ pub fn create_jobs_for_execution(
     })
 }
 
-/// Mint one job per node of the execution's frozen recipe, inside the caller's
-/// transaction.
-///
-/// Releasing a held execution needs this at connection level: the guarded
-/// `released_at` update and the jobs it licenses must commit together, because
-/// an execution with `released_at` set and no jobs is exactly what the status
-/// projection reads as `complete`.
 pub async fn create_jobs_for_execution_conn(
     conn: &cairn_db::storage::TrackedConnection,
     defaults: &dyn ProjectDefaultBranches,
@@ -270,7 +253,6 @@ async fn insert_job_for_node_conn(
     let requested_forked_session = delegated_packet
         .map(|packet| packet.session.mode == DelegatedSessionMode::Fork)
         .unwrap_or(false);
-    // The session a fork-mode task forks: its parent's current one.
     let parent_session = match delegated_packet.filter(|_| requested_forked_session) {
         Some(packet) => {
             let mut rows = conn
@@ -289,10 +271,6 @@ async fn insert_job_for_node_conn(
         None => None,
     };
     let child_backend = backend_for_job_session(snapshot, agent_config_id, model_str.as_deref());
-    // An unpinned task has not chosen a model yet. It selects at its own
-    // launch, and a forked session keeps that selection to the provider the
-    // fork lives on (`select_job_model` in cairn-core), so the fork always
-    // holds. Only a pin on another provider cannot continue the session.
     let create_forked_session = match (&parent_session, model_str.is_some()) {
         (Some((_, parent_backend)), true) => *parent_backend == child_backend,
         (Some(_), false) => true,
@@ -324,10 +302,8 @@ async fn insert_job_for_node_conn(
             .await?
     };
 
-    // A contribution's branch is measured against, and catches up by merge
-    // from, upstream's followed default branch: the fork's own default equals
-    // it only while automatic sync is on. A cut's branch starts at that
-    // branch's tip and catches up by replay.
+    // WHY: a fork's own default branch equals upstream's followed default only
+    // while automatic sync is on, so a contribution measures against upstream's.
     let upstream_branch = match (&snapshot.contribution, &snapshot.cut) {
         (Some(contribution), _) => Some(contribution.base_ref.as_str()),
         (None, Some(cut)) => Some(cut.upstream_branch.as_str()),
@@ -342,14 +318,6 @@ async fn insert_job_for_node_conn(
         None => base_branch_for_issue_job(conn, defaults, project_id, issue_id).await?,
     };
 
-    // Which job this one is spawned beneath. A delegated node names its
-    // delegating parent in its packet, and that is the only place it is known
-    // here: the control-edge `parent_job_id` above is derived from THIS
-    // execution's graph, and a thread session owns no node in it (delegation
-    // books its packets in a synthetic execution), so it resolves to None and
-    // the lineage is written later by `reparent_delegated_jobs`. Asking the
-    // packet means the thread a task belongs to is on the row from birth rather
-    // than a moment after it.
     let delegating_parent_job_id = delegated_packet
         .map(|packet| packet.parent_job_id.as_str())
         .or(parent_job_id);
@@ -358,10 +326,6 @@ async fn insert_job_for_node_conn(
         None => None,
     };
 
-    // A merge-queue repair works on the checked-in branch itself: its
-    // top-level agent takes that branch and the base its first job recorded,
-    // which preparation reads as a restart, so the branch must still resolve
-    // and is never minted again.
     let (adopted_branch, adopted_base) = match snapshot.adopted_branch.as_deref() {
         Some(branch)
             if node.node_type == "agent"
@@ -485,9 +449,6 @@ async fn base_branch_for_issue_job(
     }
 }
 
-/// The project's effective default, so branch preparation and the UI share one
-/// base coordinate. The row is read in this transaction (it may live in a team
-/// replica) and the host resolves it through the source the row selects.
 async fn default_branch_for_project(
     conn: &cairn_db::storage::TrackedConnection,
     defaults: &dyn ProjectDefaultBranches,
@@ -523,10 +484,6 @@ async fn default_branch_for_project(
         })
 }
 
-/// The backend the job's first session is opened on — the provider that serves
-/// the model written to `jobs.model` in the same INSERT, asked through the one
-/// resolution the spawn uses, so the session row can never claim a provider the
-/// process will not start.
 fn backend_for_job_session(
     snapshot: &ExecutionSnapshot,
     agent_config_id: Option<&str>,
@@ -585,8 +542,6 @@ async fn insert_session_conn(
     Ok(())
 }
 
-/// Engine-test resolution. Every fixture project here selects its checkout, so
-/// this reads InTree and refuses any other source rather than guess at it.
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
@@ -656,9 +611,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A `session: fork` task forks its parent's session whatever provider that
-    /// session is on. An unpinned task has not chosen a model at creation; it
-    /// selects at its own launch within the fork's provider.
     #[tokio::test(flavor = "current_thread")]
     async fn an_unpinned_fork_task_forks_its_parents_session_on_any_provider() {
         use crate::models::{
@@ -846,11 +798,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn base_branch_inherits_parent_job_branch_via_parent_job_id() {
-        // A Feature coordinator child records its exact spawner in
-        // `issues.parent_job_id`. The child inherits the coordinator's
-        // durable integration branch even when that coordinator job is
-        // no longer live — here it is 'complete', which the parent-issue
-        // fallback (non-terminal only) would reject.
         let db = migrated_db().await;
         db.write(|conn| {
             Box::pin(async move {
@@ -872,11 +819,6 @@ mod tests {
                     (),
                 )
                 .await?;
-                // Terminal ('complete') coordinator job that the parent-issue
-                // fallback would skip, but which the exact `parent_job_id`
-                // lookup still honors because the branch coordinate is durable. Inserted
-                // before the child issue, which references it via a
-                // `parent_job_id` foreign key.
                 conn.execute(
                     "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, branch, created_at, updated_at)
                      VALUES ('job-parent', 'exec-1', 'node', 'parent', 'proj-1', 'complete', 'agent/coord-integration', 1, 1)",
@@ -900,10 +842,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn base_branch_falls_back_to_default_when_parent_job_is_ambient() {
-        // A Manager coordinator is ambient: its recorded spawner job has no
-        // branch coordinate. Even though the child records that job in
-        // `parent_job_id`, no integration branch is inherited and the child
-        // targets `main`.
         let db = migrated_db().await;
         db.write(|conn| {
             Box::pin(async move {
@@ -925,9 +863,6 @@ mod tests {
                     (),
                 )
                 .await?;
-                // Ambient (Manager) coordinator job: no repository coordinate.
-                // Inserted before the child that references it via a
-                // `parent_job_id` foreign key.
                 conn.execute(
                     "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, branch, created_at, updated_at)
                      VALUES ('job-parent', 'exec-1', 'node', 'parent', 'proj-1', 'running', NULL, 1, 1)",
@@ -951,7 +886,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn base_branch_honors_project_config_override() {
-        // Repo with a `.cairn/config.yaml` that overrides the default branch.
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(repo.path().join(".cairn")).unwrap();
         std::fs::write(
@@ -965,7 +899,6 @@ mod tests {
         db.write(|conn| {
             let repo_path = repo_path.clone();
             Box::pin(async move {
-                // Stored column is the stale "main"; the config override should win.
                 conn.execute(
                     "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
                      VALUES ('proj-1', 'default', 'Project', 'proj', ?1, 'main', 1, 1)",

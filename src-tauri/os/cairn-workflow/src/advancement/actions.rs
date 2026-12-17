@@ -1,18 +1,9 @@
 use super::*;
 
-/// A failed advancement, with the agent jobs it had already claimed.
-///
-/// Claiming moves a ready job `pending → running` and is the single claim point:
-/// no later advancement scans a `running` job again. Every step after the claim
-/// can still fail, and a caller handed only the error would drop jobs nobody
-/// will ever start. `claimed_agent_jobs` is what the caller must still hand to a
-/// runner (or fail) on the error path; it is empty when the failure came before
-/// any claim.
 #[derive(Debug)]
 pub struct AdvanceError {
     pub message: String,
     pub claimed_agent_jobs: Vec<Job>,
-    /// Effects that have not completed, excluding agent-job handovers.
     pub unexecuted: Vec<crate::effects::types::WorkflowEffect>,
     pub unacked_outbox_ids: Vec<String>,
 }
@@ -34,16 +25,6 @@ impl From<String> for AdvanceError {
     }
 }
 
-/// Advance execution DAG and handle action/condition/checkpoint nodes.
-///
-/// Returns agent jobs that are ready to start. All operations flow through
-/// the typed effects system: `reduce_dag` produces effects, `execute_effects`
-/// processes them through the core effect loop. Actions, checkpoints,
-/// conditions, and branch-coordinate preparation are all handled inline by the loop.
-///
-/// This is the canonical entry point for DAG advancement. All callers —
-/// event listeners, direct async calls, scheduler — go through this function,
-/// which means all paths use `reduce_dag` as the single source of truth.
 pub async fn advance_execution_with_actions(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -52,10 +33,8 @@ pub async fn advance_execution_with_actions(
     use crate::effects::run::execute_effects;
     use crate::effects::types::WorkflowEffect;
 
-    // Step 1: DAG reduction (under the host's snapshot guard) — produces typed effects
     let (mut agent_jobs, effects) = reduce_dag(runtime, execution_id).await?;
 
-    // Step 2: Separate StartAgentJobs from other effects (we accumulate them)
     let mut remaining_effects = Vec::new();
     for effect in effects {
         match effect {
@@ -66,14 +45,10 @@ pub async fn advance_execution_with_actions(
         }
     }
 
-    // Step 3: Execute remaining effects through the core effect loop.
-    // Cascading StartAgentJobs are handled by the executor directly.
     if !remaining_effects.is_empty() {
         let report = match execute_effects(runtime, remaining_effects).await {
             Ok(report) => report,
             Err(mut error) => {
-                // The loop's own unhanded claims, plus this reduction's, which
-                // were about to be returned for the caller to start.
                 error.claimed_agent_jobs.extend(agent_jobs);
                 return Err(error);
             }
@@ -89,8 +64,6 @@ pub async fn advance_execution_with_actions(
     Ok(agent_jobs)
 }
 pub fn block_job(runtime: &WorkflowRuntime, job_id: &str) -> Result<(), String> {
-    // Ensure the blockable job has an (unconfirmed) checkpoint artifact so the
-    // confirmed gate has a row to flip, then let the projection derive Blocked.
     let job_id_owned = job_id.to_string();
     let db = runtime.database(WorkflowOwner::Job(&job_id_owned))?;
     run_advancement_db(async move {
@@ -106,7 +79,6 @@ pub fn block_job(runtime: &WorkflowRuntime, job_id: &str) -> Result<(), String> 
     recompute_job(runtime, job_id)
 }
 
-/// Record a genuine failure and settle its DAG in the same owning transaction.
 pub async fn record_job_failure_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -143,8 +115,6 @@ pub async fn record_job_failure_conn(
     .await?;
     match execution_id {
         Some(execution_id) => {
-            // The caller may still own its launch guard while recording this
-            // failure. That guard no longer proves this attempt can start.
             let mut remaining_claims = claimed_launch_job_ids.clone();
             remaining_claims.remove(job_id);
             let outcome =
@@ -157,8 +127,6 @@ pub async fn record_job_failure_conn(
 
 pub fn mark_job_failed(runtime: &WorkflowRuntime, job_id: &str, error: &str) -> Result<(), String> {
     let db = runtime.database(WorkflowOwner::Job(job_id))?;
-    // The failure's sweep carries its own writes, so it takes a serialized
-    // turn at its execution's sweep and is released before it publishes.
     let execution_id = {
         let db = db.clone();
         let job_id = job_id.to_string();
@@ -216,9 +184,6 @@ pub fn create_action_run(
         .as_ref()
         .and_then(|c| serde_json::from_str(c).ok())
         .ok_or("Action node has no valid config")?;
-    // A `pr` node carries no `action` string (its config is just the inherited
-    // input schema); its action vehicle is the fixed `builtin:pr` handler, not a
-    // row in `action_configs`. See CAIRN-1220.
     let action_config_id = node_config.action_config_id.unwrap_or_else(|| {
         if node.node_type == "pr" {
             "builtin:pr".to_string()
@@ -289,11 +254,6 @@ pub fn create_action_run(
                 };
                 let parent_job_id = find_parent_job_id_conn(conn, &execution_id, &node_id).await?;
 
-                // Allocate the addressable URI segment from the node name
-                // (e.g. name "PR" -> "pr"), deduped across both jobs and
-                // action_runs for this execution so an agent and an action
-                // can't both claim the same segment. This makes the action node
-                // resolvable at cairn://p/proj/N/EXEC/<segment> (CAIRN-1222).
                 let segment_base = crate::node_segments::node_segment_base(
                     Some(node_name.as_str()),
                     None,
@@ -395,25 +355,11 @@ async fn find_parent_job_id_conn(
     Ok(None)
 }
 
-// ── Command-checkpoint auto-fix loop ──────────────────────────────────────
-//
-// A failed command checkpoint is no longer a dead end. `block_job` halts it
-// (resumable), then `wake_upstream_after_checkpoint_failure` resumes the
-// upstream agent with the captured failure. When that agent commits a fix and
-// goes idle, `rearm_blocked_checkpoints` (a pre-pass in `reduce_dag`) re-pends
-// the checkpoint so it re-runs against the new logical head. The loop is
-// bounded by `CHECKPOINT_MAX_ATTEMPTS` and the SHA-change progress gate.
-
 use crate::checkpoint_runs::{
     build_checkpoint_failure_message, checkpoint_attempt_count, is_rearm_eligible,
     latest_checkpoint_run, reset_checkpoint_runs, CHECKPOINT_MAX_ATTEMPTS,
 };
 
-/// Resume the upstream agent that owns a failed checkpoint's branch, with the
-/// captured command output. Best-effort: if the attempt cap is exhausted, or the
-/// checkpoint has no agent upstream (no session to resume), the checkpoint stays
-/// Blocked for manual resolution. Reads the failure detail from the latest
-/// recorded `checkpoint_runs` row.
 pub fn wake_upstream_after_checkpoint_failure(
     runtime: &WorkflowRuntime,
     checkpoint_job_id: &str,
@@ -523,16 +469,10 @@ fn job_has_session(runtime: &WorkflowRuntime, job_id: &str) -> Result<bool, Stri
     })
 }
 
-/// Re-arm pre-pass for `reduce_dag`: for every Blocked command-checkpoint job in
-/// the execution that is eligible (upstream committed new work, upstream not
-/// running, under the attempt cap), delete its checkpoint artifact and set it
-/// Pending. The subsequent pending-scan claims it Running and re-runs the
-/// command against the new logical head. A cheap no-op when nothing is eligible.
 pub fn rearm_blocked_checkpoints(
     runtime: &WorkflowRuntime,
     execution_id: &str,
 ) -> Result<(), String> {
-    // Map checkpoint node ids from the execution snapshot.
     let exec_db = runtime.database(WorkflowOwner::Execution(execution_id))?;
     let nodes = load_nodes_from_execution(exec_db, execution_id)?;
     let checkpoint_node_ids: HashSet<String> = nodes
@@ -577,10 +517,6 @@ pub fn rearm_blocked_checkpoints(
     Ok(())
 }
 
-/// Manual Re-run entry for a Blocked command checkpoint. Validates the job is a
-/// Blocked, sessionless (command) checkpoint, clears its run history for a fresh
-/// attempt cycle, re-pends it (bypassing the SHA gate — explicit user intent),
-/// and advances the DAG so it re-runs. Returns any newly ready agent jobs.
 pub async fn rerun_checkpoint_job(
     runtime: &WorkflowRuntime,
     job_id: &str,
@@ -617,18 +553,6 @@ pub async fn rerun_checkpoint_job(
     advance_execution_with_actions(runtime, &execution_id).await
 }
 
-/// Re-evaluate a condition that blocked and routed nowhere.
-///
-/// Only a blocked condition of a live execution qualifies: one that already
-/// routed has decided, one never evaluated runs on its own once its inputs are
-/// ready, and a superseded or resolved execution must not start work. The new
-/// evaluation is stored as a fresh row, routed or blocked again, beside the old
-/// blocked row, which stays as history. A routed result advances the DAG.
-///
-/// Eligibility is read before the model call, so it can go stale while the
-/// call is in flight. The store guard rechecks it atomically: a route recorded
-/// meanwhile (a concurrent re-evaluation), or a supersession or resolution that
-/// landed meanwhile, discards this result instead of firing a second branch.
 pub async fn reevaluate_condition(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -663,8 +587,6 @@ pub async fn reevaluate_condition(
     }
 }
 
-/// Check that `node_id` is a blocked condition of this execution, returning its
-/// name. The refusals are the ones `reevaluate_condition` gives.
 pub async fn reevaluable_condition(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -701,8 +623,6 @@ pub async fn reevaluable_condition(
     Ok(node.name)
 }
 
-/// Whether the execution can still act: the same predicate the condition store
-/// guard and the waiting projections use.
 async fn execution_is_live(db: &LocalDb, execution_id: &str) -> Result<bool, String> {
     let execution_id = execution_id.to_string();
     db.read(|conn| {
@@ -727,7 +647,6 @@ async fn execution_is_live(db: &LocalDb, execution_id: &str) -> Result<bool, Str
     .map_err(|e| format!("Failed to read execution liveness: {e}"))
 }
 
-/// `(outcome, result_port)` for every evaluation row of one condition node.
 async fn load_condition_outcomes(
     db: &LocalDb,
     execution_id: &str,
@@ -838,9 +757,6 @@ fn reset_checkpoint_job_to_pending(runtime: &WorkflowRuntime, job_id: &str) -> R
         db.write(|conn| {
             let job_id = job_id.clone();
             Box::pin(async move {
-                // Delete the seeded checkpoint artifact so `artifact_present`
-                // resets and the projection falls through to Pending; the
-                // pending-scan then re-claims and re-runs the command.
                 let _ = cairn_db::stored_status::executions::job_artifacts_removing(conn, &job_id)
                     .await?;
                 conn.execute(
@@ -857,7 +773,6 @@ fn reset_checkpoint_job_to_pending(runtime: &WorkflowRuntime, job_id: &str) -> R
                 .await?;
                 {
                     use cairn_db::stored_status::notifications as stored;
-                    // Its artifacts are gone, and with them any review they awaited.
                     let _ = stored::reviews_closed_for_job(conn, &job_id, i64::from(now)).await?;
                     let _ = stored::job_status_written(conn, &job_id, "pending").await?;
                 }

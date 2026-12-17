@@ -12,15 +12,6 @@ async fn execution_issue_id_conn(
     .await
 }
 
-// `recompute_execution_and_issue` was removed in CAIRN-1156: job status is a
-// derived projection, and its only caller (executor completion) now records the
-// expansion fact and calls `recompute_execution_jobs_conn`.
-
-/// Claim a ready pending job by transitioning it `pending → running`. This is the
-/// single claim point: scanning only `pending` jobs and flipping them to Running
-/// in one txn guarantees each job is handed off (and acted on) exactly once. There
-/// is no `Ready` resting state — for an agent job the host then spawns the backend;
-/// executor/checkpoint jobs are handled inline by `reduce_dag`.
 pub async fn transition_job_to_running_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job: &DbJob,
