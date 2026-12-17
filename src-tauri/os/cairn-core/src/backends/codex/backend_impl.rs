@@ -2998,7 +2998,23 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        while attached(&orch).len() < LAUNCHES as usize && std::time::Instant::now() < deadline {
+        let active = |orch: &Orchestrator| {
+            let db = orch.db.local.clone();
+            async move {
+                db.query_opt_i64(
+                    "SELECT COUNT(*) FROM runtime_admission_requests
+                      WHERE request_id LIKE 'req-%' AND state = 'active'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .unwrap_or(0)
+            }
+        };
+        while (attached(&orch).len() < LAUNCHES as usize
+            || active(&orch).await < i64::from(LAUNCHES))
+            && std::time::Instant::now() < deadline
+        {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let elapsed = began.elapsed();
