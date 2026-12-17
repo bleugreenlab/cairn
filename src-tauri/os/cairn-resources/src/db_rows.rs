@@ -1,16 +1,3 @@
-//! The row grammar shared by both database stores: a thread's own database
-//! (`cairn://p/P/NAME/db/<table>[/<pk>]`, writable by its owner) and the
-//! application database (`cairn://db/<table>[/<pk>]`, structurally read-only).
-//!
-//! One module answers for both so the two stores cannot grow different read
-//! grammars: the table shape, the query keys, value coercion, the SQL builders,
-//! the rendering, and the live-schema affordance all live here, and the callers
-//! differ only in which `LocalDb` they hand in, the URI root, and whether the
-//! store is writable.
-//!
-//! Every identifier is quoted and every value is bound. No caller-supplied text
-//! is ever spliced into SQL.
-
 use cairn_common::adjustment::Adjustment;
 use cairn_common::contract::ChangeMode;
 use cairn_common::query::QueryParam;
@@ -41,9 +28,6 @@ use cairn_core_base::storage::{DbResult, LocalDb};
 use cairn_core_base::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
 use cairn_core_base::threads::db_schema::quote_identifier;
 
-/// Markdown cells longer than this are cut on a model's read; `format=json`
-/// carries full values. A read from code has no context to protect, so its
-/// cells are whole.
 const CELL_MAX_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,14 +46,11 @@ fn parse_format(params: &[QueryParam]) -> Result<RowFormat, String> {
     }
 }
 
-/// The most characters a headline's `line` holds; the starter table's CHECK.
 pub(crate) const HEADLINE_LINE_MAX: usize = 250;
 
 const HEADLINE_SHORTENED: &str =
     "a headline line holds at most 250 characters; patch the row's `line` to word it yourself";
 
-/// `text`, trimmed, cut at the last word boundary that leaves room for an
-/// ellipsis within `max` characters.
 pub(crate) fn shorten_at_word(text: &str, max: usize) -> String {
     let text = text.trim();
     if text.chars().count() <= max {
@@ -83,9 +64,6 @@ pub(crate) fn shorten_at_word(text: &str, max: usize) -> String {
     format!("{}\u{2026}", cut.trim_end())
 }
 
-/// A headline `line` too long for the starter table's CHECK is shortened
-/// rather than refused: the line is a pointer at its `ref`, so a shortened
-/// line still does its job, and the row can be patched to reword it.
 fn fit_headline_line(
     shape: &TableShape,
     columns: &mut [(String, Value)],
@@ -97,14 +75,12 @@ fn fit_headline_line(
     }
     for (name, value) in columns.iter_mut() {
         let Value::Text(text) = value else { continue };
-        // Measured as the CHECK measures it: SQLite's one-argument trim()
-        // strips spaces only, so newline or tab padding counts.
+        // WHY: SQLite's one-argument trim() strips spaces only, so the CHECK counts
+        // newline and tab padding.
         let length = text.trim_matches(' ').chars().count();
         if name != "line" || length <= HEADLINE_LINE_MAX {
             continue;
         }
-        // Every kind of surrounding whitespace goes, so what is stored passes
-        // the CHECK however it was padded.
         *text = shorten_at_word(text, HEADLINE_LINE_MAX);
         adjustments.push(Adjustment::new(
             format!("{location}.line"),
@@ -184,7 +160,6 @@ fn fold_journal_outcome(
     ));
 }
 
-/// A quoted value for a refusal, cut so a long one cannot bury the fix.
 fn quoted_excerpt(text: &str) -> String {
     const MAX_CHARS: usize = 80;
     if text.chars().count() <= MAX_CHARS {
@@ -195,11 +170,6 @@ fn quoted_excerpt(text: &str) -> String {
     }
 }
 
-/// Refuse a value a JSON column cannot hold, or return its unambiguous mapping.
-/// Non-JSON plain strings consisting entirely of whitespace-separated addresses
-/// become arrays when the shape admits them, shedding one trailing comma or
-/// semicolon per token. Other plain strings are ambiguous and stay refused;
-/// already-JSON text is checked as written, never split or wrapped.
 fn check_json_value<'a>(
     shape: &TableShape,
     column: &Column,
@@ -252,8 +222,6 @@ fn check_json_value<'a>(
     ))
 }
 
-/// The refusal for a collection patch or delete that names no rows. A write
-/// to every row is never implied by a missing filter.
 pub(crate) fn collection_write_needs_where(collection: &str, mode: &str) -> String {
     format!(
         "A {mode} of the collection {collection} names the rows it changes with where= in the target: \
@@ -262,8 +230,6 @@ pub(crate) fn collection_write_needs_where(collection: &str, mode: &str) -> Stri
     )
 }
 
-/// The filters scoping a collection patch or delete, from its target's query:
-/// only `where`, and at least one of it.
 pub(crate) fn parse_write_filters(
     params: &[QueryParam],
     shape: &TableShape,
@@ -283,23 +249,16 @@ pub(crate) fn parse_write_filters(
     Ok(filters)
 }
 
-/// A collection read's filters, order and window, resolved against the shape.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RowQuery {
-    /// The `where=` terms, ANDed.
     pub filters: Vec<Filter>,
-    /// `(column, descending)`.
     pub order: Option<(String, bool)>,
     pub offset: usize,
-    /// `None`: every matching row past `offset`.
     pub limit: Option<usize>,
     pub format: RowFormat,
 }
 
 impl RowQuery {
-    /// Parse a collection's query keys. Every `where` occurrence counts (they
-    /// AND), each split on its first `=`; an unknown column, an unknown key, or
-    /// a malformed value is refused rather than ignored.
     pub(crate) fn parse(
         params: &[QueryParam],
         shape: &TableShape,
@@ -347,9 +306,6 @@ impl RowQuery {
         where_sql(&self.filters)
     }
 
-    /// The requested order, then the primary key ascending as the tie-breaker
-    /// that keeps paging stable. Without a single-column key and without a
-    /// requested order, the order is unspecified.
     fn order_clause(&self, shape: &TableShape) -> String {
         let mut terms = Vec::new();
         if let Some((column, descending)) = &self.order {
@@ -375,7 +331,6 @@ impl RowQuery {
         }
     }
 
-    /// `SELECT * … WHERE … ORDER BY … LIMIT ? OFFSET ?` with its bindings.
     pub(crate) fn select_page_sql(&self, shape: &TableShape) -> (String, Vec<Value>) {
         let (where_sql, mut values) = self.where_clause();
         let sql = format!(
@@ -388,18 +343,15 @@ impl RowQuery {
         (sql, values)
     }
 
-    /// `SELECT COUNT(*)` under the same filters.
     pub(crate) fn count_sql(&self, shape: &TableShape) -> (String, Vec<Value>) {
         count_sql(shape, &self.filters)
     }
 
-    /// ` where problem = two-sum and lang = rust`, for the page header.
     fn describe_filters(&self) -> String {
         describe_filters(&self.filters)
     }
 }
 
-/// `WHERE pk = ?` (or `IN (?, ?)` for a key without affinity) and its values.
 fn key_match(pk: &Column, pk_text: &str) -> (String, Vec<Value>) {
     let candidates = match_values(&pk.decl_type, pk_text);
     (
@@ -408,7 +360,6 @@ fn key_match(pk: &Column, pk_text: &str) -> (String, Vec<Value>) {
     )
 }
 
-/// `SELECT * FROM t WHERE pk = ?`, the pk matched as [`match_values`] says.
 pub(crate) fn select_row_sql(
     shape: &TableShape,
     pk: &Column,
@@ -424,16 +375,6 @@ pub(crate) fn select_row_sql(
     )
 }
 
-/// Close a structured payload (a column map) against the live shape: every key
-/// must name a column, values must be scalars, and an update may not name the
-/// primary key. Returns `(column, value)` pairs in declared column spelling.
-///
-/// A key the table does not have is written to the one column it can mean
-/// ([`TableShape::mapped_column`]) and the mapping recorded in `adjustments`
-/// at `location`. A key that could mean none or several is refused. Two keys
-/// landing on one column are settled by [`settle_contested_columns`] or
-/// refused. A headline line too long for the table is shortened
-/// ([`fit_headline_line`]).
 pub(crate) fn payload_columns(
     shape: &TableShape,
     payload: &serde_json::Map<String, serde_json::Value>,
@@ -509,26 +450,15 @@ pub(crate) fn payload_columns(
     Ok(columns)
 }
 
-/// How a payload key reached its column, weakest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum KeyReach {
-    /// Within two edits of the column's name: a guess from spelling alone, so
-    /// `link` reaches `line`.
     Spelling,
-    /// A starter table's alias for the column, or a key that contains the
-    /// column's name or is contained in it (`headline` and `line`): the key
-    /// says the column's word, not merely something spelled like it.
     Named,
-    /// Given up a contested column to a closer key and moved to the one
-    /// required column the row lacked.
     Reassigned,
-    /// The column's own name.
     Exact,
 }
 
 impl KeyReach {
-    /// The reach of `key`, which the table does not have, to `column`, the
-    /// one column [`TableShape::mapped_column`] says it can mean.
     fn of(shape: &TableShape, key: &str, column: &Column) -> Self {
         let key = cairn_common::adjustment::fold(key);
         let name = cairn_common::adjustment::fold(&column.name);
@@ -551,8 +481,6 @@ struct ResolvedKey<'p, 's> {
     reach: KeyReach,
 }
 
-/// The columns an insert must name that no resolved key names yet, in
-/// declared order.
 fn unfilled_required<'s>(
     shape: &'s TableShape,
     resolved: &[ResolvedKey<'_, 's>],
@@ -567,19 +495,11 @@ fn unfilled_required<'s>(
         .collect()
 }
 
-/// Two keys that resolved to one column. On an insert where both keys were
-/// mapped (neither spells the column), one reaches it more closely
-/// ([`KeyReach`]), and exactly one required column is still unfilled, the
-/// closer key keeps the contested column and the other takes the unfilled
-/// one when its value fits there. Anything else is refused, naming the
-/// table's columns so the writer can name the one meant.
 fn settle_contested_columns<'s>(
     shape: &'s TableShape,
     resolved: &mut [ResolvedKey<'_, 's>],
     use_: PayloadUse,
 ) -> Result<(), String> {
-    // Each reassignment fills a column no key named, so it never creates a
-    // new contest and the loop ends.
     loop {
         let contest = resolved.iter().enumerate().find_map(|(later, key)| {
             resolved[..later]
@@ -619,8 +539,6 @@ fn settle_contested_columns<'s>(
     }
 }
 
-/// The refusal for two keys naming one column: every column with its required
-/// mark, which required ones are still unfilled, and what to name.
 fn contest_refusal(
     shape: &TableShape,
     first: &str,
@@ -659,9 +577,6 @@ fn contest_refusal(
     )
 }
 
-/// Whether `value` can fill `column` as written: not null, JSON a JSON column
-/// admits, text for a TEXT column, and a number (or text spelling one) for a
-/// numeric column. A column without affinity stores whatever it is given.
 fn value_fits(shape: &TableShape, column: &Column, value: &serde_json::Value) -> bool {
     if value.is_null() {
         return false;
@@ -685,12 +600,8 @@ fn value_fits(shape: &TableShape, column: &Column, value: &serde_json::Value) ->
     }
 }
 
-/// The payload keys of an in-place text edit. In an edit they are operations,
-/// never column names.
 const TEXT_EDIT_KEYS: [&str; 4] = ["old_string", "new_string", "field", "replace_all"];
 
-/// True for a declared type SQLite gives TEXT affinity: CHAR, CLOB or TEXT,
-/// decided after INT.
 fn has_text_affinity(decl_type: &str) -> bool {
     let declared = decl_type.to_ascii_uppercase();
     !declared.contains("INT")
@@ -699,8 +610,6 @@ fn has_text_affinity(decl_type: &str) -> bool {
             .any(|marker| declared.contains(marker))
 }
 
-/// The columns an in-place text edit may default to: every non-key column
-/// with TEXT affinity.
 fn text_columns(shape: &TableShape) -> Vec<&Column> {
     shape
         .columns
@@ -721,9 +630,6 @@ fn text_column_list(shape: &TableShape) -> String {
     }
 }
 
-/// Whether a row payload is an in-place text edit rather than a column map: it
-/// carries `old_string` and the table has no column of that name. A table that
-/// really has such a column keeps reading the payload as a column map.
 pub(crate) fn is_text_edit(
     shape: &TableShape,
     payload: &serde_json::Map<String, serde_json::Value>,
@@ -731,11 +637,6 @@ pub(crate) fn is_text_edit(
     payload.contains_key("old_string") && shape.column("old_string").is_none()
 }
 
-/// A row patch's in-place text edit, `{old_string, new_string, field?,
-/// replace_all?}`, beside any whole column values the payload also carries.
-/// `column` is `None` when no `field` was named and the table has several text
-/// columns: the row's text decides which one, or under `replace_all` which ones
-/// ([`TextReplacement::apply_where_found`]).
 struct RowTextEdit {
     column: Option<String>,
     old: String,
@@ -744,10 +645,6 @@ struct RowTextEdit {
     rest: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Parse the edit [`is_text_edit`] recognized. `field` names the column; without
-/// it the table's only non-key TEXT column is meant, or, when it has several,
-/// whichever one the row's text shows old_string in (each of them, under
-/// `replace_all`).
 fn parse_row_text_edit(
     shape: &TableShape,
     payload: &serde_json::Map<String, serde_json::Value>,
@@ -811,8 +708,6 @@ fn parse_row_text_edit(
     })
 }
 
-/// Refuse a payload that both edits `column` in place and sets its whole value:
-/// the two disagree about what the column ends up holding.
 fn refuse_whole_value_beside_edit(
     shape: &TableShape,
     rest: &serde_json::Map<String, serde_json::Value>,
@@ -831,21 +726,11 @@ fn refuse_whole_value_beside_edit(
     }
 }
 
-/// A row patch resolved into the column map it amounts to.
 pub(crate) struct ResolvedRowPatch {
     pub columns: serde_json::Map<String, serde_json::Value>,
-    /// `Replaced 3 matches in `note` and 1 in `refs`.` when one text edit
-    /// landed in several columns, for the reply.
     pub replaced: Option<String>,
 }
 
-/// Resolve a row patch into the column map it amounts to. A column map is
-/// returned as given. An in-place text edit reads the row's current text,
-/// applies the edit through [`TextReplacement`] (the one replacement issues
-/// and artifacts use), and returns the payload's other columns plus each
-/// edited column's whole new value, so [`payload_columns`] checks them like any
-/// patch and one UPDATE writes them all or none. Columns chosen by searching
-/// the row's text are reported in `adjustments`.
 pub(crate) async fn resolve_row_patch(
     db: &LocalDb,
     shape: &TableShape,
@@ -902,7 +787,6 @@ pub(crate) async fn resolve_row_patch(
         && (effective.get("resolution").is_some_and(|v| !v.is_null())
             || effective.get("resolved_at").is_some_and(|v| !v.is_null()))
     {
-        // Retain the original payload so key mappings are still reported once.
         for name in ["kind", "note", "resolution", "resolved_at"] {
             if !supplied.contains_key(name) {
                 if let Some(value) = effective.get(name) {
@@ -983,8 +867,6 @@ async fn resolve_row_text_patch(
             let replaced = replacement.apply(current)?;
             (vec![(column, replaced)], None)
         }
-        // No table-wide default: the row's text decides which column is meant,
-        // or under replace_all which columns.
         None => {
             let texts: Vec<(&str, Option<&str>)> = searched
                 .iter()
@@ -1028,9 +910,6 @@ fn quoted_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
     names.map(quote_identifier).collect::<Vec<_>>().join(", ")
 }
 
-/// `INSERT INTO t(cols) VALUES(?…) [RETURNING pk]`, or `DEFAULT VALUES` for an
-/// empty map. `RETURNING` is added when the table has a single-column key, so
-/// the reply can name the row whether the key was generated or supplied.
 pub(crate) fn insert_sql(shape: &TableShape, columns: &[(String, Value)]) -> (String, Vec<Value>) {
     let table = quote_identifier(&shape.table);
     let mut sql = if columns.is_empty() {
@@ -1051,7 +930,6 @@ pub(crate) fn insert_sql(shape: &TableShape, columns: &[(String, Value)]) -> (St
     )
 }
 
-/// `UPDATE t SET c = ?, … WHERE pk = ?`, the key matched as [`match_values`] says.
 pub(crate) fn update_sql(
     shape: &TableShape,
     pk: &Column,
@@ -1075,7 +953,6 @@ pub(crate) fn update_sql(
     )
 }
 
-/// `DELETE FROM t WHERE pk = ?`, the key matched as [`match_values`] says.
 pub(crate) fn delete_sql(shape: &TableShape, pk: &Column, pk_text: &str) -> (String, Vec<Value>) {
     let (where_sql, values) = key_match(pk, pk_text);
     (
@@ -1084,7 +961,6 @@ pub(crate) fn delete_sql(shape: &TableShape, pk: &Column, pk_text: &str) -> (Str
     )
 }
 
-/// `UPDATE t SET c = ?, … WHERE <filters>`: a collection patch.
 pub(crate) fn update_where_sql(
     shape: &TableShape,
     filters: &[Filter],
@@ -1107,7 +983,6 @@ pub(crate) fn update_where_sql(
     )
 }
 
-/// `DELETE FROM t WHERE <filters>`: a collection delete.
 pub(crate) fn delete_where_sql(shape: &TableShape, filters: &[Filter]) -> (String, Vec<Value>) {
     let (where_sql, values) = where_sql(filters);
     (
@@ -1116,8 +991,6 @@ pub(crate) fn delete_where_sql(shape: &TableShape, filters: &[Filter]) -> (Strin
     )
 }
 
-/// The columns forming the table's primary key, in key order; empty when it
-/// declared none.
 fn key_columns(shape: &TableShape) -> Vec<&Column> {
     let mut keys: Vec<&Column> = shape
         .columns
@@ -1128,19 +1001,8 @@ fn key_columns(shape: &TableShape) -> Vec<&Column> {
     keys
 }
 
-/// `INSERT … ON CONFLICT(pk) DO UPDATE SET c = excluded.c, … [RETURNING pk]`.
-///
-/// On a key conflict only the row's given columns change; every column the
-/// row leaves out keeps its stored value. That is the difference from
-/// `INSERT OR REPLACE`, which deletes the old row (firing delete triggers) and
-/// inserts one holding only the given columns. A row naming nothing but its
-/// key still assigns the key to itself, so the statement returns the row on a
-/// conflict and the reply can name it.
-///
-/// The row is still an insert first: SQLite checks NOT NULL before it looks
-/// for the conflict, so an upsert row names every column an insert must,
-/// even when its key exists. That is refused here by name rather than left to
-/// the engine's constraint error.
+// WHY: SQLite checks NOT NULL before ON CONFLICT, so an upsert row must name
+// every column an insert must, even when its key exists.
 pub(crate) fn upsert_sql(
     shape: &TableShape,
     columns: &[(String, Value)],
@@ -1184,8 +1046,6 @@ pub(crate) fn upsert_sql(
     let (insert, values) = insert_sql(
         &TableShape {
             table: shape.table.clone(),
-            // No key here, so `insert_sql` adds no RETURNING of its own; it
-            // belongs after the conflict clause.
             columns: Vec::new(),
         },
         columns,
@@ -1201,35 +1061,19 @@ pub(crate) fn upsert_sql(
     Ok((sql, values))
 }
 
-/// The most rows one `append` inserts: the same cap a collection read's
-/// `limit` has.
 pub(crate) const APPEND_ROWS_MAX: usize = DB_SQL_MAX_LIMIT;
 
-/// The append payload key holding several rows.
 pub(crate) const ROWS_KEY: &str = "rows";
-/// The append payload key that turns a key conflict into an update.
 pub(crate) const UPSERT_KEY: &str = "upsert";
 
-/// An append's rows, closed against the live shape.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AppendRows {
-    /// Each row's `(column, value)` pairs, in payload order.
     pub rows: Vec<Vec<(String, Value)>>,
-    /// The payload was `{rows:[...]}`: the reply names every row, and a
-    /// refusal names the row's index.
     pub bulk: bool,
     pub upsert: bool,
-    /// What was changed on the way in: mapped column names, shortened lines.
     pub adjustments: Vec<Adjustment>,
 }
 
-/// Parse an append payload: one column map (`{col: value, …}`), or
-/// `{rows:[{…}, …]}`, either beside an optional `upsert: true`.
-///
-/// `rows` is the bulk form only when its value is an array, which no column
-/// can hold, so a table with a column called `rows` still appends it. `upsert`
-/// is always the flag; a table with a column of that name writes it through
-/// `?sql=`, and the append says so rather than reading the flag as data.
 pub(crate) fn parse_append(
     shape: &TableShape,
     mut payload: serde_json::Map<String, serde_json::Value>,
@@ -1304,7 +1148,6 @@ pub(crate) fn parse_append(
     })
 }
 
-/// One insert (or upsert) statement per row of an append, in row order.
 pub(crate) fn append_sql(
     shape: &TableShape,
     append: &AppendRows,
@@ -1329,7 +1172,6 @@ pub(crate) fn append_sql(
         .collect()
 }
 
-/// Rows as fetched: the column names and one value vector per row.
 struct FetchedRows {
     columns: Vec<String>,
     rows: Vec<Vec<Value>>,
@@ -1360,12 +1202,9 @@ fn fetch<'a, C: cairn_db::storage::QueryConn + ?Sized>(
     }
 }
 
-/// One database store as the row engine sees it.
 pub(crate) struct Store<'a> {
     pub db: &'a LocalDb,
-    /// The canonical root: `cairn://db` or `cairn://p/P/NAME/db`.
     pub root: String,
-    /// Only a thread's own store accepts structured writes.
     pub writable: bool,
 }
 
@@ -1379,7 +1218,6 @@ impl Store<'_> {
     }
 }
 
-/// The row-form refusal for a table without a single-column primary key.
 pub(crate) fn rows_have_no_uri(db_root: &str, table: &str) -> String {
     let collection = build_db_table_uri(db_root, table);
     format!(
@@ -1387,9 +1225,6 @@ pub(crate) fn rows_have_no_uri(db_root: &str, table: &str) -> String {
     )
 }
 
-/// Read a table's row collection (`pk: None`) or one row (`pk: Some`). The
-/// affordance is rebuilt from the live schema when the table resolves; when
-/// the caller passed none (a content-only read), none is attached.
 pub(crate) async fn produce(
     store: &Store<'_>,
     table: &str,
@@ -1676,9 +1511,6 @@ async fn read_row(
     })
 }
 
-/// A row as `{column: value}`, values in the SQL JSON projection's encoding
-/// (reals and blobs keep their tagged forms). Only columns appear, so a column
-/// named `uri` can never collide with the envelope's metadata.
 fn row_object(columns: &[String], values: &[Value]) -> serde_json::Value {
     serde_json::Value::Object(
         columns
@@ -1693,9 +1525,6 @@ fn escape_cell(text: &str) -> String {
     text.replace('|', "\\|")
 }
 
-/// A value as a markdown table cell: the SQL projection's rendering (newlines
-/// and tabs already escaped) with pipes escaped, optionally cut to `max`
-/// characters. Returns whether it was cut.
 fn markdown_cell(value: Value, limits: ReadLimits, max: Option<usize>) -> (String, bool) {
     let rendered = render_sql_value(value, limits);
     match max {
@@ -1736,7 +1565,6 @@ fn column_key(shape: &TableShape, column: &Column) -> KeyInfo {
     }
 }
 
-/// A placeholder value for a column in a copy-paste example.
 fn example_value(column: &Column) -> &'static str {
     match coerce_for_column(&column.decl_type, "0") {
         Value::Integer(_) => "0",
@@ -1764,20 +1592,6 @@ fn example_payload<'c>(columns: impl Iterator<Item = &'c Column>) -> String {
     format!("{{{}}}", fields.join(","))
 }
 
-/// The affordance for a table or row, generated from its live schema: every
-/// column with its declared type, nullability, default, and key role, on a
-/// read action that filters by any of them; and, for a writable store, the
-/// append/patch/delete actions whose payload keys are those columns, so an
-/// agent can write a row without reading the schema first.
-///
-/// It starts from the static contract spec (name, links, filters) and keeps
-/// the related resources' actions the contract advertises after its own,
-/// replacing only this resource's own actions with live ones.
-///
-/// The rendered block names its addresses as templates, never the store's or
-/// row's own: one table schema then renders one block in every thread, and a
-/// read batch's content-hash dedup prints it once. The concrete addresses ride
-/// each action's structured `uri`, and the segment header names the target.
 pub(crate) fn table_affordance(
     shape: &TableShape,
     store: &Store<'_>,
@@ -1807,9 +1621,6 @@ pub(crate) fn table_affordance(
             filters: Vec::new(),
             actions: Vec::new(),
         });
-    // `affordance_spec_for_kind` lists the contract's own mutations first, then
-    // its related resources'. Keep the related ones (the SQL write on the
-    // database root) and rebuild the own ones from the live shape.
     let own =
         cairn_common::contract::contract_for(kind).map_or(0, |contract| contract.mutations.len());
     let related = spec.actions.split_off(own.min(spec.actions.len()));
@@ -2127,7 +1938,6 @@ mod tests {
             query.filters[0],
             Filter::Eq("problem".to_string(), vec![Value::Text("a=b".to_string())])
         );
-        // A `!=` inside the value is data, not negation.
         let query = RowQuery::parse(
             &params("where=problem=a!=b"),
             &attempts(),
@@ -2175,7 +1985,6 @@ mod tests {
             ("problem".to_string(), Value::Text("two-sum".into())),
         ];
         upsert_sql(&shape, &columns[1..]).unwrap_err();
-        // Naming only the key still returns the row on a conflict.
         let nullable = TableShape {
             table: "seen".to_string(),
             columns: vec![
@@ -2208,7 +2017,6 @@ mod tests {
         )
         .unwrap_err();
 
-        // A column called `upsert` is shadowed by the flag, and says so.
         let flagged = TableShape {
             table: "flags".to_string(),
             columns: vec![
@@ -2249,8 +2057,6 @@ mod tests {
             .contains("ORDER BY \"created_at\" DESC, \"id\" ASC"));
     }
 
-    /// A model's page is defaulted and capped; code gets every row unless it
-    /// asks for fewer, and exactly what it asks for when it does.
     #[test]
     fn limit_is_capped_and_defaults_only_for_a_model() {
         let parse = |query: &str, limits| RowQuery::parse(&params(query), &attempts(), URI, limits);
@@ -2333,7 +2139,6 @@ mod tests {
             &mut adjusted,
         )
         .unwrap_err();
-        // An array binds as its JSON text, which is what a JSON column stores.
         assert_eq!(
             payload_columns(
                 &shape,
@@ -2387,7 +2192,6 @@ mod tests {
         .unwrap();
         assert!(columns.contains(&("note".to_string(), Value::Text("Kept it".into()))));
 
-        // A typo within two edits maps the same way, on any table.
         let mut adjusted = Vec::new();
         let columns = payload_columns(
             &attempts(),
@@ -2400,7 +2204,6 @@ mod tests {
         assert_eq!(columns[0].0, "problem");
         assert_eq!(adjusted[0].location, "payload.rows[2]");
 
-        // Two keys landing on one column is not one definite row.
         payload_columns(
             &journal(),
             &payload(serde_json::json!({"note": "a", "text": "b"})),
@@ -2409,12 +2212,9 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap_err();
-        // An alias applies only to the table it belongs to.
         assert!(attempts().mapped_column("body").is_none());
     }
 
-    /// The starter `headlines` table's shape: `line` and `ref` required, the
-    /// timestamps defaulted.
     fn headlines() -> TableShape {
         TableShape {
             table: "headlines".to_string(),
@@ -2454,7 +2254,6 @@ mod tests {
             .iter()
             .any(|line| line.contains("`link` \u{2192} column `ref`")));
 
-        // A value that cannot fill the unfilled column is not moved there.
         let error = payload_columns(
             &headlines(),
             &payload(serde_json::json!({"headline": "Shipped it", "link": 7})),
@@ -2512,8 +2311,6 @@ mod tests {
         assert_eq!(columns.len(), 2);
         assert!(adjusted.is_empty(), "{adjusted:?}");
 
-        // One mapped key keeps today's mapping and never moves to `ref`, even
-        // though `ref` is required and unfilled.
         let mut adjusted = Vec::new();
         let columns = payload_columns(
             &headlines(),
@@ -2561,8 +2358,6 @@ mod tests {
         assert_eq!(adjusted.len(), 2, "{adjusted:?}");
         assert_eq!(shorten_at_word(&"x".repeat(300), 250).chars().count(), 250);
 
-        // Newline padding counts toward SQLite's length(trim(line)), whose
-        // trim strips spaces only; the stored line carries none of it.
         let padded = format!("{}Padded headline", "\n".repeat(300));
         let mut adjusted = Vec::new();
         let columns = payload_columns(
@@ -2623,8 +2418,6 @@ mod tests {
         .await;
         assert_eq!(rendered.total_units, Some(2));
 
-        // Past the model's 100-row default page: code with no limit gets every
-        // row, and an explicit limit is exact for either reader.
         let values = (1..=150)
             .map(|id| format!("({id})"))
             .collect::<Vec<_>>()

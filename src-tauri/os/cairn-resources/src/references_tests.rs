@@ -9,9 +9,6 @@ fn event_data(event_type: &str, content: &str) -> String {
     serde_json::json!({"eventType": event_type, "isError": false, "content": content}).to_string()
 }
 
-/// Issue `proj-2` ("Child"), execution 1 with its `builder` job and one
-/// session, a thread `execution`, and one stored turn per `turns` entry, each a
-/// list of `(event_type, content)`.
 async fn fixture(name: &str, turns: &[&[(&str, &str)]]) -> Orchestrator {
     let db = cairn_core_base::storage::migrated_test_db(name).await;
     db.execute_script(
@@ -77,9 +74,6 @@ fn quotation(entry: &ReferenceEntry) -> (&str, &str, Option<i64>, &str, bool) {
     }
 }
 
-/// A project-wide notice recorded as a turn's input reads as Cairn's, or its
-/// writer's, in a rebuilt transcript, never as the operator's. So does a line
-/// a retired camp delivered.
 #[test]
 fn a_project_notice_in_a_transcript_is_never_the_operator_s() {
     let line = cairn_attention::message_render::render_project_line(
@@ -240,7 +234,6 @@ async fn previews_name_the_issue_node_thread_and_comment_and_leave_files_out() {
     );
     assert_eq!(references.more, 0);
 
-    // The agent reads each preview as one line, and the quotation verbatim.
     let block = references_block(&orch, &text).await.unwrap();
     assert_eq!(
         block,
@@ -255,7 +248,6 @@ async fn previews_name_the_issue_node_thread_and_comment_and_leave_files_out() {
         )
     );
 
-    // A hover card still names a file's path and range.
     assert_eq!(
         resolve_reference(&orch, "file:src/lib.rs:12").await,
         Some(ReferenceEntry::File {
@@ -266,10 +258,6 @@ async fn previews_name_the_issue_node_thread_and_comment_and_leave_files_out() {
     );
 }
 
-/// A check observation stores `ran_at` in epoch milliseconds, the way the
-/// production writer stamps it, while a preview's `at` is epoch seconds. An
-/// observation written through the cache's own path must preview at the time it
-/// ran, not some fifty-eight thousand years later.
 #[tokio::test]
 async fn a_check_observation_previews_at_the_second_it_ran() {
     let orch = fixture("references-check.db", &[]).await;
@@ -392,8 +380,6 @@ fn the_prose_line_passes_over_headings_rules_and_fenced_code() {
     assert_eq!(first_prose_line("## Only\n\n```\ncode\n```\n- \n>"), None);
 }
 
-/// A board or plan with no `summary` is described by its body's opening prose
-/// and dated by when its newest version was last written, in epoch seconds.
 #[tokio::test]
 async fn a_body_only_artifact_previews_its_opening_prose_and_last_write() {
     let orch = fixture("references-board.db", &[]).await;
@@ -426,8 +412,6 @@ async fn a_body_only_artifact_previews_its_opening_prose_and_last_write() {
     );
 }
 
-/// An artifact written without a `title` (a task's `return`) still previews,
-/// named by its address's label and described by its opening prose.
 #[tokio::test]
 async fn an_untitled_artifact_previews_under_its_label() {
     let orch = fixture("references-untitled.db", &[]).await;
@@ -453,8 +437,6 @@ async fn an_untitled_artifact_previews_under_its_label() {
     );
 }
 
-/// A messages channel previews as whoever owns it, under its own address: a
-/// thread's inbox as the thread, an issue's channel as the issue.
 #[tokio::test]
 async fn a_messages_channel_previews_as_its_owner() {
     let orch = fixture("references-channels.db", &[]).await;
@@ -507,12 +489,6 @@ async fn a_messages_channel_previews_as_its_owner() {
     assert_eq!(title, "Child");
 }
 
-/// A review push's line is the resolver's artifact preview: the newest version
-/// of the named artifact, the `/artifact` alias read as the PR rather than the
-/// newest artifact of any name, its summary when it has one, and otherwise the
-/// body's opening line and nothing after it. A gated version's review line
-/// rides beneath the title, resolved at delivery, so a wake that lands after
-/// the version was deferred says it was already handled.
 #[tokio::test]
 async fn a_review_push_names_the_artifact_title_and_one_line_not_its_body() {
     use cairn_core::internal::orchestrator::attention_delivery::render_push_resolved;
@@ -587,10 +563,6 @@ async fn a_review_push_names_the_artifact_title_and_one_line_not_its_body() {
     }
 }
 
-/// The acceptance shape: a direct message that cites a chat turn, an issue and
-/// a file reaches its recipient as the header, the content, and the reply
-/// hint, then the block quoting the turn with its author and time and naming
-/// the issue in one line, with nothing pasted by the sender and no file entry.
 #[tokio::test]
 async fn a_direct_message_citing_a_turn_delivers_the_quoted_words_after_the_reply_hint() {
     use cairn_core::internal::orchestrator::attention_delivery::render_push_resolved;

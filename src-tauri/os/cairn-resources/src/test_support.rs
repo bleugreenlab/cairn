@@ -1,14 +1,3 @@
-//! Fixtures cairn-resources' tests share: orchestrators answering through this
-//! crate's host, and rows only the resource surface reads.
-
-/// The frozen snapshot of a shipping recipe — a Builder agent node that writes
-/// `create-pr`, then the PR node — as an issue execution carries it.
-///
-/// Every production insert into `executions` freezes a snapshot, and the
-/// advancement recompute and downstream-input resolution load it, so a fixture
-/// execution without one is a row the product cannot reach. The PR node keeps
-/// the topology derivation reading the builder as shipping work rather than a
-/// standing (long-running) node.
 pub fn shipping_execution_snapshot_json(issue_id: &str, project_id: &str) -> String {
     use cairn_core::models::{
         AgentNodeConfig, ConfirmPolicy, ExecutionSnapshot, NodePosition, RecipeNode,
@@ -78,8 +67,6 @@ pub fn shipping_execution_snapshot_json(issue_id: &str, project_id: &str) -> Str
     .unwrap()
 }
 
-/// All real surfaces used by resource tests, including fixtures called from
-/// other test binaries.
 pub fn test_surface_ports() -> cairn_core::internal::SurfacePorts {
     cairn_core::internal::SurfacePorts {
         resources: std::sync::Arc::new(crate::ResourcesHost),
@@ -88,8 +75,6 @@ pub fn test_surface_ports() -> cairn_core::internal::SurfacePorts {
     }
 }
 
-/// An orchestrator over one migrated test database, for tests of readers that
-/// append a references block.
 pub fn test_orchestrator(
     db: cairn_core_base::storage::LocalDb,
 ) -> cairn_core::internal::orchestrator::Orchestrator {
@@ -108,8 +93,6 @@ pub fn test_orchestrator(
     OrchestratorBuilder::new(db_state, services, config_dir, test_surface_ports()).build()
 }
 
-/// The models fixtures' orchestrators, answering resources through this crate's
-/// host rather than core's tripwire.
 pub async fn bare_orchestrator() -> cairn_core::internal::orchestrator::Orchestrator {
     cairn_core::internal::orchestrator::models::testing::bare_orchestrator_on(
         std::sync::Arc::new(cairn_models::subscription::Unsubscribed),

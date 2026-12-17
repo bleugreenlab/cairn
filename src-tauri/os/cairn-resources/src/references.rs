@@ -1,20 +1,3 @@
-//! The one resolver from a cited URI to its reference entry.
-//!
-//! [`cairn_common::references`] defines what an entry is and how a block reads;
-//! this module decides which entry a URI gets, from bounded, targeted reads of
-//! the store. Every reader of a reference comes through here: the agent
-//! delivery paths append [`references_block`], and the transcript's invoke
-//! command returns one URI's [`resolve_reference`] as data for an address
-//! chip's hover card, so a URI reads the same to the agent that received it
-//! and to the operator watching.
-//!
-//! Resolution is reference-first and fail-quiet. Each URI costs a few indexed
-//! statements, never a full resource read, because a block is built while a
-//! resume holds its launch lock. A URI that does not parse, names a kind with no
-//! entry, or does not resolve contributes nothing rather than an error, and the
-//! whole pass is bounded by [`RESOLVE_BUDGET`]: a store too slow to answer costs
-//! the message its block, never its delivery.
-
 use std::time::Duration;
 
 use cairn_common::references::{
@@ -32,32 +15,20 @@ use super::transcript::EventRow;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
-/// The most URIs one text resolves. A text naming more still says how many it
-/// named; only the first this many are looked up.
 const MAX_CANDIDATES: usize = 24;
 
-/// How many URIs resolve at once.
 const RESOLVE_CONCURRENCY: usize = 8;
 
-/// The ceiling on one text's whole resolution pass.
 const RESOLVE_BUDGET: Duration = Duration::from_secs(3);
 
-/// The artifact a node's generic `/artifact` alias stands for in a reference:
-/// the same choice a review push makes, since that alias names a node's PR.
 const ALIAS_ARTIFACT: &str = "create-pr";
 
-/// The references block for `text`, rendered for an agent, or `None` when
-/// `text` names nothing that resolves.
 pub(crate) async fn references_block(orch: &Orchestrator, text: &str) -> Option<String> {
     render_references_block(&agent_references(orch, text).await, &|at| {
         cairn_core::internal::clock::stamp(at)
     })
 }
 
-/// The entries an agent's block carries for `text`'s distinct URIs, in
-/// first-appearance order, capped at [`MAX_REFERENCE_ENTRIES`] with the
-/// remainder counted. `file:` URIs are left out before the cap: the path is
-/// already in the text, so an entry for it tells the agent nothing.
 async fn agent_references(orch: &Orchestrator, text: &str) -> References {
     let uris = cited_resource_uris(text);
     if uris.is_empty() {
@@ -65,8 +36,6 @@ async fn agent_references(orch: &Orchestrator, text: &str) -> References {
     }
     let named = uris.len();
     let considered = named.min(MAX_CANDIDATES);
-    // Owned URIs, so each resolution future borrows nothing but the
-    // orchestrator and stays `Send` for the resolver's callers.
     let pass = stream::iter(uris.into_iter().take(considered).enumerate())
         .map(|(index, uri)| async move { (index, resolve_reference(orch, &uri).await) })
         .buffer_unordered(RESOLVE_CONCURRENCY)
@@ -88,8 +57,6 @@ async fn agent_references(orch: &Orchestrator, text: &str) -> References {
     References { entries, more }
 }
 
-/// The entry one URI resolves to, or `None` when it names nothing a reader
-/// could be shown.
 pub async fn resolve_reference(orch: &Orchestrator, uri: &str) -> Option<ReferenceEntry> {
     if uri.starts_with("file:") {
         return file_reference(uri);
@@ -186,9 +153,6 @@ pub async fn resolve_reference(orch: &Orchestrator, uri: &str) -> Option<Referen
             check_preview(orch, &cite, &project, &handle).await
         }
         CairnResource::Executor { name } => executor_preview(orch, &cite, &name),
-        // A messages channel is described by who owns it: a thread's or a
-        // node's inbox by that thread or node, an issue's by the issue. The
-        // project-wide channel has no single owner worth previewing.
         CairnResource::IssueMessages { project, number } => {
             issue_preview(orch, &cite, &project, number).await
         }
@@ -220,29 +184,18 @@ pub async fn resolve_reference(orch: &Orchestrator, uri: &str) -> Option<Referen
     }
 }
 
-/// Note a URI that did not resolve. It contributes no entry, which is the
-/// contract, but the reason belongs in the log rather than nowhere.
 fn unresolved(uri: &str, error: &str) {
     log::debug!("references: {uri} did not resolve: {error}");
     #[cfg(test)]
     eprintln!("references: {uri} did not resolve: {error}");
 }
 
-/// The URI being resolved and its resource kind's slug, which every entry
-/// carries so each reader names the kind from the one registry: the transcript
-/// through its URI chip, an agent through the kind's contract name.
-///
-/// `label` is the address's condensed label, the title of an entry whose
-/// resource has no title of its own (a thread, an executor) or lacks one (an
-/// untitled post, a node of an untitled issue).
 struct Cite {
     uri: String,
     resource: String,
     label: String,
 }
 
-/// A node or task coordinate, as every node-family arm needs it. Owned, so a
-/// read's statements can carry it without borrowing past the connection.
 #[derive(Clone)]
 struct NodeRef {
     project: String,
@@ -263,8 +216,6 @@ impl NodeRef {
         }
     }
 
-    /// The home this coordinate addresses: a thread's (number 0) or a node's,
-    /// with the task segment when there is one.
     fn home(&self) -> String {
         let base = if self.number == 0 {
             format!("cairn://p/{}/{}", self.project, self.node_id)
@@ -277,7 +228,6 @@ impl NodeRef {
         }
     }
 
-    /// The job this coordinate names, resolved inside a read.
     async fn job_id(
         &self,
         conn: &cairn_core_base::storage::TrackedConnection,
@@ -311,11 +261,6 @@ impl NodeRef {
     }
 }
 
-/// The first line of markdown `text` that is prose, collapsed to one bounded
-/// line. Blank lines, headings, horizontal rules and fenced code are passed
-/// over, and the list, task or quote markers opening a line are stripped, so a
-/// document whose substance starts in a bullet under a heading still says what
-/// it is about.
 fn first_prose_line(text: &str) -> Option<String> {
     let mut fence: Option<&str> = None;
     for line in text.lines().map(str::trim) {
@@ -340,8 +285,6 @@ fn first_prose_line(text: &str) -> Option<String> {
     None
 }
 
-/// A markdown thematic break: three or more of one of `-`, `*` or `_`, spaces
-/// allowed between them.
 fn is_rule(line: &str) -> bool {
     let mut marks = line.chars().filter(|c| !c.is_whitespace());
     let Some(first) = marks.next() else {
@@ -353,7 +296,6 @@ fn is_rule(line: &str) -> bool {
     }
 }
 
-/// `line` without the quote, list-item and task-box markers that open it.
 fn without_block_markers(mut line: &str) -> &str {
     loop {
         let rest = line
@@ -377,7 +319,6 @@ fn without_block_markers(mut line: &str) -> &str {
             });
         match rest {
             Some(rest) => line = rest.trim_start(),
-            // An empty item, its marker's trailing space trimmed away.
             None if matches!(line, "-" | "*" | "+") => return "",
             None => return line,
         }
@@ -515,7 +456,6 @@ async fn node_preview(orch: &Orchestrator, cite: &Cite, node: &NodeRef) -> Optio
     .await
     .map_err(|error| unresolved(&cite.uri, &error))
     .ok()?;
-    // The URI already says which node this is; the title says what it is for.
     let title = issue_title
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| cite.label.clone());
@@ -529,13 +469,6 @@ async fn node_preview(orch: &Orchestrator, cite: &Cite, node: &NodeRef) -> Optio
     })
 }
 
-/// A node's work product named by its artifact's own `title`, described by its
-/// `summary` or, lacking one, the first prose line of its markdown `body` or
-/// `content` (a board or a plan rarely carries a summary), and dated by when
-/// its newest version was last written. Nothing past that one line of the body
-/// is inlined. An artifact with no title of its own (a task's `return`) is
-/// named by its address's label. `None` for an artifact that does not resolve
-/// or does not parse.
 async fn artifact_preview(
     orch: &Orchestrator,
     cite: &Cite,
@@ -546,8 +479,6 @@ async fn artifact_preview(
     let name = name.unwrap_or(ALIAS_ARTIFACT).to_string();
     let artifact_name = name.clone();
     let key = node.clone();
-    // A gated artifact's preview carries its review status line, so a review
-    // wake resolved at delivery says whether the version was already handled.
     let (artifact, review) = read_resource(&db, move |conn| {
         Box::pin(async move {
             let node = key;
@@ -593,14 +524,6 @@ async fn artifact_preview(
     })
 }
 
-/// A chat turn quoted by the words that opened it.
-///
-/// The opening `user` event is quoted when there is one, attributed to whoever
-/// actually wrote it: a direct message delivered as the turn's input names its
-/// sender and an attention update names Cairn, so only a message typed into the
-/// chat reads as the operator's. A turn with no `user` event (a launch, or an
-/// automatic resume) quotes the agent's first reply instead, attributed to the
-/// home that wrote it, and never presents Cairn's own text as anyone's.
 async fn turn_quotation(
     orch: &Orchestrator,
     cite: &Cite,
@@ -647,7 +570,6 @@ async fn turn_quotation(
     })
 }
 
-/// Who opened a turn, when, and with what words.
 fn turn_opening(rows: &[EventRow], home: &str) -> Option<(String, i64, String)> {
     let content = |row: &EventRow| {
         serde_json::from_str::<serde_json::Value>(&row.data)
@@ -677,10 +599,6 @@ fn turn_opening(rows: &[EventRow], home: &str) -> Option<(String, i64, String)> 
         })
 }
 
-/// A turn's input without the machinery Cairn leads it with: the clock stamp
-/// (`[Fri 09:12 PDT — resumed]`, or the first turn's dated prefix) and any
-/// `<system-reminder>` block. A leading `[Direct message from …]` is content,
-/// not a stamp, and is kept for [`attribute_user_input`].
 fn strip_turn_machinery(content: &str) -> String {
     let mut body = content.to_string();
     while let (Some(start), Some(end)) = (
@@ -693,8 +611,6 @@ fn strip_turn_machinery(content: &str) -> String {
         body.replace_range(start..end + "</system-reminder>".len(), "");
     }
     let mut rest = body.trim();
-    // A project-wide notice's head names who sent it, so it is the message's,
-    // not machinery to strip.
     while rest.starts_with('[')
         && !rest.starts_with("[Direct message from ")
         && cairn_attention::message_render::project_line(rest).is_none()
@@ -707,8 +623,6 @@ fn strip_turn_machinery(content: &str) -> String {
     rest.trim().to_string()
 }
 
-/// Who wrote a turn's `user` input and the words they wrote, with a direct
-/// message's reply hint removed.
 fn attribute_user_input(body: &str) -> (String, String) {
     if let Some(envelope) = cairn_attention::message_render::parse_direct_envelope(body) {
         return envelope;
@@ -716,8 +630,6 @@ fn attribute_user_input(body: &str) -> (String, String) {
     if body.starts_with("Attention update (") {
         return ("Cairn (an attention update)".into(), body.to_string());
     }
-    // A project-wide notice is Cairn's, or its writer's, never the operator's;
-    // so is a line a retired camp delivered.
     if let Some(line) = cairn_attention::message_render::project_line(body) {
         let from = match line.author {
             Some(author) => format!("{author} (a project-wide notice)"),
@@ -882,9 +794,6 @@ async fn check_preview(
     })
 }
 
-/// A preview's `at` is epoch seconds, as every other arm's source column is.
-/// Check observations are the exception at the store: their `ran_at`, which an
-/// alias copies as `evaluated_at`, is epoch milliseconds.
 fn epoch_seconds_from_millis(millis: i64) -> i64 {
     millis.div_euclid(1_000)
 }

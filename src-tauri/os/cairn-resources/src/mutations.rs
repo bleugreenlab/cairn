@@ -1,5 +1,3 @@
-//! URI resource mutation dispatch and resource-target preview hashing.
-
 mod actions;
 mod agents;
 mod blocking;
@@ -40,10 +38,6 @@ use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackR
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationFailure;
 use cairn_uri::{classify_uri, CairnResource};
-
-// `data` carries a structured, machine-readable echo of the post-mutation
-// state for UI renderers (e.g. the todos snapshot). `serde_json::Value` is not
-// `Eq`, so this struct is `PartialEq` only.
 
 pub(super) fn mode_name(mode: ChangeMode) -> &'static str {
     mode.as_str()
@@ -103,23 +97,10 @@ pub(super) fn payload_trimmed_non_empty_str<'a>(
         .filter(|value| !value.is_empty())
 }
 
-/// Compose the acknowledgement an agent reads after creating a config resource.
-///
-/// The address is the resource's canonical `cairn://` URI, never a filesystem
-/// path. A project-scoped skill, recipe, or agent is written into whichever
-/// checkout is materialized for the caller at the time, so an absolute path
-/// names a location that is neither stable across executions nor addressable by
-/// the reader. The URI is both, and it is the address a follow-up read or patch
-/// actually takes.
 pub(super) fn created_resource_ack(kind: &str, id: &str, uri: &str) -> String {
     format!("Created {kind} '{id}' at {uri}")
 }
 
-/// `ack` for a library write that left `item` in `layer`, followed, when the
-/// layer is a project's and the definition is not in force there, by the
-/// refusal a read of it gives: the project is untrusted. The write is not
-/// refused, since anyone with a checkout can write `.cairn/`
-/// directly; the writer is told the truth at the point of the act.
 pub(super) fn library_write_ack<T: cairn_config::library::LibraryItem>(
     ack: String,
     roots: &cairn_config::library::LibraryRoots,
@@ -136,8 +117,6 @@ pub(super) fn library_write_ack<T: cairn_config::library::LibraryItem>(
     }
 }
 
-/// The library roots a write addresses: the explicit project's selected source,
-/// else the calling run's project, else the workspace alone.
 async fn scope_roots(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -150,10 +129,6 @@ async fn scope_roots(
     )
 }
 
-/// The layer a library write lands in: the project for a
-/// `cairn://p/<key>/...` target, else what `payload.layer` names
-/// (`workspace` or `project`), else `None` for "wherever it resolves".
-/// Naming a layer is how an agent puts its own definition in front of a pack's.
 fn write_layer(
     payload: &serde_json::Value,
     roots: &cairn_config::library::LibraryRoots,

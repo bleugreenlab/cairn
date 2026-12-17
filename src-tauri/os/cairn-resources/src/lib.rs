@@ -1,24 +1,12 @@
-//! The `cairn://` resource surface: every reader, writer and renderer of a
-//! Cairn address.
-//!
-//! This crate sits above the engine. It reaches cairn-core through the
-//! `internal-api` facade, and the engine reaches it only through the
-//! [`cairn_core::internal::resource_support::port::ResourcePort`] it is built
-//! with, whose one production implementation is [`ResourcesHost`]. Protocol
-//! adapters such as MCP parse their transport payloads and delegate here.
-
-// The layout of the deepest test futures exceeds the default 128, as in
-// cairn-core, whose futures these compose.
+// WHY: the deepest test futures, composed from cairn-core's, exceed the default 128.
 #![recursion_limit = "256"]
 
-// Seal the cairn-resources test binary away from every live Cairn home before
-// any test runs; see `cairn_common::test_seal`.
 #[cfg(test)]
 ctor::declarative::ctor! {
     #[ctor(unsafe)]
     fn seal_test_process() {
-        // The embedded executor relaunches this binary as its authenticated
-        // helper. Dispatch before the seal changes the workload's environment.
+        // WHY: the embedded executor relaunches this binary as its helper, which must
+        // dispatch before the seal changes its environment.
         #[cfg(unix)]
         if let Some(exit) = cairn_exec::launch_broker::dispatch_helper() {
             std::process::exit(if exit == std::process::ExitCode::SUCCESS { 0 } else { 1 });
@@ -28,8 +16,6 @@ ctor::declarative::ctor! {
     }
 }
 
-// The cairn-core fixtures these tests share build their orchestrators with
-// `surface_testing::surface_ports()`; in this binary that is the real surface.
 #[cfg(test)]
 ctor::declarative::ctor! {
     #[ctor(unsafe)]
@@ -43,9 +29,6 @@ mod test_support;
 #[cfg(test)]
 mod address_wiring_tests;
 
-/// What the core tests in `tests/main/from_core` reach inside this crate: its
-/// shared fixtures, and the internal readers and doors they observe the engine
-/// through.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     pub use crate::read::{produce_cairn_resource, read_cairn_resource};
@@ -175,10 +158,6 @@ pub(crate) use thread_seed::{
 pub(crate) use transcript::{era_source_digest, navigation_passage_event_id};
 pub use transcript::{transcript_prefix_before, EventItemBoundary};
 
-/// One job's transcript exactly as `.../chat/raw?format=json` serves it: every
-/// event reconstructed and passed through the quarantine gate. For offline
-/// verification against a database file (the archive offload's clone
-/// rehearsal), where there is no running app to read the resource from.
 pub async fn render_job_chat_raw_json(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,

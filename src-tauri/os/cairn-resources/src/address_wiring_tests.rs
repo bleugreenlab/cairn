@@ -1,7 +1,3 @@
-//! Each Record kind's read issues the key steps `cairn_db::storage::address_lookup`
-//! declares for it, so a handler cannot carry its own resolution statement past
-//! the gate that explains the declared ones.
-
 use std::sync::Arc;
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
@@ -82,10 +78,6 @@ fn request() -> McpCallbackRequest {
     }
 }
 
-/// The steps a read of `kind` must issue. A record kind issues its whole chain.
-/// A thread kind issues the project, then `path`: the resolver steps its home
-/// takes (a live row, or a miss on it then the alias, per segment) and the
-/// steps after the home this address takes, each one the kind declares.
 fn expected_steps(kind: ResourceKind, path: &[&'static KeyStep]) -> Vec<&'static str> {
     let lookup = lookup(kind);
     let steps: Vec<&'static KeyStep> = match lookup {
@@ -111,7 +103,6 @@ fn expected_steps(kind: ResourceKind, path: &[&'static KeyStep]) -> Vec<&'static
 #[tokio::test]
 async fn record_reads_issue_their_declared_key_steps() {
     let orch = seeded().await;
-    // (kind, address, the thread path after the project, text the read returns)
     type Case = (
         ResourceKind,
         &'static str,
@@ -212,8 +203,6 @@ async fn record_reads_issue_their_declared_key_steps() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 
-    // The worklist: Record and Thread kinds whose production read this test
-    // does not yet prove is wired to its declared steps.
     let uncovered: Vec<String> = ResourceKind::ALL
         .iter()
         .filter(|kind| {

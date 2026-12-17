@@ -1,5 +1,3 @@
-//! Shared support for URI resource readers.
-
 use cairn_core::internal::resource_support::affordance::{action_spec, filter_specs, link_specs};
 use cairn_core::internal::resource_support::node_owner::node_job_not_found_message;
 use cairn_core::internal::resource_support::query::find_query_value;
@@ -14,8 +12,6 @@ use cairn_uri::CairnResource;
 use cairn_uri::ResourceKind;
 use futures_util::future::BoxFuture;
 
-/// The coordinate a node-scoped address names
-/// (`cairn://p/PROJECT/NUMBER/EXEC/NODE/...`), as a read of it receives it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NodeCoordinate<'a> {
     pub(crate) project: &'a str,
@@ -38,7 +34,6 @@ pub(crate) struct ResourceJob {
     pub(super) completed_at: Option<i32>,
     pub(super) started_at: Option<i32>,
     pub(super) uri_segment: Option<String>,
-    /// Spawned by its parent's tool call rather than dispatched by a recipe.
     pub(super) delegated: bool,
 }
 
@@ -47,18 +42,11 @@ pub(super) struct ResourceArtifact {
     pub(super) data: String,
     pub(super) output_name: Option<String>,
     artifact_type: String,
-    /// When this version was last written, in epoch seconds.
     pub(super) updated_at: i64,
     pub(super) version: i64,
 }
 
 impl ResourceArtifact {
-    /// The canonical schema-named URI segment for this artifact: its resolved
-    /// output name (e.g. "create-pr", "plan"), falling back to the artifact
-    /// type when the output name is empty/absent. Both are written identically
-    /// at store time and `artifact_type` is NOT NULL, so this is essentially
-    /// always `Some` — the generic `/artifact` alias is never surfaced for a
-    /// stored artifact whose schema name is known (CAIRN-1219).
     pub(super) fn schema_name(&self) -> Option<&str> {
         self.output_name
             .as_deref()
@@ -68,10 +56,6 @@ impl ResourceArtifact {
     }
 }
 
-/// An action_run resolved by node segment — the action-node analogue of
-/// `ResourceJob`. A `pr` action node has no job; it is addressed by its stored
-/// `uri_segment`, while persisted PR ownership lives on the producing job and is
-/// reached from the action run through `parent_job_id` (CAIRN-1220).
 #[derive(Debug, Clone)]
 pub(super) struct ResourceActionRun {
     pub(super) id: String,
@@ -94,21 +78,9 @@ pub(super) fn storage_error(context: &str, error: DbError) -> String {
     format!("{context}: {error}")
 }
 
-/// Run `f` in one bounded pooled read, the way every resource reader reads.
-///
-/// `f` runs database statements and nothing else, and returns owned data:
-/// rendering, jj, git, the network, the content store, a lock, a wait, or a
-/// nested call on a `LocalDb` all happen after this returns, with no
-/// transaction open. A reader that needs more rows after that work opens a
-/// second `read_resource` rather than holding the first. That is the whole
-/// contract, and it is what lets the pool's read bound cut a read that parks:
-/// a parked out-of-pool transaction cannot be cut at all (the engine's
-/// interrupt is a no-op with no statement running), and on 10-29 one held
-/// every checkpoint off for 13 minutes, twice (cairn/5502).
-///
-/// A failure to read is `Database error: <error>`; `f`'s own `Err` passes
-/// through untouched. `#[track_caller]` so the gate names the reader that
-/// called this rather than this helper.
+// WHY: `f` runs statements only and returns owned data. The engine cannot
+// interrupt a transaction parked between statements, so work done inside `f`
+// escapes the pool's read bound and holds checkpoints off.
 #[track_caller]
 pub(crate) fn read_resource<'s, T: Send + 'static>(
     db: &'s LocalDb,
@@ -124,10 +96,6 @@ pub(crate) fn read_resource<'s, T: Send + 'static>(
     }
 }
 
-/// The one-glyph rendering of a node's run state, shared by every surface that
-/// draws one. An unrecognized status renders `?` rather than borrowing the glyph
-/// of a state it might not be in: a node whose status Cairn cannot name is not
-/// thereby pending.
 pub(super) fn job_status_icon(status: &str) -> &'static str {
     match status {
         "complete" => "✓",
@@ -220,22 +188,6 @@ pub(super) async fn visible_job_node_segment(
     job.id.clone()
 }
 
-/// Build a node/task artifact's affordance spec, deriving the `create` action's
-/// payload keys and example from the artifact's resolved JSON Schema. The static
-/// contract example uses generic placeholder keys (`{title, content}`) that don't
-/// match a custom artifact's real schema, so copying it bounces (CAIRN #170).
-/// Returns `None` when the schema has no usable top-level `properties`, leaving
-/// the caller to fall back to the contract-derived spec.
-///
-/// Schema-derived keys are exactly what a static per-kind table cannot describe,
-/// which is why the *spec* has to come from here and not just the rendered
-/// markdown: a consumer assembling a write from `ActionSpec.required` would
-/// otherwise be handed `{title, content}` for an artifact that declares neither.
-///
-/// `borrowed_from` names the declared output artifact whose schema an
-/// undeclared name borrows. The offer stays (writing a second name beside the
-/// output is a real capability), but its guidance says where the payload shape
-/// came from and that the write does not hand off the turn.
 pub(super) fn artifact_affordance_spec_with_schema(
     kind: ResourceKind,
     addressed_name: Option<&str>,
@@ -254,8 +206,6 @@ pub(super) fn artifact_affordance_spec_with_schema(
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
 
-    // Required keys first (declared order), then the remaining properties — so a
-    // copied example leads with what the schema demands.
     let mut ordered: Vec<&str> = Vec::new();
     for key in &required {
         if props.contains_key(*key) && !ordered.contains(key) {
@@ -285,8 +235,6 @@ pub(super) fn artifact_affordance_spec_with_schema(
         Some(name) => format!("cairn:~/{name}"),
         None => "cairn:~/<name>".to_string(),
     };
-    // Every artifact action targets the artifact being read, so the concrete
-    // binding is simply its own URI — no template to bind.
     let target_uri = current.map(|resource| resource.to_uri());
     let payload = schema_example_payload(props, &ordered);
     let create_label = contract
@@ -347,7 +295,6 @@ fn artifact_affordance_with_schema(
         .map(|spec| cairn_core::internal::resource_support::affordance::render_affordance(&spec))
 }
 
-/// Map a JSON Schema `type` to the `KeyType` label used in affordance key specs.
 fn schema_type_label(json_type: &str) -> &'static str {
     match json_type {
         "string" => KeyType::Str.as_str(),
@@ -359,8 +306,6 @@ fn schema_type_label(json_type: &str) -> &'static str {
     }
 }
 
-/// A type-appropriate placeholder value for a schema property in an example
-/// payload.
 fn schema_placeholder(json_type: Option<&str>) -> &'static str {
     match json_type {
         Some("number") | Some("integer") => "0",
@@ -371,8 +316,6 @@ fn schema_placeholder(json_type: Option<&str>) -> &'static str {
     }
 }
 
-/// Build a `{key:placeholder,...}` example payload from a schema's top-level
-/// properties, in the supplied key order.
 fn schema_example_payload(
     props: &serde_json::Map<String, serde_json::Value>,
     ordered: &[&str],
@@ -390,7 +333,6 @@ fn schema_example_payload(
     format!("{{{}}}", pairs.join(","))
 }
 
-/// Get todo progress string like "3/5 todos"
 pub(super) async fn get_todo_progress(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -422,7 +364,6 @@ pub(super) async fn find_job_by_id(
     resource_job_from_row(&rows.next().await.ok()??).ok()
 }
 
-/// The job a node coordinate names, in its own short read.
 #[track_caller]
 pub(crate) fn load_node_job<'s>(
     db: &'s LocalDb,
@@ -439,7 +380,6 @@ pub(crate) fn load_node_job<'s>(
     })
 }
 
-/// A task's parent job and the task's own job, in one short read.
 #[track_caller]
 pub(super) fn load_task_job<'s>(
     db: &'s LocalDb,
@@ -461,12 +401,6 @@ pub(super) fn load_task_job<'s>(
     })
 }
 
-/// The job a node coordinate names. Statements only, for use inside a read.
-///
-/// Owner-aware through `job_id_for_node_coordinate_conn`, so this resolves an
-/// execution node under an issue and a thread's session job through one call —
-/// and every collection built on it (tasks, questions, todos) works from a
-/// thread without knowing a thread exists.
 pub(crate) async fn find_node_job(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
@@ -474,14 +408,9 @@ pub(crate) async fn find_node_job(
     exec_seq: i32,
     node_name: &str,
 ) -> Result<ResourceJob, String> {
-    // A node coordinate names an issue, so an unknown project key or a
-    // nonexistent issue is reported as itself rather than collapsed into "node
-    // not found", which would be false for the first and misleading for the
-    // second. A thread coordinate names no issue and goes straight to the job.
     if let cairn_uri::NodeAddress::Node { .. } =
         cairn_uri::NodeAddress::new(number, exec_seq, node_name)
     {
-        // The issue's steps resolved once, then the execution and the node.
         let (_, issue_id) = resolve_issue_id(conn, project_key, number).await?;
         let job_id = match get_execution_id_for_seq(conn, &issue_id, exec_seq).await {
             Some(execution) => address_lookup::node_job_id(conn, &execution, node_name)
@@ -510,7 +439,6 @@ pub(crate) async fn find_node_job(
         .ok_or_else(|| node_job_not_found_message(project_key, number, exec_seq, node_name))
 }
 
-/// The bookmark a node's work lives on, or `None` when it has no branch yet.
 pub(crate) async fn node_branch(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -533,7 +461,6 @@ pub(crate) async fn node_branch(
         .filter(|value| !value.is_empty()))
 }
 
-/// A task's parent job and the task's own job. Statements only.
 pub(super) async fn find_task_job(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
@@ -542,10 +469,6 @@ pub(super) async fn find_task_job(
     node_name: &str,
     task_name: &str,
 ) -> Result<(ResourceJob, ResourceJob), String> {
-    // The parent resolves first so a thread with no session reports that rather
-    // than reporting a missing task; from there a task is a child job by segment
-    // whichever kind of parent owns it, one generation of its task path at a
-    // time. The parent returned is the owning node, whatever the depth.
     let parent_job = find_node_job(conn, project_key, number, exec_seq, node_name).await?;
     let mut generations = cairn_uri::task_path_segments(task_name);
     let first = generations.next().unwrap_or(task_name);
@@ -556,12 +479,6 @@ pub(super) async fn find_task_job(
     Ok((parent_job, task_job))
 }
 
-/// Whether a job has an artifact of its own.
-///
-/// Every artifact lookup here reads only the addressed job's rows. A child job
-/// (a delegated task, a call, a child workflow) owns its output at its own
-/// address; counting it toward the parent presents the child's output as the
-/// parent's work product.
 pub(super) async fn has_artifact_for_job(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -578,7 +495,6 @@ pub(super) async fn has_artifact_for_job(
     }
 }
 
-/// Check if a job has any terminals
 pub(super) async fn has_terminal_for_job(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -599,9 +515,6 @@ pub(super) async fn get_direct_artifact_for_job(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> Option<ResourceArtifact> {
-    // Most recently written name wins. `version` is per-name, so ordering by it
-    // would compare versions across unrelated output names; order by write
-    // recency (`created_at`, then `rowid` as the insertion-order tiebreaker).
     let head = cairn_db::storage::address_lookup::ARTIFACT_LATEST_FOR_JOB.sql;
     let sql = format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE id = ({head})");
     let mut rows = conn.query(sql.as_str(), (job_id,)).await.ok()?;
@@ -612,11 +525,6 @@ pub(super) async fn get_direct_artifact_for_job(
         .and_then(|row| resource_artifact_from_row(&row).ok())
 }
 
-/// Get the latest version of a specifically-named artifact on a job. Unlike
-/// [`get_direct_artifact_for_job`], this filters by `output_name`, so a named
-/// read (`.../{node}/plan`) returns that name's own version chain rather than
-/// whichever name was written most recently. Only the job's own rows count
-/// (see [`has_artifact_for_job`]).
 pub(super) async fn get_named_artifact_for_job(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -635,10 +543,6 @@ pub(super) async fn get_named_artifact_for_job(
         .and_then(|row| resource_artifact_from_row(&row).ok())
 }
 
-/// List the latest version of every distinct named artifact a job has produced,
-/// ordered by name. Each `output_name` chain contributes exactly one row (its
-/// highest version). A single-artifact node yields exactly one entry — the same
-/// artifact [`get_direct_artifact_for_job`] would surface.
 pub(super) async fn list_named_artifacts_for_job(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -686,7 +590,6 @@ async fn find_task_by_name(
     }
 }
 
-/// Get the execution_id for a given exec_seq (1-based index stored in seq column)
 async fn get_execution_id_for_seq(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -704,9 +607,6 @@ pub(super) async fn find_job_by_node_name(
     node_name: &str,
     exec_seq: i32,
 ) -> Option<ResourceJob> {
-    // A workflow is a child job (for the delegation tree) yet is addressable as
-    // a node by its segment, so its `cairn:~/calls` and child-call `?wait` URIs
-    // resolve; the node step's key covers both.
     let exec_id = get_execution_id_for_seq(conn, issue_id, exec_seq).await?;
     let job_id = address_lookup::node_job_id(conn, &exec_id, node_name)
         .await
@@ -715,11 +615,6 @@ pub(super) async fn find_job_by_node_name(
     find_job_by_id(conn, &job_id).await
 }
 
-/// Resolve a top-level action_run by its stored `uri_segment` within an
-/// execution — the action-node analogue of `find_job_by_node_name`. Keys on the
-/// same `(executions.seq, uri_segment)` pair via the shared
-/// `get_execution_id_for_seq`, so action nodes resolve through the exact key the
-/// node-tree emits and `blocked_node_artifact_uri` uses (CAIRN-1222).
 pub(super) async fn find_action_run_by_node_name(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -751,11 +646,6 @@ pub(super) async fn find_action_run_by_node_name(
     })
 }
 
-/// Resolve a node segment to its owner id: a job id when an agent node matches,
-/// else an action_run id when an action node matches, else a "node not found"
-/// error. For PR actions this id is a lookup handle; the durable PR owner is the
-/// producing job stored in `merge_requests.job_id`, resolved through
-/// `action_runs.parent_job_id`.
 pub(crate) async fn resolve_node_owner_id(
     db: &LocalDb,
     project_key: &str,
@@ -835,9 +725,6 @@ mod tests {
         resolve_home_relative_against, resolve_home_suffix,
     };
 
-    /// The gate names the resource reader that opened the read, so a drain
-    /// report or a held-too-long warning points at the reader rather than at
-    /// this shared helper.
     #[tokio::test]
     async fn read_resource_is_attributed_to_its_caller() {
         let db = cairn_core_base::storage::migrated_test_db("read-resource-caller.db").await;
@@ -858,7 +745,6 @@ mod tests {
         );
     }
 
-    /// The node and task loaders return owned jobs and hold nothing after.
     #[tokio::test]
     async fn job_loaders_return_with_no_connection_live() {
         let db = cairn_core_base::storage::migrated_test_db("job-loaders-release.db").await;
@@ -888,11 +774,6 @@ mod tests {
         }
     }
 
-    /// `cairn:~/attachments` names the CONVERSATION's attachments, not the
-    /// node's: an attachment is anchored where the chat lives. Appending the
-    /// suffix to the home URI the generic rule produces would build a
-    /// node-scoped address that names nothing, and a URI that names nothing
-    /// reads as an empty collection rather than as an error.
     #[test]
     fn attachments_resolve_against_the_homes_conversation_anchor() {
         for (home, expected) in [
@@ -981,11 +862,6 @@ mod tests {
 
     #[test]
     fn a_schema_aware_artifact_points_at_its_own_full_block() {
-        // A schema-derived artifact block carries the generic artifact title
-        // but a schema-specific create payload. Pointing it at
-        // `help?kind=node-artifact` (the static block) would teach the generic
-        // `{title, content}` payload and reintroduce CAIRN #170, so it points
-        // at its own address, which re-renders the schema block.
         let schema = serde_json::json!({
             "type": "object",
             "required": ["title"],
@@ -1009,7 +885,6 @@ mod tests {
             Some("\u{2014} ref: cairn://p/cairn/42/1/builder/board?affordance=full")
         );
 
-        // The static contract block for the same kind is the help page's.
         let static_spec =
             affordance_spec_for_kind(ResourceKind::NodeArtifact, None).expect("a contract");
         let static_affordance = affordance_from_spec(static_spec, address);
@@ -1022,7 +897,6 @@ mod tests {
             Some("\u{2014} ref: cairn://help?kind=node-artifact")
         );
 
-        // A reader that asked for the block whole never gets the pointer.
         let requested = cairn_common::read::Affordance {
             full_requested: true,
             ..static_affordance
@@ -1032,11 +906,6 @@ mod tests {
 
     #[test]
     fn artifact_affordance_uses_schema_keys_not_generic_example() {
-        // The coordinator board's custom schema: required `title`, plus `scratch`
-        // and `action_items`. The generic contract example (`{title, content}`)
-        // documents a `content` key the board never declares, so copying it
-        // bounced (CAIRN #170). The schema-aware block must instead lead with the
-        // board's own keys.
         let schema = serde_json::json!({
             "type": "object",
             "required": ["title"],
@@ -1054,13 +923,9 @@ mod tests {
         )
         .expect("a schema with properties yields a block");
 
-        // The example addresses the artifact by its real name and lists the
-        // required key in the head.
         assert!(block.contains("target:\"cairn:~/board\""));
         assert!(block.contains("required `title(str)`"));
 
-        // Scope the key checks to the `create` example's payload (the `patch`
-        // example legitimately mentions operation keys like `content`).
         let payload = block
             .split_once("mode:\"create\",payload:{")
             .and_then(|(_, rest)| rest.split_once('}'))
@@ -1083,8 +948,6 @@ mod tests {
 
     #[test]
     fn artifact_affordance_falls_back_without_properties() {
-        // A schema with no usable `properties` yields `None`, so the read path
-        // falls back to the static contract affordance.
         let schema = serde_json::json!({ "type": "object" });
         assert!(artifact_affordance_with_schema(
             ResourceKind::NodeArtifact,
@@ -1097,9 +960,6 @@ mod tests {
 
     #[test]
     fn undeclared_artifact_offer_names_the_schema_it_borrows() {
-        // An undeclared name keeps its copy-ready create offer (writing a
-        // second name beside the output is a designed capability), but the
-        // offer says whose schema it carries and that it does not hand off.
         let schema = serde_json::json!({
             "type": "object",
             "required": ["title"],

@@ -1,8 +1,3 @@
-//! URI resource readers.
-//!
-//! Provides read support for `cairn://*` URIs. Transport protocols should
-//! decode their own payloads and delegate here.
-
 use super::check_results::read_project_check_results;
 use super::common::reject_query_params;
 use super::diff::read_node_diff;
@@ -65,10 +60,6 @@ use cairn_platform::stack::off_frame;
 use cairn_uri::{parse_uri, CairnResource};
 use std::path::Path;
 
-/// The query keys an executors read accepts beside `format`, and whether it
-/// asked for the typed JSON projection (`format=json`) rather than Markdown.
-/// A refused key is named in the `Unsupported query parameter` form the read
-/// batch recognises, so it is stripped and reported rather than failing the read.
 fn executors_format(params: &[QueryParam], resource: &str, keys: &[&str]) -> Result<bool, String> {
     if let Some(param) = params
         .iter()
@@ -88,7 +79,6 @@ fn executors_format(params: &[QueryParam], resource: &str, keys: &[&str]) -> Res
     }
 }
 
-// Read repository declarations from the runner store, never an executor checkout.
 async fn executor_rust_pins(
     orch: &Orchestrator,
     executor: &cairn_common::executor_protocol::ExecutorInspection,
@@ -187,20 +177,6 @@ fn parse_repository_rust_channel(bytes: &[u8]) -> Result<Option<String>, String>
     }
 }
 
-// ============================================================================
-// Router
-// ============================================================================
-
-/// How long one agent-written SQL read (`cairn://db?sql=`, a thread database's
-/// `?sql=`, a wake condition) may run, in place of the ten-minute
-/// [`cairn_core_base::storage::READ_STATEMENT_BOUND`] the product's own reads keep.
-///
-/// The product's statements are planned and pinned; an agent's ad hoc
-/// grouping over a multi-million-row table is neither, and while it steps it
-/// holds a snapshot of the live database: every later row version stays in
-/// memory and the periodic fold waits on it. A minute is past every
-/// `?sql=` read production has logged that finished on its own, and far short
-/// of the folds that failed waiting on one.
 pub(crate) const DB_SQL_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) async fn run_condition_sql(
@@ -268,15 +244,11 @@ enum DbSqlFormat {
 struct DbSqlProjection {
     sql: String,
     offset: usize,
-    /// `None`: every row past `offset`.
     limit: Option<usize>,
     format: DbSqlFormat,
-    /// Whose read this is, which decides how much of a blob a cell shows.
     limits: ReadLimits,
 }
 
-/// The bare `cairn://db` case, which every production caller reaches through
-/// [`parse_db_sql_projection_with`]; only the tests still want the short form.
 #[cfg(test)]
 fn parse_db_sql_projection(
     params: &[QueryParam],
@@ -285,9 +257,6 @@ fn parse_db_sql_projection(
     parse_db_sql_projection_with(params, &[], "cairn://db", limits)
 }
 
-/// Shared parser for the `cairn://db` / `cairn://dev/db` SQL projections.
-/// `allowed_extra` names resource-specific params beyond `sql`/`offset`/`limit`
-/// (the dev/db `at` selector); `resource` labels error messages.
 fn parse_db_sql_projection_with(
     params: &[QueryParam],
     allowed_extra: &[&str],
@@ -438,9 +407,6 @@ async fn produce_schema_overview(
     }
 }
 
-/// A database's overview or a read-only SQL read. `writable` is whether the
-/// store takes row writes at all (a thread's own does; the application
-/// database never does), which the overview's JSON document reports.
 async fn produce_sql_resource(
     db: &LocalDb,
     params: &[QueryParam],
@@ -463,9 +429,6 @@ async fn produce_sql_resource(
     ) {
         if let Some(decoded) = sql_policy::url_decoded_sql(raw_sql) {
             let decoded_params = with_query_value(params, "sql", &decoded);
-            // The decoding replaces the raw failure when it ran: it either
-            // answered, or was stopped by its bound or by maintenance, which
-            // says more than the raw text's parse error.
             let decoded_outcome =
                 attempt_sql_read(db, &decoded_params, resource, read, limits).await;
             if matches!(
@@ -549,9 +512,6 @@ async fn produce_sql_resource(
     }
 }
 
-/// The lines a completed SQL reply carries under its header: that a fold
-/// interrupted it and it ran again, and, for a read that took as long as a
-/// fold's whole drain, that it held the fold up and what would be cheaper.
 async fn sql_read_notes(
     db: &LocalDb,
     projection: &DbSqlProjection,
@@ -584,11 +544,8 @@ async fn sql_read_notes(
     notes
 }
 
-/// How long the `EXPLAIN QUERY PLAN` behind a slow read's hint may take. It
-/// prepares the statement and runs nothing of it.
 const QUERY_PLAN_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The detail lines of `sql`'s query plan, or `None` when it cannot be read.
 async fn query_plan(db: &LocalDb, sql: &str) -> Option<Vec<String>> {
     let statement = format!(
         "EXPLAIN QUERY PLAN {}",
@@ -620,10 +577,6 @@ async fn query_plan(db: &LocalDb, sql: &str) -> Option<Vec<String>> {
     .map(|read| read.value)
 }
 
-/// The cheaper form of a slow SQL read, the first that applies: the overview
-/// for a bare count, a `LIMIT` for a statement whose every row was stepped to
-/// count a total the reply did not show, and an indexed filter for one whose
-/// `plan` (its `EXPLAIN QUERY PLAN` details, when read) scans a table.
 fn slow_read_hint(
     sql: &str,
     shown: usize,
@@ -668,24 +621,16 @@ use cairn_core::internal::resource_support::sql_policy;
 
 pub(crate) mod typed_sql;
 
-/// Why one SQL read produced no page.
 enum SqlReadFailure {
-    /// The request was refused before it ran: a bad parameter, or a statement
-    /// the read-only policy does not admit.
     Refused(String),
-    /// The statement ran past its bound and was cut.
     Cut {
         bound: std::time::Duration,
         elapsed: std::time::Duration,
     },
-    /// The database refused or failed the statement.
     Failed {
         error: cairn_core_base::storage::DbError,
-        /// How long it ran before failing.
         elapsed: std::time::Duration,
     },
-    /// Database maintenance kept the read from finishing: a fold interrupted
-    /// it and its one retry, or the gate stayed shut past the wait for it.
     InterruptedForMaintenance {
         elapsed: std::time::Duration,
         attempts: usize,
@@ -693,7 +638,6 @@ enum SqlReadFailure {
     },
 }
 
-/// Parse `params` into a projection and run it.
 async fn attempt_sql_read(
     db: &LocalDb,
     params: &[QueryParam],
@@ -726,7 +670,6 @@ async fn attempt_sql_read(
     }
 }
 
-/// `params` with `key`'s value replaced by `value`.
 fn with_query_value(params: &[QueryParam], key: &str, value: &str) -> Vec<QueryParam> {
     params
         .iter()
@@ -741,17 +684,10 @@ fn with_query_value(params: &[QueryParam], key: &str, value: &str) -> Vec<QueryP
         .collect()
 }
 
-/// Whether a database read asked for `format=json`.
 fn wants_json(params: &[QueryParam]) -> bool {
     find_query_value(params, "format") == Some("json")
 }
 
-/// A database read's failure as its reader parses it: under `format=json`
-/// one `{"type":"error","error":...}` line, so a JSON-lines reader that skips
-/// what it cannot parse still sees the failure rather than zero rows; the
-/// sentence otherwise. An unsupported-parameter refusal stays a sentence
-/// whatever the format: the read batch recognizes it by that text, sets the
-/// key aside and reads again, so it is never the reply a reader gets.
 fn sql_read_failure(
     message: String,
     json: bool,
@@ -765,9 +701,6 @@ fn sql_read_failure(
     RenderedResource::failed(content, affordance)
 }
 
-/// What a reader gets when its SQL ran past its bound: what happened, why the
-/// bound exists, which statement it was, and the cheaper reads that answer
-/// the usual questions.
 fn sql_read_bound_refusal(
     resource: &str,
     sql: &str,
@@ -792,10 +725,6 @@ fn sql_read_bound_refusal(
     )
 }
 
-/// The bounded read an agent's `?sql=` runs as, naming the requesting run's
-/// home (or its run id, when that does not resolve) for the cut and the gate
-/// watch. The lookup is made only when there is SQL to run, so an overview
-/// read costs nothing extra.
 pub(crate) async fn agent_sql_read(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -835,9 +764,6 @@ async fn produce_db_sql_resource(
     .await
 }
 
-/// Resolve a thread by name and open its existing database. `Ok(None)` when the
-/// thread has never written its database; `Err` carries a reader-facing reason
-/// (the thread is unknown, or the store failed to open).
 pub(crate) async fn open_thread_store(
     orch: &Orchestrator,
     project: &str,
@@ -978,8 +904,6 @@ async fn thread_db_grant_documents(
         for grant in grants {
             let mut tables = Vec::with_capacity(grant.tables.len());
             for table in &grant.tables {
-                // Inspect the catalog, not the granted table: a dropped table
-                // remains visible as missing without making the overview fail.
                 let mut rows = conn.query(
                     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
                     (table.clone(),),
@@ -1010,7 +934,6 @@ async fn thread_db_grant_documents(
     })}).await
 }
 
-/// Render the canonical generated SQL source for a thread's existing database.
 async fn produce_thread_db_schema_resource(
     orch: &Orchestrator,
     project: &str,
@@ -1036,10 +959,6 @@ async fn produce_thread_db_schema_resource(
     }
 }
 
-/// A table or row under either database root, through the shared row engine.
-/// The application database is read-only; a thread's database is writable by
-/// its owner, which the write path enforces, so its affordance advertises the
-/// structured writes to every reader.
 async fn produce_db_rows_resource(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -1082,11 +1001,6 @@ async fn produce_db_rows_resource(
     }
 }
 
-/// `cairn://dev/db` — relay a read-only SQL projection to a running
-/// `dev:instance`. With no `sql`, list registered instances; otherwise resolve
-/// the selected instance and query its own `cairn://db` over its callback
-/// server, returning the cleaned row body. The instance re-validates the
-/// read-only statement policy on its side.
 async fn produce_dev_db_sql_resource(
     params: &[QueryParam],
     affordance: Option<Affordance>,
@@ -1131,8 +1045,6 @@ async fn produce_dev_db_sql_resource(
     }
 }
 
-/// `cairn://dev` — the process-introspection collection entrypoint: list running
-/// dev instances and the available sub-tools (db, pid).
 async fn produce_dev_collection_resource(affordance: Option<Affordance>) -> RenderedResource {
     RenderedResource::line(
         BodyFormat::Markdown,
@@ -1143,9 +1055,6 @@ async fn produce_dev_collection_resource(affordance: Option<Affordance>) -> Rend
     )
 }
 
-/// `cairn://dev/pid` — report the OS process id(s) of running dev instance(s).
-/// Each instance reports its own `std::process::id()` over its MCP callback
-/// server. `?at=` selects one; otherwise every running instance is listed.
 async fn produce_dev_pid_resource(
     params: &[QueryParam],
     affordance: Option<Affordance>,
@@ -1156,10 +1065,6 @@ async fn produce_dev_pid_resource(
     }
 }
 
-/// One windowed SQL result. Both formats are line-framed: `prelude_lines`
-/// leading lines of metadata (the TSV column row, or the JSON `columns` line),
-/// then exactly one line per row — TSV escapes newlines inside values — so a
-/// budget cut on a line boundary can be translated back into a row count.
 struct SqlPage {
     body: String,
     shown: usize,
@@ -1307,12 +1212,8 @@ fn grep_family_keys() -> Vec<&'static str> {
         .collect()
 }
 
-/// A render limit large enough to materialize the entire filtered set of a
-/// record collection (`/issues`, `/messages`) under grep, replacing the default
-/// SQL/cursor page so grep composes over every matching record.
 const GREP_RECORD_RENDER_LIMIT: usize = 1_000_000;
 
-/// Drop `keys` from `params`, preserving order and any other params.
 fn strip_params(params: &[QueryParam], keys: &[&str]) -> Vec<QueryParam> {
     params
         .iter()
@@ -1321,9 +1222,6 @@ fn strip_params(params: &[QueryParam], keys: &[&str]) -> Vec<QueryParam> {
         .collect()
 }
 
-/// Read a Cairn URI resource, flattening the structured producer back to a
-/// String: content, then the affordance block separated by a blank line. The
-/// non-batch callers (archival, grep adapters) consume this flattened form.
 pub async fn read_cairn_resource(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1338,19 +1236,12 @@ pub async fn read_cairn_resource(
     }
 }
 
-/// The resource a read's query-free identity names, resolved against its
-/// requester.
 struct ReadTarget {
-    /// The canonical identity read.
     identity: String,
-    /// The current address of a thread the identity named by a retired path.
     migrated_annotation: Option<String>,
     resource: CairnResource,
 }
 
-/// Resolve `identity` as every read of it is resolved: home- and
-/// project-relative forms against the requester, a migrated thread path to
-/// its thread, and a thread descendant to the node resource it is.
 async fn resolve_read_target(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1375,13 +1266,6 @@ async fn resolve_read_target(
         cairn_mcp::handlers::resources::unparsed_uri_refusal(&identity, &refusal)
     })?;
 
-    // A thread descendant IS a node-family resource. Normalizing here — before
-    // the affordance block is computed and before dispatch — is what makes every
-    // node renderer, contract entry, and affordance block apply to a thread
-    // unchanged, instead of the thread read path reimplementing each one and
-    // drifting from the write path's copy. This is the same call the write
-    // dispatcher makes, so the two can no longer disagree about what a thread
-    // sub-path means.
     let resource = cairn_uri::delegate_thread_descendant(resource)?;
     Ok(ReadTarget {
         identity,
@@ -1390,20 +1274,13 @@ async fn resolve_read_target(
     })
 }
 
-/// Resolve a `cairn://` resource into a [`RenderedResource`]: separated content
-/// and affordance with natural-unit metadata. Owns all universal query handling;
-/// `offset`/`limit` are consumed here so the per-resource renderers only ever
-/// see their own projections, and every `Line`-unit resource is windowed by the
-/// shared view layer (fixing the `chat?limit=N` unsupported-param regression).
 pub async fn produce_cairn_resource(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     uri: &str,
 ) -> RenderedResource {
-    // The MCP gateway family carries an external resource URI tail that may
-    // itself contain '?'; route it before split_target_query, which would
-    // otherwise steal that query as Cairn params. The family has no Cairn-side
-    // projections, so the whole tail belongs to the external resource.
+    // WHY: an MCP gateway tail may carry its own '?' query, which
+    // split_target_query would otherwise take as Cairn params.
     if let Some(CairnResource::Mcp { server, resource }) = parse_uri(uri) {
         let address = CairnResource::Mcp {
             server: server.clone(),
@@ -1450,12 +1327,6 @@ pub async fn produce_cairn_resource(
         );
     }
 
-    // `?wait` on a call/task-artifact URI: block until the delegated run behind
-    // it is terminal, then return the raw artifact JSON (or a pending/failed
-    // sentinel). No affordance — the harness (`@cairn/harness`) parses the body
-    // directly. Scoped to task-artifact URIs; every other resource rejects the
-    // `wait` param as unsupported. Intercepted here, before affordance/grep, so
-    // the body stays clean for machine parsing.
     if let CairnResource::TaskArtifact {
         project,
         number,
@@ -1480,8 +1351,6 @@ pub async fn produce_cairn_resource(
             };
         }
     }
-    // `?wait` on a question: block until it is answered or withdrawn, then
-    // return its state as one line of JSON (the harness `ask()` parses it).
     if let Some(question) = resource.as_question() {
         if find_query_value(&split.params, "wait").is_some() {
             let routed = orch.db.for_project(question.project).await;
@@ -1514,20 +1383,9 @@ pub async fn produce_cairn_resource(
             | CairnResource::ProjectRequest { .. }
             | CairnResource::Request { .. }
     ) && find_query_value(&split.params, "format") == Some("json");
-    // A raw artifact read returns the stored JSON and nothing else, so a caller
-    // can parse the read result directly: guidance belongs in the Markdown
-    // affordance, not appended to a machine channel.
     let mut affordance = if raw_artifact {
         None
     } else {
-        // Node/task artifacts derive their affordance example from the schema the
-        // addressed name actually validates against, so a copied example is a
-        // valid write even for a custom schema (CAIRN #170). Fall back to the
-        // static contract block when no schema resolves.
-        //
-        // A thread session keeps no artifacts and refuses every write to one, so
-        // its artifact addresses keep their filters (`format=json` still reads
-        // the stored history) and offer no write.
         let thread_session_artifact = matches!(
             &resource,
             CairnResource::NodeArtifact { number, exec_seq, node_id, .. }
@@ -1579,10 +1437,6 @@ pub async fn produce_cairn_resource(
             }
             _ => None,
         };
-        // One source for both projections: the rendered markdown is the spec
-        // rendered, so a schema-derived artifact and a contract-derived resource
-        // cannot advertise different things to a reader and to a client that
-        // builds writes from the structure.
         let mut spec =
             schema_spec.or_else(|| affordance_spec_for_kind(resource.kind(), Some(&resource)));
         if thread_session_artifact {
@@ -1590,9 +1444,6 @@ pub async fn produce_cairn_resource(
                 spec.actions.clear();
             }
         }
-        // A thread session's check request has no head of its own to fall
-        // back on, so the revision its filing refuses to go without is offered
-        // as required, not optional.
         if matches!(
             &resource,
             CairnResource::NodeChecks { number, exec_seq, node_id, .. }
@@ -1607,8 +1458,6 @@ pub async fn produce_cairn_resource(
                 }
             }
         }
-        // Who may take a tenet's proposer-only actions is a fact about the
-        // row; the read batch judges its reader against it.
         if let (Some(spec), CairnResource::ProjectTenet { project, key }) =
             (spec.as_mut(), &resource)
         {
@@ -1617,23 +1466,14 @@ pub async fn produce_cairn_resource(
         spec.map(|spec| affordance_from_spec(spec, &identity))
     };
 
-    // A record pager's `offset=-N` is the last N records. It becomes the
-    // forward page it names here, once, so no renderer sees a negative offset
-    // and grep, the window, and the continuation footer all see a plain page.
     match resolve_record_tail(orch, request, &resource, &split.params).await {
         Ok(Some(params)) => split.params = params,
         Ok(None) => {}
         Err(refusal) => return RenderedResource::failed(refusal, affordance),
     }
 
-    // Fallible materialized reads run before the grep and window projections
-    // split, so an error remains a failed read under either projection.
-    // A search pages its own records (hits or rows); without grep the view
-    // continues that page, and under grep it is the body grep searches.
     let mut search_page = None;
     let materialized_body = match &resource {
-        // `offset` and `limit` choose the search's page; the rest of the grep
-        // family is the view's.
         CairnResource::SearchWeb
         | CairnResource::ProjectSearch { .. }
         | CairnResource::WorkspaceSearch
@@ -1657,8 +1497,6 @@ pub async fn produce_cairn_resource(
                 Err(error) => Some(Err(error)),
             }
         }
-        // A kept search and its listings page their own records, as a
-        // search does.
         CairnResource::StoredSearch { .. }
         | CairnResource::Searches
         | CairnResource::NodeSearches { .. } => {
@@ -1713,8 +1551,6 @@ pub async fn produce_cairn_resource(
         None => None,
     };
 
-    // An image address is an immutable native block. It supports no text
-    // projections, workspace paths, or leases.
     if let CairnResource::ProjectImage { project, reference } = &resource {
         if let Some(error) = reject_query_params("project image", &split.params) {
             return RenderedResource::failed(error, affordance);
@@ -1731,11 +1567,6 @@ pub async fn produce_cairn_resource(
         };
     }
 
-    // An attachment routes on the media type measured from its own bytes. Only
-    // the image route is a native block; every other route is text, and falls
-    // through so the universal offset/limit/grep window applies to it exactly as
-    // it does to a file read. The record already knows its type, so deciding
-    // here costs a row rather than the object.
     if let CairnResource::ProjectAttachment { project, reference } = &resource {
         let (db, project_id) = match authorized_attachment_db(orch, request, project).await {
             Ok(resolved) => resolved,
@@ -1758,9 +1589,6 @@ pub async fn produce_cairn_resource(
                     Err(error) => RenderedResource::failed(error.to_string(), affordance),
                 };
             }
-            // Not yet measured: a hash permalink, or a row carried over from
-            // `image_refs`. Measuring needs the bytes, and the fetch backfills
-            // what it measured, so this costs one extra read once per row.
             Ok(None) => {
                 match cairn_core_base::attachments::fetch_attachment(
                     &db,
@@ -1781,9 +1609,6 @@ pub async fn produce_cairn_resource(
         }
     }
 
-    // Execution output owns its query: the capture is the whole body, so the
-    // universal window and grep project captured text alone while state rides
-    // above it as notes, and `format=json` is one unwindowed object.
     if let CairnResource::ExecutionOutput { owner } = &resource {
         let mut view_keys = grep_family_keys();
         view_keys.push("char_offset");
@@ -1802,26 +1627,17 @@ pub async fn produce_cairn_resource(
         .await;
     }
 
-    // Universal view-window params, consumed centrally.
     let view_offset = find_query_value(&split.params, "offset").and_then(|v| v.parse::<i64>().ok());
     let view_limit = find_query_value(&split.params, "limit").and_then(|v| v.parse::<usize>().ok());
     let view_char_offset =
         find_query_value(&split.params, "char_offset").and_then(|v| v.parse::<usize>().ok());
 
-    // Universal grep: when `grep` is present this is a view projection over the
-    // resource's produced text, not a per-resource feature. Render the full
-    // (pushdown-filtered) body, then run the same in-memory grep the file path
-    // uses, emitting the identical line-number-prefixed contract. `/changed`
-    // keeps `glob` as its own pushdown (consumed before grep); every other
-    // materialized body rejects `glob`/`type`.
     let allow_glob = matches!(
         resource,
         CairnResource::Changed { .. }
             | CairnResource::NodeDiff { .. }
             | CairnResource::ProjectVcsDiff { .. }
     );
-    // A renderer that pages its own records keeps `offset`/`limit` under grep:
-    // they choose the page grep searches, and only `head_limit` caps matches.
     let renderer_pages = !grep_offset_is_line_window(resource.kind());
     match cairn_mcp::handlers::search::body_grep_payload_with(
         &split.params,
@@ -1831,10 +1647,6 @@ pub async fn produce_cairn_resource(
         Err(error) => return RenderedResource::failed(error, affordance),
         Ok(Some(payload)) => {
             let payload = payload.for_reader(request);
-            // Record collections page by SQL/cursor; under grep the entire
-            // filtered set must be rendered before grep, so force an unbounded
-            // limit in place of the default page, unless the caller paged the
-            // collection itself.
             let record_collection = matches!(
                 resource,
                 CairnResource::ProjectIssues { .. }
@@ -1851,8 +1663,6 @@ pub async fn produce_cairn_resource(
                 .filter(|key| !renderer_pages || !matches!(*key, "offset" | "limit"))
                 .collect();
             let mut body_params = strip_params(&split.params, &grep_keys);
-            // A model's grep keeps the large finite page it always had; code
-            // names no limit at all and the renderer takes every record.
             if record_collection
                 && !caller_pages
                 && ReadLimits::for_request(request) == ReadLimits::Paged
@@ -1862,8 +1672,6 @@ pub async fn produce_cairn_resource(
                     value: GREP_RECORD_RENDER_LIMIT.to_string(),
                 });
             }
-            // A log grep streams the window's scrubbed entries; a day's log is
-            // too large to render as one body first.
             if let Some(found) = off_frame(|| {
                 super::logs::grep_logs(orch, request, &resource, &split.params, &payload)
             })
@@ -1879,15 +1687,12 @@ pub async fn produce_cairn_resource(
             {
                 return match found {
                     Ok(window) => RenderedResource::grep(window, affordance),
-                    // A transcript that did not load is not a zero-match.
                     Err(error) => RenderedResource::failed(error, affordance),
                 };
             }
             let rendered_body = if let CairnResource::ProjectIssues { project } = &resource {
                 let issues_db = orch.db.for_project(project).await;
                 let issues_db = &*issues_db;
-                // grep searches every issue the filters match, unless the
-                // caller paged the collection itself.
                 let limits = if caller_pages {
                     ReadLimits::for_request(request)
                 } else {
@@ -1911,12 +1716,8 @@ pub async fn produce_cairn_resource(
                 match cairn_mcp::handlers::search::grep_materialized_body(&rendered_body, &payload)
                 {
                     Ok(result) => result,
-                    // A failed search is not a grep result: rendering it as one
-                    // would head an error with a match count.
                     Err(error) => return RenderedResource::failed(error, affordance),
                 };
-            // An index that names other resources says where a miss belongs;
-            // the counts stay the zero the search found.
             if window.total_units == 0 && matches!(resource, CairnResource::Models) {
                 window.body.push('\n');
                 window
@@ -1986,10 +1787,6 @@ pub async fn produce_cairn_resource(
         return produce_dev_pid_resource(&split.params, affordance).await;
     }
 
-    // Browser screenshot: a host-native capture returned as an image block rather
-    // than text. Intercept before the text body path (other browser reads are
-    // line-unit text). Only `?screenshot` diverts here; content reads fall
-    // through to the normal text renderer below.
     if matches!(
         resource,
         CairnResource::NodeBrowser { .. }
@@ -2010,14 +1807,11 @@ pub async fn produce_cairn_resource(
                 }
                 return rendered;
             }
-            // Content/console/network reads are line-unit text; fall through.
             Ok(_) => {}
             Err(error) => return RenderedResource::failed(error, affordance),
         }
     }
 
-    // `/issues`: unit = issue. limit/offset push down to SQL; the header reports
-    // a truthful total from a COUNT over the same filters.
     if let CairnResource::ProjectIssues { project } = &resource {
         let issues_db = orch.db.for_project(project).await;
         let issues_db = &*issues_db;
@@ -2085,9 +1879,6 @@ pub async fn produce_cairn_resource(
         );
     }
 
-    // Resources whose renderer owns its own params (search/grep projections):
-    // keep every param except `offset` (which the view applies as a line
-    // window), and never re-window by `limit`.
     let renderer_owns_params = matches!(
         resource,
         CairnResource::Changed { .. }
@@ -2097,11 +1888,6 @@ pub async fn produce_cairn_resource(
             | CairnResource::ProjectMetric { .. }
     );
 
-    // Browser ?console/?network/?interactive reads consume `limit` as a
-    // page-side buffer/element cap inside the producer (the bridge request),
-    // not just as a view line window. Keep `limit` in their body params (strip
-    // only `offset`) so the cap actually reaches the producer; the view still
-    // applies `view_limit` to the rendered window below.
     let is_browser_resource = matches!(
         resource,
         CairnResource::NodeBrowser { .. }
@@ -2109,9 +1895,6 @@ pub async fn produce_cairn_resource(
             | CairnResource::ProjectBrowser { .. }
     );
 
-    // A renderer that pages its own records receives both keys and returns a
-    // page the view continues in records, so a budget cut can never resume a
-    // line count's worth of records further on.
     if let Some(page) = search_page {
         return RenderedResource::record(BodyFormat::Markdown, page, affordance);
     }
@@ -2145,9 +1928,6 @@ pub async fn produce_cairn_resource(
         }
     }
 
-    // `char_offset` is a view key like `offset`: the renderer names it in a
-    // continuation that resumes inside one overlong line of the rendered body,
-    // so the view applies it below and no producer ever sees it.
     let body_params = if renderer_owns_params || is_browser_resource {
         strip_params(&split.params, &["offset", "char_offset"])
     } else {
@@ -2192,8 +1972,6 @@ pub async fn produce_cairn_resource(
     )
 }
 
-/// The universal grep or line window over a body the producer materialized in
-/// full, where `offset`/`limit` always count lines.
 fn window_captured_text(
     request: &McpCallbackRequest,
     params: &[QueryParam],
@@ -2227,7 +2005,6 @@ fn window_captured_text(
     ))
 }
 
-/// Lines [`with_migrated_annotation`] puts ahead of a body.
 const MIGRATED_ANNOTATION_LINES: usize = 2;
 
 fn with_migrated_annotation(canonical: &str, content: &str) -> String {
@@ -2236,13 +2013,6 @@ fn with_migrated_annotation(canonical: &str, content: &str) -> String {
     )
 }
 
-/// The forward page a record pager's `offset=-N` names, as the read's params
-/// with `offset` and `limit` replaced; `None` when the read is not a tail.
-///
-/// The tail is counted from the resource's own total, learned by asking its
-/// producer for a one-record page under the same filters, so every pager that
-/// can count tails the same way and none implements it. A pager that cannot
-/// count is refused with the spelling that reaches the same records.
 async fn resolve_record_tail(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -2305,8 +2075,6 @@ async fn resolve_record_tail(
                 ReadLimits::Whole,
             )
             .await;
-            // A table's rows are always counted, so no total is the read's
-            // own failure, which says more than a tail refusal would.
             match rows.total_units {
                 Some(total) => (Some(total), "rows"),
                 None => return Err(rows.content),
@@ -2348,8 +2116,6 @@ async fn resolve_record_tail(
     Ok(Some(resolved))
 }
 
-/// Whether a record pager that cannot count lists its newest record first,
-/// so its first page is already the tail a caller asking for one wants.
 fn newest_first(resource: &CairnResource) -> bool {
     matches!(
         resource,
@@ -2364,10 +2130,6 @@ fn newest_first(resource: &CairnResource) -> bool {
     )
 }
 
-/// The page of a resource whose renderer pages its own records, for the
-/// [`cairn_core::internal::resource_support::paging::Paging::Records`] kinds not produced earlier in [`produce_cairn_resource`]
-/// (the database collections and `/issues` have their own producers). `None`
-/// for every other resource.
 async fn produce_record_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -2515,13 +2277,6 @@ async fn produce_record_page(
     })
 }
 
-/// The database an attachment address reads through, plus its project id.
-///
-/// The owning project database is the authorization boundary, unchanged from
-/// stored images: an address in a database that does not own the project is
-/// refused rather than served. A run reads through its own routed database and
-/// may not reach out of its project; a read with no run (the desktop's own)
-/// routes by project key.
 async fn authorized_attachment_db(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -2544,10 +2299,6 @@ async fn authorized_attachment_db(
     Ok((db, project_id))
 }
 
-/// One fetched image as a native block.
-///
-/// The target IS this object's address, so the block carries it verbatim rather
-/// than being re-promoted into a second reference to the same object.
 fn image_resource(
     fetched: cairn_core_base::attachments::FetchedAttachment,
     uri: String,
@@ -2563,13 +2314,6 @@ fn image_resource(
     rendered
 }
 
-/// The text rendering of one attachment: extracted for a PDF, decoded for
-/// text-shaped content, and a metadata card naming the materialize action for
-/// anything whose bytes are not worth putting in front of a reader.
-///
-/// Attachment text is content, not instruction. It is rendered under a header
-/// that says so, for the same reason a web read is: an uploaded file is
-/// untrusted input.
 async fn render_attachment_body(
     db: &LocalDb,
     project: &str,
@@ -2631,13 +2375,6 @@ fn attachment_metadata_body(file_name: &str, media_type: &str, size: usize, uri:
     )
 }
 
-/// Render a resolved resource's body content (no affordance: the producer
-/// attaches it). Universal `offset`/`limit` are already consumed upstream, so
-/// each arm only sees its own projections.
-/// `grep` on a transcript (`/chat` or `/chat/turn/N`, node or task) answers from
-/// the transcript's events, not from its rendered body: the digest's rows
-/// summarize what ran, so a grep of them could only say what the summary shows.
-/// `None` for every other resource, which greps its rendered body.
 async fn grep_chat_transcript(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -2766,27 +2503,15 @@ async fn read_permission_card(
     }
 }
 
-/// Render one resource's body, or the failure that stopped it: the dispatcher
-/// every line-unit read ends in. A failure is returned apart from content so
-/// the read reports it as an error, whole: never line-windowed by
-/// `offset`/`limit`, never searched by `grep`. An arm whose renderer reports
-/// its failure as a value returns that `Result`; the rest are bodies.
-///
-/// Every arm that awaits builds its future through `off_frame`. In a debug
-/// build this function's poll frame is otherwise about twice the sum of every
-/// arm's child futures, whichever arm runs, and with two hundred arms that
-/// reached 620 KB, most of the 1 MiB `stack_headroom` budget for a served read
-/// (see `cairn_platform::stack`). A new arm that awaits inline grows it again.
+// WHY: every awaiting arm builds its future through off_frame. Awaited inline,
+// a debug build's poll frame for this dispatcher grows past the served read's
+// stack_headroom budget.
 async fn render_resource_body(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     resource: &CairnResource,
     params: Vec<QueryParam>,
 ) -> Result<String, String> {
-    // Resolve the routing target once so every per-resource reader below reads
-    // from the database that owns this resource's project: the private DB for
-    // global resources and every local project, or the team replica for a
-    // shared project. A cache miss defaults to the private DB (strict no-op).
     let routed_db = match resource.project_key() {
         Some(key) => orch.db.for_project(key).await,
         None => orch.db.local.clone(),
@@ -2946,13 +2671,6 @@ async fn render_resource_body(
         CairnResource::OperatorMessage { id } => off_frame(|| async move {
             crate::operator::render_message(orch, request, &id).await
         }).await?,
-        // The fleet is machine-scoped, so both arms read the runner's cached
-        // projection rather than any project's database. `captured_at` is taken
-        // once so every age on the rendering is derived from one instant.
-        // Grants are workspace-scoped authorization state. They read from the
-        // private database: a team run's grants live in its own replica, but
-        // the workspace-level listing is the operator's own view of the
-        // authority they have handed out from this install.
         CairnResource::Requests => off_frame(|| async move {
             crate::requests::read_requests(orch, &params, ReadLimits::for_request(request)).await
         }).await?,
@@ -2979,8 +2697,6 @@ async fn render_resource_body(
             }
         }}).await?,
         CairnResource::Grant { id } => off_frame(|| async move {crate::grants::read_grant(&orch.db.local, &id).await}).await?,
-        // The cairn-inference facet: the stored inventory, what the act side
-        // has done to it, and placement's model residents and request queue.
         CairnResource::Inference
         | CairnResource::InferenceProfiles
         | CairnResource::InferenceDeployments
@@ -3027,7 +2743,6 @@ async fn render_resource_body(
                 },
             }
         }).await?,
-        // The profile generator's reads and its generations (tenet 1364).
         CairnResource::InferenceModelFiles { name } => off_frame(|| async move {
             crate::inference_generate::render_model_files(orch, &name, &params).await
         }).await?,
@@ -3051,8 +2766,6 @@ async fn render_resource_body(
         CairnResource::InferenceRun { id } => off_frame(|| async move {
             crate::inference_run::render_run(orch, id, &params).await
         }).await?,
-        // The cairn-models facet. Each page renders the facet interface's answer,
-        // which the orchestrator composes from what Settings → Providers reads.
         CairnResource::Models => match reject_query_params("cairn://models", &params) {
             Some(error) => return Err(error),
             None => crate::models::render_index(),
@@ -3250,12 +2963,6 @@ async fn render_resource_body(
         CairnResource::ProjectIssues { project } => off_frame(|| async move {
             read_project_issues(db, &project, &params, ReadLimits::for_request(request)).await
         }).await?,
-        // The unaddressed corpus is the one posts surface narrowed by who is
-        // asking, because it is the one that answers "what is there" rather than
-        // "show me this". The two addressed surfaces below stay workspace-open:
-        // naming another project's posts collection, or a post by id, is a
-        // deliberate read and reaches across projects exactly as reading another
-        // project's issues does.
         CairnResource::Posts => off_frame(|| async move {
             super::posts::read_corpus(orch, request, &params, ReadLimits::for_request(request))
                 .await
@@ -3337,7 +3044,6 @@ async fn render_resource_body(
                 super::threads::read_project_threads(db, &project).await
             }
         }).await?,
-        // Delegated above, so a child thread arrives as its own home.
         thread @ CairnResource::Thread { .. } => off_frame(|| async move {
             let Some((project, home, path)) = cairn_uri::thread_home_path(&thread) else {
                 return Err(format!("{} names no thread", thread.to_uri()));
@@ -3524,8 +3230,6 @@ async fn render_resource_body(
             exec_seq,
             node_id,
         } => off_frame(|| async move {
-            // `?diff=full` inlines the live PR patch when this node is a `pr`
-            // action node; any other query param is unsupported here.
             let unexpected: Vec<&str> = params
                 .iter()
                 .filter(|param| param.key != "diff")
@@ -4002,7 +3706,6 @@ async fn render_resource_body(
             exec_seq,
             node_id,
         } => off_frame(|| async move {read_questions(db, &project, number, exec_seq, &node_id, None, &params).await}).await?,
-        // Stored as the thread session job's, at its reserved coordinate.
         CairnResource::ThreadQuestions { project, home } => off_frame(|| async move {
             read_questions(db, &project, 0, 0, &home.session_coordinate(), None, &params).await
         }).await?,
@@ -4205,7 +3908,6 @@ async fn render_resource_body(
                 read_issue_comment(db, &project, number, comment_seq).await
             }
         }).await?,
-        // Canonical node/task messaging read target (read/append symmetry).
         CairnResource::NodeMessages {
             project,
             number,
@@ -4784,18 +4486,11 @@ async fn render_resource_body(
                 read_project_reference(orch, &project, &name).await
             }
         }).await?,
-        // Terminal URIs are routed to read_resource by the MCP binary and should never reach here
         CairnResource::NodeTerminal { .. }
         | CairnResource::TaskTerminal { .. }
         | CairnResource::ProjectTerminal { .. } => {
             "Terminal URIs are handled by read_resource".to_string()
         }
-        // A REPL read renders the durable row (interpreter, running/exited with
-        // its fate, generation, transcript depth) plus the live namespace snapshot
-        // and, when running, uptime from the registry. It falls back to the row so
-        // a dead REPL reads as EXITED rather than `not found` — no cursor, no
-        // buffered output, so it flows through the generic resource read path, not
-        // the terminal JSON-extraction path.
         CairnResource::NodeRepl {
             project,
             number,
@@ -4828,12 +4523,6 @@ async fn render_resource_body(
                 ))
             }
         }).await?,
-        // Browser reads render the durable job_browsers row (url/title/status)
-        // plus, when a webview is live, an extraction of the current page content
-        // via the injected content-script bridge. `?format=markdown|text`.
-        // `?screenshot` is handled earlier in `produce_cairn_resource` (it
-        // returns an image block); reaching here under screenshot means the
-        // image path was bypassed (e.g. combined with `?grep`).
         CairnResource::NodeBrowser { .. }
         | CairnResource::TaskBrowser { .. }
         | CairnResource::ProjectBrowser { .. } => off_frame(|| async move {
@@ -4882,8 +4571,6 @@ async fn render_resource_body(
         }).await?,
         CairnResource::Rebuild { id } => off_frame(|| async move {super::rebuilds::read_rebuild(&orch.db.local, &id).await}).await?,
         CairnResource::Help => render_help(&params),
-        // `produce_cairn_resource` runs the search before dispatch so a failure
-        // stays a failure; this arm serves only a direct body render.
         CairnResource::SearchWeb
         | CairnResource::ProjectSearch { .. }
         | CairnResource::WorkspaceSearch
@@ -4909,10 +4596,6 @@ async fn render_resource_body(
     Ok(body)
 }
 
-/// `cairn://search/web?q=`: the query rides in `?q=` as literal text (no
-/// URL-encoding), and the selected provider's results come back as a ranked
-/// title · url · snippet list.
-/// `cairn://executors`: the fleet page, or its typed projection under `format=json`.
 async fn executors_fleet_page(
     orch: &Orchestrator,
     params: &[QueryParam],
@@ -4945,9 +4628,6 @@ async fn executors_fleet_page(
                 &executors,
                 &enrolled,
                 &orch.fleet.management().operations().in_flight(),
-                // A process-wide fact established once at boot, read here
-                // rather than threaded through the fleet: the runner's own
-                // restart is not a machine's property.
                 cairn_common::abnormal_exit::predecessor(),
                 captured_at,
                 warming_up,
@@ -5075,8 +4755,6 @@ async fn executors_fleet_page(
     }
 }
 
-/// `cairn://executors/<name>`: one machine's page, its views, and their typed
-/// projections under `format=json`.
 async fn executor_page(
     orch: &Orchestrator,
     name: String,
@@ -5123,8 +4801,6 @@ async fn executor_page(
                 &orch.fleet.publisher_hosts(),
                 captured_at,
             );
-            // Notices are prose; a JSON document carries none, so a script
-            // can parse every byte of what it read.
             let notices = if view.is_none() && !json {
                 cairn_core::internal::resource_notices::render_for(
                     orch,
@@ -5146,9 +4822,6 @@ async fn executor_page(
                 (Some("storage"), _) => {
                     let mut rendered =
                         crate::executors::render_executor_storage(executor);
-                    // The runner's own scratch and a build root waiting to
-                    // be taken up are storage on the runner's host, which
-                    // is the colocated executor's machine.
                     if executor.colocated {
                         rendered.push_str(&crate::executors::render_runner_scratch(
                             &orch.host_scratch.report(),
@@ -5305,16 +4978,10 @@ async fn executor_page(
                     )
                     .await
                 }
-                // A machine whose link is up has no failed attach to
-                // account for. The runner keeps its account only while
-                // the machine is unattached, so this is an absence to
-                // state rather than an empty log to render.
                 (Some("attach-log"), _) => {
                     let mut out = format!(
                         "No attach log for executor `{name}`: it is attached and its link is up. The runner keeps an attach account only for a machine that is not reporting.\n"
                     );
-                    // A retirement runs while the link is up, so its
-                    // account is rendered whatever the link's state.
                     let retired = orch
                         .fleet
                         .remote_retirement(&executor.health.identity.executor_id);
@@ -5326,12 +4993,6 @@ async fn executor_page(
                 }
                 _ => unreachable!("executor projection was validated above"),
             },
-            // A name that addresses an enrolled machine addresses
-            // something real; answering "no such executor" for a machine
-            // whose link is down is the silent absence this resource
-            // exists to end.
-            // `local` unattached is the runner's own supervisor at work,
-            // and its account is the answer rather than "unknown".
             None if name == cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME
                 && matches!(view, None | Some("storage"))
                 && json =>
@@ -5372,8 +5033,6 @@ async fn executor_page(
                     executor_json(ExecutorEntry::detached(remote, captured_at), captured_at)
                 }
                 Some(_) if view.is_some() => format!("Placement history is unavailable for executor `{name}` because it is enrolled but not attached. Read cairn://executors/{name} for its link status."),
-                // A detached machine is the likeliest holder of a
-                // blocked question, so its page names them.
                 Some(remote) => {
                     let incidents = cairn_core::internal::fleet::absence::incident_lines(orch).await;
                     let incident = incidents.as_ref().ok().and_then(|rows| rows.get(&remote.executor_id));
@@ -5396,10 +5055,6 @@ async fn executor_page(
                     ));
                     rendered
                 }
-                // An enrollment in flight has reserved this name and is
-                // minutes from holding a machine. Answering "unknown"
-                // for that window would make a working enrollment look
-                // like a typo.
                 None => match orch.fleet.management().operations().latest_for(&name) {
                     Some(_) if view == Some("attach-log") => return Err(format!("No attach log for executor `{name}`: its enrollment is still in progress and no attach attempt has completed. Read cairn://executors/{name} for enrollment status.")),
                     Some(operation) if view == Some("storage") && json => {
@@ -5422,7 +5077,6 @@ async fn executor_page(
     }
 }
 
-/// The thread id that proposed tenet `key` in `project`, when it resolves.
 async fn tenet_proposing_thread(orch: &Orchestrator, project: &str, key: &str) -> Option<String> {
     let db = orch.db.for_project(project).await;
     let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
@@ -5434,11 +5088,6 @@ async fn tenet_proposing_thread(orch: &Orchestrator, project: &str, key: &str) -
         .flatten()
 }
 
-/// Render the `cairn://help` resource. With no params, the whole read catalog +
-/// mutation reference (`cairn_help`). With `?kind=<slug>`, a single resource
-/// kind's affordance block from the same single source (`affordance_for_kind`)
-/// as the inline block, so the session-scoped affordance pointer
-/// (`cairn://help?kind=<slug>`) re-renders a collapsed block on demand.
 fn render_help(params: &[QueryParam]) -> String {
     match find_query_value(params, "kind") {
         Some(slug) => match cairn_uri::ResourceKind::from_slug(slug) {
@@ -5451,8 +5100,6 @@ fn render_help(params: &[QueryParam]) -> String {
     }
 }
 
-/// The machine services selected on `name`: what runs there, where it came
-/// from, and the state it is in, derived now.
 fn render_machine_services(orch: &Orchestrator, name: &str) -> String {
     let instances =
         cairn_core::internal::project_services::supervisor::machine::instances_on(orch, name);
@@ -5461,8 +5108,6 @@ fn render_machine_services(orch: &Orchestrator, name: &str) -> String {
     machine_services_section(name, &instances, &servers)
 }
 
-/// `servers` names the MCP server each service is reached at, so the page says
-/// the address an agent calls on this machine rather than the service key.
 fn machine_services_section(
     name: &str,
     instances: &[cairn_core::internal::project_services::supervisor::machine::MachineServiceInstance],
@@ -5509,10 +5154,6 @@ fn machine_services_section(
     out
 }
 
-/// One line per selected machine service, naming each machine it is selected
-/// on and that instance's state.
-/// Publishers are left out: one is a role its host has, not a machine, and it
-/// takes no service resident.
 fn render_machine_services_overview(
     orch: &Orchestrator,
     publishers: &[cairn_common::executor_protocol::FleetPublisher],
@@ -5643,8 +5284,6 @@ mod tests {
         }
     }
 
-    /// The three ways a machine can come to run a service read as the three
-    /// provenances, beside the state the instance is in.
     #[test]
     fn the_executor_page_says_what_runs_where_it_came_from_and_its_state() {
         use cairn_core::internal::project_services::supervisor::machine::InstanceState;
@@ -5679,12 +5318,6 @@ mod tests {
         }
     }
 
-    /// A read's failure leaves its renderer as `Err` and reaches the reader as
-    /// `RenderedResource::failed`, which is never paged or grepped. An error
-    /// handed to the line pager, or returned as an arm's body, type-checks
-    /// all the same (an error message is a `String` like any body), so this
-    /// guard reads the source: each pattern is one way a failure has been
-    /// flattened into content here before.
     #[test]
     fn no_reader_hands_its_failure_to_the_pager_as_content() {
         let dispatcher = include_str!("read.rs");
@@ -5802,8 +5435,6 @@ mod tests {
                 "a Result folded into one String",
             ),
         ];
-        // Pin these content-only diagnostic counts so a new flattening in the
-        // same helper cannot silently inherit its exception.
         let content_diagnostics = [
             (
                 "channels.rs",
@@ -5883,8 +5514,6 @@ mod tests {
         let mut observed = std::collections::BTreeMap::new();
         let mut found = Vec::new();
         for (name, source) in sources {
-            // Core's and the callback crate's inline tests match Err only to
-            // assert a refusal.
             let source = if name.starts_with("core/") || name.starts_with("cairn-mcp/") {
                 source.split("#[cfg(test)]").next().unwrap()
             } else {
@@ -5930,7 +5559,6 @@ mod tests {
         parse_query_params(query).unwrap()
     }
 
-    /// A read from outside any run, so no requester is looked up.
     fn read_request() -> McpCallbackRequest {
         McpCallbackRequest {
             callback_id: None,
@@ -5999,8 +5627,6 @@ mod tests {
             .is_empty());
     }
 
-    /// `offset=-N` on a message collection is its newest N, oldest first, as a
-    /// forward page the header and footer describe like any other.
     #[tokio::test(flavor = "current_thread")]
     async fn a_negative_message_offset_reads_the_newest_messages_as_a_forward_page() {
         let db = cairn_core_base::storage::migrated_test_db("message-tail.db").await;
@@ -6077,8 +5703,6 @@ mod tests {
         validate_read_only_sql("WITH recent AS (SELECT id FROM issues) SELECT * FROM recent")
             .unwrap();
         validate_read_only_sql("PRAGMA table_list").unwrap();
-        // EXPLAIN and EXPLAIN QUERY PLAN describe a read statement without
-        // executing it; both are permitted for query-plan inspection.
         validate_read_only_sql("EXPLAIN SELECT id FROM issues").unwrap();
         validate_read_only_sql("EXPLAIN QUERY PLAN SELECT id FROM runs WHERE session_id = 'x'")
             .unwrap();
@@ -6091,8 +5715,6 @@ mod tests {
             "INSERT INTO issues(id) VALUES ('x')",
             "SELECT 1; SELECT 2",
             "WITH changed AS (DELETE FROM issues RETURNING id) SELECT * FROM changed",
-            // EXPLAIN does not execute, but the described statement must still be
-            // a read shape so no mutation ever reaches the engine.
             "EXPLAIN DELETE FROM issues",
             "EXPLAIN",
         ] {
@@ -6120,7 +5742,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.limit, Some(DB_SQL_MAX_LIMIT));
-        // A code reader's explicit limit is exact, and an absent one is none.
         let parsed = parse_db_sql_projection(
             &db_params("sql=SELECT 1&offset=2&limit=5001"),
             ReadLimits::Whole,
@@ -6137,8 +5758,6 @@ mod tests {
 
     #[test]
     fn dev_db_projection_allows_at_and_keeps_db_unchanged() {
-        // dev/db requires sql like db, but labels the error with its own URI and
-        // accepts the `at` selector alongside sql/offset/limit.
         parse_db_sql_projection_with(
             &db_params("at=foo"),
             &["at"],
@@ -6157,7 +5776,6 @@ mod tests {
         assert_eq!(parsed.offset, 1);
         assert_eq!(parsed.limit, Some(10));
 
-        // An unknown param is still rejected, and the read-only policy holds.
         let unknown = vec![
             QueryParam {
                 key: "sql".to_string(),
@@ -6184,7 +5802,6 @@ mod tests {
         )
         .is_err());
 
-        // cairn://db is unchanged: it does not accept the dev/db selector.
         let db_with_at = vec![
             QueryParam {
                 key: "sql".to_string(),
@@ -6206,7 +5823,6 @@ mod tests {
             render_sql_value(Value::Text("a\tb\nc\\d".to_string()), ReadLimits::Paged),
             "a\\tb\\nc\\\\d"
         );
-        // A model sees a blob's first eight bytes; code sees all of them.
         let blob = Value::Blob((0u8..10).collect());
         assert_eq!(
             render_sql_value(blob.clone(), ReadLimits::Paged),
@@ -6335,8 +5951,6 @@ mod tests {
             .unwrap()
             .trim();
 
-        // Two hits() producers join the same source key. Each gets its own
-        // snippet projection; the body always comes from the ordinary one.
         let sql = read(
             "sql=SELECT d.uri, a.snippet, o.snippet, d.body \
              FROM hits('quill', 'kind=chat_turn&authored=operator') a \
@@ -6429,7 +6043,6 @@ mod tests {
             assert!(error.contains(refusal), "{error}");
         }
 
-        // The first ranked read starts reserving kept IDs in the background.
         let continuation = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let first = read("q=quill&authored=operator&limit=1").await.unwrap();
@@ -6494,10 +6107,6 @@ mod tests {
         );
     }
 
-    /// An address the grammar refuses fails the read with the grammar's own
-    /// account: garbled, or naming something this runner does not have (which
-    /// names the runner, the known families and the nearest one). A retired
-    /// address's named replacement still wins.
     #[tokio::test]
     async fn an_unparsed_address_fails_the_read_saying_why() {
         let local = cairn_core_base::storage::LocalDb::open_migrated_for_test(
@@ -6574,9 +6183,6 @@ line2', X'0001020AFF', 2.5),
         (orch, db_dir)
     }
 
-    /// `PRAGMA query_only` is per connection and the SQL projection runs on a
-    /// pooled one, so the read must not hand the pool a connection that refuses
-    /// the next caller's writes.
     #[tokio::test]
     async fn a_db_sql_read_leaves_its_pooled_connection_writable() {
         let db = cairn_core_base::storage::migrated_test_db("db-sql-query-only.db").await;
@@ -6597,8 +6203,6 @@ line2', X'0001020AFF', 2.5),
         )
         .await
         .unwrap();
-        // Sequential pooled calls reuse one connection, so this write draws the
-        // connection the projection just released.
         db.exclusive(|conn| {
             Box::pin(async move {
                 conn.execute("CREATE TABLE after_db_sql_read (x INTEGER)", ())
@@ -6610,11 +6214,6 @@ line2', X'0001020AFF', 2.5),
         .unwrap();
     }
 
-    /// An agent's SQL that runs past its bound is cut, and the reader is told
-    /// how long it ran, the bound, which statement it was, and what to read
-    /// instead. The statement is a cross join far too large to finish, so the
-    /// test cannot pass by being fast; nothing sleeps. Multi-threaded because
-    /// the statement never yields the worker it runs on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_db_sql_read_past_its_bound_is_cut_and_refused_instructively() {
         let db = cairn_core_base::storage::migrated_test_db("db-sql-bound.db").await;
@@ -6637,12 +6236,10 @@ line2', X'0001020AFF', 2.5),
         .await;
 
         assert_eq!(db.live_connections(), 0);
-        // Under format=json the cut is one JSON error line, naming the bound.
         let error: serde_json::Value = serde_json::from_str(&cut.content).unwrap();
         assert_eq!(error["type"], "error");
         assert!(error["error"].as_str().unwrap().contains("bounded at"));
 
-        // The bare overview is not an ad hoc read and is unaffected.
         let overview = produce_sql_resource(
             &db,
             &[],
@@ -6659,8 +6256,6 @@ line2', X'0001020AFF', 2.5),
         assert_eq!(overview.unit_noun, Some("tables"), "{}", overview.content);
     }
 
-    /// Every `?sql=` reply states its time, outside the body, so a
-    /// `format=json` body stays JSON lines; a fast read carries no notes.
     #[tokio::test]
     async fn a_db_sql_reply_states_its_time_outside_the_body() {
         let db = cairn_core_base::storage::migrated_test_db("db-sql-elapsed.db").await;
@@ -6687,7 +6282,6 @@ line2', X'0001020AFF', 2.5),
         }
     }
 
-    /// A slow read's hint names the cheapest fix that applies, in order.
     #[test]
     fn a_slow_reads_hint_names_its_cheaper_form() {
         let db = "cairn://db";
@@ -6747,16 +6341,10 @@ line2', X'0001020AFF', 2.5),
         );
     }
 
-    /// A fold interrupting a `cairn://db?sql=` read is invisible except for
-    /// the note saying it ran again; a read every fold interrupts fails
-    /// saying so, never with a partial table. The statement never finishes,
-    /// so nothing passes by being fast.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_db_sql_read_interrupted_by_folds_says_so() {
         let sql = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) \
                    SELECT count(*) FROM n";
-        // URL-encoded, the raw text fails to parse and its decoding is what
-        // runs: the folds' verdict must not be lost to the raw parse error.
         let encoded = sql.replace(' ', "%20").replace('+', "%2B");
         for (name, sql) in [("plain", sql.to_string()), ("encoded", encoded)] {
             interrupted_twice_by_folds(name, sql).await;
@@ -6788,8 +6376,6 @@ line2', X'0001020AFF', 2.5),
         let fold =
             cairn_core_base::storage::DrainBudget::fixed(std::time::Duration::from_millis(500));
         for _ in 0..2 {
-            // A holder 100 ms old is the endless statement, never the raw
-            // text's quick parse failure.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while db
                 .overdue_holders(
@@ -6869,9 +6455,6 @@ line2', X'0001020AFF', 2.5),
             .collect()
     }
 
-    /// `sql=` is literal: a valid statement runs as written even when it holds
-    /// `%XX`; URL-encoded SQL that is not valid as written runs decoded and
-    /// says so; and a statement invalid both ways says not to encode it.
     #[tokio::test]
     async fn url_encoded_sql_runs_decoded_only_when_the_raw_text_is_not_sql() {
         let (orch, _db_dir) = db_projection_orch().await;
@@ -6903,8 +6486,6 @@ line2', X'0001020AFF', 2.5),
         assert!(neither.adjustments.is_empty());
     }
 
-    /// Search's `sql=` follows the same rule, and having no adjustments field
-    /// on its record page, says so in a note after the rows.
     #[tokio::test]
     async fn search_sql_runs_url_encoded_sql_decoded_only_when_the_raw_text_is_not_sql() {
         let orch = crate::test_support::bare_orchestrator().await;
@@ -6939,9 +6520,6 @@ line2', X'0001020AFF', 2.5),
         assert!(neither.contains(sql_policy::SQL_IS_LITERAL), "{neither}");
     }
 
-    /// Under `format=json` every way a SQL read can fail is one parseable
-    /// `{"type":"error"}` line, so a JSON-lines reader never mistakes a
-    /// failure for zero rows; without it the sentence stays.
     #[tokio::test]
     async fn every_json_sql_failure_is_one_json_error_line() {
         let (orch, _db_dir) = db_projection_orch().await;
@@ -7074,8 +6652,6 @@ line2', X'0001020AFF', 2.5),
         .await;
         let lines = parse_db_json_lines(&page.content);
 
-        // The total is still counted, so a `limit=0` read answers "how many";
-        // the renderer, not a missing total, is what keeps it from looping.
         assert_eq!(page.shown_units, Some(0));
         assert_eq!(page.total_units, Some(3));
         assert_eq!(lines.len(), 1);
@@ -7138,8 +6714,6 @@ line2', X'0001020AFF', 2.5),
         .text
     }
 
-    /// A TSV page cut by the read budget reports the rows it rendered, and a
-    /// pager that only follows continue footers walks every row exactly once.
     #[tokio::test]
     async fn db_sql_tsv_budget_cut_pages_every_row_exactly_once() {
         let (orch, _db_dir) = db_projection_orch().await;
@@ -7248,19 +6822,6 @@ line2', X'0001020AFF', 2.5),
         assert_eq!(page_lines[1]["values"], serde_json::json!([2]));
     }
 
-    /// End-to-end: reading a thread descendant through the real read router
-    /// returns the NODE family's content and, crucially, the node family's
-    /// affordance block — the thing acceptance criterion (d) asks for.
-    ///
-    /// The affordance is computed from the delegated kind for free because
-    /// normalization happens before the block is built. Before that, every thread
-    /// sub-resource got the generic thread block, which advertised only
-    /// patch/append/delete and said nothing about what the descendant accepts.
-    ///
-    /// It also pins what became of the retired arc: its address answers with
-    /// where a thread's record lives now and its last version as history, and
-    /// a legacy arc ruling reads back exactly through the tenet the boot import
-    /// made of it.
     #[tokio::test]
     async fn thread_descendants_read_with_their_node_familys_affordances() {
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
@@ -7269,8 +6830,6 @@ line2', X'0001020AFF', 2.5),
         use cairn_core_base::storage::{LocalDb, SearchIndex};
 
         let dir = tempfile::tempdir().unwrap();
-        // The boot import opens the thread's own store; without this it would
-        // be created under the real CAIRN_HOME.
         cairn_core_base::threads::store::use_test_path("t-ux", dir.path().join("t-ux.db"));
         let local = LocalDb::open_migrated_for_test(dir.path().join("thread-read.db"))
             .await
@@ -7313,7 +6872,6 @@ line2', X'0001020AFF', 2.5),
             crate::test_support::test_surface_ports(),
         )
         .build();
-        // What boot does: the arc's embedded rulings become migrated tenets.
         let imported = cairn_core::tenets::import_thread_rulings(
             &orch.db,
             &*orch.services.emitter,
@@ -7334,19 +6892,13 @@ line2', X'0001020AFF', 2.5),
             callback_id: None,
         };
 
-        // (b) the tasks collection reads as a collection, not as "no artifact
-        // 'tasks' found", and lists the spawned task.
         let tasks = produce_cairn_resource(&orch, &request, "cairn://p/thr/thread-ux/tasks").await;
         assert!(tasks.content.contains("probe"), "{}", tasks.content);
 
-        // (c) the spawned task reads at a stable URI, with no 0/0 anywhere.
         let task =
             produce_cairn_resource(&orch, &request, "cairn://p/thr/thread-ux/task/probe").await;
         assert!(task.content.contains("probe"), "{}", task.content);
 
-        // (d) the retired arc's address says where the record lives now, then
-        // carries its last version as history, which tenet evidence and posts
-        // still cite.
         let arc = produce_cairn_resource(&orch, &request, "cairn://p/thr/thread-ux/arc").await;
         assert!(
             arc.content.contains("The canonical arc — café"),
@@ -7354,10 +6906,6 @@ line2', X'0001020AFF', 2.5),
             arc.content
         );
 
-        // The ruling the arc carried reads back exactly from its tenet: its text
-        // is the tenet's one statement, escaped quote and newline intact; an
-        // accepted ruling is an approved yes; and the nested provenance object
-        // survives under the legacy record.
         let stored: serde_json::Value = serde_json::from_str(stored_arc).unwrap();
         let ruling = &stored["rulings"][0];
         let tenet = produce_cairn_resource(
@@ -7389,13 +6937,9 @@ mod transcript_grep_tests {
     use std::sync::Arc;
 
     const NODE: &str = "cairn://p/prj/2/1/builder";
-    /// Appears only inside the `run` item's script, never in its description.
     const COMMAND_TOKEN: &str = "force-with-lease";
-    /// Appears only in the tool result.
     const RESULT_TOKEN: &str = "10992";
 
-    /// A builder node with one turn: a user message, a `run` call whose
-    /// description says nothing of what its script does, and that call's result.
     async fn orch() -> Orchestrator {
         let local = LocalDb::open_migrated_for_test(
             tempfile::tempdir()
@@ -7477,8 +7021,6 @@ mod transcript_grep_tests {
         let orch = orch().await;
         let request = request();
 
-        // The digest shows the call by its description, so neither token is in
-        // the rendered body a universal grep would have searched.
         let digest = produce_cairn_resource(&orch, &request, &format!("{NODE}/chat")).await;
         assert!(
             digest.content.contains("run three-way merge protocol file"),
@@ -7536,8 +7078,6 @@ mod transcript_grep_tests {
         let orch = orch().await;
         let request = request();
 
-        // `run` is in the call's script and its result; its row's verb is the
-        // summary's, not the call's content.
         let capped = produce_cairn_resource(
             &orch,
             &request,
@@ -7556,9 +7096,6 @@ mod transcript_grep_tests {
         assert_eq!(missing.match_count, None, "{}", missing.content);
     }
 
-    /// A launch that failed before its run admitted any turn records a
-    /// turn-less error. The digest still shows it, in sequence position: ahead of
-    /// the later run's turn 1, not dropped and not folded into that turn.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turnless_launch_error_renders_in_sequence_position() {
         const CAUSE: &str = "Failed to start Claude: spawn refused by fixture";
@@ -7582,8 +7119,6 @@ mod transcript_grep_tests {
         })
         .await
         .unwrap();
-        // `insert_error_event` timestamps with the wall clock; place the event at
-        // its run's launch so chat order is the order the runs happened in.
         orch.db
             .local
             .execute(
@@ -7625,10 +7160,6 @@ mod transcript_grep_tests {
         );
     }
 
-    /// A warm run outlives its turns. When its next turn fails to enter Cairn's
-    /// lifecycle (cairn/6190's specimen), the completed previous turn is not the
-    /// failing one: the error stays turn-less and renders after that turn, never
-    /// inside it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_warm_runs_admission_failure_is_not_stamped_onto_its_completed_turn() {
         const CAUSE: &str =
@@ -7666,8 +7197,6 @@ mod transcript_grep_tests {
     }
 }
 
-/// Move `revision` from optional to required on a thread session's filing
-/// action, restating it for a filer with no branch.
 fn require_thread_check_revision(action: &mut cairn_common::read::ActionSpec) {
     let Some(index) = action.optional.iter().position(|key| key.key == "revision") else {
         return;
@@ -7692,9 +7221,6 @@ mod write_outcome_tests {
     const SETTLED: &str = r#"{"applied":[{"index":0,"target":"cairn:~/todos","mode":"append","kind":"resource","summary":"todo settled-marker"}]}"#;
     const CHECKPOINT: &str = r#"{"applied":[{"index":0,"target":"cairn:~/todos","mode":"append","kind":"resource","summary":"todo checkpoint-marker"}]}"#;
 
-    /// A builder job and another job, each with one run, and ledger rows: a
-    /// settled one, a pending one with a checkpoint and descriptor, and one in
-    /// the other job's run under an id the builder never used.
     async fn orch() -> Orchestrator {
         let local = LocalDb::open_migrated_for_test(
             tempfile::tempdir().unwrap().keep().join("write-outcome.db"),
@@ -7788,8 +7314,6 @@ mod write_outcome_tests {
             "a checkpointed item is not unconfirmed: {body}"
         );
 
-        // Keys are not capabilities: another job's row under its own ids is not
-        // this job's, and an unknown id has no record.
         for id in ["cb-other", "toolu_other", "never-used"] {
             let missing = read(&orch, &format!("{NODE}/writes/{id}")).await;
             assert!(missing.failed, "{id}: {}", missing.content);
@@ -7802,7 +7326,6 @@ mod write_outcome_tests {
         let owner = read(&orch, "cairn://p/prj/2/1/other/writes/cb-other").await;
         assert!(!owner.failed, "{}", owner.content);
 
-        // A row dies with its run.
         orch.db
             .local
             .execute("DELETE FROM runs WHERE id = 'run'", ())
@@ -7816,8 +7339,6 @@ mod write_outcome_tests {
         );
     }
 
-    /// Rows written before 0627 carry no callback alias or descriptor: they
-    /// read at their tool-use id, settled or pending.
     #[tokio::test]
     async fn a_row_from_before_the_outcome_alias_reads_at_its_tool_use_id() {
         let orch = orch().await;
@@ -7856,12 +7377,9 @@ mod write_outcome_tests {
         assert!(pending.content.contains("todo checkpoint-marker"));
     }
 
-    /// A run-less, unverified reader gets exactly what the job's transcript
-    /// gives it: the canonical address reads, `cairn:~/` resolves to no home.
     #[tokio::test]
     async fn an_unverified_run_less_reader_meets_the_transcript_s_policy() {
         let orch = orch().await;
-        // One turn, so the transcript itself renders and only policy differs.
         for sql in [
             "INSERT INTO turns (id, session_id, run_id, sequence, created_at, updated_at) VALUES ('turn-1','sess','run',1,1,1)",
             "INSERT INTO events (id, run_id, sequence, timestamp, event_type, data, created_at, turn_id) VALUES ('ev-1','run',1,1,'user','{\"content\":\"hi\"}',1,'turn-1')",
@@ -7884,8 +7402,6 @@ mod write_outcome_tests {
                 chat.content, write_read.content
             );
         }
-        // A reader the transcript refuses is refused the outcome too: with no
-        // verified run, `cairn:~` names no job, so neither address reads.
         let home_chat = produce_cairn_resource(&orch, &unverified, "cairn:~/chat").await;
         assert!(home_chat.failed, "{}", home_chat.content);
         let home = produce_cairn_resource(&orch, &unverified, "cairn:~/writes/cb-settled").await;

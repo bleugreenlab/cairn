@@ -1,9 +1,3 @@
-//! The branch preview resources: a node's `cairn:~/preview`, an issue's
-//! `cairn://p/{project}/{number}/preview`, and the project's
-//! `cairn:@/previews`. Each fronts cairn-core `previews::lifecycle`; this
-//! module resolves which branch an address names and renders what the
-//! service reports. `docs/previews.md` is the design.
-
 use crate::common::{
     find_node_job, lookup_project_by_key, node_branch, read_resource, resolve_issue_id,
 };
@@ -16,23 +10,16 @@ use cairn_core_base::storage::RowExt;
 use cairn_uri::CairnResource;
 use std::fmt::Write as _;
 
-/// Log lines a Markdown read shows; `format=json` carries the whole tail.
 const MARKDOWN_LOG_LINES: usize = 40;
 
-/// The branch a preview address names, with what a new preview records
-/// about who it is for.
 pub(crate) struct PreviewTarget {
     pub(crate) project_id: String,
     pub(crate) branch: String,
     pub(crate) issue_id: Option<String>,
     pub(crate) job_id: Option<String>,
-    /// The address itself, so a message can say exactly what to write.
     pub(crate) uri: String,
 }
 
-/// Resolve a node or issue preview address to its branch. A node's branch is
-/// its job's; an issue's is the branch of its most recently created job that
-/// has one.
 pub(crate) async fn resolve_target(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -110,7 +97,6 @@ pub(crate) async fn resolve_target(
     }
 }
 
-/// What a reader is told when the service refuses or cannot answer.
 pub(crate) fn preview_error_text(error: PreviewError, uri: &str) -> String {
     match error {
         PreviewError::Refused(reason) => reason,
@@ -127,7 +113,6 @@ pub(crate) fn not_found_text(branch: &str, uri: &str) -> String {
     )
 }
 
-/// `format=json` or Markdown; any other key is refused by name.
 fn wants_json(params: &[QueryParam], resource: &str) -> Result<bool, String> {
     if let Some(param) = params.iter().find(|param| param.key != "format") {
         return Err(format!(
@@ -144,8 +129,6 @@ fn wants_json(params: &[QueryParam], resource: &str) -> Result<bool, String> {
     }
 }
 
-/// Read a node's or issue's preview. A read is use: a live preview's idle
-/// deadline moves out by it.
 pub(crate) async fn read_preview(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -171,7 +154,6 @@ pub(crate) async fn read_preview(
     }
 }
 
-/// Read the project's previews, most recently used first.
 pub(crate) async fn read_project_previews(
     orch: &Orchestrator,
     project: &str,
@@ -203,7 +185,6 @@ fn now_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// `2d 3h`, `5h 12m`, `40m`.
 fn age(ms: u64) -> String {
     let minutes = ms / 60_000;
     let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
@@ -214,7 +195,6 @@ fn age(ms: u64) -> String {
     }
 }
 
-/// The installed runner's refresh as one phrase, while it owes one.
 fn refresh_phrase(status: &SeedRefreshStatus) -> Option<String> {
     let because = status.owed_because?;
     let mut phrase = match status.owed_since_unix_ms {
@@ -234,8 +214,6 @@ fn refresh_phrase(status: &SeedRefreshStatus) -> Option<String> {
     Some(phrase)
 }
 
-/// The seed a preview runs over: when it was built, how old it is now, and
-/// the refresh the installed runner owes, if any.
 fn seed_line(
     built_at: Option<u64>,
     refresh: Option<&SeedRefreshStatus>,
@@ -270,7 +248,6 @@ fn route_url(url: &str, path: &str) -> String {
     format!("{}{}", url.trim_end_matches('/'), path)
 }
 
-/// One preview, as Markdown.
 pub(crate) fn render_preview(view: &PreviewView) -> String {
     let mut out = format!("# Preview of `{}`\n\n", view.branch);
     let state = match (view.state.as_str(), view.failure_attribution.as_deref()) {
