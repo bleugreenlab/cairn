@@ -1,30 +1,3 @@
-//! Verified rollback of a budgeted store transaction, and the coordinates an
-//! unverified rollback leaves for targeted repair.
-//!
-//! A budgeted transaction (one automatic reconcile phase under the store lock)
-//! snapshots the local bookmark view and the backing `refs/heads/*` each time it
-//! reads its operation id, so a rollback to that operation can be checked
-//! against exactly what the store held before. [`restore_recorded`] restores the
-//! operation immediately, under the original lock, and then proves the result:
-//! every local bookmark back at its snapshot target, and every touched bookmark's
-//! Git head with it. What it cannot prove becomes [`RecoveryCoordinates`] in the
-//! transaction's ledger, which the orchestrator persists as a durable fence
-//! before releasing the lock.
-//!
-//! Two scopes, decided from evidence rather than from the error text:
-//!
-//! * [`RecoveryScope::Branch`]: the local view and the complete set of touched
-//!   bookmarks are known, and only their positions or Git exports are
-//!   unverified. The deferred repair ([`repair_branch_recovery`]) moves only
-//!   those bookmarks and refs, on the current view, by compare-and-swap.
-//! * [`RecoveryScope::Store`]: the restore ran with no affirmative outcome, a
-//!   killed writer was not proven gone, the view could not be read, or a
-//!   touched position cannot be restored automatically. Nothing may write the
-//!   store until [`validate_store_recovery`] establishes a coherent view.
-//!
-//! Deferred repair never replays `jj op restore`: a historical whole-view
-//! restore after the lock was released would erase work committed since.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -38,7 +11,6 @@ use crate::{BookmarkState, LocalBookmarkView, RecordedBookmarkRestore};
 
 type Heads = BTreeMap<String, String>;
 
-/// The store as one budgeted transaction found it at `pre_op`.
 #[derive(Debug, Clone)]
 pub(crate) struct RollbackSnapshot {
     pub(crate) pre_op: String,
@@ -47,9 +19,6 @@ pub(crate) struct RollbackSnapshot {
 }
 
 impl RollbackSnapshot {
-    /// Read in process, so the snapshot costs no subprocess. The view must sit
-    /// at the operation `jj op log` just named; anything else means the lineage
-    /// the rollback relies on is not the one it read, and is recorded as such.
     pub(crate) fn capture(store: &Path, pre_op: &str) -> Self {
         let view = crate::read_local_bookmark_view(store).and_then(|view| {
             if view.operation_id == pre_op {
@@ -69,13 +38,9 @@ impl RollbackSnapshot {
     }
 }
 
-/// What one budgeted transaction has done that its rollback must know.
 #[derive(Debug, Default)]
 pub(crate) struct OperationLedger {
-    /// Subprocesses this transaction actually spawned. A restore whose failure
-    /// left this unchanged provably never ran.
     pub(crate) spawns: u64,
-    /// Writers killed at a deadline and not proven gone.
     pub(crate) survivors: Vec<SurvivingProcess>,
     pub(crate) snapshots: Vec<RollbackSnapshot>,
     pub(crate) recoveries: Vec<RecoveryCoordinates>,
@@ -95,9 +60,6 @@ impl OperationLedger {
             .cloned()
     }
 
-    /// Every recorded recovery, plus a store-scope one for a surviving writer
-    /// no rollback accounted for: a writer that may still run fences the store
-    /// whether or not anything tried to undo it.
     pub(crate) fn take_recoveries(&mut self) -> Vec<RecoveryCoordinates> {
         let mut recoveries = std::mem::take(&mut self.recoveries);
         let accounted: BTreeSet<u32> = recoveries
@@ -139,9 +101,7 @@ impl OperationLedger {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryScope {
-    /// Only the recorded bookmarks are fenced; the rest of the store is known.
     Branch,
-    /// The store's view is not established; nothing may write it.
     Store,
 }
 
@@ -154,28 +114,15 @@ impl RecoveryScope {
     }
 }
 
-/// Where the immediate rollback stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RollbackFailurePhase {
-    /// A killed writer was not proven gone, so no restore was attempted.
     UnknownChildTermination,
-    /// The restore was refused before any process was spawned. The forward
-    /// mutation it was meant to undo may still be in place.
     RestoreNotSpawned,
-    /// The restore ran and gave no affirmative outcome.
     RestoreOutcomeUnknown,
-    /// The restore exited successfully and the view does not match the
-    /// snapshot.
     RestoreUnverified,
-    /// The view was restored and the Git export of a touched bookmark is not
-    /// proven.
     ExportUnverified,
-    /// No usable snapshot to verify against.
     SnapshotMissing,
-    /// A deferred targeted repair outlived its allowance. Its in-process
-    /// worker may still commit, so the store is fenced until it is known to
-    /// have finished and the view is validated.
     RepairInterrupted,
 }
 
@@ -193,15 +140,11 @@ impl RollbackFailurePhase {
     }
 }
 
-/// One touched bookmark: where it was, where the failure left it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookmarkRecovery {
     pub bookmark: String,
-    /// Its target before the attempt; the repair puts it back here.
     pub pre: BookmarkState,
-    /// `refs/heads/<bookmark>` before the attempt, `None` when absent.
     pub pre_git: Option<String>,
-    /// Its target as the failure left it, before any restore ran.
     pub failed: BookmarkState,
 }
 
@@ -224,26 +167,19 @@ impl From<&SurvivingProcess> for SurvivorRecord {
     }
 }
 
-/// What an unverified rollback leaves, enough to repair it without guessing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryCoordinates {
     pub scope: RecoveryScope,
     pub phase: RollbackFailurePhase,
-    /// The operation the immediate rollback targeted. Diagnostic only: no
-    /// deferred path restores it.
     pub pre_op: Option<String>,
-    /// Every local bookmark before the attempt, for a store-scope validation.
     #[serde(default)]
     pub pre_view: Option<BTreeMap<String, BookmarkState>>,
     #[serde(default)]
     pub pre_git: Option<Heads>,
-    /// Every local bookmark as the failure left it, when readable.
     #[serde(default)]
     pub failed_view: Option<BTreeMap<String, BookmarkState>>,
-    /// The touched bookmarks; complete for a branch scope.
     pub bookmarks: Vec<BookmarkRecovery>,
     pub survivors: Vec<SurvivorRecord>,
-    /// The checks that decided the scope, in order.
     pub evidence: Vec<String>,
 }
 
@@ -282,9 +218,6 @@ impl RecoveryCoordinates {
     }
 }
 
-/// The bookmarks whose targets differ between two views, and so the ones the
-/// transaction moved: under the store lock every local-view change between the
-/// snapshot and the failure is the transaction's own.
 pub(crate) fn touched(pre: &LocalBookmarkView, failed: &LocalBookmarkView) -> Vec<String> {
     pre.bookmarks
         .keys()
@@ -347,8 +280,6 @@ impl Attempt<'_> {
         }
     }
 
-    /// Branch scope when the touched set is complete and every position in it
-    /// can be restored by compare-and-swap; store scope otherwise.
     fn scope_for(&mut self, touched: Option<&[String]>) -> RecoveryScope {
         let Some(touched) = touched else {
             self.evidence
@@ -388,9 +319,8 @@ impl Attempt<'_> {
         touched: Option<Vec<String>>,
         cause: &str,
     ) -> String {
-        // A writer killed at any step of this transaction, the export after a
-        // successful restore included, may still be writing anywhere in the
-        // store. That outranks whatever the bookmark comparison found.
+        // WHY: a writer killed at any step, the export after a successful restore included,
+        // may still be writing anywhere in the store.
         let (scope, phase) = if self.jj.writer_may_survive() {
             self.evidence.push(
                 "a killed jj writer was not proven gone, so the scope is the whole store".into(),
@@ -419,8 +349,6 @@ impl Attempt<'_> {
     }
 }
 
-/// Restore `op_id` under the caller's store lock and prove the restore, or
-/// record why it is not proven. Budgeted environments only.
 pub(crate) fn restore_recorded(jj: &JjEnv, store: &Path, op_id: &str) -> Result<(), String> {
     let snapshot = jj.ledger().snapshot(op_id);
     let mut attempt = Attempt {
@@ -500,8 +428,6 @@ pub(crate) fn restore_recorded(jj: &JjEnv, store: &Path, op_id: &str) -> Result<
                 .evidence
                 .push("the restore was refused before any process was spawned".into());
             if touched_known.as_ref().is_some_and(Vec::is_empty) {
-                // Nothing in the local view moved, so there is nothing to undo
-                // and no Git head followed a move.
                 log::warn!(
                     "jj rollback: restore to {op_id} was refused before spawning, and no local \
                      bookmark had moved since it: {error}"
@@ -521,8 +447,6 @@ pub(crate) fn restore_recorded(jj: &JjEnv, store: &Path, op_id: &str) -> Result<
     }
 
     let Some(pre) = attempt.pre_view().cloned() else {
-        // Restore anyway is right; proving it is not possible, so there is
-        // nothing exact to name and only the global export applies.
         let _ = export_git_preserving_checkout(jj, store, true, "jj git export (after op restore)");
         return Err(attempt.record(
             RollbackFailurePhase::SnapshotMissing,
@@ -556,8 +480,6 @@ pub(crate) fn restore_recorded(jj: &JjEnv, store: &Path, op_id: &str) -> Result<
         }
     }
 
-    // Every touched bookmark must export to its restored target, and every
-    // bookmark whose Git head agreed with it before the attempt must still.
     let touched_set: BTreeSet<String> = touched_known
         .clone()
         .unwrap_or_default()
@@ -587,10 +509,6 @@ pub(crate) fn restore_recorded(jj: &JjEnv, store: &Path, op_id: &str) -> Result<
         .iter()
         .filter_map(|name| Some((name.as_str(), pre.bookmarks.get(name)?.commit()?)))
         .collect();
-    // A named export requires exact expectations and cannot delete a ref. When
-    // no touched bookmark has a restored target to name (nothing moved, or the
-    // restore re-established an absence), the global export publishes the
-    // restored view; `must_match` below verifies the outcome either way.
     let exported = if expect.is_empty() {
         export_git_preserving_checkout(jj, store, true, "jj git export (after op restore)")
     } else {
@@ -627,7 +545,6 @@ pub(crate) fn restore_recorded(jj: &JjEnv, store: &Path, op_id: &str) -> Result<
             unverified.join(", ")
         ));
     }
-    // The local view is proven; what remains is the export of named bookmarks.
     let affected: Option<Vec<String>> = touched_known.map(|touched| {
         touched
             .into_iter()
@@ -642,26 +559,14 @@ pub(crate) fn restore_recorded(jj: &JjEnv, store: &Path, op_id: &str) -> Result<
     Err(attempt.record(RollbackFailurePhase::ExportUnverified, affected, &cause))
 }
 
-/// What a deferred repair or validation established.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepairVerdict {
-    /// Every recorded bookmark and Git head is at its pre-attempt position and
-    /// nothing else moved. The fence may be cleared.
     Verified { operation_id: Option<String> },
-    /// The repair did not complete; the fence stays, with this reason.
     Refused(String),
 }
 
-/// Put a branch recovery's bookmarks and Git heads back, on the current view.
-///
-/// The caller holds the store lock and has established no writer of the failed
-/// attempt survives. Compare-and-swap per bookmark from exactly the recorded
-/// failed or pre-attempt state, a scoped export of exactly those names, then
-/// verification that the recorded bookmarks and heads are at their targets and
-/// that every other bookmark and head is where it was before this repair.
-/// `merged_missing` identifies host-attested merged, unheld branches whose
-/// recorded Git heads have disappeared. Recreate those heads at their saved
-/// targets, rather than requiring ancestry that squash merges do not preserve.
+// WHY: never replays `jj op restore`: a whole-view restore after the lock was released
+// would erase work committed since.
 pub fn repair_branch_recovery(
     store: &Path,
     coordinates: &RecoveryCoordinates,
@@ -673,8 +578,6 @@ pub fn repair_branch_recovery(
             "only a branch recovery with recorded bookmarks is repaired".into(),
         );
     }
-    // Defensive: a branch record never carries a survivor, but one that does
-    // is not repaired while that writer may still run.
     if let Some(reason) = coordinates.survivors.iter().find_map(survivor_outstanding) {
         return RepairVerdict::Refused(reason);
     }
@@ -790,25 +693,13 @@ fn verify_repaired(
     }
 }
 
-/// What validating a store-scope recovery established.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreValidation {
-    /// The view is coherent and agrees with its pre-attempt snapshot,
-    /// including every Git head the snapshot held consistent: nothing to repair.
     Resolved,
-    /// The view is coherent, and these bookmarks still need targeted repair.
     Downgrade(RecoveryCoordinates),
-    /// Still not established, with the reason.
     Uncertain(String),
 }
 
-/// Affirmatively establish a store-scope recovery's view, or say why not.
-///
-/// Each recorded survivor must be proven gone first. Then every local bookmark
-/// must sit either where the snapshot had it or, for a bookmark the attempt
-/// moved, where the failure left it, all of a piece: an `op restore` is one
-/// operation, so a coherent view is wholly before or wholly after it. Any other
-/// position is unexplained and keeps the fence.
 pub fn validate_store_recovery(store: &Path, coordinates: &RecoveryCoordinates) -> StoreValidation {
     for survivor in &coordinates.survivors {
         if let Some(reason) = survivor_outstanding(survivor) {
@@ -909,15 +800,6 @@ pub fn validate_store_recovery(store: &Path, coordinates: &RecoveryCoordinates) 
     StoreValidation::Downgrade(downgraded)
 }
 
-/// Store-scope coordinates for a targeted repair that outlived its allowance.
-///
-/// The repair is one jj transaction, so the store is wholly before it or
-/// wholly after it. The baselines are taken from the CURRENT view, with each
-/// recorded bookmark at its failed state (repair not committed) or at its
-/// pre-attempt target (repair committed), so a later validation can tell the
-/// two apart without mistaking work admitted since the original failure for
-/// an unexplained movement. A view that cannot be read leaves no baseline, and
-/// the fence then stays until it can be established.
 pub fn interrupted_repair_coordinates(
     store: &Path,
     branch: &RecoveryCoordinates,
@@ -977,7 +859,6 @@ pub fn interrupted_repair_coordinates(
     coordinates
 }
 
-/// Why a recorded survivor is not proven gone, or `None` when it is.
 fn survivor_outstanding(survivor: &SurvivorRecord) -> Option<String> {
     use cairn_common::process_identity::{process_presence, ProcessPresence};
     let leader = match survivor.start_token.as_deref() {
@@ -1031,7 +912,6 @@ mod tests {
         feature: String,
     }
 
-    /// A store whose `FEATURE` carries one commit over `main`, exported.
     fn fixture() -> Option<Fixture> {
         let bin = jj_bin()?;
         let home = TempDir::new().unwrap();
@@ -1071,8 +951,6 @@ mod tests {
                 .cloned()
         }
 
-        /// The forward mutation a failed attempt leaves: `branch` moved to
-        /// `target` and exported, so the store and Git both carry it.
         fn move_and_export(&self, jj: &JjEnv, branch: &str, target: &str) {
             jj.run(
                 &self.store,
@@ -1153,8 +1031,6 @@ mod tests {
             "{verdict:?}"
         );
         assert_eq!(fx.git_head(FEATURE), Some(fx.feature.clone()));
-        // Even a recorded failed target is not proof that a deleted merged
-        // branch's saved local bookmark is still held.
         fx.move_and_export(&fx.jj, FEATURE, &fx.main);
         git(
             fx.proj.path(),
@@ -1175,7 +1051,6 @@ mod tests {
         assert_eq!(fx.git_head(FEATURE), None);
     }
 
-    /// A bookmark the attempt created is put back to absent, ref and all.
     #[test]
     #[serial_test::serial(jj)]
     fn a_recorded_absence_is_restored_by_deleting_the_bookmark_and_its_ref() {
@@ -1200,8 +1075,6 @@ mod tests {
         assert_eq!(fx.git_head(FEATURE), Some(fx.feature.clone()));
     }
 
-    /// A killed writer not proven gone: no restore runs against it, nothing
-    /// else spawns, and the store is fenced until validation proves it gone.
     #[test]
     #[serial_test::serial(jj)]
     fn a_surviving_writer_fences_the_store_and_blocks_the_restore() {
@@ -1209,8 +1082,6 @@ mod tests {
         let jj = fx.budgeted();
         let op = operation_id(&jj, &fx.store).unwrap();
         fx.move_and_export(&jj, FEATURE, &fx.main);
-        // A real, since-exited process stands in for the survivor, so the
-        // later validation can prove it gone by its identity.
         let mut child = std::process::Command::new("sh")
             .args(["-c", "exit 0"])
             .spawn()
@@ -1257,9 +1128,6 @@ mod tests {
         assert_eq!(fx.git_head(FEATURE), Some(fx.feature.clone()));
     }
 
-    /// The c43a1f1e shape with a twist: the restore completes and the export
-    /// after it is killed and not proven gone. The touched set is ordinary, but
-    /// a writer may still be exporting anywhere, so the scope is the store.
     #[test]
     #[serial_test::serial(jj)]
     fn a_writer_left_by_the_export_after_a_restore_fences_the_store() {
@@ -1294,8 +1162,6 @@ mod tests {
             RollbackFailurePhase::UnknownChildTermination
         );
         assert_eq!(recovery.survivors.len(), 1);
-        // Even forced through as a branch record, the repair refuses while
-        // the writer is not proven gone.
         let mut forced = recovery.clone();
         forced.scope = RecoveryScope::Branch;
         forced.bookmarks = vec![BookmarkRecovery {
@@ -1304,7 +1170,6 @@ mod tests {
             pre_git: Some(fx.feature.clone()),
             failed: BookmarkState::normal(&fx.main),
         }];
-        // This test process stands in for a writer that is verifiably alive.
         forced.survivors[0].pid = std::process::id();
         forced.survivors[0].start_token =
             cairn_common::process_identity::process_start_token(std::process::id());
