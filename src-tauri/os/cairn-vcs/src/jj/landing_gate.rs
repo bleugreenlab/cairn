@@ -1,22 +1,3 @@
-//! The parse gate, applied to commits in the store.
-//!
-//! [`crate::parse_gate`] says whether one text parses. This module says whether
-//! a MERGE broke a file, which is a different and narrower question: a merged
-//! path is refused only when it does not parse while every side that went into
-//! it does. A file that was already broken on the branch is the branch's own
-//! business and its checks report it; a file that was broken on the destination
-//! is not this merge's doing. Only a merge that turned parseable inputs into an
-//! unparseable result is positive evidence, and refusal is reserved for positive
-//! evidence.
-//!
-//! Two places apply it. A replay applies it to the paths both sides changed,
-//! inside the rebase and before the export, so an unparseable tree is rolled
-//! back exactly as a recorded conflict is (see [`super::rebase_branch_onto`]).
-//! A landing applies it to every path the fold changes, before the target
-//! bookmark moves (see [`super::merge_into_bookmark`] and
-//! [`landing_parse_refusal`]), because the default branch must never hold an
-//! unparseable tree whatever produced it.
-
 use super::*;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -24,26 +5,12 @@ use std::path::Path;
 pub use crate::parse_gate::ParseFailure;
 use crate::parse_gate::{is_gated, parse_failure};
 
-/// A replay refused because the tree it produced does not parse, though jj
-/// recorded no conflict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationRefusal {
-    /// The rebased commit that was refused before export. Never exported, and
-    /// may be garbage-collected.
     pub commit: String,
-    /// One entry per path, each at its first finding: the parser's first error,
-    /// or the first block a catch-up merge repeated.
     pub failures: Vec<ParseFailure>,
 }
 
-/// The gated paths among `paths` whose content at `merged` does not parse while
-/// every one of `sides` that holds the path does, and at least one holds it. A
-/// path no side holds is new on the merged side: if it does not parse, the
-/// merge did not do that.
-///
-/// Advisory on its own failures: a revision that cannot be read yields no
-/// refusal for the paths it would have decided, and says so in the log. The
-/// gate stops a tree only on positive evidence.
 pub fn introduced_parse_failures(
     jj: &JjEnv,
     store: &Path,
@@ -63,8 +30,6 @@ pub fn introduced_parse_failures(
     })
 }
 
-/// The parser's merge-blame policy, independent of how immutable trees are read.
-/// The CLI and unpublished-transaction readers both pass through this function.
 pub(super) fn introduced_parse_failures_with(
     merged: &str,
     sides: &[&str],
@@ -113,9 +78,6 @@ pub(super) fn introduced_parse_failures_with(
     failures
 }
 
-/// The refusal for a fold of bookmark `source` into bookmark `target` whose
-/// result would not parse, or `None` when every path `source` changes against
-/// `target` parses (or was already unparseable on `target`).
 pub fn landing_parse_refusal(
     jj: &JjEnv,
     store: &Path,
@@ -128,14 +90,6 @@ pub fn landing_parse_refusal(
     (!failures.is_empty()).then(|| unparseable_landing_refusal(target, source, &failures))
 }
 
-/// The refusal for a pull request from bookmark `source` that broke a file it
-/// changed: a path changed since the fork from `target` that parsed at the fork
-/// and parses on `target`, and does not parse at the branch head.
-///
-/// Only what the branch changed is judged, so a branch that inherited a file
-/// broken on an earlier `target`, since repaired there, is not refused for it.
-/// This judges the branch head, not the tree a host-side merge will produce;
-/// the two agree whenever the branch is current with `target`.
 pub fn branch_parse_refusal(
     jj: &JjEnv,
     store: &Path,
@@ -166,7 +120,6 @@ fn listed_changes(jj: &JjEnv, store: &Path, from: &str, to: &str) -> Option<Vec<
         .ok()
 }
 
-/// What an agent is told when its landing was refused for an unparseable tree.
 pub fn unparseable_landing_refusal(
     target: &str,
     source: &str,
@@ -187,7 +140,6 @@ pub fn unparseable_landing_refusal(
     )
 }
 
-/// One line per failure, `path:line:column: message`.
 pub fn render_failures(failures: &[ParseFailure]) -> String {
     failures
         .iter()
@@ -196,8 +148,6 @@ pub fn render_failures(failures: &[ParseFailure]) -> String {
         .join("\n")
 }
 
-/// Every path whose content differs between two revisions, by its name at
-/// `to`. Deleted paths are listed too and then simply read as absent.
 fn changed_paths(jj: &JjEnv, store: &Path, from: &str, to: &str) -> Result<Vec<String>, String> {
     jj.run(
         store,

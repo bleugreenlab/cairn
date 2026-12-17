@@ -1,37 +1,13 @@
-//! Commits a rewrite left with no changes.
-//!
-//! A managed branch carries commits Cairn wrote as well as its agent's: a
-//! write check's formatting fix, a structural merge after a base advance, a
-//! bind commit. Once the base carries the same change, a replay onto it leaves
-//! such a commit empty. An empty commit has no content to lose, and dropping it
-//! leaves the tree of every commit after it as it was, so it is never a choice
-//! for anyone to make. Every rewrite that can empty a commit drops it:
-//!
-//! - the canonical detached replay skips the commits it newly empties and
-//!   reports their names only after acceptance; originally empty commits stay;
-//! - the conflict heal abandons the commits its restores empty, and names them
-//!   in the healed commit's note;
-//! - publication drops whatever empty commit got past both
-//!   ([`drop_empty_commits`]), such as one from a store older than these rules
-//!   or one jj made outside Cairn.
-//!
-//! A commit that remains a merge is never dropped: there is no single parent
-//! to move to. A fully proven parent-integration collapse becomes linear first;
-//! canonical replay then drops it only if it has no remaining own change.
-//! What is dropped is always named as `<short id> "<subject>"`.
-
 use super::heal::{same_tree, scope_commits, undo_branch_rewrite, ScopeCommit};
 use super::*;
 use std::path::Path;
 
-/// How a dropped commit is named in a log line, a note, or a merge record.
 pub(super) fn dropped_label(commit_id: &str, subject: &str) -> String {
     format!("{} \"{subject}\"", &commit_id[..commit_id.len().min(12)])
 }
 
-/// Abandon `commits`, moving any bookmark on one to its parent, and name them.
-/// Without `--retain-bookmarks` jj deletes the bookmark of an abandoned commit,
-/// which would take a branch whose tip is empty off its own history.
+// WHY: without `--retain-bookmarks` jj deletes an abandoned commit's bookmark, which would take a
+// branch whose tip is empty off its own history.
 pub(super) fn abandon_empty(
     jj: &JjEnv,
     store: &Path,
@@ -54,28 +30,12 @@ fn own_range(dest: &str, branch: &str) -> String {
     format!("({dest})..bookmarks(exact:{branch:?})")
 }
 
-/// The outcome of [`drop_empty_commits`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DroppedEmpty {
-    /// The branch tip afterwards. Its tree is the tree the tip held before.
     pub tip: String,
-    /// The commits dropped, oldest first, as `<short id> "<subject>"`. Empty
-    /// when the branch carried none, in which case nothing was rewritten.
     pub dropped: Vec<String>,
 }
 
-/// Drop every empty commit `branch` carries above the `onto` bookmark, before
-/// the branch is published or merged.
-///
-/// The bookmark stays on the surviving stack: a dropped tip moves it to its
-/// parent, and the commits above a dropped one are rebased onto its parent.
-/// Before anything outside the store sees the result it is proven to hold the
-/// tip's tree, and the branch's git ref is exported onto it; any failure
-/// restores the store to the operation before the drop.
-///
-/// A branch on which every commit is empty is refused rather than emptied: it
-/// has nothing to land, and dropping its commits would only move it onto
-/// `onto`. The caller MUST hold the per-store lock.
 pub fn drop_empty_commits(
     jj: &JjEnv,
     store: &Path,

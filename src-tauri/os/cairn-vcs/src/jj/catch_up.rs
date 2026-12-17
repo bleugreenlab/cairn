@@ -1,49 +1,16 @@
-//! Merge-shaped catch-up: bring a branch current with its base by ONE merge
-//! commit whose parents are the branch tip and the base tip, instead of
-//! replaying the branch's stack onto the base.
-//!
-//! A replay rewrites every commit the branch carries, so its cost grows with
-//! the stack; on a long-lived branch with hundreds of commits it holds the
-//! store lock for minutes and can conflict at every commit. A merge costs one
-//! three-way tree merge whatever the stack length, and rewrites nothing: every
-//! commit of the stack keeps its id, and the bookmark fast-forwards onto a new
-//! child of its old tip.
-//!
-//! The canonical kernel (`compute_branch_merge_advance`) uses jj's own tree
-//! merge and writes only hidden objects. The tree judged is the tree committed,
-//! and only installation publishes the accepted candidate.
-//!
-//! Its destination is always captured from the store's own view of the base
-//! bookmark, in the same operation as the branch tip, so a base tip origin has
-//! but the store has not yet imported is never a coordinate: the pass catches
-//! up to what the store holds, and the next pass after the import takes the
-//! rest. There is no pinned destination that can fail to resolve.
-//!
-//! Which branches catch up this way is the orchestrator's decision (an
-//! operator-set per-branch mode); this module only performs one merge, and
-//! fails closed: a conflict, an unparseable result, a scaffolded tree, or an
-//! ambiguous merge base leaves the branch exactly where it was.
 use super::*;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// The marker every merge catch-up refusal carries, so the reconcile failure
-/// classifier files it under [`MERGE_CATCH_UP_REFUSED`] and nowhere else.
 pub const MERGE_CATCH_UP_REFUSAL: &str = "catch-up refused:";
 
-/// Failure kind of a merge catch-up the store refused without trying (an
-/// ambiguous merge base). Retrying cannot help until the tip or the base
-/// changes, so it is parked on those coordinates.
 pub const MERGE_CATCH_UP_REFUSED: &str = "merge_catch_up_refused";
 
-/// The description of a catch-up merge commit. Publication requires every
-/// commit to be described, and the subject says what the commit is.
 pub fn catch_up_merge_message(target_name: &str, dest_commit: &str, branch: &str) -> String {
     let short: String = dest_commit.chars().take(12).collect();
     format!("Merge {target_name}@{short} into {branch} (catch-up by merge)")
 }
 
-/// Every commit id `revset` resolves to, in jj's log order.
 fn revset_commit_ids(jj: &JjEnv, store: &Path, revset: &str) -> Result<Vec<String>, String> {
     Ok(jj
         .run(
@@ -66,15 +33,10 @@ fn revset_commit_ids(jj: &JjEnv, store: &Path, revset: &str) -> Result<Vec<Strin
         .collect())
 }
 
-/// The merge bases of two commits: `heads(::a & ::b)`. Exactly one for any
-/// history a single three-way merge can judge; more is a criss-cross.
 pub fn merge_bases(jj: &JjEnv, store: &Path, a: &str, b: &str) -> Result<Vec<String>, String> {
     revset_commit_ids(jj, store, &format!("heads(::({a}) & ::({b}))"))
 }
 
-/// The refusal for a branch whose tip and destination share more than one
-/// merge base. One merge would have to pick a base, and a wrong pick reopens
-/// or silently settles conflicts, so nothing is guessed.
 pub fn ambiguous_merge_base_refusal(branch: &str, dest: &str, bases: &[String]) -> String {
     if bases.is_empty() {
         return format!(
@@ -92,8 +54,6 @@ pub fn ambiguous_merge_base_refusal(branch: &str, dest: &str, bases: &[String]) 
     )
 }
 
-/// Paths changed between two revisions, by name only. Advisory: an error
-/// yields an empty set.
 fn changed_paths(jj: &JjEnv, store: &Path, from: &str, to: &str) -> BTreeSet<String> {
     diff_name_status(jj, store, from, to)
         .into_iter()
@@ -101,32 +61,16 @@ fn changed_paths(jj: &JjEnv, store: &Path, from: &str, to: &str) -> BTreeSet<Str
         .collect()
 }
 
-/// The paths `old_base..new_base` changed: what a catch-up merge brought in
-/// from the base side, sorted.
 pub fn base_side_paths(jj: &JjEnv, store: &Path, old_base: &str, new_base: &str) -> Vec<String> {
     changed_paths(jj, store, old_base, new_base)
         .into_iter()
         .collect()
 }
 
-/// The trailer that records which base commit a branch commit integrated by
-/// content rather than by parent.
-///
-/// Publication is tree-based: a batch lands as one commit on the branch head,
-/// so a hand-made merge of the base reaches the branch with one parent and the
-/// graph's merge base stays at the original fork. Publication writes this
-/// trailer when it flattens such a merge, and an owner that commits a merged
-/// tree itself writes it in its own message. The merge kernel takes the
-/// recorded commit as its merge base, and replay rebases the commit as the
-/// merge it stands for (both in `jj/advance.rs`). A record is honoured only for
-/// a commit in the destination's history, so a wrong or stale one is inert.
 pub const INTEGRATES_TRAILER: &str = "Integrates:";
 
-/// The shortest abbreviated commit id an `Integrates:` trailer may give.
 const MIN_RECORDED_ID: usize = 7;
 
-/// The commit ids, as written (full or abbreviated hex), that `description`'s
-/// `Integrates:` trailers name. A value that is not hex is not a record.
 pub fn recorded_integrations(description: &str) -> Vec<&str> {
     description
         .lines()
@@ -139,8 +83,6 @@ pub fn recorded_integrations(description: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `description` with an `Integrates:` trailer for each of `commits` it does
-/// not already record.
 pub fn with_integration_trailers(description: &str, commits: &[String]) -> String {
     let recorded = recorded_integrations(description);
     let missing: Vec<_> = commits
@@ -209,9 +151,6 @@ mod tests {
     }
 
     impl Fixture {
-        /// One commit on `parents` writing `file`, with `bookmark` moved onto
-        /// it. Built through the store's own working copy, as other store
-        /// fixtures are.
         fn commit(&self, parents: &[&str], bookmark: &str, file: &str, content: &str) -> String {
             self.commit_described(
                 parents,
@@ -278,8 +217,6 @@ mod tests {
                 .collect()
         }
 
-        /// Merge the detached candidate for `BRANCH` onto the store's `main`,
-        /// expecting the kernel to refuse it.
         fn refused_merge(&self) -> AdvanceComputeError {
             let snapshot = capture_branch_advance(&self.store, BRANCH, "main").unwrap();
             match compute_branch_merge_advance(
@@ -380,16 +317,10 @@ mod tests {
         assert_eq!(fx.tip(BRANCH), tip, "the bookmark did not move");
     }
 
-    /// cairn/7558: the branch took main's content in a one-parent commit, so
-    /// the graph's merge base stayed at the original fork. Merging the next
-    /// main against that fork inserted main's earlier block a second time; the
-    /// catch-up re-merges the file against the main version the branch holds.
     #[test]
     #[serial_test::serial(jj)]
     fn a_branch_that_content_merged_main_catches_up_without_repeating_it() {
         let Some(bin) = jj_bin() else { return };
-        // The content merge of main is committed with one parent, the block
-        // placed below the branch's own edit, and nothing records it.
         let case = content_merge(&bin, false);
         let snapshot = capture_branch_advance(&case.fx.store, BRANCH, "main").unwrap();
         let candidate = compute_branch_merge_advance(
@@ -412,11 +343,6 @@ mod tests {
         );
     }
 
-    /// The 7558 shape, built once per test: the branch trims a function, main
-    /// adds a struct (`integrated`), the branch takes it in a one-parent
-    /// content merge with the struct placed below its own edit, and main then
-    /// changes its first line. `record` decides whether the content merge's
-    /// message carries an `Integrates:` trailer naming `integrated`.
     struct ContentMerge {
         fx: Fixture,
         integrated: String,
@@ -504,9 +430,6 @@ mod tests {
         }
     }
 
-    /// With the content merge recorded, the catch-up merge is judged against
-    /// the recorded main commit rather than the original fork, so the content
-    /// guard has nothing to repair: the struct arrives once without a re-merge.
     #[test]
     #[serial_test::serial(jj)]
     fn a_recorded_content_merge_is_the_catch_up_merge_base() {
@@ -541,11 +464,6 @@ mod tests {
         );
     }
 
-    /// Replay rebases each commit against its own parent. A one-parent content
-    /// merge's diff against its parent is main's content, so replayed onto a
-    /// main that already holds it, that content lands a second time beside
-    /// main's copy (the unrecorded case, which replay has no content guard
-    /// for). Recorded, the commit is replayed as the merge it stands for.
     #[test]
     #[serial_test::serial(jj)]
     fn replay_does_not_repeat_what_a_recorded_content_merge_took() {
@@ -602,10 +520,6 @@ mod tests {
         assert!(reconcile_failure_is_permanent(MERGE_CATCH_UP_REFUSED));
     }
 
-    /// A base tip that has reached the store's backing Git repository but not
-    /// its jj view (the window between a sync's fetch and its import) is not a
-    /// destination yet. A pass in that window merges the base the store holds
-    /// and fails nothing; the first pass after the import takes the new tip.
     #[test]
     #[serial_test::serial(jj)]
     fn a_base_tip_not_yet_imported_is_never_the_destination() {
@@ -626,8 +540,6 @@ mod tests {
             full.extend_from_slice(args);
             git_stdout(&fx.store, &full)
         };
-        // Upstream advances main, and the fetch lands it in the backing Git
-        // repository; nothing has imported it.
         let tree = git(&["rev-parse", &format!("{imported}^{{tree}}")]);
         let pending = git(&[
             "commit-tree",

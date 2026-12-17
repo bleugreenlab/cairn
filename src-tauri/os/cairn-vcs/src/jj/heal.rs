@@ -1,70 +1,32 @@
-//! Healing a branch whose tip is clean but whose own history carries
-//! conflict-flagged commits, without collapsing that history.
-//!
-//! The shape arises whenever a resolution lands on a branch's tip while the
-//! commit that originally conflicted stays below it: a take-committed-tip
-//! replay restores the resolution into the tip only, and the older
-//! resolve-on-top-and-re-seal sequence adds a resolving commit above the
-//! conflicted one. jj refuses to push or fold such a branch, so something has
-//! to clear the flag. Collapsing the whole branch onto its base clears it too,
-//! but erases every commit the branch carried, child-PR landings on an
-//! integration branch included, under a message that describes only the tip.
-//!
-//! The detached engine in `advance` resolves conflict-flagged commits in place. The
-//! commits below the first conflict keep their exact ids, every other path of
-//! every commit keeps its content, and the tip's tree is proven unchanged.
-//! Each commit's tree is built explicitly from its own pre-heal tree rather
-//! than by re-applying its diff onto a repaired parent, so a commit the rebase
-//! left clean keeps exactly the tree it had.
-
 use super::*;
 use std::path::Path;
 
-/// The prefix every [`HealRefusal`] renders with: a positive finding that the
-/// heal could not be made exact, as distinct from jj failing to run. Callers
-/// classify by the type, never by this text.
 pub const ANCESTRY_HEAL_GUARD: &str = "ancestry heal guard:";
 
-/// Which of the heal's guards refused.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HealGuard {
-    /// The healed tip does not hold the pre-heal tip's tree.
     TipTreeChanged,
-    /// Annotating the healed commits' messages moved the tip off its tree.
     AnnotatedTipTreeChanged,
-    /// A conflict-flagged commit names no conflicted path to repair.
     NoConflictedPaths { commit: String },
-    /// A commit is still conflict-flagged after its conflicted paths took the
-    /// clean tip's content.
     RemainsConflicted { commit: String },
-    /// A conflict-flagged commit belongs to another branch's history.
     ForeignConflictedHistory { commit: String },
 }
 
-/// A heal refused by one of its guards, with the coordinates that show why.
-///
-/// The tips are commits and the trees are tree objects, all immutable, so the
-/// refusal can be checked later by anyone who reads it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HealRefusal {
     pub guard: HealGuard,
-    /// The clean tip whose tree the heal must keep.
     pub pre_heal_tip: String,
     pub pre_heal_tree: String,
-    /// The tip the heal produced, when it got that far.
     #[serde(default)]
     pub healed_tip: Option<String>,
     #[serde(default)]
     pub healed_tree: Option<String>,
-    /// The paths at which the two trees differ, or the conflicted paths the
-    /// refusal names.
     #[serde(default)]
     pub paths: Vec<String>,
 }
 
 impl HealRefusal {
-    /// The guard's finding as one sentence, without [`ANCESTRY_HEAL_GUARD`].
     pub fn sentence(&self) -> String {
         let pre = format!(
             "the pre-heal tip `{}` (tree `{}`)",
@@ -119,30 +81,19 @@ impl std::fmt::Display for HealRefusal {
     }
 }
 
-/// One conflict-flagged commit the heal resolved in place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealedCommit {
-    /// The commit's change id, which the rewrite preserves.
     pub change_id: String,
-    /// The paths that now hold the branch's committed resolution.
     pub paths: Vec<String>,
 }
 
-/// The detached replay engine's ancestry-heal outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AncestryHeal {
-    /// The branch tip after the heal. Its tree equals the tip's tree before it.
     pub tip: String,
-    /// The branch's conflict-flagged commits resolved in place, oldest first.
-    /// Empty when the branch had none.
     pub healed: Vec<HealedCommit>,
-    /// Commits replay or healing left newly empty and abandoned, as
-    /// `<short id> "<subject>"`. Typically a resolution commit, once its
-    /// content lives in the commit that conflicted.
     pub dropped: Vec<String>,
 }
 
-/// A commit a store rewrite may change, as it needs to see it.
 pub(super) struct ScopeCommit {
     pub(super) commit_id: String,
     pub(super) empty: bool,
@@ -154,8 +105,6 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// The commits of `revset`, oldest first: every commit is listed after all of
-/// its ancestors in the set.
 pub(super) fn scope_commits(
     jj: &JjEnv,
     store: &Path,
@@ -214,9 +163,6 @@ pub(super) fn same_tree(jj: &JjEnv, store: &Path, from: &str, to: &str) -> Resul
     .map(|out| out.trim().is_empty())
 }
 
-/// The paragraph appended to a healed commit's message. A commit whose content
-/// the heal changed says so, and says where the new content came from, so its
-/// message never reads as the author's change alone.
 pub(super) fn heal_note(
     dest: &str,
     tip: &str,
@@ -245,9 +191,6 @@ pub(super) fn heal_note(
     note
 }
 
-/// Put the store back where a refused `rewrite` of `branch` found it and prove
-/// the branch's git ref followed. The reason still leads, so a guard refusal
-/// stays recognizable.
 pub(super) fn undo_branch_rewrite(
     jj: &JjEnv,
     store: &Path,

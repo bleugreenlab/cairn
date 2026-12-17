@@ -1,40 +1,17 @@
-//! How the versions of a conflicted branch name combine.
-//!
-//! Combining two versions is only ever about the commits the BRANCH owns.
-//! Anything another name already holds, the base branch above all, is shared
-//! history: a replay that sweeps it up rewrites someone else's branch, and a
-//! version that sits on more of it than the other is on a newer base rather than
-//! carrying extra work.
-//!
-//! Two versions can also hold the SAME work: one is the other's commits replayed
-//! onto a newer base (same change ids, the same content once the base advance is
-//! accounted for). Replaying either onto the other then copies every commit a
-//! third time. The combination that keeps everything is the version that already
-//! carries the other's work, with the other's copies abandoned: a [`TwinStack`].
-//!
-//! Everything here reads. The settlements that act on it live with the name
-//! repair in `bookmark.rs`.
-
 use super::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Commits some OTHER name already holds: the ancestry of every local and
-/// remote bookmark not named `branch`. Matched by name rather than by commit,
-/// so a base bookmark sitting exactly on one of this branch's versions still
-/// protects that commit.
 pub(crate) fn foreign_ancestry(branch: &str) -> String {
     format!("::(bookmarks(~exact:{branch:?}) | remote_bookmarks(~exact:{branch:?}))")
 }
 
-/// The commits of `from..tip` that `branch` alone holds.
 pub(crate) fn own_commits_revset(branch: &str, from: &str, tip: &str) -> String {
     format!("({from}..{tip}) ~ {}", foreign_ancestry(branch))
 }
 
-/// The store's parked `@`: an empty, undescribed working-copy commit. Never
-/// counted as work built on anything, because jj carries it along with its
-/// parent and it holds nothing.
+// WHY: jj carries the store's parked `@` along with its parent, so it never counts as work built
+// on a commit.
 const PARKED_WORKING_COPY: &str = "(working_copies() & empty() & description(exact:\"\"))";
 
 pub(crate) fn log_lines(
@@ -64,18 +41,14 @@ pub(crate) fn log_lines(
         .collect())
 }
 
-/// One commit of a version's history, as a replay sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GraphCommit {
     pub commit: String,
     pub change: String,
     pub parents: Vec<String>,
-    /// The commit records a jj conflict, so its git tree is jj's conflict
-    /// encoding rather than content a three-way merge can reason about.
     pub conflicted: bool,
 }
 
-/// `revset`'s commits, parents before children.
 pub(crate) fn graph(jj: &JjEnv, store: &Path, revset: &str) -> Result<Vec<GraphCommit>, String> {
     let out = jj.run(
         store,
@@ -123,10 +96,6 @@ enum MergedTree {
     Conflicted,
 }
 
-/// git's three-way merge of `theirs` against `base`, onto `ours`. Any of the
-/// three may be a tree, so a replay can chain onto its own intermediate
-/// results. Writes loose tree objects and nothing else. `None` when git could
-/// not merge (an older git that takes no `--merge-base`, a missing object).
 fn merge_tree(
     jj: &JjEnv,
     checkout: &Path,
@@ -162,13 +131,6 @@ fn merge_tree(
     }
 }
 
-/// Replay `commits` (parents first) onto `onto` in memory, commit by commit,
-/// the way `jj rebase -r` re-parents them: a commit whose parent is not among
-/// them lands on `onto`, the rest on their replayed parent.
-///
-/// `Some(true)` when some commit conflicts, `Some(false)` when every one
-/// merged, `None` when the replay could not be tried: no commits, a merge
-/// commit, a commit that already records a jj conflict, or git unable to merge.
 pub(crate) fn replay_in_memory(
     jj: &JjEnv,
     store: &Path,
@@ -198,9 +160,6 @@ pub(crate) fn replay_in_memory(
     Some(false)
 }
 
-/// [`replay_in_memory`] of `revset`'s commits onto `onto`, read from the store.
-/// `None` (not tried) when the store cannot be read or `onto` itself records a
-/// conflict.
 pub(crate) fn replay_revset_in_memory(
     jj: &JjEnv,
     store: &Path,
@@ -213,20 +172,12 @@ pub(crate) fn replay_revset_in_memory(
     replay_in_memory(jj, store, &graph(jj, store, revset).ok()?, onto)
 }
 
-/// Whether a maintainer ordering (keep `keep`, replay `replay`'s commits since
-/// `from` onto it) is safe to print, and if so how its replay went in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OrderingCheck {
-    /// Print it. `conflicts` is the in-memory replay's outcome, `None` when it
-    /// was not tried.
     Offer { conflicts: Option<bool> },
-    /// Do not print it, for `why` (a clause that completes "because ...").
     Withhold { why: String },
 }
 
-/// Judge one ordering. A replay range may only ever hold commits this branch
-/// alone owns, and nothing else may be built on them; an ordering that cannot
-/// meet that is withheld with the reason rather than printed.
 pub(crate) fn check_ordering(
     jj: &JjEnv,
     store: &Path,
@@ -306,33 +257,20 @@ fn check_ordering_reading(
     Ok(OrderingCheck::Offer { conflicts })
 }
 
-/// Two versions holding the same work: every commit `drop` has over `keep` has
-/// a twin in `keep` (same change id, same description, and the same content
-/// once replayed onto the twin's parent). Keeping `keep` loses nothing; the
-/// twins are copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TwinStack {
     pub keep: String,
     pub drop: String,
-    /// `drop`'s own commits, each with a twin in `keep`, parents first.
     pub twins: Vec<String>,
-    /// What besides this branch's own names references the twins: other
-    /// bookmarks, work built on them, a working copy. Empty when the store may
-    /// abandon them itself. The branch's own remote-tracking bookmark is never
-    /// listed, because the next publish moves it.
     pub referenced_by: Vec<String>,
 }
 
 impl TwinStack {
-    /// The `jj abandon` revset naming exactly the twins.
     pub fn twins_revset(&self) -> String {
         format!("{}..{}", self.keep, self.drop)
     }
 }
 
-/// Find the twin stack between a conflicted name's two versions, if they form
-/// one. A version that sits on shared history the other lacks (a newer base) is
-/// only ever the one kept.
 pub(crate) fn find_twin_stack(
     jj: &JjEnv,
     store: &Path,
@@ -434,7 +372,6 @@ struct CommitObject {
     message: String,
 }
 
-/// Each commit's tree and full message, in one git call.
 fn commit_objects<'a>(
     jj: &JjEnv,
     checkout: &Path,
@@ -460,8 +397,8 @@ fn commit_objects<'a>(
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut fields = stdout.split('\0');
     let mut objects = HashMap::new();
-    // `--format` terminates each record with a newline, which lands at the
-    // start of the next record's hash field.
+    // WHY: git's `--format` ends each record with a newline, which lands at the start of the next
+    // record's hash field.
     while let (Some(commit), Some(tree), Some(message)) =
         (fields.next(), fields.next(), fields.next())
     {
@@ -480,7 +417,6 @@ fn commit_objects<'a>(
     Ok(objects)
 }
 
-/// What besides this branch's own names references the commits of `twins`.
 fn twin_references(
     jj: &JjEnv,
     store: &Path,
@@ -538,20 +474,14 @@ fn twin_references(
     Ok(references)
 }
 
-/// The nearest base-branch commit a version is built on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionBase {
     pub commit: String,
-    /// The first line of the base commit's description.
     pub description: String,
-    /// The pull request that commit landed, when its description names one.
     pub pull_request: Option<u64>,
-    /// This base is newer than some other version's and older than none.
     pub newest: bool,
 }
 
-/// Each of `conflict.added`'s nearest `base_branch` ancestor, in order. `None`
-/// where the store could not say.
 pub(crate) fn version_bases(
     jj: &JjEnv,
     store: &Path,
@@ -608,7 +538,7 @@ pub(crate) fn version_bases(
     bases
 }
 
-/// The last `#123` a description names: the squash-merge suffix GitHub writes.
+// WHY: GitHub's squash merge appends the pull request to the subject, so the last `#N` names it.
 fn pull_request_number(description: &str) -> Option<u64> {
     description
         .match_indices('#')
