@@ -143,6 +143,7 @@ pub enum TurnEndReason {
     Crash,
     OrphanedPending,
     ProviderDepleted,
+    ProviderDepletedToolInFlight,
     LaunchRefused,
     Superseded,
     PermissionResumeRefused,
@@ -180,6 +181,7 @@ impl TurnEndReason {
         matches!(
             self,
             Self::ProviderRetryTerminal
+                | Self::ProviderDepletedToolInFlight
                 | Self::CodexServerLostToolOutstanding
                 | Self::CodexPooledInterruptUnconfirmed
                 | Self::CodexPooledResumeFailed
@@ -205,6 +207,9 @@ impl std::fmt::Display for TurnEndReason {
             TurnEndReason::Crash => write!(f, "crash"),
             TurnEndReason::OrphanedPending => write!(f, "orphaned_pending"),
             TurnEndReason::ProviderDepleted => write!(f, "provider_depleted"),
+            TurnEndReason::ProviderDepletedToolInFlight => {
+                write!(f, "provider_depleted_tool_in_flight")
+            }
             TurnEndReason::LaunchRefused => write!(f, "launch_refused"),
             TurnEndReason::Superseded => write!(f, "superseded"),
             TurnEndReason::PermissionResumeRefused => write!(f, "permission_resume_refused"),
@@ -242,6 +247,7 @@ impl std::str::FromStr for TurnEndReason {
             "crash" => Ok(TurnEndReason::Crash),
             "orphaned_pending" => Ok(TurnEndReason::OrphanedPending),
             "provider_depleted" => Ok(TurnEndReason::ProviderDepleted),
+            "provider_depleted_tool_in_flight" => Ok(TurnEndReason::ProviderDepletedToolInFlight),
             "launch_refused" => Ok(TurnEndReason::LaunchRefused),
             "superseded" => Ok(TurnEndReason::Superseded),
             "permission_resume_refused" => Ok(TurnEndReason::PermissionResumeRefused),
@@ -405,10 +411,18 @@ mod tests {
             TurnEndReason::QuestionResumeRefused,
             TurnEndReason::WatchdogRecovery,
             TurnEndReason::ProviderInterrupt,
+            TurnEndReason::ProviderDepleted,
+            TurnEndReason::ProviderDepletedToolInFlight,
         ] {
             let parsed: TurnEndReason = reason.to_string().parse().unwrap();
             assert_eq!(parsed, reason);
         }
+    }
+
+    #[test]
+    fn only_a_depletion_with_a_tool_in_flight_awaits_an_explicit_continue() {
+        assert!(TurnEndReason::ProviderDepletedToolInFlight.awaits_explicit_continue());
+        assert!(!TurnEndReason::ProviderDepleted.awaits_explicit_continue());
     }
 
     #[test]

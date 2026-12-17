@@ -1183,8 +1183,8 @@ fn rate_limit_retry_target(
 /// compare-and-set to the healthiest eligible account; under an explicit
 /// policy that names the depleted account the pin stays and the session fails
 /// closed. The caller settles the turn afterwards (interrupted, with its
-/// process stopped), so the next explicit continuation cold-launches on
-/// whatever the pin now names. The interrupted turn is never replayed here.
+/// process stopped), so the next launch (a hold's wake, or a continuation)
+/// cold-launches on whatever the pin now names. The interrupted turn is never replayed here.
 ///
 /// `health_recorded` is true when this turn's blocking `rate_limit_event`
 /// already recorded the provider's own block, which a reset-less re-probe
@@ -3683,16 +3683,17 @@ impl ClaudeHost for ClaudeReaderHost {
         }
     }
     fn provider_limit_result(&self, report: ProviderLimitReport<'_>) -> bool {
+        let tool_in_flight = report.tool_in_flight;
         match hold_claude_provider_limit(self, report) {
             Ok(quarantined) => quarantined,
             Err(error) => {
-                // Neither the yield nor its hold landed. Settle the turn the
-                // way an exhausted account does: unfinished and resumable on an
-                // explicit continuation, never a completion and never an
-                // unowned yield.
+                // Neither the yield nor its hold landed: settle the turn
+                // interrupted, never a completion or an unowned yield, gated
+                // on an explicit continue exactly when the hold would be.
                 crate::orchestrator::lifecycle::interrupt_run_for_provider_depletion(
                     &self.orch,
                     &self.run_id,
+                    tool_in_flight,
                 );
                 self.error(&format!(
                     "Could not persist the provider limit hold: {error}. Work remains unfinished."

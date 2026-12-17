@@ -4714,6 +4714,169 @@ mod tests {
         assert_ne!(orch.process_state.has_process("cold"), Some(true));
     }
 
+    async fn hold_after_last_account_removed(
+        name: &str,
+        reason: crate::models::TurnStartReason,
+        pinned_model: bool,
+    ) -> (Orchestrator, crate::orchestrator::wakes::ProviderLimitHold) {
+        let (orch, request, mut snapshot) = lifecycle_fixture(name).await;
+        if pinned_model {
+            orch.db
+                .local
+                .execute(
+                    "UPDATE jobs SET agent_config_id='builder', model='opus' WHERE id='j'",
+                    (),
+                )
+                .await
+                .unwrap();
+        }
+        let account = orch
+            .add_account(
+                crate::credentials::ApiProvider::Anthropic,
+                "Managed".into(),
+                crate::credentials::ProviderAuth::ClaudeProfile { oauth: None },
+                None,
+            )
+            .unwrap()
+            .id;
+        snapshot.reason = reason;
+        snapshot.provider_account_id = Some(account.clone());
+        cairn_core_base::storage::persist_prepared_ordinary_launch(&orch.db.local, snapshot)
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute("UPDATE jobs SET current_turn_id='t' WHERE id='j'", ())
+            .await
+            .unwrap();
+        orch.remove_account(&account).unwrap();
+        let prepared =
+            cairn_core_base::storage::get_prepared_ordinary_launch(&orch.db.local, "req")
+                .await
+                .unwrap()
+                .unwrap();
+        let mut registration = None;
+        let mut delivery = crate::orchestrator::attention_push::TurnDelivery::Unknown;
+        let error = super::start_leased_inner(
+            &orch,
+            &super::OrdinaryLease::Private(request),
+            prepared,
+            None,
+            &mut registration,
+            &mut delivery,
+        )
+        .unwrap_err();
+        assert!(error.contains("no longer available"), "{error}");
+        assert_ne!(orch.process_state.has_process("cold"), Some(true));
+        assert!(
+            crate::orchestrator::wakes::settle_supply_held_start(
+                &orch,
+                &orch.db.local,
+                "j",
+                &error
+            )
+            .await
+            .unwrap(),
+            "an empty provider holds the launch"
+        );
+        let held = crate::orchestrator::wakes::active_supply_hold(&orch.db.local, "j")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(held.boundary_source, "queue");
+        assert!(held.retry_not_before.is_none());
+        let observed = held.observed_text.clone().unwrap_or_default();
+        assert!(
+            observed.contains(&account) && observed.contains("No Claude account remains"),
+            "{observed}"
+        );
+        (orch, held)
+    }
+
+    async fn supply_pass(orch: &Orchestrator) {
+        crate::orchestrator::wakes::release_holds_on_supply_change(
+            orch,
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
+    }
+
+    async fn hold_standing(orch: &Orchestrator, hold_id: &str) -> (String, i64, Option<String>) {
+        orch.db
+            .local
+            .query_opt(
+                "SELECT state, launch_attempts, observed_text FROM provider_limit_holds WHERE id=?1",
+                (hold_id.to_string(),),
+                |row| Ok((row.text(0)?, row.i64(1)?, row.opt_text(2)?)),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn assert_released(orch: &Orchestrator, hold_id: &str) {
+        let (state, attempts, _) = hold_standing(orch, hold_id).await;
+        assert!(state != "active" || attempts > 0, "{state} {attempts}");
+    }
+
+    async fn assert_held_until_an_account_is_added(
+        orch: &Orchestrator,
+        held: &crate::orchestrator::wakes::ProviderLimitHold,
+    ) {
+        supply_pass(orch).await;
+        assert_eq!(
+            hold_standing(orch, &held.id).await,
+            ("active".to_string(), 0, held.observed_text.clone()),
+            "no account was added, so the hold stays"
+        );
+        orch.add_account(
+            crate::credentials::ApiProvider::Anthropic,
+            "Fresh".into(),
+            crate::credentials::ProviderAuth::ClaudeProfile { oauth: None },
+            None,
+        )
+        .unwrap();
+        supply_pass(orch).await;
+        assert_released(orch, &held.id).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_launch_whose_last_account_left_the_queue_holds_until_one_is_added() {
+        let (orch, held) = hold_after_last_account_removed(
+            "ordinary-last-account-removed.db",
+            crate::models::TurnStartReason::FollowUp,
+            false,
+        )
+        .await;
+        assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Resume);
+        assert_held_until_an_account_is_added(&orch, &held).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pinned_cold_start_whose_last_account_left_holds_until_one_is_added() {
+        let (orch, held) = hold_after_last_account_removed(
+            "ordinary-last-account-removed-pinned.db",
+            crate::models::TurnStartReason::Initial,
+            true,
+        )
+        .await;
+        assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Launch);
+        assert_held_until_an_account_is_added(&orch, &held).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cold_start_that_selection_cannot_place_releases_to_report_it() {
+        let (orch, held) = hold_after_last_account_removed(
+            "ordinary-last-account-removed-unplaced.db",
+            crate::models::TurnStartReason::Initial,
+            false,
+        )
+        .await;
+        assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Launch);
+        supply_pass(&orch).await;
+        assert_released(&orch, &held.id).await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn startup_recovers_queued_and_leased_private_work_without_duplicate_backend_start() {
         for initial_state in ["queued", "leased"] {

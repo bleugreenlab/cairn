@@ -3902,7 +3902,7 @@ async fn provider_depletion_answers_the_calls_its_stopped_process_left_open() {
     orch.process_state
         .set_current_turn_id("run-dep", Some("turn-dep"));
 
-    super::interrupt_run_for_provider_depletion(&orch, "run-dep");
+    super::interrupt_run_for_provider_depletion(&orch, "run-dep", false);
 
     assert_eq!(turn_state(&orch, "turn-dep").await, "interrupted");
     let results = results_for(&orch, "toolu-dep").await;

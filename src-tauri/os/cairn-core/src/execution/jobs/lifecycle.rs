@@ -3743,6 +3743,9 @@ fn continue_job_launch_locked(
                 Some(crate::models::TurnEndReason::ProviderRetryTerminal) => {
                     Some("Codex retries ended")
                 }
+                Some(crate::models::TurnEndReason::ProviderDepletedToolInFlight) => Some(
+                    "a tool call may already have run when the provider limit cut the turn",
+                ),
                 Some(_) => Some("its Codex session was interrupted and waits for Continue"),
                 None => match run_reason.as_deref() {
                     Some(reason)

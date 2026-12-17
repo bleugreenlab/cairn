@@ -359,6 +359,70 @@ async fn a_failed_hold_write_never_leaves_an_unowned_provider_yield() {
         text(&db, "SELECT end_reason FROM turns WHERE id=?1", "turn").await,
         "provider_depleted"
     );
+    if let Err(error) = system_wake_after_failed_hold(&orch, &db).await {
+        assert!(
+            !error.contains("requires an explicit continuation"),
+            "a failed hold with no tool in flight must stay wake-resumable: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_hold_write_with_a_tool_in_flight_waits_for_an_explicit_continue() {
+    let (_temp, db, orch, _recorder) = fixture().await;
+    two_accounts(&orch, &db).await;
+    db.execute("UPDATE jobs SET current_turn_id=NULL WHERE id='a'", ())
+        .await
+        .unwrap();
+    read_stream(&orch, &db, TOOL_IN_FLIGHT);
+
+    assert!(load_active_provider_limit_holds(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        text(&db, "SELECT state FROM turns WHERE id=?1", "turn").await,
+        "interrupted"
+    );
+    assert_eq!(
+        text(&db, "SELECT end_reason FROM turns WHERE id=?1", "turn").await,
+        "provider_depleted_tool_in_flight"
+    );
+    let error = system_wake_after_failed_hold(&orch, &db)
+        .await
+        .expect_err("a system wake must not resume a turn whose tool call may have run");
+    assert_eq!(
+        error,
+        "a tool call may already have run when the provider limit cut the turn; \
+         this job requires an explicit continuation."
+    );
+    assert_eq!(turns(&db).await, 1);
+
+    continue_job_impl(
+        cairn_core::models::WakeCause::Addressed,
+        &orch,
+        "a",
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(turns(&db).await, 2);
+}
+
+async fn system_wake_after_failed_hold(orch: &Orchestrator, db: &LocalDb) -> Result<(), String> {
+    db.execute("UPDATE jobs SET current_turn_id='turn' WHERE id='a'", ())
+        .await
+        .unwrap();
+    continue_job_impl(
+        cairn_core::models::WakeCause::System,
+        orch,
+        "a",
+        None,
+        None,
+        None,
+    )
+    .map(|_| ())
 }
 
 async fn text(db: &LocalDb, sql: &'static str, id: &str) -> String {

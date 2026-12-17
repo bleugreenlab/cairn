@@ -244,6 +244,8 @@ impl AccountPolicy {
 pub(crate) enum RouteRefusal {
     /// The policy names accounts that could serve the model, and none can now:
     /// each is out of usage, blocked, or out of credits. The launch holds.
+    /// A provider left with no account in scope holds too, because adding or
+    /// signing in to one cures it the way a reset cures an exhausted account.
     NoSupply(cairn_models::supply::CapacityRefusal),
     /// Anything waiting does not cure, said so it can be fixed.
     Refused(String),
@@ -270,10 +272,41 @@ impl From<String> for RouteRefusal {
     }
 }
 
+fn provider_name(provider: crate::credentials::RoutedProvider) -> &'static str {
+    match provider {
+        crate::credentials::RoutedProvider::Claude => "Claude",
+        crate::credentials::RoutedProvider::Codex => "Codex",
+    }
+}
+
+/// Whether Automatic routing over `provider` has no account in scope for
+/// `project_id` at all. An explicit policy is never empty: its account exists,
+/// so an empty set under it is misconfiguration that waiting does not cure.
+pub(crate) fn provider_has_no_account_in_scope(
+    store: &crate::credentials::CredentialStore,
+    provider: crate::credentials::RoutedProvider,
+    project_id: Option<&str>,
+    explicit_account: Option<&str>,
+) -> bool {
+    explicit_account.is_none()
+        && store
+            .routed_account_diagnostics(
+                provider,
+                project_id,
+                None,
+                None,
+                None,
+                chrono::Utc::now().timestamp(),
+            )
+            .iter()
+            .all(|account| account.cause == Some(crate::credentials::RejectionCause::OutOfScope))
+}
+
 /// `text` as routing's refusal: [`RouteRefusal::NoSupply`] when what set the
 /// policy's accounts aside is supply, with the soonest reset any of them
-/// declares; [`RouteRefusal::Refused`] when it is configuration (every account
-/// signed out, or none serving this backend).
+/// declares, or when the provider has no account in scope left, with the
+/// cure appended; [`RouteRefusal::Refused`] when it is configuration (every
+/// account signed out, or none serving this backend).
 pub(crate) fn routing_refusal(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -286,6 +319,22 @@ pub(crate) fn routing_refusal(
     let Some(store) = orch.get_credential_store() else {
         return RouteRefusal::Refused(text);
     };
+    let subject = format!(
+        "{}/{}",
+        provider.backend(),
+        requested_model.unwrap_or("its model")
+    );
+    if provider_has_no_account_in_scope(&store, provider, project_id, explicit_account) {
+        let name = provider_name(provider);
+        return RouteRefusal::NoSupply(cairn_models::supply::CapacityRefusal {
+            subject,
+            reason: format!(
+                "{text}. No {name} account remains for this project; add or sign in to a {name} account in Settings → Providers to continue"
+            ),
+            retry_at: None,
+            retry_account: None,
+        });
+    }
     let now = chrono::Utc::now().timestamp();
     // Accounts the policy does not select say nothing about this launch. One
     // it selects and rejects for no stated cause is a reading this cannot
@@ -323,11 +372,7 @@ pub(crate) fn routing_refusal(
         _ => (None, None),
     };
     RouteRefusal::NoSupply(cairn_models::supply::CapacityRefusal {
-        subject: format!(
-            "{}/{}",
-            provider.backend(),
-            requested_model.unwrap_or("its model")
-        ),
+        subject,
         reason: text,
         retry_at,
         retry_account,
@@ -828,10 +873,7 @@ fn resolve_routed_fallback(
     explicit: Option<&ExplicitAccount>,
     requested_model: Option<&str>,
 ) -> Result<Option<RoutedSelection>, RouteRefusal> {
-    let provider_name = match provider {
-        crate::credentials::RoutedProvider::Claude => "Claude",
-        crate::credentials::RoutedProvider::Codex => "Codex",
-    };
+    let provider_name = provider_name(provider);
     let model_name = requested_model.unwrap_or("the requested model");
     let explicit_id = explicit.map(|explicit| explicit.id.as_str());
     let reason = orch
@@ -4996,6 +5038,104 @@ mod tests {
             None,
             "nothing was pinned"
         );
+    }
+
+    /// Automatic routing over a provider with no account in scope is a supply
+    /// shortage, cured by adding one; any account still in scope, or an
+    /// explicit policy, keeps the refusal a configuration one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_empty_provider_holds_and_anything_left_in_scope_refuses() {
+        use crate::credentials::{ApiProvider, ProviderAuth};
+        let orch = test_orchestrator(Arc::new(migrated_db().await));
+        let classify = |accounts: &[(ApiProvider, ProviderAuth, Option<&str>)],
+                        explicit_other_project: bool| {
+            if let Some(mut store) = orch.get_credential_store() {
+                store.accounts.clear();
+                orch.save_credential_store(store).unwrap();
+            }
+            let mut ids = Vec::new();
+            for (provider, auth, project) in accounts {
+                ids.push(
+                    orch.add_account(
+                        *provider,
+                        "Account".into(),
+                        auth.clone(),
+                        project.map(str::to_string),
+                    )
+                    .unwrap()
+                    .id,
+                );
+            }
+            let explicit = explicit_other_project.then(|| ids[0].as_str());
+            routing_refusal(
+                &orch,
+                crate::credentials::RoutedProvider::Claude,
+                Some("p"),
+                explicit,
+                Some("opus"),
+                "refused".into(),
+            )
+        };
+        let profile = ProviderAuth::ClaudeProfile { oauth: None };
+        let signed_out = ProviderAuth::ClaudeProfile {
+            oauth: Some(
+                serde_json::json!({
+                    "accessToken": "at",
+                    crate::credentials::sign_in::CLAUDE_REFRESH_EXPIRES_AT_FIELD: 1_000,
+                })
+                .to_string(),
+            ),
+        };
+        let api_key = ProviderAuth::ApiKey {
+            value: "sk-ant".into(),
+        };
+        let codex = ProviderAuth::OAuthToken { value: "{}".into() };
+
+        let none_of_its_own = classify(&[(ApiProvider::OpenAI, codex, None)], false);
+        let RouteRefusal::NoSupply(refusal) = &none_of_its_own else {
+            panic!("{none_of_its_own:?}");
+        };
+        assert_eq!(refusal.retry_at, None);
+        assert!(
+            refusal
+                .reason
+                .contains("No Claude account remains for this project"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            matches!(
+                classify(
+                    &[(ApiProvider::Anthropic, profile.clone(), Some("q"))],
+                    false
+                ),
+                RouteRefusal::NoSupply(_)
+            ),
+            "another project's account is not this project's"
+        );
+        for (case, accounts, explicit) in [
+            (
+                "api key",
+                vec![(ApiProvider::Anthropic, api_key, None)],
+                false,
+            ),
+            (
+                "signed out",
+                vec![(ApiProvider::Anthropic, signed_out, None)],
+                false,
+            ),
+            (
+                "explicit",
+                vec![(ApiProvider::Anthropic, profile, Some("q"))],
+                true,
+            ),
+        ] {
+            assert_eq!(
+                classify(&accounts, explicit),
+                RouteRefusal::Refused("refused".into()),
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -2157,6 +2157,14 @@ async fn hold_can_launch(
         .await
         .map_err(|error| format!("supply probe for hold {} failed: {error}", hold.id))??;
         return match probe.supply {
+            None if match probe.backend.as_deref() {
+                Some(backend) => provider_left_empty(orch, db, hold, backend).await?,
+                None => false,
+            } =>
+            {
+                rearm(db, hold, None, None, None, now).await?;
+                Ok(false)
+            }
             None => Ok(true),
             Some(refusal) => {
                 rearm(
@@ -2176,6 +2184,10 @@ async fn hold_can_launch(
     let Some(provider) = RoutedProvider::for_backend(&hold.backend) else {
         return Ok(true);
     };
+    if provider_left_empty(orch, db, hold, &hold.backend).await? {
+        rearm(db, hold, None, None, None, now).await?;
+        return Ok(false);
+    }
     let job = hold.job_id.clone();
     let Some((project_id, model, pinned)) = db
         .query_opt(
@@ -2224,6 +2236,47 @@ async fn hold_can_launch(
     let account = account.filter(|account| hold.account_id.as_deref() != Some(account.as_str()));
     rearm(db, hold, at, account, None, now).await?;
     Ok(false)
+}
+
+async fn provider_left_empty(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    hold: &ProviderLimitHold,
+    backend: &str,
+) -> Result<bool, String> {
+    let Some(provider) = crate::credentials::RoutedProvider::for_backend(backend) else {
+        return Ok(false);
+    };
+    let Some(store) = orch.get_credential_store() else {
+        return Ok(false);
+    };
+    let project_id = db
+        .query_opt(
+            "SELECT COALESCE(j.project_id, i.project_id) FROM jobs j
+               LEFT JOIN issues i ON i.id = j.issue_id
+              WHERE j.id = ?1",
+            (hold.job_id.clone(),),
+            |row| row.opt_text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .flatten();
+    let snapshot =
+        crate::orchestrator::session::snapshot_account_override_for_job(orch, &hold.job_id)?;
+    let policy = crate::orchestrator::session::AccountPolicy::resolve(
+        orch,
+        provider,
+        project_id.as_deref(),
+        snapshot.as_deref(),
+    );
+    Ok(
+        crate::orchestrator::session::provider_has_no_account_in_scope(
+            &store,
+            provider,
+            project_id.as_deref(),
+            policy.explicit_id(),
+        ),
+    )
 }
 
 /// What asked a hold whether its work can run.

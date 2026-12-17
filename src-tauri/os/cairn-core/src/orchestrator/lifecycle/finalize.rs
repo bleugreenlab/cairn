@@ -1150,23 +1150,32 @@ pub fn record_run_cause_if_active(orch: &Orchestrator, run_id: &str, cause: &str
 /// Settle a turn that ended because its provider account is depleted.
 ///
 /// The turn is interrupted, never completed: the account produced no finished
-/// work, so recompute must not derive the job Complete or advance the DAG. The
-/// process holding the spent credentials is stopped before finalization, so a
-/// queued delivery that finalization flushes cold-launches on whatever account
-/// the session pin names by then — the caller persists health and the
-/// replacement pin first.
-pub fn interrupt_run_for_provider_depletion(orch: &Orchestrator, run_id: &str) {
+/// work, so recompute must not derive the job Complete or advance the DAG. With
+/// a tool call in flight it waits for an explicit continue, as a hold would;
+/// otherwise a later wake may continue it. The spent credentials' process is
+/// stopped first, so a flushed delivery cold-launches on whatever account the
+/// session pin names by then — the caller persists health and the pin first.
+pub fn interrupt_run_for_provider_depletion(
+    orch: &Orchestrator,
+    run_id: &str,
+    tool_in_flight: bool,
+) {
+    let end_reason = if tool_in_flight {
+        TurnEndReason::ProviderDepletedToolInFlight
+    } else {
+        TurnEndReason::ProviderDepleted
+    };
     let turn_id = orch
         .process_state
         .get_current_turn_id(run_id)
         .or_else(|| current_turn_id_for_run(orch, run_id));
     if let Some(turn_id) = turn_id.as_deref() {
-        if let Err(error) = interrupt_turn(orch, turn_id, Some(TurnEndReason::ProviderDepleted)) {
+        if let Err(error) = interrupt_turn(orch, turn_id, Some(end_reason)) {
             log::warn!("Failed to interrupt depleted turn {turn_id} for run {run_id}: {error}");
         }
     }
     release_and_stop_process(orch, run_id);
-    // The turn already ended `provider_depleted`, which finalization's cut-off
+    // The turn already ended depleted, which finalization's cut-off
     // gate does not read as cut off: answer the calls the stopped process left
     // open here, before finalization can flush a delivery into a successor.
     if let Some(turn_id) = turn_id.as_deref() {
