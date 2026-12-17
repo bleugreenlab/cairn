@@ -265,7 +265,7 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
     #[tool(
         description = r#"Read one or more files, directories, or Cairn resources in a single call. `paths` is an ordered, non-empty array of target URIs; results return in order, each under a `=== <uri> [suffix] ===` header.
 
-Instead of paths, pass `js` with an async JavaScript or TypeScript body. Use `await cairn.read(uri)`, `await cairn.readMany(uris)`, `await cairn.search(query, options?)`, or `await cairn.db(sql)` to work with results in-process. Only `text(value)`, `image(storedRef)`, and a non-undefined return value reach model context. Read cells cannot write, run, or wait; use run({js}) when the task needs those capabilities.
+Instead of paths, pass `js` with an async JavaScript or TypeScript body. Use `await cairn.read(uri)`, `await cairn.readMany(uris)`, `await cairn.search(query, options?)`, or `await cairn.db(sql)` to work with results in-process; `await cairn.ask(prompt, {views?, schema?, model?, effort?})` is a bounded cheap-model completion (lowest band by default) over views that returns `{ok, data, text}`. Only `text(value)`, `image(storedRef)`, and a non-undefined return value reach model context. Read cells cannot write, run, or wait; use run({js}) when the task needs those capabilities.
 
 Targets (mix freely within one call):
 - File: `file:` (worktree root), `file:src/lib.rs` (worktree-relative), `file:/abs/path` (absolute / global)

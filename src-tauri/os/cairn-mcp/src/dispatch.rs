@@ -15,6 +15,7 @@ use cairn_platform::stack::off_frame;
 
 mod answer_deadline;
 mod js;
+mod js_ask;
 pub use answer_deadline::{answer_deadline, race_answer, DeadlineAnswer, Raced};
 
 /// The least of a write's report kept beside its reminders: its failure line,

@@ -322,6 +322,30 @@ pub struct ResponseOutcome {
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
+    /// What a first answer the output contract rejected consumed. The token
+    /// counts above are the accepted answer's alone.
+    pub rejected: Option<AttemptTokens>,
+}
+
+/// Tokens one provider request consumed, as far as it reported them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttemptTokens {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl AttemptTokens {
+    fn of(usage: &cairn_models::types::usage::MeteredUsage) -> Self {
+        use cairn_models::types::usage::{BillingUnit, Charge};
+        Self {
+            input_tokens: usage.prompt_tokens(),
+            output_tokens: usage.quantity(Charge::Output, BillingUnit::Tokens),
+            cached_input_tokens: usage.quantity(Charge::CacheRead, BillingUnit::Tokens),
+            reasoning_tokens: usage.quantity(Charge::Reasoning, BillingUnit::Tokens),
+        }
+    }
 }
 
 /// A caller's bound on a whole model call, and what decided it.
@@ -595,6 +619,8 @@ pub struct ResponseTestOutcome {
     cached_input_tokens: Option<u64>,
     #[serde(skip)]
     reasoning_tokens: Option<u64>,
+    #[serde(skip)]
+    rejected: Option<AttemptTokens>,
     /// The account that served it, for the journal.
     #[serde(skip)]
     account_id: Option<String>,
@@ -893,6 +919,7 @@ async fn record_attempt(
                 output_tokens: outcome.output_tokens,
                 cached_input_tokens: outcome.cached_input_tokens,
                 reasoning_tokens: outcome.reasoning_tokens,
+                rejected: outcome.rejected,
             })
         }
         Err(AttemptFailure { error, account_id }) => {
@@ -1151,6 +1178,7 @@ async fn execute_completion(
     let mut terminal_error: Option<AttemptFailure> = None;
     let mut accepted = None;
     let mut detached = None;
+    let mut rejected = None;
     for attempt in 0..=1 {
         if let Some(interruption) = interrupt.as_ref().and_then(InvocationInterrupt::fired) {
             terminal_error = Some(interrupted(interruption).into());
@@ -1232,6 +1260,7 @@ async fn execute_completion(
                             ValidatedOutput::Text(_) => None,
                             ValidatedOutput::Json(value) => Some(value),
                         };
+                        let tokens = AttemptTokens::of(&outcome.usage);
                         accepted = Some(ResponseTestOutcome {
                             text: outcome.text,
                             reasoning: outcome.reasoning,
@@ -1240,24 +1269,17 @@ async fn execute_completion(
                             backend: backend_name.clone(),
                             latency_ms: outcome.latency_ms,
                             cost: outcome.usage.cost_usd,
-                            input_tokens: outcome.usage.prompt_tokens(),
-                            output_tokens: outcome.usage.quantity(
-                                cairn_models::types::usage::Charge::Output,
-                                cairn_models::types::usage::BillingUnit::Tokens,
-                            ),
-                            cached_input_tokens: outcome.usage.quantity(
-                                cairn_models::types::usage::Charge::CacheRead,
-                                cairn_models::types::usage::BillingUnit::Tokens,
-                            ),
-                            reasoning_tokens: outcome.usage.quantity(
-                                cairn_models::types::usage::Charge::Reasoning,
-                                cairn_models::types::usage::BillingUnit::Tokens,
-                            ),
+                            input_tokens: tokens.input_tokens,
+                            output_tokens: tokens.output_tokens,
+                            cached_input_tokens: tokens.cached_input_tokens,
+                            reasoning_tokens: tokens.reasoning_tokens,
+                            rejected: rejected.take(),
                             account_id: outcome.account_id,
                         });
                         break;
                     }
                     Err(error) if attempt == 0 => {
+                        rejected = Some(AttemptTokens::of(&outcome.usage));
                         request.messages.push(CompletionMessage {
                             role: CompletionRole::Assistant,
                             content: outcome.text,

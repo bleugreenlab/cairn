@@ -893,6 +893,30 @@ pub enum Wire {
 }
 
 impl Wire {
+    /// Whether each request over this wire starts its own provider process on
+    /// this host, rather than an HTTP request or a slot on a running server.
+    pub fn spawns_process_per_call(self) -> bool {
+        match self {
+            // `claude -p` per completion; agy per launch (and it serves no
+            // one-shot verb at all).
+            Self::ClaudeStreamJson | Self::AgyAcp => true,
+            // A Codex completion takes a thread on the shared app-server pool
+            // (`CodexAppServerPool`), so a fan-out shares running servers.
+            Self::CodexAppServer => false,
+            Self::OpenAiChatCompletions
+            | Self::AnthropicMessages
+            | Self::OpenAiResponses
+            | Self::OpenAiDecisions
+            | Self::SystemOne
+            | Self::OpenAiEmbeddings
+            | Self::CairnEmbed
+            | Self::OpenRouterImages
+            | Self::OpenAiImages
+            | Self::ElevenLabsStreamInput
+            | Self::OpenAiSpeech => false,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OpenAiChatCompletions => "openai-chat",

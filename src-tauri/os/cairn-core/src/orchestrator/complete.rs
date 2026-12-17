@@ -80,7 +80,7 @@ pub(crate) struct CompleteDoorRequest {
 }
 
 /// Tokens the completion consumed, where the provider reported them.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompleteUsage {
     pub input_tokens: Option<u64>,
@@ -113,6 +113,10 @@ pub struct CompleteOutcome {
     /// How a zero-data-retention requirement was met, when one applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_data_retention: Option<ZeroDataRetention>,
+    /// What a first answer the `output` contract rejected consumed, which
+    /// `usage` leaves out: a budget that counts every request reads it.
+    #[serde(skip)]
+    pub rejected_usage: Option<CompleteUsage>,
 }
 
 /// The offers serving `complete` in scope, named `provider/model`: at most
@@ -133,6 +137,17 @@ fn complete_offers_named(catalog: &Catalog) -> String {
         named.push_str(&format!(" and {} more", all.len() - ALTERNATIVES_NAMED));
     }
     named
+}
+
+/// Why `schema` cannot be the door's `output` contract, if it cannot. A caller
+/// that spends budget before the door runs asks this first.
+pub fn check_output_schema(schema: &Value) -> Result<(), String> {
+    if !schema.is_object() {
+        return Err("`output` must be a JSON Schema object.".to_string());
+    }
+    jsonschema::validator_for(schema)
+        .map(|_| ())
+        .map_err(|error| format!("`output` is not a valid JSON Schema: {error}"))
 }
 
 /// The conversation `request` asks for, or why it cannot be sent.
@@ -250,11 +265,7 @@ impl Orchestrator {
             ));
         }
         if let Some(schema) = &request.output {
-            if !schema.is_object() {
-                return Err("`output` must be a JSON Schema object.".to_string());
-            }
-            jsonschema::validator_for(schema)
-                .map_err(|error| format!("`output` is not a valid JSON Schema: {error}"))?;
+            check_output_schema(schema)?;
         }
 
         // Decided here as well as at the launch gate, so the reply can say how
@@ -368,6 +379,12 @@ impl Orchestrator {
             latency_ms: outcome.latency_ms,
             history,
             zero_data_retention,
+            rejected_usage: outcome.rejected.map(|tokens| CompleteUsage {
+                input_tokens: tokens.input_tokens,
+                output_tokens: tokens.output_tokens,
+                cached_input_tokens: tokens.cached_input_tokens,
+                reasoning_tokens: tokens.reasoning_tokens,
+            }),
         })
     }
 
@@ -573,6 +590,13 @@ mod tests {
         assert_eq!(outcome.reasoning.as_deref(), Some("accepted attempt"));
         assert_eq!(outcome.usage.cached_input_tokens, Some(7));
         assert_eq!(outcome.usage.reasoning_tokens, Some(7));
+        // The rejected attempt's usage is kept apart from the accepted one's.
+        let rejected = outcome
+            .rejected_usage
+            .expect("the rejected attempt's usage");
+        assert_eq!(rejected.cached_input_tokens, Some(99));
+        assert_eq!(rejected.input_tokens, Some(111));
+        assert_eq!(rejected.output_tokens, Some(3));
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 2, "one corrective retry");
         assert_eq!(sent[0].messages.len(), 3);
