@@ -1,14 +1,4 @@
 #!/usr/bin/env bun
-/**
- * The claude-contract gate negatives' stdio man-in-the-middle.
- *
- *   bun break_relay.ts <surface> <real claude> [args...]
- *
- * Runs the REAL binary (its credential descriptor passed through) and relays
- * its stream-json stdout and its stderr, rewriting exactly one surface so the
- * case covering it must go red. Everything else passes through untouched, so
- * a negative fails for its own reason only.
- */
 import { connect } from "node:net";
 import { startRelay } from "../support/stdio_relay.ts";
 
@@ -24,7 +14,6 @@ function rename(object: any, from: string, to: string) {
   }
 }
 
-/** A stdout line on its way to Cairn: the line(s) to relay. */
 function stdout(line: string): string[] {
   let event: any;
   try {
@@ -91,7 +80,6 @@ function stdout(line: string): string[] {
   return [JSON.stringify(event)];
 }
 
-/** A stderr line on its way to Cairn: the line(s) to relay. */
 function stderr(line: string): string[] {
   switch (surface) {
     case "resume-miss-text":

@@ -1,10 +1,3 @@
-//! The processes under one app-server, read from the kernel census: what a
-//! case counts shims and code-mode hosts with, and measures footprint by.
-//!
-//! Two census passes: the first finds the tree from parent pids, the second
-//! reads footprint for exactly those pids, because Linux reads it (a page
-//! table walk) only for the pids a caller names.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_procmem::Census;
@@ -13,9 +6,7 @@ use cairn_procmem::Census;
 pub struct TreeProcess {
     pub pid: u32,
     pub parent_pid: u32,
-    /// The executable's file name, as `ps` reports it.
     pub command: String,
-    /// `ri_phys_footprint` on macOS, `Pss` on Linux.
     pub footprint_bytes: Option<u64>,
     pub resident_bytes: Option<u64>,
 }
@@ -23,11 +14,9 @@ pub struct TreeProcess {
 #[derive(Clone, Debug)]
 pub struct ProcessTree {
     pub root: u32,
-    /// The root first, then its descendants by pid.
     pub processes: Vec<TreeProcess>,
 }
 
-/// What changed between two readings of one tree.
 #[derive(Clone, Debug, Default)]
 pub struct TreeDiff {
     pub appeared: Vec<TreeProcess>,
@@ -44,8 +33,7 @@ fn census(footprint_for: &[u32]) -> Result<Census, String> {
     Ok(census)
 }
 
-/// The process's name from the kernel. Not `ps`: a sandboxed executor may
-/// refuse to run it.
+// WHY: a sandboxed executor may refuse to run ps, so the name is read from the kernel.
 #[cfg(target_os = "linux")]
 fn command_of(pid: u32) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -77,7 +65,6 @@ fn command_of(_pid: u32) -> String {
 }
 
 impl ProcessTree {
-    /// `root` and everything descended from it now. Empty when `root` is gone.
     pub fn under(root: u32) -> Result<Self, String> {
         let first = census(&[])?;
         let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -118,7 +105,6 @@ impl ProcessTree {
         self.processes.iter().map(|process| process.pid).collect()
     }
 
-    /// Every process whose command contains `needle`.
     pub fn named(&self, needle: &str) -> Vec<&TreeProcess> {
         self.processes
             .iter()
@@ -126,7 +112,6 @@ impl ProcessTree {
             .collect()
     }
 
-    /// The tree's summed footprint, counting a process with no reading as 0.
     pub fn footprint_bytes(&self) -> u64 {
         self.processes
             .iter()
@@ -153,7 +138,6 @@ impl ProcessTree {
         }
     }
 
-    /// One line per process, for a failure report or a probe's record.
     pub fn render(&self) -> String {
         self.processes
             .iter()

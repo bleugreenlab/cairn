@@ -1,18 +1,3 @@
-//! A hermetic stand-in for the OpenAI Responses API, and the egress trap.
-//!
-//! One loopback listener plays two parts. As the contract's model provider
-//! (`base_url` in the provider stanza) it answers `POST /v1/responses` with an
-//! SSE stream whose shape is chosen per request from a queue of [`Mode`]s.
-//! As `HTTPS_PROXY` it logs and refuses every `CONNECT` (and every absolute-URL
-//! request), so any traffic Codex tries to send off the machine is recorded
-//! rather than sent. A case asserts that record is empty.
-//!
-//! Requests are answered from one shared queue, or, for a request whose body
-//! carries a marker a case registered ([`FakeResponses::queue_for`]), from
-//! that marker's own queue. A thread's history repeats its first prompt in
-//! every later request, so a marker in that prompt routes all of the
-//! thread's requests, however many threads share a server.
-
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,41 +6,28 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-/// The text a [`Mode::Normal`] turn streams.
 pub const FAKE_TEXT: &str = "Hello from fake";
 const FAKE_CHUNKS: [&str; 3] = ["Hello", " from", " fake"];
 
-/// How the fake answers one `POST /v1/responses`.
 #[derive(Debug, Clone)]
 pub enum Mode {
-    /// Stream [`FAKE_TEXT`] and complete.
     Normal,
-    /// Stream this text and complete.
     Reply(String),
-    /// Stream a delta every 250 ms until the client hangs up.
     Slow,
-    /// Answer with this HTTP status and a JSON error body.
     Http(u16),
-    /// `response.failed` with this `error.code`.
     Failed(&'static str),
-    /// Stream part of the message, then close without `response.completed`.
     Disconnect,
-    /// One `function_call` to the first tool the request offers whose name
-    /// contains `needle`, with these arguments.
     Tool {
         needle: &'static str,
         arguments: &'static str,
     },
-    /// One `custom_tool_call` (a freeform tool, such as code mode's `exec`)
-    /// named `name`, with this raw input.
-    Custom { name: &'static str, input: String },
-    /// Send nothing until the gate opens (or a minute passes), then answer
-    /// as the inner mode: a request held in flight for as long as a case
-    /// needs.
+    Custom {
+        name: &'static str,
+        input: String,
+    },
     Held(Gate, Box<Mode>),
 }
 
-/// Opened once, by a case, to release the requests it holds.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
@@ -79,25 +51,18 @@ impl std::fmt::Debug for Gate {
     }
 }
 
-/// One request the provider answered.
 #[derive(Debug, Clone)]
 pub struct Served {
     pub body: Value,
     pub mode: String,
-    /// The registered marker the request carried, if any.
     pub marker: Option<String>,
-    /// The last few thousand characters of the request's `input`, where the
-    /// previous tool call's output arrives.
     pub input_tail: String,
-    /// Every tool name the request offered, nested namespaces included, and
-    /// each hosted tool's type.
     pub tools: Vec<String>,
 }
 
 #[derive(Default)]
 struct State {
     queue: VecDeque<Mode>,
-    /// Per-marker queues, in registration order.
     marked: Vec<(String, VecDeque<Mode>)>,
     served: Vec<Served>,
     egress: Vec<String>,
@@ -129,24 +94,19 @@ impl FakeResponses {
         Ok(Self { addr, state })
     }
 
-    /// The provider's `base_url`: Codex posts to `{base_url}/responses`.
     pub fn base_url(&self) -> String {
         format!("http://{}/v1", self.addr)
     }
 
-    /// The proxy every non-loopback request is sent through, and refused by.
     pub fn proxy_url(&self) -> String {
         format!("http://{}", self.addr)
     }
 
-    /// Answer the next requests with `modes`, in order; afterwards, [`Mode::Normal`].
     pub fn queue(&self, modes: impl IntoIterator<Item = Mode>) {
         self.state.lock().unwrap().queue.extend(modes);
     }
 
-    /// Answer requests whose body contains `marker` with `modes`, in order;
-    /// afterwards, [`Mode::Normal`]. Such a request never takes from the
-    /// shared queue. No marker may contain another.
+    // WHY: Codex resends the thread's first prompt in every later request, so one marker routes the whole thread.
     pub fn queue_for(&self, marker: &str, modes: impl IntoIterator<Item = Mode>) {
         let mut state = self.state.lock().unwrap();
         match state.marked.iter_mut().find(|(known, _)| known == marker) {
@@ -157,8 +117,6 @@ impl FakeResponses {
         }
     }
 
-    /// Answer every provider request (websocket upgrades included) with the
-    /// ChatGPT backend's 401 for an expired token.
     pub fn reject_auth(&self) {
         self.state.lock().unwrap().reject_auth = true;
     }
@@ -175,7 +133,6 @@ impl FakeResponses {
         self.state.lock().unwrap().served.clone()
     }
 
-    /// Every attempt to reach anything but this provider.
     pub fn egress(&self) -> Vec<String> {
         self.state.lock().unwrap().egress.clone()
     }
@@ -195,9 +152,6 @@ fn usage() -> Value {
     })
 }
 
-/// Every tool in a Responses `tools` array. A tool nested in a namespace entry
-/// (how Codex offers an MCP server's tools) is named `namespace/tool`; a
-/// hosted tool, which has no name (`web_search`), by its type.
 fn tool_names(tools: &Value, namespace: Option<&str>, into: &mut Vec<String>) {
     for tool in tools.as_array().into_iter().flatten() {
         let name = tool
@@ -219,8 +173,7 @@ fn tool_names(tools: &Value, namespace: Option<&str>, into: &mut Vec<String>) {
 }
 
 fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
-    // Tungstenite only sees the body bytes buffered with the refused upgrade's
-    // headers. Writing in fragments can hide the error code from Codex.
+    // WHY: the client's tungstenite reader sees only body bytes buffered with the refused upgrade's headers.
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
@@ -278,8 +231,6 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             r#"{"error":{"message":"Your authentication token has expired. Please try signing in again.","type":"invalid_request_error","code":"token_expired"}}"#,
         );
     }
-    // Reject the upgrade with the same HTTP advice Codex handles on its
-    // WebSocket path. No successful handshake or WebSocket framing is needed.
     if method == "GET"
         && target.trim_end_matches('/').ends_with("/responses")
         && websocket_upgrade
@@ -297,7 +248,6 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_secs(2));
             stream.write_all(body.as_bytes())?;
         } else {
-            // Keep the error code with the headers, as in respond().
             let response = headers + body;
             stream.write_all(response.as_bytes())?;
         }

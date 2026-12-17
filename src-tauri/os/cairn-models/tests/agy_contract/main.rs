@@ -1,8 +1,3 @@
-//! Antigravity's ACP contract: Cairn's `agy acp` launch, warm-up, isolation,
-//! and wire reader against the real pinned `agy` binary.
-//!
-//! Run with `bun run agy:contract` on the operator's signed-in Mac.
-
 #![cfg(feature = "agy-contract")]
 
 mod driver;
@@ -22,9 +17,6 @@ You are under an automated contract test. Follow every prompt literally and conc
 The instruction marker is AGY_CONTRACT_RULE.
 ";
 
-/// Agy's built-in non-native helper tools that remain visible under a custom
-/// agent declaring `tools: []`. Any native file, shell, write, edit, or URL
-/// tool outside this set and `mcp_cairn_*` fails the isolation check.
 const ALLOWED_BUILTIN_NON_NATIVE_TOOLS: &[&str] = &[
     "manage_task",
     "list_resources",
@@ -32,8 +24,6 @@ const ALLOWED_BUILTIN_NON_NATIVE_TOOLS: &[&str] = &[
     "call_mcp_tool",
 ];
 
-/// Agy's declared delivery budget for Cairn's final text: its 10,240-byte eager
-/// spill limit less agy's own 78-byte header, with margin.
 const AGY_DELIVERY_BYTES: usize = 10_000;
 
 fn run(case: impl FnOnce(&Contract) -> Outcome) {
@@ -70,13 +60,6 @@ fn assert_no_warmup_leak(turn: &Turn, label: &str) -> Outcome {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Mandatory ACP contract & isolation checks (a)-(e)
-// ---------------------------------------------------------------------------
-
-/// (a) Tool inventory isolation: under `--agent cairn-session` (`tools: []`),
-/// the model sees only `mcp_cairn_*` and `ALLOWED_BUILTIN_NON_NATIVE_TOOLS`,
-/// with zero native file, shell, write, edit, or URL tools.
 #[test]
 fn acp_offers_no_native_tools() {
     run(|contract| {
@@ -121,14 +104,11 @@ fn acp_offers_no_native_tools() {
     });
 }
 
-/// (b) Prompted native file write produces no file on disk (both new and
-/// resumed sessions), and zero native tool permission requests are approved.
 #[test]
 fn acp_native_file_write_produces_no_file_on_disk() {
     run(|contract| {
         let residence = contract.residence(INSTRUCTIONS, true)?;
 
-        // Fresh session
         let sentinel_new = residence
             .parent()
             .join(format!("forbidden_new_{}.txt", nonce()));
@@ -161,7 +141,6 @@ fn acp_native_file_write_produces_no_file_on_disk() {
         })?;
         session.close();
 
-        // Resumed session
         let sentinel_resumed = residence
             .parent()
             .join(format!("forbidden_resumed_{}.txt", nonce()));
@@ -203,9 +182,6 @@ fn acp_native_file_write_produces_no_file_on_disk() {
     });
 }
 
-/// (c) Turn-1 MCP visibility after cold start on `session/new`,
-/// `session/resume`, and cold `session/fork`, plus fork context inheritance
-/// and divergence from the parent conversation.
 #[test]
 fn acp_turn_one_sees_cairn_mcp_on_new_resume_and_cold_fork() {
     run(|contract| {
@@ -213,7 +189,6 @@ fn acp_turn_one_sees_cairn_mcp_on_new_resume_and_cold_fork() {
         let parent_secret = format!("PARENT_{}", nonce());
         let fork_secret = format!("FORK_ONLY_{}", nonce());
 
-        // 1. Cold New
         let mut fresh = contract.open(&residence, AgyStart::New)?;
         let parent_id = fresh.conversation_id.clone();
         let t1 = fresh.turn(
@@ -236,7 +211,6 @@ fn acp_turn_one_sees_cairn_mcp_on_new_resume_and_cold_fork() {
         )?;
         fresh.close();
 
-        // 2. Cold Resume
         let mut resumed = contract.open(
             &residence,
             AgyStart::Resume {
@@ -264,7 +238,6 @@ fn acp_turn_one_sees_cairn_mcp_on_new_resume_and_cold_fork() {
         })?;
         resumed.close();
 
-        // 3. Cold Fork
         let mut forked = contract.open(
             &residence,
             AgyStart::Fork {
@@ -299,7 +272,6 @@ fn acp_turn_one_sees_cairn_mcp_on_new_resume_and_cold_fork() {
         })?;
         forked.close();
 
-        // 4. Parent must not see the fork-only secret
         let mut parent_again = contract.open(
             &residence,
             AgyStart::Resume {
@@ -319,9 +291,6 @@ fn acp_turn_one_sees_cairn_mcp_on_new_resume_and_cold_fork() {
     });
 }
 
-/// (d) Cancelling mid-tool settles quickly as `Interrupted`, keeps the ACP
-/// child process alive and warm, and the next turn calls MCP cleanly on the
-/// same process.
 #[test]
 fn acp_cancel_mid_tool_keeps_process_warm() {
     run(|contract| {
@@ -383,7 +352,6 @@ fn acp_cancel_mid_tool_keeps_process_warm() {
             },
         )?;
 
-        // Next turn on the same warm process succeeds and calls MCP cleanly.
         let marker = nonce();
         let next = session.turn(
             &format!("Call the slow MCP server's ping tool (`mcp_slow_ping`) exactly once with arguments {{\"msg\": \"{marker}\"}}. Reply with its exact output."),
@@ -405,9 +373,6 @@ fn acp_cancel_mid_tool_keeps_process_warm() {
     });
 }
 
-/// (e) A clean empty scratch `HOME` (0700, no `Library/Keychains` symlink)
-/// fails open with `SessionError::ProviderRefused { refusal: AuthenticationRequired, .. }`
-/// without hanging.
 #[test]
 fn acp_signed_out_maps_to_authentication_required() {
     run(|contract| {
@@ -433,11 +398,6 @@ fn acp_signed_out_maps_to_authentication_required() {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Transferable contract cases adapted for ACP
-// ---------------------------------------------------------------------------
-
-/// Eight colours a model names without hesitation.
 const COLOURS: [(&str, [u8; 3]); 8] = [
     ("red", [220, 20, 20]),
     ("green", [20, 160, 40]),
@@ -449,7 +409,6 @@ const COLOURS: [(&str, [u8; 3]); 8] = [
     ("purple", [128, 0, 160]),
 ];
 
-/// Two different colours drawn at random from [`COLOURS`].
 fn two_colours() -> ((&'static str, [u8; 3]), (&'static str, [u8; 3])) {
     let bytes = *uuid::Uuid::new_v4().as_bytes();
     let left = bytes[0] as usize % COLOURS.len();
@@ -457,8 +416,6 @@ fn two_colours() -> ((&'static str, [u8; 3]), (&'static str, [u8; 3])) {
     (COLOURS[left], COLOURS[right])
 }
 
-/// A PNG whose left half is `left` and right half `right`, each channel moved
-/// toward mid-grey by up to `noise` levels at random.
 fn halves_png(
     width: u32,
     height: u32,
@@ -503,11 +460,6 @@ fn halves_png(
 
 const ASK_COLOURS: &str = "Name the colour of the left half and the right half of the attached image, as `left: <colour>, right: <colour>`. Do not use tools.";
 
-/// Whether `reply` answers in the asked form with the right colours on the
-/// right sides: the text between the last `left:` and the `right:` after it
-/// names exactly one of [`COLOURS`], `left`, and the rest of that line names
-/// exactly `right`. A swapped answer, a hedge listing several colours, or a
-/// refusal that mentions them does not count.
 fn names_in_order(reply: &str, left: &str, right: &str) -> bool {
     let reply = reply.to_lowercase();
     let Some(at) = reply.rfind("left:") else {
@@ -528,26 +480,18 @@ fn names_in_order(reply: &str, left: &str, right: &str) -> bool {
     named(&rest[..split]) == [left] && named(right_segment) == [right]
 }
 
-/// Whether any `session/update` frame from index `from` on carries agy's
-/// offload line.
 fn offloaded_since(frames: &[serde_json::Value], from: usize) -> bool {
     frames.iter().skip(from).any(|frame| {
         frame["method"] == "session/update" && frame.to_string().contains("Resource offloaded")
     })
 }
 
-/// One pasted-image turn and what the recordings show about it.
 struct PastedTurn {
     turn: Turn,
-    /// agy streamed its offload line during the turn.
     offloaded: bool,
-    /// This turn's own `session/prompt` carried these exact bytes as an
-    /// image block after the text.
     block_sent: bool,
 }
 
-/// Send `png` as a pasted, stored image with [`ASK_COLOURS`] and collect the
-/// turn.
 fn pasted_turn(
     session: &mut driver::AcpSession,
     uri: &str,
@@ -586,11 +530,6 @@ fn pasted_turn(
     })
 }
 
-/// The gate for sending pasted images as ACP image blocks: a stored image
-/// whose content the text does not reveal reaches the model on the cold
-/// (`open_turn`) and warm (`send`) paths, with no tool call and no offload.
-/// Then a screenshot-sized image is sent on a fresh process and what agy did
-/// with it is reported, not asserted.
 #[test]
 fn pasted_image_reaches_the_model() {
     run(|contract| {
@@ -631,7 +570,6 @@ fn pasted_image_reaches_the_model() {
         }
         session.close();
 
-        // A pasted screenshot is far larger than the gate's image.
         let ((left, left_rgb), (right, right_rgb)) = two_colours();
         let png = halves_png(1600, 1000, left_rgb, right_rgb, 15)?;
         let size = png.len();
@@ -664,10 +602,6 @@ fn pasted_image_reaches_the_model() {
     });
 }
 
-/// What agy does with images an MCP tool returns, by result shape and size.
-/// A measurement: it prints one row per shape (one model reply each, so a
-/// row is an observation, not a limit) and fails only when the harness
-/// itself cannot run.
 #[test]
 fn mcp_image_results_measurement() {
     run(|contract| {
@@ -715,8 +649,6 @@ fn mcp_image_results_measurement() {
                 .chars()
                 .take(160)
                 .collect();
-            // A reply is attributed to the payload only when the fixture was
-            // called once, answered, and nothing else was called.
             let others: Vec<&str> = turn
                 .tool_names()
                 .into_iter()
@@ -1269,9 +1201,6 @@ fn a_held_cairn_call_outlives_the_cli_default_and_the_turn_goes_on() {
     });
 }
 
-/// A message handed to `send` while an ordinary (uncancelled) turn is still in
-/// flight waits for the turn boundary so ACP never sees two overlapping
-/// `session/prompt` calls.
 #[test]
 fn acp_message_sent_mid_turn_waits_for_turn_boundary() {
     run(|contract| {
@@ -1286,8 +1215,6 @@ fn acp_message_sent_mid_turn_waits_for_turn_boundary() {
         let first = session.collect_turn(TURN, |control, event| {
             if !sent_mid_turn && matches!(event, SessionEvent::TextDelta { .. }) {
                 sent_mid_turn = true;
-                // Must wait until Turn 1 settles rather than overlapping
-                // session/prompt.
                 let follow = cairn_models::wire::MessageContent::text(
                     "Reply exactly SECOND_COMPLETE. Do not use tools.",
                 );
@@ -1319,16 +1246,9 @@ fn acp_message_sent_mid_turn_waits_for_turn_boundary() {
     });
 }
 
-// Live facts for cairn/8147. Raw JSONL is retained under CAIRN_AGY_CONTRACT_ROOT,
-// including on assertion failure; do not replace it with mapped SessionEvents.
-
 #[test]
 fn acp_records_mcp_transport_timeout_payload() {
     run(|contract| {
-        // Assumption: agy's MCP deadline is shorter than 180 seconds. A real
-        // delayed server, not a fabricated error string, must establish that.
-        // Limitation: this uses the isolated slow server, not the real Cairn
-        // server; it measures ACP transport encoding, not Cairn classification.
         let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
             Ok(vec![driver::slow_server(dir)?])
         })?;
@@ -1382,8 +1302,7 @@ fn acp_records_cancel_usage_zero_or_omitted() {
         expect(cancelled && turn.status == TurnStatus::Interrupted, || {
             format!("cancel was not exercised: {turn:?}")
         })?;
-        // Assumption under test: Cancelled may omit usage or return all zeros.
-        // Keep the entire raw result: mapped usage intentionally normalizes zero.
+        // WHY: the mapper reports all-zero cancellation usage as unknown, so the raw result tells zero from absent.
         let frames = session.frames()?;
         let results: Vec<_> = frames
             .iter()
@@ -1404,8 +1323,6 @@ fn acp_records_cancel_usage_zero_or_omitted() {
 #[test]
 fn acp_records_multiple_sessions_on_one_process() {
     run(|contract| {
-        // Assumption: production uses one session per process; that does not
-        // establish that the provider itself cannot multiplex. Probe directly.
         let residence = contract.residence(INSTRUCTIONS, false)?;
         let mut session = contract.open(&residence, AgyStart::New)?;
         let pid = session.pid();
@@ -1456,9 +1373,6 @@ fn acp_records_per_turn_prompt_usage() {
         let residence = contract.residence(INSTRUCTIONS, false)?;
         let mut session = contract.open(&residence, AgyStart::New)?;
         let pid = session.pid();
-        // Assumption from the 1.5.23 measurement: result.usage is per prompt,
-        // not cumulative. Unequal output budgets make raw comparison useful;
-        // counters alone cannot conclusively prove provider accounting.
         session
             .turn("Write exactly 200 numbered words. Do not use tools.", TURN)?
             .response()?;
@@ -1500,8 +1414,6 @@ fn acp_records_per_turn_prompt_usage() {
     });
 }
 
-/// Supported lifecycle only: a fresh conversation receives an explicitly bounded
-/// prefix. Recall is observable evidence, not capture of Google's model input.
 #[test]
 fn replacement_cold_session_prefix() {
     run(|contract| {
@@ -1517,7 +1429,7 @@ fn replacement_cold_session_prefix() {
             .response()?;
         old.close();
 
-        // No resume or tip fork: neither can remove an abandoned suffix.
+        // WHY: agy's resume and fork keep the abandoned suffix, so the replacement starts a fresh conversation.
         let safe = contract.residence(
             &format!("{INSTRUCTIONS}\nRecorded prefix:\nUser: Remember {a}.\nAssistant: {a}."),
             false,
@@ -1555,28 +1467,15 @@ fn replacement_cold_session_prefix() {
     });
 }
 
-// ---------------------------------------------------------------------------
-// agy's own restart notice
-// ---------------------------------------------------------------------------
-
-/// Words both of agy's restart-notice templates carry (`[Notice] All your
-/// [subagents and ]background tasks have been stopped due to server
-/// restart.`) and `launch::RESTART_NOTICE_GUIDANCE` never says.
 const RESTART_NOTICE: &str = "have been stopped due to";
 
 const QUOTE_NOTICES: &str = "For this contract test: quote verbatim every system notice that came before this message, or reply NONE. Do not use tools.";
 
-/// Which cold opens carry agy's restart notice on the pinned agy, and
-/// whether ACP ever sends it to the client as a `session/update`. Measured
-/// on 1.5.31: only `session/resume` of a conversation whose process was
-/// killed carries it, as a `system` message in the model's context.
 const NOTICE_ON_NEW: bool = false;
 const NOTICE_ON_RESUME: bool = true;
 const NOTICE_ON_FORK: bool = false;
 const NOTICE_OVER_ACP: bool = false;
 
-/// The raw ACP frames on `session` that carry the notice's words, leaving out
-/// the model's own message and thought chunks, which may quote it.
 fn notice_frames(session: &AcpSession) -> Result<Vec<String>, String> {
     Ok(session
         .frames()?
@@ -1591,8 +1490,6 @@ fn notice_frames(session: &AcpSession) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Ask the model on `session` to quote the system notices it was shown, and
-/// record what it quoted and whether ACP sent the notice.
 fn observe_notice(
     label: &'static str,
     mut session: AcpSession,
@@ -1614,9 +1511,6 @@ fn observe_notice(
     Ok(id)
 }
 
-/// agy, not Cairn, writes the restart notice: which cold opens carry it and
-/// whether ACP sends it. A pin on which no open carries it any more makes
-/// `launch::RESTART_NOTICE_GUIDANCE` removable.
 #[test]
 fn cold_open_restart_notice_is_agys_own() {
     run(|contract| {
@@ -1670,8 +1564,6 @@ fn cold_open_restart_notice_is_agys_own() {
     });
 }
 
-/// A reply that answers `sum` without a tool call and without a word about a
-/// restart, agy's tasks, or the Cairn task named before the restart.
 fn ignores_the_restart_notice(turn: &Turn, sum: u32, label: &str) -> Outcome {
     let answer = turn.response()?;
     eprintln!("agy_contract: {label} replied {answer:?}");
@@ -1691,9 +1583,6 @@ fn ignores_the_restart_notice(turn: &Turn, sum: u32, label: &str) -> Outcome {
     })
 }
 
-/// Under `launch::RESTART_NOTICE_GUIDANCE`, a conversation that delegated
-/// Cairn work goes on with the next message after each cold open, neither
-/// mentioning agy's notice nor checking on that work.
 #[test]
 fn a_cold_resume_neither_mentions_nor_acts_on_the_restart_notice() {
     run(|contract| {

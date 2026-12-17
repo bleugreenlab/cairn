@@ -1,17 +1,3 @@
-//! The `codex-contract` suite: Cairn's own Codex client code against the REAL
-//! pinned `codex app-server`, with a hermetic fake Responses provider.
-//!
-//! Built only with `--features codex-contract`, and run by
-//! `bun run codex:contract`, which stages the pinned package and names it in
-//! `CAIRN_CODEX_CONTRACT_ROOT`. Without that variable every test FAILS rather
-//! than skipping, so the lane can never read green without evidence.
-//!
-//! One `#[test]` per surface, so the lane's per-test result has one row per
-//! case. Every `negative_*` test runs a case against the real binary behind
-//! `break_proxy.ts`, rewritten to break exactly that case's surface, and
-//! requires the case to fail naming itself: a gate that cannot go red fails
-//! its own lane. See docs/backends.md, "Managed Codex CLI".
-
 mod cases;
 mod env;
 mod fake_responses;
@@ -31,7 +17,6 @@ fn pass(result: CaseResult) {
     }
 }
 
-/// `case` must fail, and say it was `case` that failed.
 fn red(case: &str, result: CaseResult) {
     match result {
         Ok(()) => panic!(
@@ -114,8 +99,7 @@ fn first_websocket_overload_retry() {
     ));
 }
 
-/// Remove this negative and the matching backend documentation when a
-/// Codex pin reads a delayed overload body and announces the retry.
+// WHY: at this pin Codex does not announce a retry when the overload body arrives after the headers.
 #[test]
 fn negative_first_websocket_overload_split_body() {
     let result = cases::first_websocket_overload_retry(&env().websocket_overload_split_body());
@@ -209,7 +193,6 @@ fn project_config_parent_bare() {
     pass(cases::project_config_isolation(&env(), "parent-bare"));
 }
 
-// Removing only the runtime distrust reproduces the vulnerable production path.
 #[test]
 fn negative_project_config_dot_codex() {
     red(

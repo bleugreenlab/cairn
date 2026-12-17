@@ -1,9 +1,3 @@
-//! The contract cases. Each drives Cairn's own Codex client code (the real
-//! `start_server`, `open`, `CodexControl`, `reconcile_goal`, one-shot
-//! assembly, and wire parsers) against the real pinned binary, and returns a
-//! [`CaseFailure`] naming itself. Where Cairn branches on Codex's human text,
-//! the case also asserts the `errors.rs` predicate against the real message.
-
 use std::time::{Duration, Instant};
 
 use cairn_models::interface::session::{CodexNativeTools, CodexToolScope};
@@ -37,9 +31,7 @@ use crate::surface::{sent_requests, Fixture, KnownDead, Schema};
 
 pub(crate) const TURN: Duration = Duration::from_secs(60);
 
-/// How long `thread/start` may take while a server request it triggered goes
-/// unanswered. 0.163.0 answers in about 1.3 s (cairn/5138); Cairn's own
-/// request timeout is 60 s.
+// WHY: Codex 0.163.0 answered thread/start in about 1.3 s while a server request it raised went unanswered.
 const THREAD_START_BOUND: Duration = Duration::from_secs(15);
 
 pub(crate) fn turn_completed<'a>(turn: &'a str) -> impl Fn(&Value) -> bool + 'a {
@@ -55,7 +47,6 @@ pub(crate) fn completed_status(message: &Value) -> Option<ProviderTurnStatus<'_>
     }
 }
 
-/// Start a turn and read it to its end, keeping the thread's messages.
 pub(crate) fn run_turn(
     c: Check,
     stream: &mut Stream,
@@ -139,7 +130,6 @@ pub fn normal_turn_streams_and_completes(env: &ContractEnv) -> CaseResult {
     let c = Check("normal_turn_streams_and_completes");
     let client = c.setup(env.launch(None, None), "starting the app-server")?;
 
-    // Cairn's one-shot assembly over the real stream.
     let mut one_shot = c.ok(env.open(&client, Open::new()), "opening a tool-free thread")?;
     c.ok(
         one_shot.launched.control.open_turn(
@@ -162,7 +152,6 @@ pub fn normal_turn_streams_and_completes(env: &ContractEnv) -> CaseResult {
         "the one-shot reply carried no usage".to_string()
     })?;
 
-    // The same turn read message by message through Cairn's parsers.
     let mut session = c.ok(
         env.open(&client, Open::new()),
         "opening a second tool-free thread",
@@ -227,7 +216,6 @@ pub fn normal_turn_streams_and_completes(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
-/// A slow turn that has started streaming, and the thread it runs on.
 fn slow_turn(
     c: Check,
     env: &ContractEnv,
@@ -344,7 +332,6 @@ pub fn interrupt_mismatch_retries_found_id(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
-/// Read until the thread's goal reaches `status`, through Cairn's own type.
 fn goal_reaches(c: Check, stream: &mut Stream, thread: &str, status: GoalStatus) -> CaseResult {
     let wanted = serde_json::to_value(&status).expect("a goal status serializes");
     let update = c.some(
@@ -430,19 +417,8 @@ pub fn goal_set_pause_reactivate_clear(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
-/// How long a thread interrupted under an active goal is watched for a turn it
-/// starts by itself. Codex starts a goal continuation as soon as the aborted
-/// turn's task is torn down, well inside this; the bound exists only because
-/// the absence of a turn cannot be awaited.
 const NO_GOAL_CONTINUATION_WAIT: Duration = Duration::from_secs(10);
 
-/// Codex does not continue an active goal after `turn/interrupt`: the goal
-/// stays Active and the thread stays idle. Cairn's watchdog recovery relies on
-/// it, continuing every interrupted job with a successor turn of its own; were
-/// Codex to start a goal turn too, the two would race. The control at the end
-/// proves the same thread does continue its goal when idled through the path
-/// Codex supports (a goal set active on an idle thread), so the silence means
-/// something.
 pub fn interrupt_does_not_continue_an_active_goal(env: &ContractEnv) -> CaseResult {
     use cairn_models::interface::session::{
         ExactTurnInterrupt, ExactTurnInterruptError, InterruptCause,
@@ -471,7 +447,6 @@ pub fn interrupt_does_not_continue_an_active_goal(env: &ContractEnv) -> CaseResu
         }),
         "the slow turn streaming",
     )?;
-    // The thread is busy, so activating the goal starts nothing yet.
     c.ok(
         session
             .control()
@@ -545,12 +520,6 @@ pub fn interrupt_does_not_continue_an_active_goal(env: &ContractEnv) -> CaseResu
     env.no_egress(c)
 }
 
-/// A goal set paused while its turn runs stays paused, does not abort the
-/// turn, and the turn's own end starts no continuation. Cairn's artifact
-/// handoff relies on all three: it pauses the goal when the terminal write arms
-/// the boundary, while the turn still runs, and Codex then ends that turn by
-/// itself. The control proves the same kind of turn end does continue a goal
-/// left active, so the silence means something.
 pub fn a_goal_paused_mid_turn_is_not_continued_at_its_end(env: &ContractEnv) -> CaseResult {
     use crate::fake_responses::Gate;
     let c = Check("a_goal_paused_mid_turn_is_not_continued_at_its_end");
@@ -574,8 +543,6 @@ pub fn a_goal_paused_mid_turn_is_not_continued_at_its_end(env: &ContractEnv) -> 
         ),
         "setting a paused goal before the first turn",
     )?;
-    // The held request keeps the turn running until the gate opens; then it
-    // answers normally and the turn ends by itself.
     let gate = Gate::default();
     env.fake
         .queue([Mode::Held(gate.clone(), Box::new(Mode::Normal))]);
@@ -657,12 +624,6 @@ pub fn a_goal_paused_mid_turn_is_not_continued_at_its_end(env: &ContractEnv) -> 
     env.no_egress(c)
 }
 
-/// A paused goal set active while a turn runs starts no turn of its own, and
-/// continues once that turn ends. Cairn's warm delivery relies on it: it sends
-/// the message's `turn/start` before lifting a paused goal, because Codex
-/// starts a goal turn when a goal is set active on an idle thread and answers
-/// the set before that turn starts, so a lift sent first can win the race and
-/// take the message as a steer.
 pub fn a_goal_set_active_mid_turn_starts_no_second_turn(env: &ContractEnv) -> CaseResult {
     use crate::fake_responses::Gate;
     let c = Check("a_goal_set_active_mid_turn_starts_no_second_turn");
@@ -680,8 +641,6 @@ pub fn a_goal_set_active_mid_turn_starts_no_second_turn(env: &ContractEnv) -> Ca
         ),
         "setting a paused goal before the delivered turn",
     )?;
-    // The held request keeps the delivered turn running across the lift; the
-    // goal's own turn then completes it.
     let gate = Gate::default();
     env.fake.queue([
         Mode::Held(gate.clone(), Box::new(Mode::Normal)),
@@ -744,8 +703,6 @@ pub fn objectiveless_goal_set_on_goalless_thread(env: &ContractEnv) -> CaseResul
     let mcp = fixture_mcp();
     let client = c.setup(env.launch(Some(&mcp), None), "starting the app-server")?;
     let mut session = c.ok(env.open(&client, Open::new().mcp(mcp)), "opening a thread")?;
-    // cairn-core's goal pause treats exactly this pair as a no-op: the set
-    // fails and the thread still has no goal.
     let set = session
         .control()
         .set_goal(None, Some(GoalStatus::Paused), None);
@@ -786,9 +743,6 @@ pub fn resume_unknown_thread_falls_back(env: &ContractEnv) -> CaseResult {
     c.that(is_missing_thread_error(&error, &unknown), || {
         format!("Codex's text for resuming an unknown thread is {error}, which is_missing_thread_error does not match")
     })?;
-    // A resume that clears a native goal asks `thread/goal/get` first, and a
-    // fork names its source; a thread pruned from the Codex home must read as
-    // missing to both, or the session fails instead of rebuilding.
     for (method, params) in [
         ("thread/goal/get", json!({"threadId": unknown})),
         ("thread/fork", json!({"threadId": unknown})),
@@ -815,7 +769,6 @@ pub fn resume_unknown_thread_falls_back(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
-/// The error notifications and terminal status of one failing turn.
 fn failing_turn(
     c: Check,
     stream: &mut Stream,
@@ -1015,8 +968,6 @@ pub fn mcp_tool_call_items(env: &ContractEnv) -> CaseResult {
     c.that(offered.iter().any(|tool| tool.contains("echo")), || {
         format!("Codex did not offer the fixture's echo tool to the model: {offered:?}")
     })?;
-    // Both of Codex's subagent runtimes (V1 and V2) register `spawn_agent`;
-    // Cairn's config disables them so delegation goes through Cairn tasks.
     c.that(
         !offered.iter().any(|tool| tool.contains("spawn_agent")),
         || format!("Codex offered native subagent tools despite Cairn's config: {offered:?}"),
@@ -1071,17 +1022,6 @@ pub fn mcp_tool_call_items(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
-/// The Codex-native tools a Cairn-only thread is still offered beside its MCP
-/// servers' own, measured on 0.174.0 and 0.177.0. None reaches a machine, a
-/// file, or the network: the resource tools read only what the thread's own
-/// MCP servers publish, the goal tools keep the thread's own native goal (Cairn
-/// turns `goals` on deliberately), and `request_user_input` asks the
-/// app-server's client, which is Cairn.
-///
-/// Codex 0.176 offers the goal tools under a `goals/` namespace and
-/// `request_user_input` under `message_user/`. Each namespaced form is listed
-/// exactly rather than by stripping prefixes, so a new tool in a familiar
-/// namespace is still red until it is judged.
 const CAIRN_ONLY_NATIVE: &[&str] = &[
     "list_mcp_resources",
     "list_mcp_resource_templates",
@@ -1096,20 +1036,6 @@ const CAIRN_ONLY_NATIVE: &[&str] = &[
     "message_user/request_user_input",
 ];
 
-/// A scope-restricted agent's thread ([`CodexToolScope::CairnOnly`]) is
-/// offered its MCP servers' tools and nothing of Codex's that reaches past
-/// them: no shell (`exec_command`, `write_stdin`, `shell_command`), no
-/// `apply_patch`, no `view_image`, no hosted web search. Held on the thread's
-/// start and on its cold resume in a fresh app-server, the way a restricted
-/// agent comes back after a restart. The fake model declares
-/// `apply_patch_tool_type`, so the hardened catalog is what removes it.
-///
-/// Anything offered that is neither an MCP tool nor in [`CAIRN_ONLY_NATIVE`]
-/// is red, so a native tool a later Codex adds fails this lane until it is
-/// judged. An ordinary thread on the same server must still be offered
-/// `view_image` and `web_search` and no shell or `apply_patch`: the first is
-/// the evidence the scope, not this Codex, removed them; the second, that
-/// Cairn's home removes the shell and `apply_patch` from every thread.
 pub fn cairn_only_thread_offers_only_cairn(env: &ContractEnv) -> CaseResult {
     let c = Check("cairn_only_thread_offers_only_cairn");
     let mcp = fixture_mcp();
@@ -1143,8 +1069,7 @@ pub fn cairn_only_thread_offers_only_cairn(env: &ContractEnv) -> CaseResult {
     )?;
     let scoped_tools = offered(&mut stream, &mut scoped)?;
     let thread = scoped.thread_id.clone();
-    // A restart leaves no server holding the thread: Codex refuses a second
-    // writer while the first lives.
+    // WHY: Codex refuses a second writer for a thread while the first app-server still holds it.
     client.shutdown();
     c.that(
         crate::pool_probes::exits_within(&client, Duration::from_secs(10)),
@@ -1227,7 +1152,6 @@ pub fn no_egress_at_startup(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
-/// Every key and table name in a TOML document.
 fn toml_keys(table: &toml::Table, into: &mut Vec<String>) {
     for (key, value) in table {
         into.push(key.clone());
@@ -1237,7 +1161,6 @@ fn toml_keys(table: &toml::Table, into: &mut Vec<String>) {
     }
 }
 
-/// Whether `text` names `key` as a whole word.
 fn names_key(text: &str, key: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     text.match_indices(key).any(|(at, _)| {
@@ -1285,10 +1208,6 @@ pub fn no_ignored_config_warnings(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
-/// Start a thread signed in with an expired ChatGPT login against a backend
-/// that rejects it, through Cairn's real dedicated `open()`: nothing answers a server
-/// request until `thread/start` returns. Answers how long the open took and
-/// the stream the requests are queued on.
 fn expired_login_open(
     c: Check,
     env: &ContractEnv,
@@ -1343,7 +1262,6 @@ pub fn refresh_request_is_sent_with_expired_token(env: &ContractEnv) -> CaseResu
     env.only_remote_control_egress(c)
 }
 
-/// The requests Cairn's param builders produce, every option set.
 fn builder_requests() -> Vec<(String, Value)> {
     let start = |tool_free, native| {
         build_thread_start_params(
@@ -1424,9 +1342,6 @@ pub fn protocol_surface_against(env: &ContractEnv, fixture: &std::path::Path) ->
     let mut problems = schema.check_fixture(&fixture);
     problems.extend(schema.check_requests(&builder_requests(), &fixture.known_dead));
 
-    // What a live session actually wrote: initialize, thread/start, the MCP
-    // attachment check, turn/start (first and later, with effort), the goal
-    // read, and an interrupt.
     let mcp = fixture_mcp();
     let client = c.setup(env.launch(Some(&mcp), None), "starting the app-server")?;
     let mut session = c.ok(
@@ -1460,10 +1375,6 @@ pub fn protocol_surface_against(env: &ContractEnv, fixture: &std::path::Path) ->
     })
 }
 
-/// The exemptions are narrow: a key nobody listed fails, and a key exempt on
-/// one method is not exempt on another. Probed with a synthetic exemption, so
-/// the property holds however many real `knownDead` entries the fixture has,
-/// including none.
 pub fn protocol_surface_exemptions_are_narrow(env: &ContractEnv) -> CaseResult {
     let c = Check("protocol_surface_exemptions_are_narrow");
     let schema = generate_schema(c, env)?;
@@ -1500,7 +1411,6 @@ pub fn protocol_surface_exemptions_are_narrow(env: &ContractEnv) -> CaseResult {
     })
 }
 
-/// [`protocol_surface`] against a fixture that reads a field Codex never had.
 pub fn protocol_surface_with_a_phantom_read(env: &ContractEnv) -> CaseResult {
     let mut fixture: Value = serde_json::from_str(
         &std::fs::read_to_string(Fixture::path()).expect("the surface fixture is readable"),
@@ -1517,13 +1427,6 @@ pub fn protocol_surface_with_a_phantom_read(env: &ContractEnv) -> CaseResult {
     protocol_surface_against(env, &path)
 }
 
-/// Codex 0.167.0 loads cwd .codex/config.toml without a Git root, and a
-/// Git-root ancestor's .codex/config.toml, when explicit distrust is absent.
-/// Bare config.toml at either location is not loaded. The relay negatives
-/// remove only runtime distrust to keep those measurements reproducible.
-/// Unapproved hooks.json commands did not run on SessionStart, prompt submit,
-/// MCP pre/post-tool, or Stop; this is not an assertion about approved hooks.
-/// Each placement runs separately so one file cannot mask another.
 pub fn project_config_isolation(env: &ContractEnv, placement: &str) -> CaseResult {
     let c = Check("project_config_isolation");
     let work = env.dir().join("work");
@@ -1714,8 +1617,6 @@ pub fn replacement_exclusion(env: &ContractEnv, omit_revert: bool) -> CaseResult
         Mode::Reply("ANSWER_D".into()),
     ]);
     let client = c.setup(env.launch(Some(&mcp), None), "starting app-server")?;
-    // Cairn currently omits historyMode. Pin the actual default rather than
-    // inferring it from a reference checkout's enum.
     let mut session = c.ok(
         env.open(&client, Open::new().mcp(fixture_mcp())),
         "opening persisted thread",

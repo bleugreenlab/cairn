@@ -1,23 +1,10 @@
-//! The cairn-models facet's dependency boundary, checked against the Cargo graph.
-//!
-//! One implementation, included by `#[path]` from each crate that runs it: every
-//! public facet member (`PUBLIC_ROOTS`), the two `os/` crates most likely to grow a
-//! forbidden edge (`cairn-core`, `cairn-session`), the private
-//! `cairn-models-subscriptions`, and the external host in `examples/llm-host`. A
-//! manifest-only change to any of them therefore runs the check under the
-//! scoped test runner.
-//!
-//! The workspace is located through `cargo locate-project --workspace`, not a
-//! relative path, and a forbidden crate absent from the workspace counts as
-//! unreachable, so the same check runs unchanged in the public mirror where
-//! the runtime and the private crate do not exist.
+// WHY: included by #[path] from many crates' boundary tests, each calling only some of these items.
 #![allow(dead_code)]
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// The public facet crates. Everything they reach is publishable.
 pub const PUBLIC_ROOTS: &[&str] = &[
     "cairn-models",
     "cairn-llm-wire",
@@ -25,11 +12,9 @@ pub const PUBLIC_ROOTS: &[&str] = &[
     "cairn-speech-wire",
     "cairn-models-types",
     "cairn-credentials",
-    // Not a leaf: it reaches cairn-models-types for `VerbKind`.
     "cairn-inference",
 ];
 
-/// Public members that must reach no workspace crate at all.
 pub const LEAF_ROOTS: &[&str] = &[
     "cairn-llm-wire",
     "cairn-image-wire",
@@ -37,12 +22,8 @@ pub const LEAF_ROOTS: &[&str] = &[
     "cairn-models-types",
 ];
 
-/// Workspace crates a leaf may still reach: infrastructure shared by every
-/// crate that speaks TLS, adding nothing to a leaf's graph that its own reqwest
-/// does not already bring. Each must itself reach no workspace crate.
 pub const LEAF_INFRASTRUCTURE: &[&str] = &["cairn-tls"];
 
-/// The runtime, the work layer, heavy configuration, and the private crate.
 pub const PUBLIC_FORBIDDEN: &[&str] = &[
     "cairn-core",
     "cairn-db",
@@ -54,17 +35,13 @@ pub const PUBLIC_FORBIDDEN: &[&str] = &[
     "cairn-orch",
     "cairn-server",
     "cairn-exec",
-    // Tokenizers belong to the context-accounting host, not the facet: the
-    // turn driver fits requests by `CHARS_PER_TOKEN`, never a tokenizer.
     "cairn-tokenize",
     "turso",
     PRIVATE_CRATE,
 ];
 
-/// Subscription mechanics: outside `os/`, never mirrored.
 pub const PRIVATE_CRATE: &str = "cairn-models-subscriptions";
 
-/// The private crate talks to the runtime only through the public seam.
 pub const PRIVATE_FORBIDDEN: &[&str] = &[
     "cairn-core",
     "cairn-db",
@@ -82,7 +59,6 @@ struct Package {
 pub struct Graph {
     packages: HashMap<String, Package>,
     members: HashSet<String>,
-    /// Package id -> (dependency id, whether any edge kind is non-dev).
     edges: HashMap<String, Vec<(String, bool)>>,
 }
 
@@ -90,14 +66,6 @@ pub struct Graph {
 mod workspace_metadata;
 
 impl Graph {
-    /// Load the resolved graph of the workspace that builds `manifest_dir`.
-    ///
-    /// That is the nearest ancestor workspace listing this crate as a member.
-    /// In the repository that is `src-tauri/Cargo.toml`; in the public mirror
-    /// it is the root `scripts/mirror-os.ts` writes at the same path; for a
-    /// host outside both it is the host's own workspace. Walking up rather than asking
-    /// `cargo locate-project` keeps all three layouts on one path, and skips a
-    /// nearer `[workspace]` that does not build this crate.
     pub fn load(manifest_dir: &str) -> Graph {
         let crate_manifest = Path::new(manifest_dir).join("Cargo.toml");
         let mut failures = Vec::new();
@@ -129,7 +97,6 @@ impl Graph {
         );
     }
 
-    /// Build from `cargo metadata --format-version 1` output.
     pub fn from_metadata(graph: &Value) -> Graph {
         let packages = graph["packages"]
             .as_array()
@@ -196,25 +163,16 @@ impl Graph {
         self.id_of(name).is_some()
     }
 
-    /// The public source root: the directory holding the public facet crates,
-    /// `src-tauri/os/` both in the monorepo and in the public mirror, which
-    /// preserves the repository's paths. Anchored on where `cairn-models` lives
-    /// rather than on a directory name, so a host that vendors the crates
-    /// elsewhere classifies alike.
     fn public_root(&self) -> Option<&Path> {
         let id = self.id_of("cairn-models")?;
         self.packages[id].manifest.parent()?.parent()
     }
 
-    /// Whether the package lives under the public source root.
     fn in_os(&self, id: &str) -> bool {
         self.public_root()
             .is_some_and(|root| self.packages[id].manifest.starts_with(root))
     }
 
-    /// Everything `root` builds against: normal and build edges everywhere,
-    /// dev edges at the root only (a dependency's own tests are not part of
-    /// this build). Maps each reached id to the id that first reached it.
     fn closure(&self, root_id: &str) -> HashMap<String, Option<String>> {
         let mut reached: HashMap<String, Option<String>> = HashMap::new();
         reached.insert(root_id.to_string(), None);
@@ -241,8 +199,6 @@ impl Graph {
         names.join(" -> ")
     }
 
-    /// Violations of `root` reaching any of `forbidden`. A root or forbidden
-    /// name missing from the workspace yields none.
     fn reaches(&self, root: &str, forbidden: &[&str]) -> Vec<String> {
         let Some(root_id) = self.id_of(root) else {
             return Vec::new();
@@ -264,7 +220,6 @@ impl Graph {
         violations
     }
 
-    /// The public facet's rules. Returns every violation found.
     pub fn public_violations(&self) -> Vec<String> {
         let mut violations = Vec::new();
         for root in PUBLIC_ROOTS {
@@ -272,7 +227,6 @@ impl Graph {
                 violations.push(format!("public facet crate {root} is not in the workspace"));
                 continue;
             };
-            // 1. No runtime, work layer, configuration, or private crate.
             violations.extend(self.reaches(root, PUBLIC_FORBIDDEN));
             let reached = self.closure(root_id);
             for id in reached.keys().filter(|id| id.as_str() != root_id) {
@@ -280,15 +234,12 @@ impl Graph {
                     continue;
                 }
                 let name = &self.packages[id.as_str()].name;
-                // 2. The leaves reach no workspace crate but shared
-                //    infrastructure, which is itself a leaf (below).
                 if LEAF_ROOTS.contains(root) && !LEAF_INFRASTRUCTURE.contains(&name.as_str()) {
                     violations.push(format!(
                         "{root} must reach no workspace crate, but reaches {name}: {}",
                         self.chain(&reached, id)
                     ));
                 }
-                // 3. The public closure is publishable: all of it lives in os/.
                 if !self.in_os(id) {
                     violations.push(format!(
                         "{root} reaches {name}, which lives outside os/: {}",
@@ -297,7 +248,6 @@ impl Graph {
                 }
             }
         }
-        // 2a. Leaf infrastructure reaches no workspace crate at all.
         for infrastructure in LEAF_INFRASTRUCTURE {
             let Some(infrastructure_id) = self.id_of(infrastructure) else {
                 continue;
@@ -314,7 +264,6 @@ impl Graph {
                 ));
             }
         }
-        // 4. Nothing under os/, tests included, reaches the private crate.
         let mut os_members: Vec<&String> =
             self.members.iter().filter(|id| self.in_os(id)).collect();
         os_members.sort();
@@ -326,12 +275,9 @@ impl Graph {
         violations
     }
 
-    /// The private crate's rules, on top of the public ones.
     pub fn private_violations(&self) -> Vec<String> {
         let mut violations = self.public_violations();
         violations.extend(self.reaches(PRIVATE_CRATE, PRIVATE_FORBIDDEN));
-        // Not vacuous: in the full workspace every name either check relies on
-        // must exist, so a rename cannot quietly turn a rule into a no-op.
         for name in PUBLIC_ROOTS
             .iter()
             .chain(LEAF_INFRASTRUCTURE)
@@ -352,10 +298,6 @@ impl Graph {
 }
 
 impl Graph {
-    /// A host outside Cairn's workspace (the example in `examples/llm-host`,
-    /// or an application built from Cairn's parts): its closure may hold the
-    /// public facet and the private subscriptions crate, and nothing else of
-    /// Cairn's runtime, database, session layer, or tokenizers.
     pub fn external_host_violations(&self, manifest_dir: &str) -> Vec<String> {
         let manifest = Path::new(manifest_dir).join("Cargo.toml");
         let Some(host) = self
@@ -374,7 +316,6 @@ impl Graph {
             .filter(|name| *name != PRIVATE_CRATE)
             .collect();
         let mut violations = self.reaches(&host, &forbidden);
-        // Not vacuous: an external host is one that uses the facet.
         if self.reaches(&host, &["cairn-models"]).is_empty() {
             violations.push(format!("{host} does not reach cairn-models"));
         }

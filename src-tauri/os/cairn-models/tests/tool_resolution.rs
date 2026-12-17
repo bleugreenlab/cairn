@@ -1,8 +1,3 @@
-//! The CLI a session launches is the one Cairn installed, never whichever
-//! `codex`, `claude` or `agy` comes first on the user's `PATH`.
-//!
-//! Its own test binary: it rewrites `PATH` and `HOME`, which the user-PATH
-//! composition reads once per process.
 #![cfg(unix)]
 
 #[cfg(not(feature = "test-utils"))]
@@ -27,10 +22,7 @@ fn script(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A different `codex`, `claude` and `agy`, first on `PATH` and in the first
-/// directory the user-PATH composition searches under `HOME`, and an `agy`
-/// where Google's installer puts the operator's own. Set once: the tests
-/// share the process environment.
+// WHY: user_path() caches once per process, so this PATH and HOME rewrite must not share a test binary.
 fn decoys() -> &'static Path {
     static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
     SCRATCH.get_or_init(|| {
@@ -48,8 +40,6 @@ fn decoys() -> &'static Path {
     })
 }
 
-/// The host, with `spec`'s release installed under a fresh root and the
-/// other tools left uninstalled.
 fn host_with(spec: &'static ToolSpec) -> (LocalSessionHost, PathBuf, tempfile::TempDir) {
     decoys();
     let scratch = tempfile::tempdir().unwrap();
@@ -116,9 +106,6 @@ fn claude_resolves_to_the_managed_copy_over_path() {
     );
 }
 
-/// With nothing installed and nothing to install from, Claude is refused
-/// with the managed install's own text; the decoy on `PATH` is never
-/// offered in its place.
 #[test]
 fn an_uninstalled_claude_is_refused_not_found_on_path() {
     decoys();
@@ -148,8 +135,6 @@ fn agy_resolves_to_the_managed_copy_over_path_and_the_operators_own() {
     );
 }
 
-/// With nothing installed and nothing to install from, agy is refused with
-/// the managed install's own text; neither decoy is offered in its place.
 #[test]
 fn an_uninstalled_agy_is_refused_not_found_on_path() {
     if (AGY.host_target)().is_none() {

@@ -1,16 +1,3 @@
-//! The protocol surface Cairn depends on, checked against the JSON Schema the
-//! real binary emits (`codex app-server generate-json-schema --experimental`).
-//!
-//! Two halves. What Cairn **reads** is hand-maintained in
-//! `cairn-llm-wire/tests/fixtures/codex_protocol_surface.json`: notification
-//! and response fields with their required-ness, the enum values and item
-//! types Cairn matches on, and the methods it calls. What Cairn **sends** is
-//! not listed anywhere: every key of every request Cairn's own param builders
-//! produce, and every request a live session actually wrote, must be a
-//! property of that method's params type. The only exemptions are the
-//! fixture's `knownDead` entries, each one (method, key) pair naming the issue
-//! that owns it.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -32,7 +19,6 @@ pub struct Fixture {
 pub struct Read {
     #[serde(rename = "type")]
     pub ty: String,
-    /// Dotted field path from `ty`, following `$ref`s.
     pub path: String,
     pub required: bool,
 }
@@ -59,7 +45,6 @@ impl Fixture {
 }
 
 pub struct Schema {
-    /// Client request method to its params definition.
     requests: BTreeMap<String, Option<String>>,
     notifications: BTreeSet<String>,
     defs: Map<String, Value>,
@@ -86,7 +71,6 @@ fn methods(file: &Value) -> Vec<(String, Option<String>)> {
 }
 
 impl Schema {
-    /// Generate the schema with the real binary into `out` and load it.
     pub fn generate(codex: &Path, out: &Path) -> Result<Self, String> {
         let output = std::process::Command::new(codex)
             .args([
@@ -123,8 +107,7 @@ impl Schema {
                 defs.entry(name.clone()).or_insert_with(|| def.clone());
             }
         }
-        // The params and responses of server requests (the token refresh's
-        // answer, for one) are emitted only as their own top-level files.
+        // WHY: the pinned Codex emits server-request params and responses only as top-level schema files.
         let entries = std::fs::read_dir(out)
             .map_err(|error| format!("cannot list {}: {error}", out.display()))?;
         for entry in entries.flatten() {
@@ -153,7 +136,6 @@ impl Schema {
         })
     }
 
-    /// `value` with `$ref`s followed and a nullable wrapper unwrapped.
     fn resolve<'a>(&'a self, mut value: &'a Value) -> &'a Value {
         for _ in 0..16 {
             if let Some(name) = value
@@ -190,8 +172,6 @@ impl Schema {
         self.defs.get(name).map(|def| self.resolve(def))
     }
 
-    /// The values an enum definition allows: a plain `enum`, or the
-    /// single-value variants of a `oneOf`.
     fn enum_values(&self, name: &str) -> BTreeSet<String> {
         let Some(def) = self.def(name) else {
             return BTreeSet::new();
@@ -230,8 +210,6 @@ impl Schema {
             .collect()
     }
 
-    /// Everything the fixture says Cairn reads or calls that this Codex no
-    /// longer has, or has with another required-ness.
     pub fn check_fixture(&self, fixture: &Fixture) -> Vec<String> {
         let mut problems = Vec::new();
         for dead in &fixture.known_dead {
@@ -321,8 +299,6 @@ impl Schema {
         Ok(())
     }
 
-    /// Every key Cairn sends that this Codex does not define, and every
-    /// required key Cairn omits, outside the fixture's `knownDead` pairs.
     pub fn check_requests(
         &self,
         requests: &[(String, Value)],
@@ -368,8 +344,6 @@ impl Schema {
     }
 }
 
-/// The requests Cairn's line protocol carried: `(method, params)` for every
-/// line with a method and an id.
 pub fn sent_requests(lines: &[String]) -> Vec<(String, Value)> {
     lines
         .iter()
