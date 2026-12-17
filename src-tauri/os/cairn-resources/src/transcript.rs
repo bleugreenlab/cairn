@@ -1,5 +1,3 @@
-//! Transcript loading and compact resource formatting.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -18,9 +16,6 @@ use cairn_core_base::storage::events::history::{
 };
 use cairn_core_base::storage::RowExt;
 
-/// A loaded transcript event with the turn and timestamp coordinates the digest
-/// renderer groups by. The verbose `raw`/`turn` formatters consume the legacy
-/// `(run_id, sequence, event_type, data)` tuple via [`EventRow::to_transcript_row`].
 #[derive(Debug, Clone)]
 pub(super) struct EventRow {
     pub run_id: String,
@@ -31,11 +26,6 @@ pub(super) struct EventRow {
     pub created_at: i64,
 }
 
-/// Load the raw transcript content for one immutable era span.
-///
-/// The summary model benefits from the event payloads rather than the compact
-/// UI projection: user and assistant prose remain intact, while tool events
-/// retain the target and outcome that made the turn meaningful.
 pub(crate) async fn era_source_digest(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
@@ -63,8 +53,8 @@ pub(crate) async fn era_source_digest(
             digest.push('\n');
         }
     }
-    // An era is normally bounded by fold policy. This is a final guard for
-    // legacy first-pass spans and pathological tool output.
+    // WHY: fold policy bounds an era; this is the final guard for legacy first-pass spans
+    // and pathological tool output.
     digest.truncate(digest.floor_char_boundary(96_000));
     Ok(digest)
 }
@@ -135,9 +125,6 @@ struct StructuredTranscriptEvent<'a> {
     payload: serde_json::Value,
 }
 
-/// Render reconstructed transcript rows for the raw resource. JSON mode is
-/// JSONL: one complete event value per line, so the shared line window pages by
-/// events and never applies digest preview/truncation rules to event payloads.
 pub(super) fn format_raw_transcript(events: &[EventRow], format: RawTranscriptFormat) -> String {
     match format {
         RawTranscriptFormat::Markdown => {
@@ -165,29 +152,6 @@ pub(super) fn format_raw_transcript(events: &[EventRow], format: RawTranscriptFo
     }
 }
 
-/// Load events for a job in correct temporal order, reconstructed.
-///
-/// Runs are ordered by `runs.created_at`, and each run's events by
-/// `(created_at, rowid)`:
-///
-/// - run position fixes cross-run ordering (UUID v4 alphabetical != temporal)
-/// - `created_at` separates events across seconds
-/// - `rowid` (insertion order) is the stable intra-second tiebreaker, because
-///   `sequence` is unreliable on cold resume
-///
-/// The caller must not hold a connection of its own across this call. It reads
-/// in pages of [`cairn_core_base::storage::RECONSTRUCT_BATCH_ROWS`], each in its own
-/// short pooled read and reconstructed before the next is fetched, so no
-/// transaction stays open across a whole job's history. A digest preview of a
-/// long session used to hold one for up to fifteen minutes, which blocked the
-/// logical-log checkpoint and let the orchestrator's heap grow with the log
-/// (tenet 1260).
-///
-/// A read that fails partway fails the whole load rather than returning the
-/// pages before it. Paging turned one statement into many, each a chance for a
-/// transient error, and a seed composed from a silently shortened history
-/// would rotate a session onto it: a truncated digest is worse than none. A
-/// row that reads but does not parse is still skipped, as it always was.
 pub(super) async fn load_job_events_ordered(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
@@ -221,17 +185,11 @@ fn turn_rows_sql() -> String {
     )
 }
 
-/// What a turn read takes from its resolving read's snapshot.
 pub(super) enum TurnGather {
-    /// No installed edit: the turn's stored rows are its active rows. `None`
-    /// leaves source selection to the reader after release (a packed database).
     Stored(Option<HotPage>),
-    /// The job has an installed edit, so only the canonical projection of the
-    /// whole job can say which of the turn's rows are active.
     Edited,
 }
 
-/// Gather inside an existing resolving read, never reconstruct under its hold.
 pub(super) async fn gather_turn_rows(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -254,11 +212,6 @@ pub(super) async fn gather_turn_rows(
         .map_err(|error| error.to_string())
 }
 
-/// A focused turn's active rows. A job with an installed edit selects them from
-/// canonical active history, never from raw turn storage: a retained turn may
-/// also hold an abandoned response suffix, and the correction and its notices
-/// belong to the new turn. That load rechecks the journal, so an edit installed
-/// after the resolving read fails it rather than showing a stale turn.
 pub(super) async fn finish_turn_rows(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
@@ -302,9 +255,8 @@ pub(super) async fn gather_single_event(
     .map_err(|error| error.to_string())
 }
 
-/// A turn's events in sequence order, reconstructed. Takes `db` rather than a
-/// connection because the read takes its own short reads and may fetch from the
-/// content store, neither of which may happen inside the caller's read.
+// WHY: takes `db`, not a connection: it takes its own short reads and may fetch from the
+// content store, neither of which may happen inside the caller's read.
 async fn turn_event_rows(
     db: &cairn_core_base::storage::LocalDb,
     turn_id: &str,
@@ -320,9 +272,6 @@ async fn turn_event_rows(
         .collect())
 }
 
-/// Get the Nth run for a job (1-indexed), numbered by `created_at` with `rowid`
-/// breaking same-second ties — the numbering the transcript window's run
-/// ordinals use, so a row's URI and its position agree.
 pub(super) async fn get_nth_run_id(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -341,10 +290,6 @@ pub(super) async fn get_nth_run_id(
         .ok()
 }
 
-/// Render the event at `event_seq` in a run, with full content, or the message
-/// for one that cannot be read. A tool result that does not carry its tool's
-/// name then reads the run's assistant events to find it, since the name lives
-/// on their reconstructed bodies. Call once the caller's read has released.
 pub(super) async fn render_single_event(
     db: &cairn_core_base::storage::LocalDb,
     run_id: &str,
@@ -391,12 +336,6 @@ pub(super) async fn render_single_event(
     ))
 }
 
-/// The report each `write` call in an assistant event recorded in the write
-/// replay ledger, after the call itself: the whole report even when the result
-/// its client delivered was cut to fit, which is where that result's
-/// `continue:` leads. A report shows only when its row was recorded for this
-/// call's own input; one recorded by a different input under the same id, or
-/// one that cannot be verified, is left out rather than shown under this call.
 async fn append_recorded_write_reports(
     db: &cairn_core_base::storage::LocalDb,
     run_id: &str,
@@ -434,8 +373,6 @@ async fn append_recorded_write_reports(
     }
 }
 
-/// The tool-use id of a tool result whose body does not name its tool, which is
-/// the one case the single-event render has to look the name up for.
 fn unresolved_tool_use_id(event_type: &str, data: &str) -> Option<String> {
     if !matches!(event_type, "result" | "tool_result") {
         return None;
@@ -475,8 +412,6 @@ async fn resolve_tool_name(
     matching_tool_name(&row.event.data, tool_use_id).flatten()
 }
 
-/// Distinguish an unmatched id from a matching tool with no usable name:
-/// either matching shape terminates the search, as the original cursor did.
 fn matching_tool_name(data: &str, tool_use_id: &str) -> Option<Option<String>> {
     let data: serde_json::Value = serde_json::from_str(data).ok()?;
     let tools = data.get("toolUses")?.as_array()?;
@@ -491,7 +426,6 @@ fn matching_tool_name(data: &str, tool_use_id: &str) -> Option<Option<String>> {
         })
 }
 
-/// Format a single event with full content (no truncation)
 fn format_single_event(
     event_type: &str,
     data: &str,
@@ -516,7 +450,6 @@ fn format_single_event(
                 }
             }
 
-            // Handle tool_uses (tool calls)
             if let Some(tool_uses) = event_data.get("toolUses").and_then(|t| t.as_array()) {
                 for tool in tool_uses {
                     let name = tool
@@ -554,9 +487,6 @@ fn format_single_event(
             output.push_str("\n\n");
         }
         cairn_core::transcripts::LAUNCH_EVENT_TYPE => {
-            // Addressing one event by id is a deliberate request for that exact
-            // event, so this projection keeps the body and corrects only the
-            // speaker (CAIRN-3408).
             if let Some(content) = event_data.get("content").and_then(|c| c.as_str()) {
                 if !content.is_empty() {
                     output.push_str(cairn_core::transcripts::LAUNCH_LABEL);
@@ -597,10 +527,6 @@ fn format_single_event(
                 output.push_str("\n\n");
             }
         }
-        // A delivered notice addressed by its own event, often by a reminder
-        // that pointed here instead of carrying it, reads as its original text
-        // whole: the message as delivered or, for an attention briefing whose
-        // content is its card, the resolved text the agent received.
         "system:message" | "attention:briefing" | "attention:delivery"
             if event_data
                 .get("content")
@@ -616,7 +542,6 @@ fn format_single_event(
             output.push_str("\n\n");
         }
         _ => {
-            // Return raw JSON for other event types
             output.push_str(&format!("**Event ({}):**\n", event_type));
             output.push_str(
                 &serde_json::to_string_pretty(&event_data).unwrap_or_else(|_| data.to_string()),
@@ -648,26 +573,8 @@ fn format_single_event(
     }
 }
 
-// Inline write-diff body (opt-in `diffs=true`): the per-write body cap with an
-// explicit truncation marker, and the create/replace/append content preview
-// window before a `[+K more lines]` marker so a large new file can't flood the
-// digest.
 const WRITE_BODY_MAX_LINES: usize = 40;
 const WRITE_CONTENT_PREVIEW_LINES: usize = 20;
-
-// ============================================================================
-// Digest renderer — the default `/chat` projection
-// ============================================================================
-//
-// The digest is the text projection of the frontend's flat-row tool model
-// (docs/tool-call-presentation.md): turn-structured, one row per target, a
-// right-pinned count figure, no inline JSON bodies. Drill-down is `chat/turn/N`
-// (advertised in the header and each turn heading); the verbose stream is at
-// `chat/raw`.
-//
-// The turn renderer itself is `cairn_models::continuation::render_digest`. What is
-// Cairn's lives here: the header line, the mapping from stored events onto the
-// facet's neutral transcript, and the row builders for Cairn's own tools.
 
 pub(super) struct DigestMeta<'a> {
     pub label: &'a str,
@@ -676,20 +583,10 @@ pub(super) struct DigestMeta<'a> {
     pub status: &'a str,
 }
 
-/// How a transcript header names the work it belongs to.
-///
-/// The coordinate is the reader's way back to the surrounding work, so it has
-/// to be an address they can actually follow. Threads have no issue number or
-/// execution seq; rendering them through the issue shape produced the literal
-/// `CAIRN-0/0`, which names nothing and reads as a real coordinate.
 #[derive(Clone, Copy)]
 pub(super) enum DigestCoordinate<'a> {
-    /// An issue node or one of its tasks: `CAIRN-3744/2`.
     Issue { number: i32, exec_seq: i32 },
-    /// A thread session or one of its tasks: `CAIRN/thread-ux`.
     Thread { name: &'a str },
-    /// No addressable coordinate. The cold-resume seed holds only the job, and
-    /// its header is explicitly cosmetic.
     Unaddressed,
 }
 
@@ -719,9 +616,6 @@ fn shorten_target(target: &str) -> String {
     }
 }
 
-/// Render a read target as `path ?facets`, splitting the query string and
-/// re-emitting its facets in canonical order (offset/limit → grep+modifiers →
-/// glob → other), mirroring the frontend's facet tokens.
 fn render_read_target(raw: &str) -> String {
     let (path, query) = match raw.split_once('?') {
         Some((path, query)) => (path, Some(query)),
@@ -789,8 +683,6 @@ fn render_query_facets(query: &str) -> String {
     }
 }
 
-/// Split a multi-target read/run result into `(header_inner, body)` sections,
-/// keyed by the `=== <uri> [suffix] ===` headers the read tool emits.
 fn read_sections(text: &str) -> Vec<(String, String)> {
     let mut sections: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
@@ -808,9 +700,6 @@ fn read_sections(text: &str) -> Vec<(String, String)> {
     sections
 }
 
-/// Derive a count figure for one read section, preferring the header suffix
-/// (`[lines A–B of T]` → `[T lines]`, `[N matches…]` → `[N matches]`) and
-/// falling back to a body line count.
 fn metric_from_section(header_inner: &str, body: &str) -> Option<String> {
     if header_inner.ends_with(']') {
         if let Some(start) = header_inner.rfind('[') {
@@ -830,8 +719,6 @@ fn metric_from_section(header_inner: &str, body: &str) -> Option<String> {
     figure_for_read_result(body)
 }
 
-/// Each call's result. A settlement's synthetic answer (`raw.synthetic`) never
-/// replaces a real result, whichever arrived first.
 fn collect_results(events: &[EventRow]) -> HashMap<String, ToolOutcome> {
     let mut map: HashMap<String, ToolOutcome> = HashMap::new();
     let mut real: HashSet<String> = HashSet::new();
@@ -1049,16 +936,11 @@ fn write_rows(call: &ToolCall, ctx: &RowContext) -> Vec<DigestRow> {
         } else {
             None
         };
-        // File rows carry the diffstat metric; the applied summary just echoes
-        // the marker+path, so only resource rows get a summary blurb.
         let detail = if is_file {
             None
         } else {
             first_nonempty_line(&summary).map(|line| single_line_preview(&line, ERROR_LINE_PREVIEW))
         };
-        // Under `diffs=true` a file write also renders its change body beneath
-        // the row so a reseed reader can reconstruct the edit; resource writes
-        // keep their summary-only rendering.
         let body = if is_file && inline_diffs {
             write_body_for_change(mode, change.get("payload"))
         } else {
@@ -1129,11 +1011,6 @@ fn diffstat_for_change(mode: &str, payload: Option<&serde_json::Value>) -> Optio
     None
 }
 
-/// Build the inline change body for a file-target write row under `diffs=true`:
-/// a capped, reconstructable rendering of the edit. `diff`/`patch` payloads
-/// render as-is; `old_string`/`new_string` render as a `-`/`+` block;
-/// create/replace/append `content` renders as a `+`-prefixed preview. Returns
-/// `None` for a payload shape with nothing to render.
 fn write_body_for_change(mode: &str, payload: Option<&serde_json::Value>) -> Option<String> {
     let payload = payload?;
     if let Some(diff) = payload.get("diff").and_then(|value| value.as_str()) {
@@ -1176,9 +1053,6 @@ fn write_body_for_change(mode: &str, payload: Option<&serde_json::Value>) -> Opt
     None
 }
 
-/// Preview added content (create/replace/append) as the first
-/// `WRITE_CONTENT_PREVIEW_LINES` lines prefixed `+`, then a `[+K more lines]`
-/// marker so a large new file can't flood the digest.
 fn preview_added_content(content: &str) -> String {
     let total = content.lines().count();
     let mut out = String::new();
@@ -1194,8 +1068,6 @@ fn preview_added_content(content: &str) -> String {
     out.trim_end_matches('\n').to_string()
 }
 
-/// Cap a rendered body to `max` lines, appending an explicit `[+K more lines]`
-/// truncation marker when it overflows.
 fn cap_body_lines(body: &str, max: usize) -> String {
     let total = body.lines().count();
     if total <= max {
@@ -1215,16 +1087,12 @@ fn run_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
     let error_detail = result
         .filter(|r| r.is_error)
         .map(|r| first_result_line(&r.content));
-    // A failed call fails per item: its opening line names which. A failure
-    // with no such line (a malformed call, a lost batch) is the call's own,
-    // shown once on the first row.
     let failed_items: Vec<usize> = result
         .filter(|r| r.is_error)
         .map(|r| cairn_common::read::failed_run_items(&r.content).unwrap_or_else(|| vec![0]))
         .unwrap_or_default();
     let first_failed = failed_items.iter().min().copied();
 
-    // A JavaScript cell or a re-run is one call with one unframed result.
     let whole_call = js_call_label(input)
         .map(|label| format!("js — {}", single_line_preview(&label, ROW_LABEL_PREVIEW)))
         .or_else(|| {
@@ -1326,8 +1194,6 @@ fn task_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
     }]
 }
 
-/// `→ <target> <content>`, how a `message` call reads in a row. Only the exact
-/// `message` name gets it; any other spelling keeps the fallback summary.
 fn message_summary(name: &str, input: &serde_json::Value) -> Option<String> {
     let obj = input.as_object()?;
     if cleaned_tool_name(name) != "message" {
@@ -1361,10 +1227,6 @@ fn message_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
     }]
 }
 
-/// The row builders for Cairn's own tools, keyed the way
-/// [`ToolRenderers`] folds names (`mcp__cairn__read`, `Read`, and `read` all
-/// reach `read`). Every other tool renders through the facet's generic
-/// fallback.
 fn cairn_tool_renderers() -> &'static ToolRenderers {
     static RENDERERS: LazyLock<ToolRenderers> = LazyLock::new(|| {
         let mut tools = ToolRenderers::new();
@@ -1382,9 +1244,6 @@ fn cairn_tool_renderers() -> &'static ToolRenderers {
     &RENDERERS
 }
 
-/// Default-options entry retained only for the `digest_*` unit tests, which
-/// assert the no-fidelity-flags output is byte-identical. Production reads call
-/// [`format_transcript_digest_with`] directly with parsed options.
 #[cfg(test)]
 fn format_transcript_digest(
     events: &[EventRow],
@@ -1412,16 +1271,6 @@ fn format_transcript_digest(
     )
 }
 
-/// One rendered turn of a transcript: the events sharing a `turn_id`, with any
-/// turn-less events folded into the block they follow. A turn-less
-/// `system:error` is the exception: it is the host's record of a failure that
-/// belonged to no turn (a warm run failing to admit its next one), so it opens
-/// a turn-less block rather than reading as the finished turn's own failure.
-///
-/// This grouping is the job's single chronological turn sequence, and a block's
-/// index in it is the coordinate the `/chat?offset=&limit=` re-read address
-/// pages by. Thread compaction addresses its dropped chapters that way, so the
-/// grouping has exactly one definition rather than one per consumer.
 pub(super) struct TurnBlock<'a> {
     pub turn_id: Option<&'a str>,
     pub events: Vec<&'a EventRow>,
@@ -1470,10 +1319,6 @@ pub(super) fn format_transcript_digest_with(
         }
         seen.len()
     };
-    // The heading is dated by the first event's local day, which is also the
-    // day `render_digest` seeds its per-turn rollover from: a turn on a
-    // different local day than this heading states its own date rather than
-    // silently inheriting one that no longer applies.
     let date = clock
         .local_date(events[0].created_at)
         .map(|date| date.format("%Y-%m-%d").to_string())
@@ -1525,17 +1370,6 @@ pub(super) fn format_transcript_digest_with(
     out
 }
 
-/// Grep a transcript over everything its events carry: message text, each tool
-/// call's whole input, and each tool result — not over the digest's rows, which
-/// summarize a call (a `run` item renders as its description) and so cannot
-/// answer what a transcript contains. A matching entry renders as its digest row
-/// with the matching lines of each field beneath it, labelled `message:`,
-/// `input:`, or `result:`; context applies within that field.
-///
-/// The matcher, its flags, and `head_limit` are the universal grep's own, and
-/// the counts are over the whole transcript, so the header reports every match
-/// even when the cap shows fewer. `opts` chooses which turns are searched and in
-/// what order. A zero-match names what was not searched and where it is.
 pub(super) fn grep_transcript_content(
     events: &[EventRow],
     turn_sequences: &HashMap<String, i32>,
@@ -1547,8 +1381,6 @@ pub(super) fn grep_transcript_content(
     use cairn_core::internal::resource_support::values::GrepWindow;
     use cairn_mcp::handlers::search::grep_materialized_body;
 
-    // An unusable pattern is a failed search even when no field reaches the
-    // matcher; it must not come back as a zero-match.
     grep_materialized_body("", payload)?;
     let transcript = transcript_from_rows(events, "", turn_sequences);
     let found = continuation::render_digest_matches(
@@ -1560,7 +1392,6 @@ pub(super) fn grep_transcript_content(
         payload.head_limit.map(|limit| limit as usize),
         |text, skip, remaining| -> Result<continuation::FieldMatches, String> {
             let mut field = payload.clone();
-            // A field's line numbers count within that field, not the read.
             field.lines_unaddressable = true;
             field.offset = Some(u32::try_from(skip).unwrap_or(u32::MAX));
             field.head_limit = remaining.map(|left| u32::try_from(left).unwrap_or(u32::MAX));
@@ -1577,8 +1408,6 @@ pub(super) fn grep_transcript_content(
             })
         },
     )?;
-    // The body loses its leading newlines below, and every unit end moves up
-    // with it.
     let trimmed = found.body.len() - found.body.trim_start_matches('\n').len();
     let unit_ends = found
         .unit_ends
@@ -1606,33 +1435,12 @@ pub(super) fn grep_transcript_content(
     })
 }
 
-/// An exclusive source coordinate, not a rendered turn or timestamp window.
-/// Queued messages have individual events (item zero). Attention deliveries
-/// retain ordered individual payloads in `raw.delivery_items`; their ordinal
-/// addresses that array without splitting or inspecting joined message text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventItemBoundary<'a> {
     pub event_id: &'a str,
     pub item_ordinal: usize,
 }
 
-/// Reconstruct only the source strictly before `boundary`.
-///
-/// The caller supplies complete, reconstructed active history in canonical
-/// source order, including the boundary event. Preserve that order across
-/// session rotations and tied timestamps; sorting by turn sequence or time
-/// here would change the delivery coordinate. Never pass a cached digest or a
-/// seed in place of its source history. The reconstruction map must come from
-/// the canonical history reader's typed reporting path, not inferred from
-/// payload text; missing archives can otherwise appear as successful stubs.
-///
-/// Selection precedes both grouping and result collection, so a later result
-/// cannot leak backward into a retained tool call. The returned transcript can
-/// use the normal full-fidelity reseed renderer and framing. The corrected
-/// message is deliberately absent and must be delivered separately.
-///
-/// Missing/duplicate identities, unavailable source payloads, and unsupported
-/// item coordinates fail rather than falling back to contaminated tip history.
 pub fn transcript_prefix_before(
     events: &[cairn_core::models::Event],
     reconstruction: &HashMap<String, cairn_db::storage::events::Reconstruction>,
@@ -1644,8 +1452,6 @@ pub fn transcript_prefix_before(
     Ok(transcript_from_rows(&rows, base_uri, turn_sequences))
 }
 
-/// The canonical exclusive source cut, shared by node and thread reseeding.
-/// Returns only independently sourced retained items, before grouping/pairing.
 pub(crate) fn prefix_rows_before(
     events: &[cairn_core::models::Event],
     reconstruction: &HashMap<String, cairn_db::storage::events::Reconstruction>,
@@ -1654,8 +1460,6 @@ pub(crate) fn prefix_rows_before(
     source_rows(events, reconstruction, Some(boundary))
 }
 
-/// Every row of complete source history, under the same identity,
-/// reconstruction and item-sourcing proofs as [`prefix_rows_before`].
 pub(crate) fn source_rows_through_end(
     events: &[cairn_core::models::Event],
     reconstruction: &HashMap<String, cairn_db::storage::events::Reconstruction>,
@@ -1708,8 +1512,6 @@ fn source_rows(
     Ok(rows)
 }
 
-/// Expand only independently persisted source items. Never retain the joined
-/// carrier content when selecting part of a delivery: it includes the suffix.
 fn prefix_source_rows(
     event: &cairn_core::models::Event,
     before_item: Option<usize>,
@@ -1725,8 +1527,6 @@ fn prefix_source_rows(
             return Err("exact prefix item boundary lacks individually sourced payloads".into());
         }
         let mut row = EventRow::from(event.clone());
-        // Older complete carriers are safe before the cut; preserve their full
-        // payload, but never try to split their joined resolved text.
         if matches!(
             row.event_type.as_str(),
             "attention:briefing" | "attention:delivery" | "system:message"
@@ -1772,16 +1572,6 @@ fn prefix_source_rows(
         .collect()
 }
 
-/// Cairn's stored events as the facet's neutral [`Transcript`]: one turn per
-/// [`group_turn_blocks`] block, including a block whose events all render
-/// nothing, so a turn's position stays the `/chat?offset=` coordinate.
-///
-/// A turn is numbered and linked (`{base_uri}/turn/{seq}`) only when its
-/// `turn_id` is in `turn_sequences`. Tool results join their calls from one
-/// pass over the whole slice, so a result stored in a later block still pairs.
-/// A result that pairs with no call stays where it occurred, as a marker the
-/// digest does not render and the verbatim measure counts: native resume
-/// re-sends it all the same.
 pub(super) fn transcript_from_rows(
     events: &[EventRow],
     base_uri: &str,
@@ -1880,36 +1670,12 @@ fn entries_for_event(
             }
             entries
         }
-        // A seed marker (CAIRN-2534): one line at every fidelity, so
-        // `messages=full` never re-expands the embedded prior context and a
-        // chain of reseeds stays bounded. The label is deliberately neutral
-        // about what produced the seed — a stale session's digest, or a thread
-        // compaction that may have fired while the session was still warm. The
-        // verbatim measure has never counted it.
         "user:seed" => marker(Some("· [prior context compacted]"), None, None),
-        // Cairn's own resume nudge (CAIRN-3175). A marker at every fidelity,
-        // `messages=full` included, because there is no operator message here to
-        // render faithfully, and a turn that opened this way must never read as
-        // one the operator started.
         cairn_core::transcripts::CONTINUATION_EVENT_TYPE => marker(
             Some(cairn_core::transcripts::CONTINUATION_MARKER_LINE),
             None,
             Some(cairn_core::transcripts::CONTINUATION_MARKER_LINE.to_string()),
         ),
-        // The prompt the job was launched on (CAIRN-3408). Unlike a seed, its
-        // body is not recursive, so the fidelity knob decides.
-        //
-        // The skim digest collapses it. That is the projection a watching parent
-        // receives inlined in its catch-up ride-along, and turn 1 there is the
-        // issue description that same parent wrote when it filed the child — its
-        // own words quoted back at it, once per turn, forever under a long-lived
-        // thread.
-        //
-        // `messages=full` expands it verbatim, which is what a session rebuilt
-        // from a reseed or thread-compaction digest reads to recover the task it
-        // was given. The marker stands even for an empty prompt: the launch turn
-        // happened either way, and a silently absent turn would misreport the
-        // transcript's shape.
         cairn_core::transcripts::LAUNCH_EVENT_TYPE => {
             let content = content_of(&data);
             let body = !content.is_empty();
@@ -1925,9 +1691,6 @@ fn entries_for_event(
                 body.then(|| format!("{}{content}", cairn_core::transcripts::LAUNCH_LABEL)),
             )
         }
-        // Why a turn failed, often the only thing a failed-to-start turn holds
-        // beyond its prompt. Turn-less errors fold into the block they follow
-        // (or open one), so they render in sequence position either way.
         "system:error" => match content_of(&data) {
             "" => Vec::new(),
             content => vec![Entry::Error(content.to_string())],
@@ -1961,14 +1724,12 @@ fn entries_for_event(
     }
 }
 
-/// The `content` string of a user-slot event payload, or empty when absent.
 fn content_of(data: &serde_json::Value) -> &str {
     data.get("content")
         .and_then(|value| value.as_str())
         .unwrap_or_default()
 }
 
-/// Canonical session/turn addressing shared by resource reads and navigation.
 pub(super) enum ChatTurnTarget {
     NoSession,
     Ambiguous,
@@ -1988,9 +1749,6 @@ pub(super) async fn chat_turn_target(
     if turn_seq < 1 {
         return Ok(ChatTurnTarget::Missing);
     }
-    // A node's turns number within its first run's session (run 1). A task's
-    // runs must share one session, which the distinct-session read refuses
-    // otherwise.
     let session = if task {
         let mut sessions = conn
             .query(TASK_RUN_SESSIONS, (job_id,))
@@ -2027,7 +1785,6 @@ pub(super) async fn chat_turn_target(
     })
 }
 
-/// IDs only: archives retain these coordinates even when bodies are offloaded.
 pub(crate) async fn navigation_passage_event_id(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
@@ -2065,8 +1822,6 @@ mod tests {
     use cairn_common::query::QueryParam;
     use cairn_core_base::storage::LocalDb;
 
-    /// A failed run call marks the items its opening line names, not item 0;
-    /// a failure with no such line is shown once, on the first row.
     #[test]
     fn a_failed_run_marks_the_items_that_failed() {
         let call = |content: &str| ToolCall {
@@ -2099,8 +1854,6 @@ mod tests {
         assert_eq!(errors, [true, false, false]);
     }
 
-    /// A JavaScript cell names its summary or its first line of code, and a
-    /// re-run names the batch it repeats, never `(worktree root)` or nothing.
     #[test]
     fn js_cells_and_reruns_name_what_they_ran() {
         let call = |name: &str, input: serde_json::Value, content: &str, is_error: bool| ToolCall {
@@ -2342,10 +2095,6 @@ mod tests {
         }
     }
 
-    /// Three runs whose ids sort differently from their creation order, with
-    /// timestamps running against insertion order and ties, a git-coordinate
-    /// read, a zstd row, and a quarantined row. The fixture's git repositories
-    /// live as long as the returned guard.
     async fn canonical_transcript_fixture() -> (
         LocalDb,
         cairn_core_base::storage::events::reconstruct_fixture::Fixture,
@@ -2372,7 +2121,6 @@ mod tests {
         let read = read_event(&fx.tip, &["file:a.txt"]);
         let zstd =
             cairn_core_base::storage::compress(b"{\"content\":\"from the archive\"}").unwrap();
-        // (id, run, created_at, data, storage_mode, content_commit, data_blob)
         type FixtureRow<'a> = (
             String,
             &'a str,
@@ -2513,7 +2261,6 @@ mod tests {
         seed_fixture_execution(&db, "core-tool-early-stop").await;
         db.write(|conn| Box::pin(async move {
             for n in 0..1200i64 {
-                // Reversed timestamps distinguish chat order from insertion order.
                 let created = 2000 - n;
                 let data = serde_json::json!({"toolUses": [
                     {"id": "needle", "name": format!("tool-{n}")}
@@ -2681,7 +2428,6 @@ mod tests {
         let rows = turn_event_rows(&db, "turn-1").await.unwrap();
         assert_eq!(db.live_connections(), 0);
         assert_eq!(rows.len(), 1);
-        // The stub `data` was reconstructed back to the original event JSON.
         assert_eq!(rows[0].data, original);
         assert_eq!(rows[0].turn_id.as_deref(), Some("turn-1"));
     }
@@ -2725,10 +2471,6 @@ mod tests {
         assert!(rendered.contains("body"));
     }
 
-    /// An assistant event renders the recorded report of each of its `write`
-    /// calls only when the ledger row was recorded for that call's own input:
-    /// a row a different (here cross-kind) input recorded under a call's id
-    /// stays out of the transcript instead of showing as that call's result.
     #[tokio::test]
     async fn single_event_shows_only_reports_recorded_for_its_own_input() {
         use cairn_core::internal::callback::write_replay::record_write_report_for_test;
@@ -2820,8 +2562,6 @@ mod tests {
         let audit = load_job_history(db, "job-1", HistoryMode::Audit)
             .await
             .unwrap();
-        // The same-second restored row displays after the cut but reserved
-        // its sequence before it, so it is not part of the abandoned suffix.
         let suffix = [
             &fixture.tied,
             &fixture.read_result,
@@ -2858,7 +2598,6 @@ mod tests {
         let retained: Vec<_> = rows.iter().map(|event| event.sequence).collect();
         assert_eq!(retained, [1, 2]);
         assert!(turn_event_rows(db, "turn-1").await.unwrap().len() > rows.len());
-        // Single-event detail stays the labelled audit view of the physical row.
         let abandoned = audit.iter().find(|event| event.id == fixture.tied).unwrap();
         let detail = render_single_event(db, &abandoned.run_id, abandoned.sequence, Ok(None))
             .await
@@ -2885,8 +2624,6 @@ mod tests {
              INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,created_at,updated_at)
              VALUES ('stream-turn','stream-session','stream-run','stream-job',1,'complete',30,30);"
         ).await.unwrap();
-        // Physical insertion follows delivery, while the stream retains its
-        // earlier reservation and creation time. No timestamps decide the cut.
         for (id, sequence, created_at, kind, body) in [
             (
                 "safe-user",
@@ -2945,7 +2682,6 @@ mod tests {
             .conservative_context_boundary("stream-target", 0)
             .unwrap();
         assert_eq!(boundary, ("spanning".into(), 0));
-        // A completed earlier call is not mistaken for a crossing aggregate.
         assert_eq!(
             hot.conservative_context_boundary("safe-user", 0).unwrap(),
             ("safe-user".into(), 0)
@@ -3011,7 +2747,6 @@ mod tests {
             boundary
         );
         assert_eq!(seed(&archived), hot_seed);
-        // Fail visibly rather than assuming missing provenance means pre-cut.
         let mut missing = archived;
         missing.source_rowids.remove("safe-call");
         assert!(missing
@@ -3163,7 +2898,6 @@ mod tests {
         };
         assert_eq!(pending.id, "pending");
         assert!(pending.outcome.is_none());
-        // The same full slice would pair the late result backward.
         let full = transcript_from_rows(
             &events.into_iter().map(EventRow::from).collect::<Vec<_>>(),
             "base",
@@ -3185,7 +2919,6 @@ mod tests {
         events[1].run_id = "run-a".into();
         events[1].session_id = Some("new-session".into());
         events[1].turn_id = Some("reset-turn".into());
-        // All timestamps and local sequences tie; neither establishes source order.
         let prefix = prefix_from_stored(
             &events,
             EventItemBoundary {
@@ -3254,7 +2987,6 @@ mod tests {
         };
         assert_eq!(marker.full.as_deref(), Some("safe generated context"));
         assert_eq!(entries[1], Entry::User("retained operator".into()));
-        // Complete earlier bundles use the same item expansion.
         let complete = prefix_from_stored(
             &events,
             EventItemBoundary {
@@ -3496,10 +3228,6 @@ mod tests {
 
     #[test]
     fn digest_never_attributes_a_synthesized_continuation_to_the_user() {
-        // A resume Cairn synthesized for itself is stored as `user:continuation`
-        // (CAIRN-3175). At every fidelity the digest must render it as a marker
-        // and never under the **User:** label, or an agent reading the transcript
-        // — its own, or another node's — sees an instruction nobody gave.
         let events = vec![
             digest_ev(
                 0,
@@ -3544,13 +3272,6 @@ mod tests {
 
     #[test]
     fn digest_collapses_the_launch_prompt_but_keeps_the_operator_message() {
-        // The CAIRN-3408 specimen, in the shape the live DB holds it: turn 1 is
-        // the child's launch prompt (the issue description the PARENT wrote when
-        // it filed the child) and a later turn carries the one message an
-        // operator actually typed. The default digest is what a watching parent
-        // receives inlined in its catch-up ride-along, so the launch body must
-        // collapse — quoting a parent's own words back at it, once per turn, is
-        // the whole defect — while the operator's message survives untouched.
         let authored_by_the_parent =
             "# Catch-up ride-along echoes the recipient's own authored launch prompt";
         let typed_by_the_operator = "u dont need to cd prefix";
@@ -3595,9 +3316,6 @@ mod tests {
             "the genuine operator message must survive: {ride_along}"
         );
 
-        // `messages=full` is what a reseed or thread-compaction digest reads, and
-        // a session rebuilt from one needs the task it was given. There the body
-        // returns — under an honest speaker, never as **User:**.
         let reseed = format_transcript_digest_with(
             &events,
             "cairn://p/cairn/3405/1/builder/chat",
@@ -3624,11 +3342,6 @@ mod tests {
 
     #[test]
     fn digest_collapses_seed_and_keeps_trigger_verbatim_in_both_modes() {
-        // A `user:seed` event (carrying a large embedded prior digest) followed
-        // by the trigger's own `user` event. In BOTH default and unabridged
-        // modes the seed must collapse to exactly one marker line — its embedded
-        // body never resurfacing — while the trigger user message renders
-        // verbatim (CAIRN-2534).
         let embedded = "EMBEDDED_PRIOR_DIGEST_BODY_THAT_MUST_NOT_APPEAR";
         let seed_body = format!("Reseed header\n\n# builder — prior\n{embedded}");
         let events = vec![
@@ -3776,7 +3489,6 @@ mod tests {
         ];
         let turns = std::collections::HashMap::from([("t1".to_string(), 1i32)]);
 
-        // Default: diffstat only, no inlined bodies.
         let plain = format_transcript_digest_with(
             &events,
             "base",
@@ -3788,8 +3500,6 @@ mod tests {
         assert!(plain.contains("· write a.rs (+1 −1)"));
         assert!(!plain.contains("    +alpha"));
 
-        // diffs=true: each file write renders its indented body; resource write
-        // keeps summary-only rendering.
         let full = format_transcript_digest_with(
             &events,
             "base",
@@ -3867,8 +3577,6 @@ mod tests {
         let turns =
             std::collections::HashMap::from([("t1".to_string(), 1i32), ("t2".to_string(), 2i32)]);
 
-        // latest reverses to [t2, t1]; the turn window (offset 0, limit 1) keeps
-        // only the newest turn, and messages=full renders it unabridged.
         let opts = DigestOptions {
             latest: true,
             turn_offset: Some(0),
@@ -3891,9 +3599,7 @@ mod tests {
         assert!(!out.contains("turn one line"));
     }
 
-    /// Three turns on 2026-12-01, -02 and -03 (UTC), each saying `needle`.
     fn dated_turns() -> (Vec<EventRow>, HashMap<String, i32>) {
-        // 2026-12-02T00:00:00Z
         const DAY: i64 = 1_796_169_600;
         let events = [
             ("t1", DAY - 43_200),
@@ -3974,7 +3680,6 @@ mod tests {
             rendered_turns(&time_bounds(Some("2026-12-02"), Some("2026-12-02"))),
             ["Turn 2"]
         );
-        // latest reverses the selected turns, and offset/limit page them.
         assert_eq!(
             rendered_turns(&DigestOptions {
                 latest: true,

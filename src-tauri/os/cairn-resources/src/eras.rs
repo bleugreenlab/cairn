@@ -1,11 +1,3 @@
-//! Read-only rendering of persisted thread eras: `cairn:~/eras` and its
-//! canonical node-family form.
-//!
-//! An era is minted and summarized at thread-compaction fold time
-//! (`cairn_core::threads::eras`), never here -- this module only renders what is
-//! already persisted. Until fold-time minting lands, every thread renders
-//! "no eras yet", which is the honest and correct state today.
-
 use cairn_common::query::QueryParam;
 use cairn_uri::{build_node_era_uri, build_node_eras_uri};
 
@@ -19,7 +11,6 @@ use cairn_core::internal::resource_support::paging::{sql_limit, ReadLimits, Reco
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
 
-/// The page a read takes: `(limit, offset)`, `limit: None` taking every era.
 fn parse_query(params: &[QueryParam], limits: ReadLimits) -> Result<(Option<usize>, i64), String> {
     let mut limit = None;
     let mut offset = None;
@@ -74,9 +65,6 @@ fn turn_range(era: &ThreadEra) -> String {
     }
 }
 
-/// Derive the era's `.../chat?offset=&limit=` address from the thread's LIVE
-/// coordinates. Never persisted (see the module doc): a thread renames, and a
-/// baked URI would go stale.
 fn range_uri(chat_uri: &str, era: &ThreadEra) -> String {
     format!(
         "{chat_uri}?offset={}&limit={}",
@@ -95,15 +83,9 @@ fn one_line(summary: &str) -> String {
     format!("{truncated}\u{2026}")
 }
 
-/// The label an era folded before a later message replacement carries. Such an
-/// era is audit history: its summary may describe replaced turns and its turn
-/// range counts the pre-replacement transcript. Seeds never reuse it past the
-/// replaced turn; this read shows it unchanged rather than hiding it.
 const SUPERSEDED_ERA_LABEL: &str =
     "audit: folded before a message replacement; may describe replaced turns, and its range counts the transcript as it was then";
 
-/// Whether `era` was folded from an older active-history revision than the
-/// job's current one.
 fn predates_replacement(era: &ThreadEra, current_revision: i64) -> bool {
     era.history_revision < current_revision
 }
@@ -154,9 +136,6 @@ async fn resolve_chat_uri(db: &LocalDb, node_id: &str, job_id: &str) -> Result<S
     }
 }
 
-/// Render the eras collection from already-resolved coordinates. Split from
-/// [`read_node_eras_collection`] so it is directly testable against a bare
-/// `LocalDb`.
 pub(crate) async fn render_node_eras(
     db: &LocalDb,
     node_id: &str,
@@ -184,8 +163,6 @@ pub(crate) async fn render_node_eras(
     }
 }
 
-/// One page of [`render_node_eras`], counted in eras: a fixed header, then one
-/// line per era.
 async fn render_node_eras_page(
     db: &LocalDb,
     node_id: &str,
@@ -235,8 +212,6 @@ async fn render_node_eras_page(
     })
 }
 
-/// Render one era from already-resolved coordinates. See
-/// [`render_node_eras`] for why this is split from the URI-resolving caller.
 pub(crate) async fn render_node_era(
     db: &LocalDb,
     node_id: &str,
@@ -312,7 +287,6 @@ pub(crate) async fn read_node_eras_collection(
     .await
 }
 
-/// [`read_node_eras_collection`] as a page the read view continues in eras.
 pub(crate) async fn read_node_eras_page(
     orch: &Orchestrator,
     project: &str,
@@ -338,7 +312,6 @@ pub(crate) async fn read_node_eras_page(
     .await
 }
 
-/// The job whose eras a node address names, and that job's chat URI.
 async fn resolve_eras_owner(
     db: &LocalDb,
     project: &str,
@@ -391,8 +364,6 @@ mod tests {
         }
     }
 
-    /// An era folded before the job's current replacement revision says it is
-    /// audit history; a current one renders exactly as before.
     #[test]
     fn an_era_older_than_a_replacement_is_labelled_audit() {
         let era = ThreadEra {
@@ -430,7 +401,6 @@ mod tests {
         let (limit, offset) = paged(&[param("limit", "10"), param("offset", "5")]).unwrap();
         assert_eq!((limit, offset), (Some(10), 5));
         assert_eq!(paged(&[]).unwrap(), (Some(DEFAULT_LIMIT), 0));
-        // Code gets every era unless it asks for fewer, and any number it asks for.
         assert_eq!(parse_query(&[], ReadLimits::Whole).unwrap(), (None, 0));
         assert_eq!(
             parse_query(&[param("limit", "201")], ReadLimits::Whole).unwrap(),

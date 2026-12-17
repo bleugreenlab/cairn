@@ -1,10 +1,3 @@
-//! `cairn://p/{project}/tenets` and `cairn://p/{project}/tenets/{number}`.
-//!
-//! A verdict never renders without who gave it and when: the answerer label
-//! and the answer time sit on the same line as the verdict, on every surface,
-//! because an unverified desktop answer and a signed-in one release a gate the
-//! same way today and a reader must be able to tell them apart.
-
 use cairn_common::query::QueryParam;
 use cairn_uri::{build_project_tenets_uri, build_thread_uri};
 
@@ -37,7 +30,6 @@ async fn project_id(db: &LocalDb, project_key: &str) -> Result<String, String> {
     cairn_core_base::run_context::project_id_by_key(db, project_key).await
 }
 
-/// The verdict line, with its answerer and time always beside it.
 pub(crate) fn verdict_line(view: &TenetView) -> Option<String> {
     let row = &view.row;
     let decided = match (row.status, row.verdict) {
@@ -74,15 +66,12 @@ fn thread_link(view: &TenetView) -> String {
     }
 }
 
-/// The revisions after the first that were in force, oldest first: the
-/// amendments a reader compares with what the operator answered.
 fn amendments(view: &TenetView) -> impl Iterator<Item = &TenetRevision> + '_ {
     view.revisions
         .iter()
         .filter(|revision| revision.revision > 1 && revision.state.was_in_force())
 }
 
-/// The verdict line of an answered rewording.
 fn rewording_verdict(revision: &TenetRevision) -> Option<String> {
     let verdict = match revision.verdict? {
         Verdict::Yes => "approved: yes",
@@ -135,7 +124,6 @@ fn summary(view: &TenetView) -> String {
     out
 }
 
-/// `cairn://p/{project}/tenets`.
 pub(crate) async fn read_collection(
     db: &LocalDb,
     project_key: &str,
@@ -147,8 +135,6 @@ pub(crate) async fn read_collection(
         .map(|page| page.body)
 }
 
-/// One page of `cairn://p/{project}/tenets`, counted, which the read view
-/// continues in tenets.
 pub(crate) async fn collection_page(
     db: &LocalDb,
     project_key: &str,
@@ -240,7 +226,6 @@ pub(crate) async fn collection_page(
     Ok(page(out, Some(unit_ends)))
 }
 
-/// "N tenets awaiting a verdict", in the project's own words.
 pub(crate) fn awaiting(pending: i64) -> String {
     match pending {
         1 => "1 tenet awaiting a verdict".to_string(),
@@ -248,8 +233,6 @@ pub(crate) fn awaiting(pending: i64) -> String {
     }
 }
 
-/// `cairn://p/{project}/tenets/{key}`. A slug read renders the canonical
-/// number.
 pub async fn read_entity(
     db: &LocalDb,
     project_key: &str,
@@ -341,8 +324,6 @@ async fn entity(
     Ok(render_entity(&view))
 }
 
-/// `?revision=N`: one revision whole, under a banner naming the revision in
-/// force.
 fn render_revision(view: &TenetView, revision: &TenetRevision) -> String {
     let row = &view.row;
     let standing = match revision.state {
@@ -397,8 +378,6 @@ fn render_revision(view: &TenetView, revision: &TenetRevision) -> String {
     out
 }
 
-/// The diff of `revision` against the in-force revision before it, statement
-/// and rationale each when it changed.
 fn amendment_diff(previous: &TenetRevision, revision: &TenetRevision) -> String {
     let mut out = String::new();
     let mut block = |label: &str, from: &str, to: &str| {
@@ -420,9 +399,6 @@ fn amendment_diff(previous: &TenetRevision, revision: &TenetRevision) -> String 
     out
 }
 
-/// `## Amendments`: each revision after the first that was in force, with its
-/// reason and its diff against the one before it, so a removed line always
-/// shows; then any rewording that did not take force.
 fn render_amendments(view: &TenetView, out: &mut String) {
     let unadopted: Vec<&TenetRevision> = view
         .revisions
@@ -497,12 +473,6 @@ fn render_amendments(view: &TenetView, out: &mut String) {
     out.push('\n');
 }
 
-/// `cairn://p/{project}/tenets/{n}?judgement=<issue URI>`: why tenet `n` was
-/// or was not judged against that issue's merge, as JSON. It runs the
-/// evidence worker's own path up to the judge call (the merge digest, both
-/// candidate channels, the decision and its input) against the tenets
-/// approved when the issue's resolution event was written, and calls no
-/// judge.
 pub async fn read_judgement(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -552,9 +522,6 @@ pub async fn read_judgement(
     answer.await
 }
 
-/// How a tenet's `supersedes` reads. The replacement is in effect only once
-/// the successor is approved; a declined or withdrawn successor replaced
-/// nothing, and its predecessor stands.
 fn supersedes_line(status: TenetStatus, previous: &str) -> String {
     match status {
         TenetStatus::Approved | TenetStatus::Superseded => format!("Supersedes: {previous}"),
@@ -671,9 +638,8 @@ fn render_entity(view: &TenetView) -> String {
             "- Superseded by: [#{successor}]({tenets}/{successor})\n"
         ));
     }
-    // A migrated ruling's rationale renders under `## Rationale` like every
-    // tenet's. Rulings imported before it had that column also left a copy in
-    // `legacy`, which is deliberately not rendered a second time.
+    // WHY: `legacy` also holds a migrated ruling's rationale; it renders once, under
+    // `## Rationale`.
     let provenance = row
         .legacy
         .as_ref()
@@ -747,8 +713,6 @@ fn render_entity(view: &TenetView) -> String {
     out
 }
 
-/// `2 contradicts`, or `2 contradicts (1 dismissed)` when the proposing
-/// thread dismissed any of them.
 fn evidence_count(view: &TenetView, sign: &str) -> String {
     let rows = || {
         view.evidence
@@ -764,7 +728,6 @@ fn evidence_count(view: &TenetView, sign: &str) -> String {
     }
 }
 
-/// `text` on one line, so a multi-line reason stays inside its list item.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

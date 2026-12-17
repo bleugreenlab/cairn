@@ -1,11 +1,3 @@
-//! CAIRN-2499: read renderer for a workflow node's durable progress timeline.
-//!
-//! Renders the `workflow_progress` entries a workflow's `phase()`/`log()` verbs
-//! appended as a chronological markdown timeline. This is the agent/CLI view of
-//! `cairn://.../{node}/progress`; the monitoring panel reads the same rows
-//! through the typed `get_workflow_monitor` query instead. `since` (epoch
-//! seconds) and `limit` (tail count) mirror the `/messages` projections.
-
 use cairn_common::query::QueryParam;
 
 use cairn_core::workflow_progress::{self, ProgressEntry};
@@ -75,7 +67,6 @@ pub(super) async fn read_node_progress(
             None => true,
         })
         .collect();
-    // `limit` keeps the most recent N (tail), matching the messages stream.
     let shown: &[&ProgressEntry] = match limit {
         Some(n) if filtered.len() > n => &filtered[filtered.len() - n..],
         _ => &filtered,

@@ -1,5 +1,3 @@
-//! Exact transcript passages a navigation link names.
-
 use cairn_core_base::db::DbState;
 use cairn_db::turso::params;
 use serde::Serialize;
@@ -10,8 +8,6 @@ pub struct NavigationPassage {
     pub event_id: String,
 }
 
-/// Resolve an exact canonical passage without reading transcript bodies. A
-/// project id is an authority selector, never a routing hint that can fall back.
 pub async fn resolve_navigation_passage(
     dbs: &DbState,
     uri: &str,

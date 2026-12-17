@@ -1,9 +1,3 @@
-//! The project metric resources (cairn/8648): `cairn:@/metrics`, one
-//! metric at `cairn:@/metrics/<name>`, a thread's `cairn:~/metrics` (the
-//! collection filtered to its owner) and a node's, which says a node owns
-//! none. Each renders what cairn-core `orchestrator::wakes::metrics` reports;
-//! `docs/metrics.md` is the design.
-
 use cairn_common::query::QueryParam;
 use cairn_core::internal::clock::stamp;
 use cairn_core::internal::orchestrator::wakes::metrics::{
@@ -149,7 +143,6 @@ fn alert_state(metric: &Metric) -> String {
     }
 }
 
-/// Health in a few words: what a reader should look at, if anything.
 fn health(view: &MetricView, now: i64) -> String {
     let metric = &view.metric;
     match metric.status {
@@ -169,7 +162,6 @@ fn health(view: &MetricView, now: i64) -> String {
     }
     let mut notes = Vec::new();
     if let Some(state) = metrics::validation_state(metric) {
-        // Neither healthy nor failing: nothing has been read.
         if metric.validation == Validation::Pending {
             return state;
         }
@@ -404,7 +396,6 @@ async fn read_list(
     Ok(out)
 }
 
-/// `cairn:@/metrics`.
 pub(crate) async fn read_project_metrics(
     orch: &Orchestrator,
     project: &str,
@@ -413,7 +404,6 @@ pub(crate) async fn read_project_metrics(
     read_list(orch, project, params, None, "project metrics").await
 }
 
-/// A thread's `cairn:~/metrics`: the same collection, filtered to it.
 pub(crate) async fn read_thread_metrics(
     orch: &Orchestrator,
     project: &str,
@@ -424,7 +414,6 @@ pub(crate) async fn read_thread_metrics(
     read_list(orch, project, params, Some(owner), "thread metrics").await
 }
 
-/// A node's `cairn:~/metrics`.
 pub(crate) fn read_node_metrics(project: &str) -> String {
     format!(
         "# Metrics\n\nAn issue's node owns no metrics: a metric is owned by a thread, which reads and is told by it. Read the project's at cairn://p/{project}/metrics, or one thread's at cairn://p/{project}/<thread>/metrics.\n"
@@ -490,8 +479,6 @@ fn history_page(params: &[QueryParam]) -> Result<HistoryPage, String> {
     })
 }
 
-/// The newest successful reading of the current definition, not the newest
-/// attempt or a success retained from an older definition.
 pub(super) async fn dated_reading_rows(
     conn: &cairn_db::storage::TrackedConnection,
     ids: Vec<i64>,
@@ -534,7 +521,6 @@ pub(super) async fn dated_reading_rows(
     Ok(out)
 }
 
-/// `cairn:@/metrics/<name>`.
 pub(crate) async fn read_metric(
     orch: &Orchestrator,
     project: &str,

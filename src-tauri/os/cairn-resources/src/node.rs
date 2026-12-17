@@ -1,5 +1,3 @@
-//! Node, task, todo, question, and node transcript resource readers.
-
 use cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id_for_read;
 use cairn_core::internal::resource_support::values::QuestionRef;
 use std::collections::{HashMap, HashSet};
@@ -25,8 +23,6 @@ use super::transcript::{
     transcript_from_rows, DigestCoordinate, DigestMeta, EventRow, RawTranscriptFormat,
 };
 
-/// The job's primary session: its first run's (`runs.run_seq = 1`), the one
-/// `chat/turn/{n}` numbers within.
 const FIRST_JOB_SESSION: &str = "SELECT session_id FROM runs WHERE job_id = ?1 AND run_seq = 1";
 use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core::internal::resource_support::values::GrepWindow;
@@ -36,9 +32,6 @@ use futures_util::future::BoxFuture;
 
 use cairn_core_base::storage::{LocalDb, RowExt, TrackedConnection};
 
-/// One short read that resolves a node's job and runs `rows`' statements
-/// against it on the same connection, returning the job and what `rows` read.
-/// `rows` is a read closure like any other: statements only, owned results.
 #[track_caller]
 fn read_node_rows<'s, T: Send + 'static>(
     db: &'s LocalDb,
@@ -60,8 +53,6 @@ fn read_node_rows<'s, T: Send + 'static>(
     })
 }
 
-/// [`read_node_rows`] for a delegated task: resolves the parent and task jobs,
-/// then runs `rows` with both.
 #[track_caller]
 fn read_task_rows<'s, T: Send + 'static>(
     db: &'s LocalDb,
@@ -183,9 +174,6 @@ fn format_node_timestamp(timestamp: i64) -> String {
     cairn_core::internal::clock::stamp(timestamp).unwrap_or_else(|| "Unknown".to_string())
 }
 
-/// The node summary's paragraph for one of its calls stuck mid-resolution.
-/// Only a phase that is actually failing says so; a resolver waiting on another
-/// continuation has delivered its result and is merely slow.
 fn describe_stuck_resolution(stuck: &StuckResolution) -> String {
     let since = format_node_timestamp(stuck.since_ms / 1_000);
     let (label, id) = (&stuck.label, &stuck.wait_id);
@@ -202,7 +190,6 @@ fn describe_stuck_resolution(stuck: &StuckResolution) -> String {
     }
 }
 
-/// How a parent's task or call listing names a child stuck mid-resolution.
 fn stuck_status(stuck: &StuckResolution) -> String {
     let since = format_node_timestamp(stuck.since_ms / 1_000);
     match stuck.phase {
@@ -214,8 +201,6 @@ fn stuck_status(stuck: &StuckResolution) -> String {
     }
 }
 
-/// The stuck resolutions of `job_ids`, or none if they cannot be read: a
-/// listing is better without the notice than not rendered at all.
 async fn load_stuck_resolutions(
     db: &LocalDb,
     job_ids: &[String],
@@ -244,12 +229,6 @@ fn append_optional_timestamp(output: &mut String, label: &str, timestamp: Option
     }
 }
 
-/// The summary's title and timestamps. A job held on its own pending work
-/// carries that hold beside its status icon and in a sentence beneath, because
-/// `running` alone reads exactly like a node mid-turn.
-/// `never_launched` marks a predecessor's launch claim that never produced a
-/// run (`jobs::queries::claim_predates_boot`): its status reads `running`, but
-/// nothing is running, so the header says so instead of drawing it active.
 fn render_job_summary_header(
     name: &str,
     status: &str,
@@ -284,27 +263,19 @@ fn render_job_summary_header(
     output
 }
 
-/// A job whose label reads `running` while this host can see nothing running
-/// it, read through the caps' own classifier so the summary says what the fleet
-/// counts. Nothing resumes it: the operator does, or closes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StoppedWork {
-    /// Its last turn ended, or it reads running with no process and no live
-    /// run, and no launch is claimed or queued for it.
     Stopped {
         turn_state: String,
         end_reason: Option<String>,
         since: i64,
     },
-    /// Its turn reads running and a run row still reads live, but this host
-    /// holds no process for it, last updated at `since`.
-    Unknown { since: i64 },
+    Unknown {
+        since: i64,
+    },
 }
 
 impl StoppedWork {
-    /// From the job's label, its activity and its head turn (state, end
-    /// reason, when it last moved). A complete head on a running job is the gap
-    /// before its flush or follow-up, not a stop.
     fn read(
         status: &str,
         activity: Option<&cairn_core::internal::execution::jobs::liveness::Liveness>,
@@ -316,9 +287,6 @@ impl StoppedWork {
         }
         let alive = matches!(activity?, Liveness::Alive { .. } | Liveness::Busy);
         let (turn_state, end_reason, since) = head?;
-        // Only a pending or running turn's standing rests on a process; an
-        // ended turn is stopped whatever run row still reads live, and a job
-        // with no turn, or a complete or yielded one, is not stopped work.
         match (turn_state.as_str(), activity?) {
             _ if alive => None,
             ("pending" | "running", Liveness::Unknown { since }) => {
@@ -378,9 +346,6 @@ impl StoppedWork {
     }
 }
 
-/// The job's observed liveness, and its head turn's state, end
-/// reason and last movement. Best-effort: a summary without the reading falls
-/// back to the job's label.
 async fn load_work_standing(
     conn: &TrackedConnection,
     job_id: &str,
@@ -390,7 +355,6 @@ async fn load_work_standing(
     (activity, load_head_turn(conn, job_id).await)
 }
 
-/// The job's head turn: its state, end reason and last movement.
 async fn load_head_turn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -407,8 +371,6 @@ async fn load_head_turn(
     Some((row.text(0).ok()?, row.opt_text(1).ok()?, row.i64(2).ok()?))
 }
 
-/// What a summary reads for a job with this status: liveness and head turn
-/// for a running job, the head turn alone for one at rest, nothing otherwise.
 async fn load_standing_for_status(
     conn: &TrackedConnection,
     job_id: &str,
@@ -422,10 +384,6 @@ async fn load_standing_for_status(
     }
 }
 
-/// The turn a job at rest's status derives from: its pointer, stepped back
-/// past launches refused before any process received them
-/// (`cairn_db::job_head`). A refused successor must not hide the turn the job
-/// actually rests on.
 async fn load_work_head(
     conn: &TrackedConnection,
     job_id: &str,
@@ -439,10 +397,6 @@ async fn load_work_head(
 
 use cairn_db::job_head::{rests_after_work, CutTurns};
 
-/// The cut turns a job at rest ended on (`cairn_db::job_head`): its head is a
-/// turn the watchdog, a runner outage or the provider cut off, and nothing
-/// continued it (a successor would have become the head). Best-effort: a page
-/// is better without the line than not rendered at all.
 async fn cut_turns_for_status(
     conn: &TrackedConnection,
     job_id: &str,
@@ -472,7 +426,6 @@ fn cut_turn_line(cuts: &CutTurns, now: i64) -> String {
     )
 }
 
-/// Whether the job ended on a cut turn, for the issue tree's one-word marker.
 pub(super) async fn ended_on_cut_turn_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -481,11 +434,6 @@ pub(super) async fn ended_on_cut_turn_conn(
     cut_turns_for_status(conn, job_id, status).await.is_some()
 }
 
-/// The sentence beneath a node's header when its turn ended without the output
-/// it owes (`execution::missing_output`). A mark, not an alert: the summary
-/// says why the node stopped, for how long, whether Cairn has asked it for the
-/// output (`execution::handoff_followup`), and that it will not resume by
-/// itself once that one steer is spent.
 fn missing_output_line(
     missing: &cairn_core::internal::execution::missing_output::BlockedOnOutput,
     now: i64,
@@ -511,8 +459,6 @@ fn missing_output_line(
     }
 }
 
-/// The missing-output line for a top-level job, or nothing. Best-effort: a
-/// summary is better without the line than not rendered at all.
 async fn push_missing_output(output: &mut String, db: &LocalDb, job_id: &str) {
     use cairn_core::internal::execution::approvals::ApprovalScope;
     let scope = ApprovalScope::Jobs(vec![job_id.to_string()]);
@@ -529,8 +475,6 @@ async fn push_missing_output(output: &mut String, db: &LocalDb, job_id: &str) {
     }
 }
 
-/// The job's placement default line, active or cleared by the fleet, beneath
-/// the summary header. Nothing when it has none.
 async fn push_placement_default(output: &mut String, db: &LocalDb, job_id: &str) {
     use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
     let Ok(owner) = DefaultOwner::for_job(db, job_id).await else {
@@ -542,14 +486,10 @@ async fn push_placement_default(output: &mut String, db: &LocalDb, job_id: &str)
     }
 }
 
-/// `"{n} {noun}"` with a plural `s` for any count other than one.
 fn count_phrase(n: i64, noun: &str) -> String {
     format!("{} {}{}", n, noun, if n == 1 { "" } else { "s" })
 }
 
-/// Collapse text to its first non-empty line, capped to one readable line. Used
-/// for the node-summary "Latest" preview so a long assistant message becomes a
-/// single scannable line.
 fn activity_preview(text: &str) -> String {
     let line = text
         .lines()
@@ -565,12 +505,6 @@ fn activity_preview(text: &str) -> String {
     }
 }
 
-/// The freshest assistant prose line for a node, drawn only from live (`full`)
-/// rows. Archived assistant events store their body at git coordinates, not in
-/// `data`, so they are excluded rather than reconstructed — a summary read must
-/// stay cheap, and a completed/archived node has its artifact to read instead.
-/// After an operator replaced a message, only runs launched since the newest
-/// replacement are quoted, so an abandoned answer never becomes the preview.
 async fn latest_assistant_preview(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -611,7 +545,6 @@ async fn latest_assistant_preview(
     None
 }
 
-/// What the node summary's `## Activity` section says.
 struct NodeActivity {
     runs: i64,
     turns: i64,
@@ -620,12 +553,6 @@ struct NodeActivity {
     latest: Option<String>,
 }
 
-/// The job's archived runs (see `cairn_db::storage::history_pack::evict`): how
-/// many had events, how many events, the newest one's time, and those runs'
-/// turns. The counts and time are the run mappings' `event_rows` and
-/// `last_event_at`, written when the run was archived; turns come from the hot
-/// `turns` skeleton, which archiving keeps. Seeks `idx_runs_job_id`, then each
-/// run's mapping and catalog row by primary key.
 const ARCHIVED_ACTIVITY_SQL: &str = "
     SELECT COUNT(CASE WHEN m.event_rows > 0 THEN 1 END), SUM(m.event_rows),
            MAX(m.last_event_at),
@@ -637,20 +564,6 @@ const ARCHIVED_ACTIVITY_SQL: &str = "
     WHERE r.job_id = ?1 AND h.evicted_at IS NOT NULL
     ";
 
-/// Read the node summary's activity: turn/run/event counts, the last-activity
-/// timestamp, and the latest assistant line. Returns `None` when the node has
-/// no events yet (nothing to summarize beyond the header), so a just-started
-/// node stays terse. Counts and timing come from cheap aggregates that need no
-/// event-body reconstruction.
-///
-/// `archived` is [`archived_run_sql`] for `r.id`. An archived run's hot rows are
-/// gone, or going while it drains, so the hot aggregate leaves it out and
-/// [`ARCHIVED_ACTIVITY_SQL`] counts it from the catalog: an archived node keeps
-/// the same Activity section it had. The latest-assistant line is the
-/// exception, by design: it reads only hot rows, so an archived node shows its
-/// counts without one.
-///
-/// [`archived_run_sql`]: cairn_core_base::storage::events::history::archived_run_sql
 async fn load_node_activity(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -677,7 +590,6 @@ async fn load_node_activity(
     let mut events = row.opt_i64(2).ok().flatten().unwrap_or(0);
     let mut last_activity = row.opt_i64(3).ok().flatten();
     drop(rows);
-    // Constant false: a database with no history catalog has nothing archived.
     if archived != "0" {
         let mut rows = conn.query(ARCHIVED_ACTIVITY_SQL, (job_id,)).await.ok()?;
         let row = rows.next().await.ok().flatten()?;
@@ -698,7 +610,6 @@ async fn load_node_activity(
     })
 }
 
-/// Render the node summary's `## Activity` section.
 fn render_node_activity(activity: &NodeActivity) -> String {
     let mut summary = format!(
         "{} \u{b7} {} \u{b7} {}",
@@ -773,9 +684,6 @@ fn format_job_todos(
     output
 }
 
-/// A known thread's unstarted session is an empty collection state, not a
-/// failed lookup. Determine it from the owner and optional session, never from
-/// the resolver's diagnostic text, and never mint a job while reading.
 async fn dormant_thread_collection(
     db: &LocalDb,
     project_key: &str,
@@ -902,10 +810,6 @@ pub(super) async fn read_node_wakes(
     .await
 }
 
-/// A node or task job's batches that outlived their calls, or one by its
-/// number within the job (`batches/{n}`, the handle every reply names), which
-/// reads that batch's whole lifecycle. A legacy request-id address still
-/// opens it, with the mapping on the first line.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_node_batches(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
@@ -952,8 +856,6 @@ pub(super) async fn read_node_batches(
             Ok(resolved) => resolved,
             Err(error) => return Err(format!("Could not read run batch {segment}: {error}")),
         };
-        // A batch received before the ledger numbered batches is still
-        // addressed by its request id.
         let (request_id, shown) = match &resolved {
             Some(resolved) => (resolved.id.clone(), resolved.number.to_string()),
             None => (segment.to_string(), segment.to_string()),
@@ -1020,16 +922,8 @@ pub(super) async fn read_node_batches(
     })
 }
 
-/// What a write-outcome read answers when the owning job keeps no ledger row
-/// under the id. A missing row never means the write did not apply.
 pub(super) const NO_WRITE_OUTCOME: &str = "No outcome record for this write in this job. Its effect is unknown: read the targets it named to establish what happened.";
 
-/// One `write` call's recorded outcome (`writes/<id>`), looked up only among the
-/// owning job's runs, since an id is a key, not a capability: first as the
-/// call's callback id, then as its tool-use id, newest row first. Renders the
-/// report the call's answer carried, or, for a row still behind the pending
-/// marker, its last checkpoint and the items that checkpoint does not settle.
-/// The ledger stores no input bodies, so none can be shown.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_job_write(
     db: &LocalDb,
@@ -1061,10 +955,6 @@ pub(super) async fn read_job_write(
         ),
         None => cairn_uri::build_node_write_uri(project_key, number, exec_seq, node_name, write_id),
     };
-    // The canonical id is the call's callback id, one keyed fetch whose run
-    // must be the job's own (an id is a key, not a capability). A call with no
-    // callback id is addressed by its tool-use id, which the ledger keys only
-    // with its run: one primary-key probe per run of the job.
     let write_id = write_id.to_string();
     let found = db
         .read(move |conn| {
@@ -1136,9 +1026,6 @@ pub(super) async fn read_job_write(
     Ok(out)
 }
 
-/// The `descriptor` items (`[target, mode]` pairs, by position) that the
-/// checkpoint report neither applied, failed, nor certified as never having
-/// taken effect (`unsettled` in state `not_started` or `not_applied`).
 fn unconfirmed_items(
     checkpoint: Option<&str>,
     descriptor: Option<&str>,
@@ -1178,8 +1065,6 @@ fn unconfirmed_items(
         .collect()
 }
 
-/// One batch's page under its owning job: its lifecycle, and its cancel while
-/// it can still be cancelled. `shown` is the segment the page names it by.
 #[allow(clippy::too_many_arguments)]
 async fn batch_page(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
@@ -1213,8 +1098,6 @@ async fn batch_page(
         {
             render_batch(orch, project_key, home, (request_id, shown), true).await
         }
-        // A batch whose call answered with its own result still reads its
-        // lifecycle at its handle; it has ended, so it has no cancel.
         Ok(None) if in_ledger => {
             render_batch(orch, project_key, home, (request_id, shown), false).await
         }
@@ -1232,16 +1115,13 @@ async fn batch_page(
     }
 }
 
-/// A run batch whose call is suspended on it: its open run-batch wait.
 struct OpenBatchWait {
     request_id: String,
     label: Option<String>,
     state: String,
-    /// Its number within the job, from its ledger row.
     number: Option<u64>,
 }
 
-/// The job's run batches whose calls are suspended on them, newest first.
 async fn open_batch_waits(db: &LocalDb, job_id: &str) -> Result<Vec<OpenBatchWait>, String> {
     db.query_all(
         "SELECT json_extract(w.condition_json, '$.request_id'), json_extract(w.condition_json, '$.label'), w.state,
@@ -1265,8 +1145,6 @@ async fn open_batch_waits(db: &LocalDb, job_id: &str) -> Result<Vec<OpenBatchWai
     .map_err(|error| error.to_string())
 }
 
-/// The cancel and the wait an unsettled batch page ends with, on its numbered
-/// handle.
 pub(super) fn unsettled_lines(home: &str, segment: &str) -> String {
     let handle = format!("{home}/batches/{segment}");
     format!(
@@ -1275,8 +1153,6 @@ pub(super) fn unsettled_lines(home: &str, segment: &str) -> String {
     )
 }
 
-/// Ownership and mutation affordances belong to the node handle; lifecycle
-/// facts are rendered identically to the project-scoped request resource.
 async fn render_batch(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     project: &str,
@@ -1288,17 +1164,12 @@ async fn render_batch(
     let mut out =
         super::request_lifecycle::read_request_as(orch, project, request_id, false, Some(&handle))
             .await?;
-    // A batch that can still be cancelled has not settled, so it can still be
-    // waited on.
     if cancellable {
         out.push_str(&unsettled_lines(home, shown));
     }
     Ok(out)
 }
 
-/// Deliveries owed to this node's recipient that have waited past their bound:
-/// each with its age, why it is owed and why the last attempt did not
-/// deliver, so nothing waits invisibly.
 async fn render_held_receipts(db: &LocalDb, job_id: &str) -> String {
     let Ok(recipient) = cairn_attention::wakes::stable_recipient_for_job(db, job_id).await else {
         return String::new();
@@ -1311,7 +1182,6 @@ async fn render_held_receipts(db: &LocalDb, job_id: &str) -> String {
     )
     .await
     .unwrap_or_default();
-    // A held firing dropped at its horizon stays listed for as long again.
     let dropped = cairn_attention::wakes::dropped_receipts(
         db,
         &recipient,
@@ -1389,9 +1259,6 @@ pub(super) async fn render_job_wakes(
         Ok(pending) => pending,
         Err(error) => return Err(error),
     };
-    // The child issues this node coordinates carry no subscription row: their
-    // attention is routed by deriving the parent issue's current driver at wake
-    // time (CAIRN-3293), so this section is the only place the watch is visible.
     let coordinated =
         match cairn_core::internal::orchestrator::wakes::coordinated_children_for_job(db, job_id)
             .await
@@ -1576,8 +1443,6 @@ pub(super) async fn render_job_wakes(
         out.push('\n');
     }
     out.push_str("\n## Mutations\n\n- append `{subscribe:{kind,ref?,factKinds?}}`\n- append `{schedule:{every:\"6h\",reason:\"…\"}}` (thread homes only)\n- append `{condition:{sql:\"SELECT …\",reason:\"…\",once?:true}}` (thread homes only; evaluated after committed `cairn:~/db` writes)\n- append `{measure:{in:\"14d\" | at:\"2026-12-18T17:00:00-08:00\", sql:\"SELECT …\", source:\"cairn://db\" | \"cairn:@/search\", reason:\"…\", issue?:\"cairn://p/<project>/<n>\"}}` (thread homes only) — one-shot, for a question that is not a single number (when a capability's effect is one number, file a success criterion on its issue instead: `success:[{metric, comparison, threshold, within}]`): the SQL is validated now (a query naming a table or column that the merged `issue` adds, before the running build contains it, is accepted pending and validated at the first boot that does, waking you once if it still fails), run at the due time as your own read, and delivered to you with its rows or error (and as a comment on `issue`); the way to schedule an adoption check on a change; cancel with delete `{unsubscribe:{kind:\"measure\",ref:ID}}`\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"exit\"}}` — end your turn and resume when the terminal exits (fires immediately if it already exited)\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"output\", phrase:\"ready\"}}` — resume when a literal phrase appears in the running terminal's output (case-sensitive, one-shot; also wakes if the terminal exits first; survives terminal restarts)\n- append `{subscribe:{kind:\"rebuild\", contains:\"93c7ec699fc2\"}}` — one-shot: resume when the runner boots with a build whose source commit contains the target by store ancestry; fires at once if the current boot already contains it; a build with no recorded source commit never satisfies it. `contains` is a commit on main by its full id, a prefix of it (the 12-character id Cairn prints, or longer), or a branch or node URI naming it, resolved once and stored as the full id (the reply's `Adjusted:` line names it); or an issue URI `cairn://p/<project>/<issue>`, which resolves to its merge commit and waits for it to merge. Mute, unmute and unsubscribe name the wake by the stored full id or the short form you subscribed with\n- append `{mute:{kind,ref?,factKinds?}, until?:{kind,ref?}}`\n- append `{mute:{kind:\"checks\",ref?}}` — mute this node's checks by default, or the referenced node's checks; verdicts become passive ride-alongs rather than being discarded\n- patch `{unmute:{kind,ref?}}` (including `kind:\"checks\"`)\n- delete `{unsubscribe:{kind,ref?}}` (including `kind:\"checks\"` — cancel a pending checks wake or remove a checks mute; this node's checks by default)\n");
-    // Last on the page: the only section whose length grows with the home's
-    // history, so nothing an agent acts on can sit below it.
     out.push_str(&render_coordinated_children(&coordinated));
     Ok(out)
 }
@@ -1610,8 +1475,6 @@ fn render_coordinated_children(
         } else {
             "children are"
         };
-        // A thread's root lists only live children by default; its resolved
-        // ones are behind the `children` key.
         let all_of_them = match parent {
             ChildParent::Thread(uri) => format!("`{uri}?children=resolved`"),
             ChildParent::Issue(uri) => format!("`{uri}` (its children list)"),
@@ -1623,11 +1486,6 @@ fn render_coordinated_children(
     out
 }
 
-/// Read the `/checks` projection for a node: the turn-end (`when:idle`/`when:review`)
-/// project-check surface. Renders the live log tail while a suite is in flight and
-/// the cached per-check verdicts for the node's current sealed tree. This is the
-/// resolvable `content_ref` the failure-resume push inlines, and a general
-/// human-readable surface independent of a PR.
 pub(super) async fn read_node_checks(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     project_key: &str,
@@ -1647,8 +1505,6 @@ pub(super) async fn read_node_checks(
         out.push_str(&thread_checks_body(orch, project_key, &home.path(), &job.id).await);
         return Ok(out);
     }
-    // While a wave is in flight, any reader may wait on it, the node itself
-    // included; with none, only another node may, so the line is left out.
     if cairn_core::internal::execution::checks_settlement::wave_in_flight(orch, &job.id)
         .await
         .unwrap_or(false)
@@ -1684,10 +1540,6 @@ pub(super) async fn read_node_checks(
     Ok(out)
 }
 
-/// A thread session's checks: only the requests it filed. A thread has no
-/// branch, so no turn-end wave ever judges it and there are no lanes of its
-/// own to show; what it has recorded lives in the project ledger under the
-/// revision each request named.
 async fn thread_checks_body(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     project_key: &str,
@@ -1711,7 +1563,6 @@ async fn thread_checks_body(
     out
 }
 
-/// Read the checks projection for a delegated task job.
 pub(super) async fn read_task_checks(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     project_key: &str,
@@ -1763,9 +1614,6 @@ pub(super) async fn read_task_checks(
     Ok(out)
 }
 
-/// Render a node's ephemeral calls (CAIRN-2481): the caller's child jobs that
-/// carry a persisted output contract. Calls share the `parent_job_id` linkage
-/// with delegated tasks but are distinguished by a non-NULL `output_contract`.
 pub(super) async fn read_node_calls(
     db: &LocalDb,
     project_key: &str,
@@ -1872,8 +1720,6 @@ struct TaskListItem {
     has_artifact: bool,
 }
 
-/// The tasks a job delegated: a node's (`task_name: None`) or a sub-agent
-/// task's own, whose children are addressed beneath its task path.
 pub(super) async fn read_node_tasks(
     db: &LocalDb,
     project_key: &str,
@@ -1980,7 +1826,6 @@ pub(super) async fn read_node_tasks(
     Ok(output)
 }
 
-/// The delegated children of `owner_job_id`, in spawn order.
 fn list_delegated_tasks<'a>(
     conn: &'a TrackedConnection,
     owner_job_id: &'a str,
@@ -2032,7 +1877,6 @@ fn list_delegated_tasks<'a>(
     })
 }
 
-/// Summarize a stored questions JSON array into a single human-readable line.
 fn summarize_questions_json(questions_json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(questions_json)
         .ok()
@@ -2053,7 +1897,6 @@ struct NodeQuestionRow {
     prompt_id: String,
     run_id: String,
     segment: String,
-    /// The question's canonical URI, when its asker's home has one.
     uri: Option<String>,
     questions_json: String,
     response: Option<String>,
@@ -2062,14 +1905,10 @@ struct NodeQuestionRow {
     created_at: i64,
     background: bool,
     context: Option<String>,
-    /// Waiting on the operator, by [`cairn_db::pending_question_sql!`].
     pending: bool,
     resolution: Option<cairn_db::models::ResolutionReceipt>,
-    /// `Some` when withdrawn, holding the stored cause if there is one.
     withdrawn: Option<Option<String>>,
-    /// Why the answer did not resume the job, when it did not.
     resume_error: Option<String>,
-    /// The newest `moot_when`: its clauses, and how it fired if it did.
     condition: Option<QuestionCondition>,
 }
 
@@ -2093,11 +1932,10 @@ impl QuestionCondition {
     }
 }
 
-/// Every state a question can be in, for `?state=`.
 const QUESTION_STATES: [&str; 6] = ["open", "lapsed", "answered", "handled", "moot", "withdrawn"];
 
-/// Seconds since the epoch from a stored instant. An MCP input request's
-/// answer stamps `answered_at` in milliseconds, every other path in seconds.
+// WHY: an MCP input request's answer stamps `answered_at` in milliseconds, every other
+// path in seconds.
 fn epoch_seconds(at: i64) -> i64 {
     if at > 100_000_000_000 {
         at / 1000
@@ -2118,9 +1956,6 @@ impl NodeQuestionRow {
         serde_json::from_str(&self.questions_json).unwrap_or_default()
     }
 
-    /// Where the question stands: `open` while it waits on the operator,
-    /// `lapsed` when it is unresolved but no longer does (a blocking ask whose
-    /// turn or job ended), then `answered`, `handled`, `moot` or `withdrawn`.
     fn state(&self) -> &'static str {
         if self.answered {
             self.stored().map_or("answered", |stored| stored.form())
@@ -2145,7 +1980,6 @@ impl NodeQuestionRow {
         }
     }
 
-    /// The `closes when` clause while its condition is open on an open question.
     fn closes_when(&self) -> Option<String> {
         self.condition
             .as_ref()
@@ -2167,8 +2001,6 @@ async fn load_node_questions(
     load_question_rows(conn, job_id, "r.job_id = ?1", job_id).await
 }
 
-/// The question a segment addresses on `job_id`: its id through the unique
-/// `(job_id, uri_segment)` key, then that one row.
 async fn load_node_question(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -2286,9 +2118,6 @@ async fn load_question_rows(
     questions
 }
 
-/// Every question the addressed job asked: the node's own, or, with `task_name`,
-/// those of the sub-agent task beneath it. Both resolve their job first and
-/// then share the one job-keyed loader.
 async fn load_addressed_questions(
     db: &LocalDb,
     project_key: &str,
@@ -2319,7 +2148,6 @@ async fn load_addressed_questions(
     }
 }
 
-/// The one question a segment addresses, through the node or task job.
 async fn load_addressed_question(
     db: &LocalDb,
     project_key: &str,
@@ -2361,7 +2189,6 @@ async fn load_addressed_question(
     }
 }
 
-/// How a question listing names its asker: the node, or `node/task`.
 fn asker_label(node_name: &str, task_name: Option<&str>) -> String {
     match task_name {
         Some(task_name) => format!("{node_name}/task/{task_name}"),
@@ -2369,8 +2196,6 @@ fn asker_label(node_name: &str, task_name: Option<&str>) -> String {
     }
 }
 
-/// One question as the operator's surfaces render it (the `get_question`
-/// invoke): the same rows the question resource reads, as JSON.
 pub(crate) async fn question_view(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     reference: QuestionRef<'_>,
@@ -2496,7 +2321,6 @@ impl NodeQuestionRow {
     }
 }
 
-/// The `?state=` a questions listing was filtered to, refusing anything else.
 fn question_state_filter(params: &[QueryParam]) -> Result<Option<String>, String> {
     if let Some(other) = params.iter().find(|param| param.key != "state") {
         return Err(format!(
@@ -2738,15 +2562,6 @@ pub(super) async fn read_question(
     Ok(output)
 }
 
-/// Block until a question is resolved or withdrawn, then return where it
-/// stands as one line of JSON:
-/// `{"state":"answered","answers":[{index,answer}],"text"}`,
-/// `{"state":"handled","note"?,"text"}`,
-/// `{"state":"moot","note"?,"condition"?,"text"}`,
-/// `{"state":"withdrawn","cause"}`, or, when the long-poll budget runs out
-/// first, `{"state":"pending"}` (the caller reads again). The script-facing
-/// await behind the harness `ask()`, as [`wait_for_task_artifact`] is behind
-/// `agent()`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn wait_for_question(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
@@ -2759,8 +2574,6 @@ pub(super) async fn wait_for_question(
     segment: &str,
     reader_run_id: Option<&str>,
 ) -> Result<String, String> {
-    // Resolutions are broadcast; a withdrawal is not, so the wait also re-reads
-    // on a short tick.
     const TICK: std::time::Duration = std::time::Duration::from_secs(5);
     let mut rx = orch.prompt_responses.subscribe();
     let deadline = tokio::time::Instant::now() + CALL_WAIT_BUDGET;
@@ -2841,18 +2654,13 @@ pub(super) async fn wait_for_question(
 struct NodePermissionRow {
     tool_input: String,
     segment: String,
-    /// Crossing summary (fence) or the tool name (legacy prompt).
     summary: String,
     status: String,
     response: Option<String>,
     resolution: Option<cairn_db::models::ResolutionReceipt>,
-    /// Why the answer did not resume the job, when it did not.
     resume_error: Option<String>,
 }
 
-/// The line an answered permission or question carries when its answer was
-/// recorded but the job could not continue, so the refusal is visible where the
-/// answer is.
 fn resume_refusal_line(resume_error: Option<&str>) -> Option<String> {
     resume_error.map(|reason| format!("answered, but the resume was refused: {reason}"))
 }
@@ -2881,8 +2689,6 @@ async fn load_node_permissions(
     load_permission_rows(conn, "COALESCE(pr.job_id, r.job_id) = ?1", job_id).await
 }
 
-/// The permission a segment addresses on `job_id`: its id through the unique
-/// `(job_id, uri_segment)` key, then that one row.
 async fn load_node_permission(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -2932,8 +2738,6 @@ async fn load_permission_rows(
                 continue;
             };
             fallback_ordinal += 1;
-            // A fence crossing stores a `summary`; a legacy prompt does not, so
-            // fall back to the tool name.
             let summary = serde_json::from_str::<serde_json::Value>(&tool_input)
                 .ok()
                 .and_then(|v| {
@@ -3108,8 +2912,6 @@ pub(super) async fn read_node_permission(
     ))
 }
 
-/// A permission's status as a reader should see it: a withdrawn request says
-/// why, since it was never answered and never will be.
 fn permission_status_text(status: &str, response: Option<&str>) -> String {
     if status == "withdrawn" {
         let cause = cairn_core::internal::authorization::permission::withdrawn_cause(response)
@@ -3135,11 +2937,6 @@ fn push_permission_resolution(output: &mut String, status: &str, response: Optio
     }
 }
 
-/// Permissions raised by a sub-agent task job. The task analogue of
-/// [`read_node_permissions`]: resolves the task job (parent node + task
-/// segment) and reuses the same job-id-keyed permission loader, so a sub-task's
-/// permissions resolve at the canonical `.../task/{task}/permissions` URI
-/// instead of an unresolvable top-level-node URI (issue #143).
 pub(super) async fn read_task_permissions(
     db: &LocalDb,
     deny_read: &[std::path::PathBuf],
@@ -3252,12 +3049,8 @@ pub(super) async fn read_task_permission(
     ))
 }
 
-/// Everything a node summary reads from the database, owned, so the network,
-/// jj and admission work the summary also does runs after the read releases.
 enum NodeSummaryRows {
     Job(Box<JobSummaryRows>),
-    /// No agent job matches the segment, but an action node (e.g. a `pr`
-    /// node) does: an action_run, not a job (CAIRN-1222).
     Action(ResourceActionRun),
     NotFound,
 }
@@ -3273,14 +3066,11 @@ struct JobSummaryRows {
     cut: Option<CutTurns>,
 }
 
-/// A job's observed liveness, and its head turn's state, end
-/// reason and last movement.
 type WorkStanding = (
     Option<cairn_core::internal::execution::jobs::liveness::Liveness>,
     Option<(String, Option<String>, i64)>,
 );
 
-/// The `merge_requests` row a node summary reports on.
 struct NodePrRow {
     number: Option<i32>,
     url: Option<String>,
@@ -3352,7 +3142,6 @@ pub(super) async fn read_node(
         let archived = archived.clone();
         Box::pin(async move {
             let (_, issue_id) = resolve_issue_id(conn, &key, number).await?;
-            // Find job by node name (looks up name in execution snapshot)
             let Some(job) = find_job_by_node_name(conn, &issue_id, &segment, exec_seq).await else {
                 return Ok(
                     match find_action_run_by_node_name(conn, &issue_id, &segment, exec_seq).await {
@@ -3431,13 +3220,8 @@ pub(super) async fn read_node(
             orch.boot_at,
         );
     let admission_wait = orch.launch_admission_waits.get(&job.id);
-    // A launch waiting for a session slot has a run and no process, which reads
-    // like a hang unless the summary says where it is in line and why.
     let launch = cairn_core::internal::execution::jobs::describe_job_launch(orch, &job.id).await;
-    // Branch preparation queues for the project store before any run exists,
-    // so without this line a new job reads as stalled for as long as it waits.
     let preparation = orch.branch_preparation_wait(&job.id);
-    // Whatever holds or launches the job owns it, so it is not stopped work.
     let stopped =
         (hold.is_none() && admission_wait.is_none() && launch.is_none() && preparation.is_none())
             .then(|| StoppedWork::read(&job.status, work.0.as_ref(), work.1))
@@ -3504,18 +3288,12 @@ pub(super) async fn read_node(
         output.push_str(cairn_core_base::jobs::queries::PREPARING_DESCRIPTION);
         output.push_str("\n\n");
     }
-    // A call that settled but whose result never made it back reads like a
-    // healthy `running` node with an outstanding call unless the summary says
-    // otherwise.
     let live = cairn_core::internal::runs::durable_suspend::live_resolvers(orch);
     for stuck in load_stuck_resolutions(db, std::slice::from_ref(&job.id), &live).await {
         output.push_str(&describe_stuck_resolution(&stuck));
         output.push_str("\n\n");
     }
 
-    // Activity gives the summary something to decide on before an artifact
-    // exists: how much has happened (turns/runs/events), when it last moved, and
-    // the latest assistant line. Skipped entirely for a node with no events yet.
     if let Some(activity) = &activity {
         output.push_str(&render_node_activity(activity));
         let waiting_seconds = db.query_opt(
@@ -3541,16 +3319,10 @@ pub(super) async fn read_node(
         output.push('\n');
     }
 
-    // Build resource URIs for available sub-resources
     let base_uri = build_node_uri(project_key, number, exec_seq, &visible_node_segment);
     output.push_str("## Resources\n\n");
     output.push_str(&format!("- Chat: `{}/chat`\n", base_uri));
 
-    // Surface every named artifact this node has produced at its canonical,
-    // schema-named URI (e.g. `/plan`, `/create-pr`) — never the generic
-    // `/artifact` alias (CAIRN-1219). Each distinct addressed name owns its own
-    // version chain, so a node may surface several; a single-artifact node lists
-    // exactly one, rendered identically to before.
     let artifact_uris: Vec<String> = named_artifacts
         .iter()
         .map(|artifact| {
@@ -3588,13 +3360,8 @@ pub(super) async fn read_node(
         repo_path,
     }) = pr
     {
-        // A non-positive number is not a pull-request binding; see
-        // `bound_pr_number` in `pr_data::actions::context`.
         let bound = pr_number.filter(|number| *number > 0).zip(pr_url);
         if bound.is_none() && pr_status == "open" {
-            // The row exists but nothing is bound to it. Saying nothing here
-            // reads as "this node has no change", which is how a failed open
-            // stayed invisible; say what is actually true instead.
             output.push_str(&format!(
                 "\n## Pull Request\n\nNot published: no pull request has been opened for `{source_branch}` yet. Refresh the node's PR artifact to re-check GitHub.\n"
             ));
@@ -3610,16 +3377,6 @@ pub(super) async fn read_node(
                 output.push('\n');
             }
 
-            // A jj-conflicted source carries garbage GitHub mergeable/diff state
-            // that can read as a clean, mergeable change here even when the branch
-            // cannot merge. The conflict can arise out-of-band (base advance /
-            // reconcile) with no subsequent PR refresh, so a cached bit would go
-            // stale; for an open PR, consult the jj store directly (its single
-            // source of truth) so the coordinator sees the blocker BEFORE
-            // attempting a merge.
-            // The store is read through one pinned view, so this read never
-            // settles a split operation log; an unreadable store says so rather
-            // than passing the cached GitHub bit off as a verdict.
             let source_conflict: Option<pr_conflict::SourceConflicts> =
                 (pr_status == "open").then(|| {
                     let view = pr_conflict::StoreView::capture(
@@ -3681,7 +3438,6 @@ pub(super) async fn read_node(
         }
     }
 
-    // Todos section
     if let Ok(todos) = cairn_core::todos::get_todos_for_job(db, &job.id).await {
         if !todos.is_empty() {
             let completed = todos.iter().filter(|t| t.status == "completed").count();
@@ -3712,12 +3468,6 @@ pub(super) async fn read_node(
     Ok(output)
 }
 
-/// Render an action node (an `action_run`, e.g. a `pr` node) at its bare node
-/// URI. When the action_run owns a PR (a `merge_requests` row keyed on its id),
-/// append the live PR view + merge/close/refresh actions, targeting the bare
-/// node URI so a driver patches `.../EXEC/pr` directly. Otherwise emit a minimal
-/// status summary. The PR *is* this node's content — there is no artifact row
-/// and no output schema (CAIRN-1222).
 async fn render_action_node(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     project_key: &str,
@@ -3737,8 +3487,6 @@ async fn render_action_node(
     };
     let mut output = format!("# {} [{}]\n\n", node_name, status_icon);
     if action_run.status == "blocked" {
-        // A cut's PR node holds on the contribution request, not on a pull
-        // request merging or closing.
         let handed_off = cairn_core::internal::execution::actions::get_action_run_for_orchestrator(
             orch,
             &action_run.id,
@@ -3772,7 +3520,6 @@ async fn render_action_node(
     }
     output.push('\n');
 
-    // The bare node URI is both the content address and the action target.
     let node_uri = build_node_uri(project_key, number, exec_seq, node_name);
 
     match render_pr_publish_history(orch, &action_run.id, &node_uri).await {
@@ -3783,10 +3530,6 @@ async fn render_action_node(
         )),
     }
 
-    // If this action_run owns a PR, append the live PR section (state / review /
-    // mergeable / CI / file stats) plus a merge/close/refresh actions block
-    // while the PR is open. Owner-generic: keyed on the action_run id, the same
-    // owner key the write path uses (CAIRN-1220).
     match cairn_pr::actions::render_live_pr_section(
         orch,
         &action_run.id,
@@ -3899,11 +3642,6 @@ async fn render_pr_publish_history(
     Ok(Some(output))
 }
 
-/// Map each turn in the job's primary session to its `turns.sequence` so digest
-/// turn numbers and `chat/turn/{n}` addressing agree. Only the first run's
-/// session is addressable by the turn URI; turns from rotated successor sessions
-/// are intentionally absent and render with appearance-order numbering and no
-/// drill-down link.
 fn primary_session_turns_sql() -> String {
     format!("SELECT id, sequence FROM turns WHERE session_id = ({FIRST_JOB_SESSION})")
 }
@@ -3923,18 +3661,6 @@ async fn load_primary_session_turn_sequences(
     map
 }
 
-/// The digest options a node or task `/chat` read takes, or the rejection of a
-/// param it does not.
-///
-/// `since`/`until` keep the turns that started in range, in the time forms
-/// search accepts, before anything below orders or pages them.
-/// `latest=true` flips turn order (newest turn first; events within a turn stay
-/// chronological). `offset`/`limit` page whole turns rather than rendered lines,
-/// so they are consumed here instead of letting the shared line view slice
-/// through a turn. `messages=full` renders messages unabridged and `diffs=true`
-/// inlines each file write's change body beneath its row; both are opt-in
-/// reseed-fidelity knobs, off by default so the digest stays byte-identical for
-/// the common case.
 fn chat_digest_options(resource: &str, params: &[QueryParam]) -> Result<DigestOptions, String> {
     chat_digest_options_with(cairn_core::internal::clock::host(), resource, params)
 }
@@ -3988,7 +3714,6 @@ mod chat_digest_options_tests {
 
     #[test]
     fn chat_takes_since_and_until_in_each_time_form_and_refuses_others() {
-        // 2026-12-02T00:00:00Z
         const DAY: i64 = 1_796_169_600;
         for (since, until, expected) in [
             (
@@ -4024,9 +3749,6 @@ mod chat_digest_options_tests {
     }
 }
 
-/// A node's or task's whole transcript, loaded for one `/chat` read, with what
-/// a rendering of it addresses: `base_uri` is the `/chat` URI its turn links and
-/// header extend.
 struct LoadedChat {
     rows: Vec<EventRow>,
     turn_sequences: HashMap<String, i32>,
@@ -4040,12 +3762,6 @@ impl LoadedChat {
     }
 }
 
-/// Load a node's transcript for `/chat`. A transcript with no events is an
-/// `Err`, so neither the digest nor a grep can present it as content.
-///
-/// The job resolves in its own short read, which has released before the
-/// transcript loads, so nothing holds a transaction across the load and the
-/// render (tenet 1260).
 async fn load_node_chat(
     db: &LocalDb,
     project_key: &str,
@@ -4108,8 +3824,6 @@ pub(super) async fn read_node_chat(
     ))
 }
 
-/// `grep` on a node's `/chat`: matches over the transcript's full content (see
-/// [`grep_transcript_content`]), across the turns the digest params select.
 pub(super) async fn grep_node_chat(
     db: &LocalDb,
     project_key: &str,
@@ -4131,7 +3845,6 @@ pub(super) async fn grep_node_chat(
     )
 }
 
-/// `grep` over one turn's events, headed by the turn's own number.
 fn grep_turn_rows(
     rows: &[EventRow],
     turn_seq: i32,
@@ -4153,19 +3866,6 @@ fn grep_turn_rows(
     )
 }
 
-/// What this job's transcript weighs verbatim: the baseline a cold native resume
-/// re-sends, against which a digest reseed is priced (CAIRN-4757).
-///
-/// The seed and the baseline are one neutral measure: both read the same
-/// ordered events through [`transcript_from_rows`], the seed rendered by
-/// `cairn_models::continuation::render_digest` and the baseline measured by
-/// `cairn_models::continuation::verbatim_bytes`, so the two sides of the
-/// comparison describe the same history in the same terms.
-///
-/// `Ok(None)` when the transcript was read and holds nothing to measure; `Err`
-/// when it could not be read. The two are kept apart so a caller never mistakes
-/// an unreadable history for an empty one; what each means for the rebuild is
-/// the caller's decision.
 pub(crate) async fn reseed_verbatim_baseline_bytes(
     db: &LocalDb,
     job_id: &str,
@@ -4201,7 +3901,6 @@ pub(super) async fn read_node_chat_raw(
     render_job_chat_raw(db, &job.id, format).await
 }
 
-/// Takes no connection, for the same reason as [`load_node_chat`].
 pub(super) async fn render_job_chat_raw(
     db: &LocalDb,
     job_id: &str,
@@ -4227,12 +3926,6 @@ pub(super) async fn render_job_chat_raw(
     Ok(format_raw_transcript(&event_rows, format))
 }
 
-/// Read a turn-scoped transcript slice.
-///
-/// Resolves the turn via the job's first run's session_id. Known limitation:
-/// if the job's session was rotated (due to failure), turns from successor
-/// sessions are not addressable by this URI — only the initial session's
-/// turn namespace is reachable.
 pub(super) async fn read_node_chat_turn(
     db: &LocalDb,
     project_key: &str,
@@ -4242,7 +3935,6 @@ pub(super) async fn read_node_chat_turn(
     turn_seq: i32,
 ) -> Result<String, String> {
     match load_node_chat_turn(db, project_key, number, exec_seq, node_name, turn_seq).await {
-        // The full transcript projection: a focused turn slice is not truncated.
         Ok(rows) => Ok(cairn_core::transcripts::format_transcript_full(
             &rows
                 .iter()
@@ -4253,8 +3945,6 @@ pub(super) async fn read_node_chat_turn(
     }
 }
 
-/// `grep` on a node's `/chat/turn/N`. A turn that does not resolve is an `Err`,
-/// never a zero-match.
 pub(super) async fn grep_node_chat_turn(
     db: &LocalDb,
     project_key: &str,
@@ -4272,8 +3962,6 @@ pub(super) async fn grep_node_chat_turn(
     grep_turn_rows(&rows, turn_seq, payload, &raw_uri)
 }
 
-/// The reconstructed events of turn `turn_seq` in a node's primary session, or
-/// the message for a turn that does not resolve or holds no events.
 pub(super) async fn load_node_chat_turn(
     db: &LocalDb,
     project_key: &str,
@@ -4311,8 +3999,6 @@ pub(super) async fn load_node_chat_turn(
     Ok(event_rows)
 }
 
-/// The id of turn `turn_seq` in a job's primary session. Statements only. `Err`
-/// is the message for a job with no session or no such turn.
 async fn job_turn_id(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -4327,47 +4013,22 @@ async fn job_turn_id(
     }
 }
 
-/// Render a stored artifact JSON payload as readable markdown.
-///
-/// Artifacts are stored as a JSON object of typed fields, but an agent reading
-/// one wants the prose, not the envelope. Introspect the payload directly (no
-/// schema lookup): a lone string field unwraps to its raw multi-line value; a
-/// `title` + body pair (e.g. create-pr) renders as `# {title}` then the body;
-/// a non-object or field-less-of-prose payload falls back to the raw JSON.
-/// Otherwise every field is surfaced as a titled section — string fields as
-/// prose, and non-string fields (arrays, objects) via `render_json_md` — so a
-/// structured report never loses its findings, sources, or stats (CAIRN-2560).
 pub(super) fn render_artifact_markdown(data: &str) -> String {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(data) else {
         return data.to_string();
     };
 
-    // A lone single field that is a string is the document itself, unwrapped to
-    // its real multi-line value (the plan / single-body convention).
     if map.len() == 1 {
         if let Some(text) = map.values().next().and_then(|value| value.as_str()) {
             return text.to_string();
         }
     }
 
-    // A payload with no textual fields at all (e.g. a pure stats object) has no
-    // prose to anchor titled sections; surface the raw JSON, which is
-    // deterministic and loses nothing.
     if !map.values().any(|value| value.is_string()) {
         return data.to_string();
     }
 
-    // Multi-field render. serde_json::Map is a sorted BTreeMap (no
-    // `preserve_order` feature), so field iteration is deterministic and
-    // alphabetical. Every field is surfaced: the `title` string becomes the
-    // document heading, the primary body field (content, else body) is emitted
-    // last as trailing prose, and every other field — string OR structured —
-    // renders as its own titled section. Non-string fields (arrays, objects)
-    // are rendered legibly rather than dropped, so a structured report's
-    // findings, sources, and stats survive the render (CAIRN-2560).
     let title_heading = map.get("title").and_then(|value| value.as_str());
-    // Only treat content/body as trailing prose when it is actually a string;
-    // otherwise it renders as a normal structured section like any other field.
     let body_key = if map
         .get("content")
         .and_then(|value| value.as_str())
@@ -4385,8 +4046,6 @@ pub(super) fn render_artifact_markdown(data: &str) -> String {
         out.push_str(&format!("# {title}\n\n"));
     }
     for (key, value) in &map {
-        // Skip the fields rendered elsewhere: the title heading (only when it
-        // was consumed as the heading) and the trailing body field.
         if (key.as_str() == "title" && title_heading.is_some()) || Some(key.as_str()) == body_key {
             continue;
         }
@@ -4404,20 +4063,8 @@ pub(super) fn render_artifact_markdown(data: &str) -> String {
     out.trim_end_matches('\n').to_string()
 }
 
-/// How deep `render_json_md` recurses before falling back to a fenced JSON
-/// block. Deep-research reports nest at most a couple of levels
-/// (report → findings[] → sources[]); the budget only guards pathological or
-/// unrecognizable shapes so nothing is ever silently dropped.
 const MAX_JSON_MD_DEPTH: usize = 8;
 
-/// Legibly render a non-string JSON value (array, object, or scalar) as
-/// deterministic markdown for an artifact section body, so structured fields
-/// like a deep-research report's `findings`/`sources` are surfaced instead of
-/// dropped. Scalars become inline text; objects render as `**key**: value`
-/// lines with nested containers indented beneath a `**key**:` header; arrays
-/// render as bullet lists, with an array of objects nesting each object's
-/// fields under its bullet. Anything nested past `MAX_JSON_MD_DEPTH` falls back
-/// to a fenced JSON block, which is verbose but still lossless.
 fn render_json_md(value: &serde_json::Value, depth: usize) -> String {
     use serde_json::Value;
     match value {
@@ -4450,8 +4097,6 @@ fn render_json_md(value: &serde_json::Value, depth: usize) -> String {
                 if field.is_string() || field.is_number() || field.is_boolean() || field.is_null() {
                     lines.push(format!("**{key}**: {}", render_json_md(field, depth + 1)));
                 } else {
-                    // Container value: header line, then the nested block
-                    // indented two spaces so it reads as belonging to this key.
                     lines.push(format!("**{key}**:"));
                     for line in render_json_md(field, depth + 1).lines() {
                         lines.push(format!("  {line}"));
@@ -4463,9 +4108,6 @@ fn render_json_md(value: &serde_json::Value, depth: usize) -> String {
     }
 }
 
-/// Prefix the first line of a rendered block with a `- ` bullet and indent every
-/// continuation line two spaces so a multi-line item stays visually grouped
-/// under its bullet.
 fn bullet(rendered: &str) -> String {
     let mut out = String::new();
     for (index, line) in rendered.lines().enumerate() {
@@ -4478,20 +4120,11 @@ fn bullet(rendered: &str) -> String {
     out
 }
 
-/// Render a JSON value as a fenced ```json block — the lossless fallback for
-/// shapes too deep or irregular to render as prose.
 fn fenced_json(value: &serde_json::Value) -> String {
     let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
     format!("```json\n{pretty}\n```")
 }
 
-/// Build the schema-aware affordance spec for a node/task artifact, deriving the
-/// `create` payload keys and example from the schema the addressed name actually
-/// validates against (shared with the write path via `resolve_artifact_contract`).
-/// Returns `None` when no schema resolves, leaving the caller to fall back to the
-/// static contract spec. This is what makes a copied artifact example a valid
-/// write even for a custom schema (CAIRN #170). A name the node does not declare
-/// keeps the offer, attributed to the output artifact whose schema it borrows.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn artifact_affordance_spec(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
@@ -4532,7 +4165,6 @@ pub(super) async fn artifact_affordance_spec(
     )
 }
 
-/// The names of every artifact chain a job has written.
 async fn written_artifact_names(conn: &TrackedConnection, job_id: &str) -> Vec<String> {
     list_named_artifacts_for_job(conn, job_id)
         .await
@@ -4541,11 +4173,6 @@ async fn written_artifact_names(conn: &TrackedConnection, job_id: &str) -> Vec<S
         .collect()
 }
 
-/// What a read of an artifact address that holds nothing says: whether the
-/// addressed name is the declared output, a declared context document, or a
-/// name the owner does not declare at all, and in that last case what it does
-/// declare and has written. `address` is the URI that was read, so a thread
-/// task names its thread address rather than a reserved issue coordinate.
 fn absent_artifact_line(
     address: &str,
     owner: &str,
@@ -4595,8 +4222,6 @@ fn absent_artifact_line(
     }
 }
 
-/// Where `job_id`'s gated artifact on chain `chain` stands. Best-effort: a
-/// read is better without the line than not rendered at all.
 async fn review_state(
     db: &LocalDb,
     job_id: &str,
@@ -4621,8 +4246,6 @@ async fn review_state(
     })
 }
 
-/// `body` with the review status `line` just below its title heading, or above
-/// the body when it has no title.
 fn with_review_line(body: &str, line: &str) -> String {
     match body.split_once('\n') {
         Some((title, rest)) if title.starts_with("# ") => format!("{title}\n\n{line}\n{rest}"),
@@ -4657,8 +4280,6 @@ pub(super) struct ArtifactCoordinates<'a> {
     pub node_name: &'a str,
 }
 
-/// Read only the metadata of the selected versions. Review work follows the
-/// exact artifact id, not the last confirmation somewhere on its chain.
 pub(super) async fn dated_artifact_rows(
     conn: &TrackedConnection,
     ids: Vec<String>,
@@ -4731,9 +4352,6 @@ pub(super) async fn dated_artifact_rows(
     Ok(out)
 }
 
-/// `reader` is the agent run reading, whose read of the artifact's version is
-/// recorded (`artifact_reads`) so a later confirmation applies to the version
-/// it read.
 pub(super) async fn read_node_artifact(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     coordinates: ArtifactCoordinates<'_>,
@@ -4750,9 +4368,6 @@ pub(super) async fn read_node_artifact(
     } = coordinates;
     let routed_db = orch.db.for_project(project_key).await;
     let db = &*routed_db;
-    // A named read (`.../{node}/plan`) returns that name's own version chain; the
-    // generic `/artifact` alias (name: None) keeps the latest-overall behavior
-    // for back-compat reads.
     let wanted = artifact_name.map(str::to_owned);
     let read = read_node_rows(
         db,
@@ -4778,10 +4393,6 @@ pub(super) async fn read_node_artifact(
         Ok(read) => read,
         Err(error) => return Err(error),
     };
-    // A thread keeps no artifacts. Its session's addresses still resolve, to
-    // the refusal that says where its record lives and then, as history, the
-    // last version stored there (the retired arc, which tenet evidence, posts
-    // and eras still cite).
     if format != ArtifactFormat::Json
         && matches!(
             cairn_uri::NodeAddress::new(number, exec_seq, node_name),
@@ -4797,8 +4408,6 @@ pub(super) async fn read_node_artifact(
             None => refusal,
         });
     }
-    // A read already answered without this text (its deadline passed, its
-    // connection closed) is seen by nobody, so it vouches for no version.
     let seen = !cairn_core::internal::callback::delivery::answered_elsewhere();
     if let (Some(run_id), Some(shown), true) = (reader, artifact.as_ref(), seen) {
         if let Err(error) = cairn_core::internal::execution::artifact_reads::record_read(
@@ -4838,10 +4447,6 @@ pub(super) async fn read_node_artifact(
         return Ok(body);
     }
 
-    // Address the artifact at its canonical, schema-named URI (e.g. `/plan`,
-    // `/create-pr`). The stored schema name wins over whatever alias the caller
-    // read through, so the confirm / request-changes / PR affordances never
-    // point at the generic `/artifact` alias (CAIRN-1219).
     let resolved_name = artifact
         .as_ref()
         .and_then(|a| a.schema_name())
@@ -4849,13 +4454,6 @@ pub(super) async fn read_node_artifact(
     let artifact_uri =
         build_node_artifact_uri_named(project_key, number, exec_seq, node_name, resolved_name);
 
-    // A gated artifact says where its review stands, and while this exact
-    // version waits on its approver, how to resolve it via `write`. Keyed on
-    // the one pending-approval definition, not on `blocked`: a planner whose
-    // plan waits can be stored `running`. The pending version is the newest of
-    // its chain, and a read shows a chain's newest, so the chain's name
-    // identifies it. This block is stateful, so it lives here rather than in
-    // the contract-derived `affordance_for_kind`.
     let review = match artifact.as_ref() {
         Some(shown) => review_state(db, &job.id, shown.schema_name()).await,
         None => None,
@@ -4872,18 +4470,12 @@ pub(super) async fn read_node_artifact(
         Some(state) => with_review_line(&body, &state.line()),
         None => body,
     };
-    // A create-pr version saved while GitHub could not be reached says that
-    // the pull request does not show it yet, and since when.
     if resolved_name == Some("create-pr") {
         if let Some(line) = cairn_pr::actions::forge_wait::prose_hold_line(orch, &job.id).await {
             output = with_review_line(&output, &line);
         }
     }
 
-    // If this artifact's job owns a PR (merge_requests row), append the live PR
-    // section: body/state/review/mergeable/CI + per-file stats, plus a
-    // merge/close/refresh actions block while the PR is open. Non-PR artifacts
-    // (no merge_requests row) get nothing extra.
     let artifact_data = artifact
         .as_ref()
         .and_then(|artifact| serde_json::from_str::<serde_json::Value>(&artifact.data).ok());
@@ -4907,10 +4499,6 @@ pub(super) async fn read_node_artifact(
     Ok(output)
 }
 
-/// Read a sub-agent task job's base summary — the task analogue of `read_node`.
-/// `admission_waits` says what a task whose launch admission refused is
-/// waiting on; `observer` is what its standing is read against, so a task
-/// whose work stopped reads stopped or unknown exactly as a node does.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_task(
     db: &LocalDb,
@@ -4943,8 +4531,6 @@ pub(super) async fn read_task(
                 let work =
                     load_standing_for_status(conn, &task_job.id, &task_job.status, &observer).await;
                 let cut = cut_turns_for_status(conn, &task_job.id, &task_job.status).await;
-                // The address a failed task's parent is handed must say why,
-                // exactly as an issue node's page does.
                 let failure_reason = if task_job.status == "failed" {
                     cairn_attention::delivery::job_failure_reason_conn(conn, &task_job.id)
                         .await
@@ -4961,7 +4547,6 @@ pub(super) async fn read_task(
 
     let hold = cairn_core::messages::delivery::describe_hold(db, &task_job.id).await;
     let admission_wait = admission_waits.get(&task_job.id);
-    // Whatever holds or admits the task owns it, so it is not stopped work.
     let stopped = (hold.is_none() && admission_wait.is_none())
         .then(|| StoppedWork::read(&task_job.status, work.0.as_ref(), work.1))
         .flatten();
@@ -4971,8 +4556,6 @@ pub(super) async fn read_task(
         task_job.started_at.map(i64::from),
         task_job.completed_at.map(i64::from),
         hold.as_ref(),
-        // A task's launch inserts its run as it creates the job, so a task
-        // has no claim-without-run gap for a restart to strand.
         false,
         stopped.as_ref(),
     );
@@ -4992,8 +4575,6 @@ pub(super) async fn read_task(
             ));
         }
     }
-    // The operator's Stop parks a task rather than ending it; its latest park
-    // says whether it still stands, was resumed, or ended while parked.
     if let Some(park) =
         cairn_core::internal::execution::delegation::latest_park(db, &task_job.id).await
     {
@@ -5028,8 +4609,6 @@ pub(super) async fn read_task(
     let chat_uri = build_task_chat_uri(project_key, number, exec_seq, node_name, task_name);
     output.push_str("## Resources\n\n");
     output.push_str(&format!("- Chat: `{}`\n", chat_uri));
-    // Surface the task artifact at its canonical, schema-named URI rather than
-    // the generic `/artifact` alias (CAIRN-1219).
     if let Some(artifact) = artifact {
         output.push_str(&format!(
             "- Artifact: `{}`\n",
@@ -5080,7 +4659,6 @@ pub(super) async fn read_task_chat(
     ))
 }
 
-/// `grep` on a task's `/chat`; see [`grep_node_chat`].
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn grep_task_chat(
     db: &LocalDb,
@@ -5104,7 +4682,6 @@ pub(super) async fn grep_task_chat(
     )
 }
 
-/// [`load_node_chat`] for a delegated task.
 async fn load_task_chat(
     db: &LocalDb,
     project_key: &str,
@@ -5213,7 +4790,6 @@ pub(super) async fn read_task_chat_turn(
     }
 }
 
-/// `grep` on a task's `/chat/turn/N`; see [`grep_node_chat_turn`].
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn grep_task_chat_turn(
     db: &LocalDb,
@@ -5242,8 +4818,6 @@ pub(super) async fn grep_task_chat_turn(
     grep_turn_rows(&rows, turn_seq, payload, &raw_uri)
 }
 
-/// The reconstructed events of a task's turn `turn_seq`, or the message for a
-/// turn that does not resolve or holds no events.
 pub(super) async fn load_task_chat_turn(
     db: &LocalDb,
     project_key: &str,
@@ -5306,17 +4880,13 @@ pub(super) async fn load_task_chat_turn(
     Ok(event_rows)
 }
 
-/// What a task turn URI resolves to.
 enum TaskTurn {
     NoSession,
-    /// The task's runs span more than one session, so a turn number names no
-    /// single turn.
     Ambiguous,
     TurnMissing,
     Found(String),
 }
 
-/// The id of turn `turn_seq` in a task's session. Statements only.
 async fn task_turn_id(
     conn: &cairn_db::storage::TrackedConnection,
     task_job_id: &str,
@@ -5345,8 +4915,6 @@ pub(super) async fn read_task_artifact(
         exec_seq,
         node_name,
     } = coordinates;
-    // Named task reads follow that artifact's version chain. The generic alias
-    // retains latest-overall behavior.
     let wanted = artifact_name.map(str::to_owned);
     let read = read_task_rows(
         db,
@@ -5397,24 +4965,11 @@ pub(super) async fn read_task_artifact(
     })
 }
 
-/// Sentinel body a `?wait` read returns when the call is still running past the
-/// long-poll budget. The harness re-issues the read; agents ignore it.
 const CALL_WAIT_PENDING: &str = "__CAIRN_CALL_PENDING__";
-/// Sentinel body a `?wait` read returns when the call finished without a usable
-/// artifact (a failed/crashed run, or a terminal run with no artifact). The
-/// harness maps it to a `null` `agent()` result.
 pub(crate) const CALL_WAIT_FAILED: &str = "__CAIRN_CALL_FAILED__";
 
-/// Long-poll budget for a single `?wait` read, kept under common proxy/gateway
-/// idle timeouts; the harness re-issues on the pending sentinel.
 const CALL_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(290);
 
-/// Block until the delegated call/task behind a task-artifact URI reaches a
-/// terminal run status, then return its raw artifact JSON (the harness parses
-/// it). Returns [`CALL_WAIT_PENDING`] if the budget expires first (the caller
-/// re-issues) and [`CALL_WAIT_FAILED`] on a failed/crashed run or a terminal run
-/// with no artifact. This is the script-facing await behind the harness
-/// `agent()`: spawn a background call, then long-poll its result URI here.
 pub(super) async fn wait_for_task_artifact(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -5424,18 +4979,15 @@ pub(super) async fn wait_for_task_artifact(
     node_name: &str,
     task_name: &str,
 ) -> Result<String, String> {
-    // Resolve the call job once in its own short read. The loop below holds no
-    // connection: a read pins a snapshot, so re-reading status through one would
-    // never observe the call's completion. Each terminal check opens a fresh
-    // read instead.
+    // WHY: the loop holds no connection: a read pins a snapshot and would never observe the
+    // call's completion, so each terminal check opens a fresh read.
     let job_id = match load_task_job(db, project_key, number, exec_seq, node_name, task_name).await
     {
         Ok((_parent_job, task_job)) => task_job.id,
         Err(error) => return Err(error),
     };
 
-    // Subscribe BEFORE the first status read so a completion that fires between
-    // the check and the wait is not missed (subscribe-then-check ordering).
+    // WHY: subscribe before the first status read so a completion between them is not missed.
     let mut rx = orch.run_completions.subscribe();
     let deadline = tokio::time::Instant::now() + CALL_WAIT_BUDGET;
 
@@ -5448,11 +5000,8 @@ pub(super) async fn wait_for_task_artifact(
             return Ok(CALL_WAIT_PENDING.to_string());
         }
         match tokio::time::timeout(remaining, rx.recv()).await {
-            // A run finished (this call's or another's); re-check our job status.
             Ok(Ok(_run_id)) => continue,
-            // Dropped completions under load; re-check unconditionally.
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-            // The broadcast closed (host shutting down) or the budget expired.
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {
                 return Ok(CALL_WAIT_PENDING.to_string())
             }
@@ -5460,37 +5009,20 @@ pub(super) async fn wait_for_task_artifact(
     }
 }
 
-/// Terminal-status body for a call/task job: `Some(raw artifact JSON)` on a
-/// successful terminal run, `Some(CALL_WAIT_FAILED)` on failure or a terminal
-/// run with no artifact, and `None` while the latest run is still non-terminal.
-/// Reads through `db` (a FRESH connection each call) so it observes the call's
-/// committed status change — a held read transaction would pin a snapshot.
 async fn terminal_call_body(db: &LocalDb, job_id: &str) -> Option<String> {
     let status = latest_run_status(db, job_id).await?;
     if !matches!(
         status.as_str(),
         "complete" | "completed" | "exited" | "failed" | "crashed"
     ) {
-        // Latest run still non-terminal — keep the caller parked.
         return None;
     }
-    // The return artifact IS the call's completion contract: once written, the
-    // call is complete with that payload no matter how its run terminated — a
-    // clean exit, a CLI stream that crashed AFTER the artifact landed, or a retry
-    // whose latest run crashed (artifacts are job-scoped, so an earlier run's
-    // result still resolves). Believing the run's exit type over the artifact is
-    // exactly what returned `null` for a finished call and made fan-out look
-    // broken (CAIRN-2677 bug 1). Only a terminal run with NO artifact is a genuine
-    // failure the harness maps to a `null` `agent()` result. Scoped to the call's
-    // CONTRACTED return artifact (not any artifact the run wrote) so an unrelated
-    // named artifact can never masquerade as the call's result (CAIRN-2677).
     match cairn_core::artifacts::queries::contracted_return_artifact_data(db, job_id).await {
         Some(data) => Some(data),
         None => Some(CALL_WAIT_FAILED.to_string()),
     }
 }
 
-/// Status of the most recent run for a job, or `None` when no run exists yet.
 async fn latest_run_status(db: &LocalDb, job_id: &str) -> Option<String> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -5498,11 +5030,8 @@ async fn latest_run_status(db: &LocalDb, job_id: &str) -> Option<String> {
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    // `rowid DESC` tiebreaks the second-resolution `created_at`
-                    // so the newest-inserted run always wins: a call restart
-                    // that lands in the same second as its predecessor must
-                    // resolve the await against the replacement, not the killed
-                    // old run (CAIRN-2516).
+                    // WHY: `created_at` has second resolution; `rowid` makes a same-second restart's
+                    // replacement win.
                     "SELECT status FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     (job_id.as_str(),),
                 )
@@ -5569,8 +5098,6 @@ mod task_permission_tests {
         db
     }
 
-    /// Seed an issue with a top-level `builder` node and a `review` sub-agent
-    /// task under it, plus a pending fence-crossing permission on the task.
     async fn seed(db: &LocalDb) {
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
@@ -5586,9 +5113,6 @@ mod task_permission_tests {
         }
     }
 
-    /// A sub-task permission resolves at its canonical
-    /// `.../{parent}/task/{task}/permissions/{seg}` URI, while the old flat
-    /// top-level form names a node that does not exist (issue #143).
     #[tokio::test]
     async fn task_permission_resolves_under_parent_while_flat_node_does_not() {
         let db = test_db().await;
@@ -5618,9 +5142,6 @@ mod task_permission_tests {
         }
     }
 
-    /// A sub-task's question resolves at the same nested shape as its
-    /// permission, and names that address as its own; the flat form built from
-    /// the task's segment names a node that does not exist.
     #[tokio::test]
     async fn task_question_resolves_under_parent_and_names_its_nested_uri() {
         let db = test_db().await;
@@ -5643,8 +5164,6 @@ mod task_permission_tests {
         assert!(list.contains(&format!("[q-1]({nested})")), "{list}");
     }
 
-    /// An answer whose resume was refused says so on the permission row, in the
-    /// list and the single read, rather than only in the host log.
     #[tokio::test]
     async fn a_refused_resume_is_rendered_on_the_permission() {
         let db = test_db().await;
@@ -5673,7 +5192,6 @@ mod task_permission_tests {
         );
     }
 
-    /// The same for a question: answered, and the refused resume beside it.
     #[tokio::test]
     async fn a_refused_resume_is_rendered_on_the_question() {
         let db = test_db().await;
@@ -5717,8 +5235,6 @@ mod coordinated_child_wakes_tests {
         db
     }
 
-    /// A coordinator node on issue 1 with a live session, and a child issue 2
-    /// parented to it.
     async fn seed(db: &LocalDb) {
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
@@ -5732,8 +5248,6 @@ mod coordinated_child_wakes_tests {
         }
     }
 
-    /// The derived child watch has no subscription row, so `/wakes` is the only
-    /// surface that can tell a coordinator which children wake it.
     #[tokio::test]
     async fn wakes_lists_the_children_a_coordinator_drives() {
         let db = test_db().await;
@@ -5758,8 +5272,6 @@ mod coordinated_child_wakes_tests {
         );
     }
 
-    /// Resolved children raise no facts, so they are counted, not listed, and
-    /// the list sits below everything an agent acts on.
     #[tokio::test]
     async fn wakes_lists_open_children_with_status_and_counts_resolved_ones() {
         let db = test_db().await;
@@ -5838,15 +5350,12 @@ mod artifact_render_tests {
 
     #[test]
     fn single_string_field_unwraps_to_real_lines() {
-        // The live `[lines 1–1 of 1]` single-line-JSON bug: a stored
-        // `{"content":"...multi-line..."}` must render as the real lines.
         let rendered = render_artifact_markdown("{\"content\":\"line1\\nline2\\nline3\"}");
         assert_eq!(rendered, "line1\nline2\nline3");
     }
 
     #[test]
     fn title_and_body_render_titled_sections() {
-        // create-pr shape: title heading then the body as trailing prose.
         let rendered = render_artifact_markdown(
             "{\"title\":\"My PR\",\"body\":\"Body line one\\nBody line two\"}",
         );
@@ -5866,10 +5375,6 @@ mod artifact_render_tests {
 
     #[test]
     fn deep_research_report_surfaces_findings_and_source_urls() {
-        // The CAIRN-2560 regression: a report with several string fields plus
-        // structured arrays/objects. The array-of-objects `findings` (each
-        // carrying a nested `sources` URL array) and the `stats` object used to
-        // be silently dropped once >=2 string fields were present.
         let data = r#"{
             "summary": "The sky is blue from Rayleigh scattering.",
             "question": "Why is the sky blue?",
@@ -5894,11 +5399,9 @@ mod artifact_render_tests {
 
         assert!(rendered.contains("The sky is blue from Rayleigh scattering."));
 
-        // The structured findings are surfaced: claim, confidence, evidence.
         assert!(rendered.contains("Rayleigh scattering dominates"));
         assert!(rendered.contains("Longer atmospheric path length"));
 
-        // The citations — the whole point — appear in the rendered output.
         assert!(
             rendered.contains("https://example.com/rayleigh"),
             "{rendered}"
@@ -5912,14 +5415,11 @@ mod artifact_render_tests {
             "{rendered}"
         );
 
-        // The stats object is surfaced too.
         assert!(rendered.contains("**sourcesConsulted**: 12"));
     }
 
     #[test]
     fn single_string_plus_structured_field_keeps_the_structured_field() {
-        // Exactly one string field alongside a structured field used to drop the
-        // array (the old 1-string-field branch returned only the string).
         let rendered =
             render_artifact_markdown(r#"{"summary":"S","sources":["https://a","https://b"]}"#);
         assert!(rendered.contains("- https://a"), "{rendered}");
@@ -5954,8 +5454,6 @@ mod wait_artifact_tests {
         (orch, local)
     }
 
-    /// Seed a workflow node job (`flow`) with one call sub-job (`c1`) whose
-    /// latest run has `run_status`, optionally with an output artifact.
     async fn seed_call(db: &LocalDb, run_status: &str, artifact: Option<&str>) {
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
@@ -5985,11 +5483,6 @@ mod wait_artifact_tests {
 
     #[tokio::test]
     async fn wait_returns_artifact_for_crashed_call_that_wrote_it() {
-        // The return artifact IS the completion contract: a CLI stream that
-        // crashed AFTER the artifact landed must still resolve the call with that
-        // payload, not `null` (CAIRN-2677 bug 1). Before the fix a `crashed`
-        // latest run short-circuited to CALL_WAIT_FAILED without ever looking at
-        // the artifact — the exact loss that made fan-out's Blue return `null`.
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "crashed", Some(r#"{"answer":"blue"}"#)).await;
         let body = wait_for_task_artifact(&orch, &db, "prj", 3, 1, "flow", "c1")
@@ -6000,8 +5493,6 @@ mod wait_artifact_tests {
 
     #[tokio::test]
     async fn wait_returns_failed_sentinel_for_crashed_call_without_artifact() {
-        // A genuinely failed call (terminal run, no artifact) still resolves to
-        // the failure sentinel — the fix only changes the artifact-present case.
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "crashed", None).await;
         let body = wait_for_task_artifact(&orch, &db, "prj", 3, 1, "flow", "c1")
@@ -6012,10 +5503,6 @@ mod wait_artifact_tests {
 
     #[tokio::test]
     async fn wait_ignores_a_non_return_artifact_under_a_return_contract() {
-        // A call contracted to write `return` that wrote ONLY a different named
-        // artifact (never `return`) must resolve to the failure sentinel, not the
-        // unrelated artifact — the result read is scoped to the contract, the same
-        // way the reducer and restart paths are (CAIRN-2677 review).
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "exited", None).await;
         let contract =
@@ -6041,11 +5528,6 @@ mod wait_artifact_tests {
         assert_eq!(body, CALL_WAIT_FAILED);
     }
 
-    /// A fast call restart lands the replacement run in the SAME second as the
-    /// killed predecessor, so their `created_at` ties. The wait path must still
-    /// select the replacement (live) run — not the stopped predecessor — or the
-    /// workflow's `agent()` resolves `null` prematurely (CAIRN-2516). The
-    /// `rowid DESC` tiebreak guarantees the newest-inserted run wins.
     #[tokio::test]
     async fn same_second_restart_selects_replacement_run_not_stopped_predecessor() {
         let (_orch, db) = orch_with_db().await;
@@ -6054,25 +5536,17 @@ mod wait_artifact_tests {
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
             "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i','p',3,'T','active',1,1)",
             "INSERT INTO jobs (id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('j-call','i','p','running','c1','Call',1,1)",
-            // Predecessor first (lower rowid), replacement second (higher rowid),
-            // identical `created_at` (a same-second restart).
             "INSERT INTO runs (id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-old','j-call','i','exited',5,5)",
             "INSERT INTO runs (id, job_id, issue_id, status, created_at, updated_at) VALUES ('r-new','j-call','i','live',5,5)",
         ] {
             db.execute(sql, ()).await.unwrap();
         }
-        // The replacement (live) run is the latest, so the await stays parked
-        // (None) instead of resolving against the stopped predecessor's failure.
         assert_eq!(terminal_call_body(&db, "j-call").await, None);
     }
 
     #[tokio::test]
     async fn wait_resolves_a_call_under_a_child_workflow_node() {
         let (orch, db) = orch_with_db().await;
-        // A top-level caller node `builder`, a workflow `wf` that is a CHILD of
-        // the caller (agent_config_id='workflow'), and a call `c1` under the
-        // workflow. The call resolves only because a workflow job is
-        // node-addressable by its segment despite having a parent.
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
@@ -6155,9 +5629,6 @@ mod gated_artifact_tests {
     use super::with_review_line;
     use cairn_core::internal::execution::approvals::{ClearedDeferral, ReviewState};
 
-    /// The status line sits just below the title, and each state names what a
-    /// reviewer needs: the cause and who deferred, that a handled version owes
-    /// nothing, and what a newer version did to an old deferral.
     #[test]
     fn the_review_line_sits_below_the_title_and_says_where_the_review_stands() {
         let deferred = ReviewState::Deferred {
@@ -6210,7 +5681,6 @@ mod gated_artifact_tests {
     }
 }
 
-/// Every transcript resource reads the same through a pack as it reads hot.
 #[cfg(test)]
 mod history_parity_tests {
     use super::*;
@@ -6218,8 +5688,6 @@ mod history_parity_tests {
         evict_all, publish_for_test, read_both, seed_fixture_execution,
     };
 
-    /// Give the fixture execution an issue, a node and a delegated task, so
-    /// resource URIs resolve to it.
     async fn seed_node_and_task(db: &LocalDb) {
         db.execute_script(
             "INSERT INTO issues (id, project_id, number, title, created_at, updated_at)
@@ -6248,9 +5716,6 @@ mod history_parity_tests {
         .unwrap();
     }
 
-    /// Archiving moves a node's events out of the hot table; its Activity
-    /// counts and last-active time must not move with them. The latest
-    /// assistant line is hot-only by design, so it is the one part that goes.
     #[tokio::test]
     async fn an_archived_node_keeps_its_activity_section() {
         use cairn_core_base::storage::history_pack::testing::{
@@ -6394,8 +5859,6 @@ mod history_parity_tests {
         let db = cairn_core_base::storage::migrated_test_db("resource-parity.db").await;
         let events = seed_fixture_execution(&db, "resource-parity").await;
         seed_node_and_task(&db).await;
-        // Compare storage paths, not wall-clock readings that can cross a minute.
-        // Keep the change status, but omit its relative applied age in this fixture.
         db.execute(
             "UPDATE events SET change_applied_at = NULL WHERE id = ?1",
             (events.restored.as_str(),),
@@ -6407,8 +5870,6 @@ mod history_parity_tests {
         let (hot, forced) = read_both(&db, || every_resource(&db)).await;
         assert_eq!(hot, forced);
 
-        // The reads are about something: the archived body restored, the tool
-        // name resolved, the task's own transcript.
         let body = |name: &str| {
             hot.iter()
                 .find(|(label, _)| *label == name)
@@ -6450,13 +5911,11 @@ mod history_parity_tests {
         assert!(body("task chat/raw").contains("the delegated task"));
         assert!(body("task chat/1/2").contains("task done"));
 
-        // With the hot rows gone, only the pack can answer.
         evict_all(&db).await;
         let evicted = every_resource(&db).await;
         assert_eq!(hot, evicted);
     }
 
-    /// Every transcript resource of the fixture node and its task, rendered.
     async fn every_resource(db: &LocalDb) -> Vec<(&'static str, Result<String, String>)> {
         let (key, number, exec) = ("proj", 7, 1);
         let json = json_format();
@@ -6481,8 +5940,6 @@ mod history_parity_tests {
                 "chat/1/2 assistant",
                 read_node_chat_event(db, key, number, exec, "builder", 1, 2).await,
             ),
-            // A tool result that does not carry its tool's name, so this also
-            // reads the run's assistant events to resolve it.
             (
                 "chat/1/4 tool result",
                 read_node_chat_event(db, key, number, exec, "builder", 1, 4).await,
@@ -6540,10 +5997,6 @@ mod stopped_work_tests {
             .unwrap()
     }
 
-    /// A node whose label reads running says what the fleet counts: stopped
-    /// behind an ended turn, stopped with no process and no live run, unknown
-    /// with only a live run row, and running only with a process. Reading it
-    /// relabels and resumes nothing.
     #[tokio::test]
     async fn a_running_label_reads_as_the_work_this_host_can_see() {
         let env =
@@ -6597,9 +6050,6 @@ mod stopped_work_tests {
         assert_eq!(turns, "t-coord:running", "no read added or ended a turn");
     }
 
-    /// A node at rest on a turn the provider watchdog cut off says its output
-    /// may predate what the agent was doing, and the issue tree marks it. Once a
-    /// successor continued it, the successor is its head and neither shows.
     #[tokio::test]
     async fn a_node_that_ended_on_a_cut_turn_says_so() {
         const LINE: &str = "Its last turn did not end by itself";
@@ -6635,8 +6085,6 @@ mod stopped_work_tests {
         let listed = tree().await.unwrap();
         assert!(listed.contains(" cut]"), "{listed}");
 
-        // A successor launch refused before any process received it moves the
-        // pointer but not the work: the job still rests on the cut turn.
         env.db
             .execute_script(
                 "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
@@ -6668,7 +6116,6 @@ mod stopped_work_tests {
         assert!(!tree().await.unwrap().contains(" cut]"));
     }
 
-    /// A delegated task reads its standing the way a node does.
     #[tokio::test]
     async fn a_running_task_reads_as_the_work_this_host_can_see() {
         let env =

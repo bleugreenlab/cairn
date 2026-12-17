@@ -63,11 +63,8 @@ pub(crate) async fn read_project_home(
         Ok(render(&payload))
     }
 }
-/// One parsed `?limit=&before=&format=` request for a page of the timeline.
 struct HomeQuery {
-    /// `None` reads the whole timeline below `before`.
     limit: Option<usize>,
-    /// The `EPOCH:ID` cursor to resume below, or `None` for the newest page.
     before: Option<(i64, String)>,
     json: bool,
 }
@@ -113,21 +110,6 @@ fn parse_params(params: &[QueryParam], limits: ReadLimits) -> Result<HomeQuery, 
         json,
     })
 }
-/// Select one bounded hot-candidate page, then hydrate transcript bodies through
-/// the history seam with no candidate read held open.
-///
-/// Candidates are discovered from hot rows only, and pagination reaches back
-/// over the project's whole history, so this is complete only because no
-/// candidate's rows are ever archived out of the hot table. Home walks a
-/// thread's session job alone, and that job never carries an issue: it is
-/// created with none, and the host execution it acquires has none either
-/// (`create_host_execution`). The history evictor archives only an execution
-/// that has an issue-owning job, all of whose issues are resolved
-/// (`cairn_db::storage::history_pack::evict`), and it does not archive thread
-/// ranges at all. `thread_session_prose_is_never_archived_out_of_home` holds
-/// that. A body whose run is mapped to a pack, evicted but not yet drained,
-/// hydrates from the pack. Archiving thread ranges needs catalog-backed
-/// enumeration here first.
 pub async fn query_project_home(
     db: &LocalDb,
     project_id: &str,
@@ -162,7 +144,7 @@ async fn hydrate_home_candidates(
         }
         selected.push((candidate.entry, is_event));
     }
-    // The database read is closed before reconstruction or archive access.
+    // WHY: the database read is closed before reconstruction or archive access.
     let mut bodies: HashMap<_, _> = HistoryReader::new(db)
         .hydrate_selected_hot_rows(hot_rows, EventFilter::default())
         .await?
@@ -251,33 +233,6 @@ fn home_entry_body(body: String) -> Option<String> {
         .filter(|body| !body.trim().is_empty())
 }
 
-/// The merged transcript, newest first, as one page.
-///
-/// Every branch is shaped the same way, and the shape is what keeps Home's cost
-/// off the size of the corpus:
-///
-/// - **The candidate walk selects keys, never bodies.** Each branch picks its
-///   own newest `?5` rows as `(created_at, id)`. Only the global top-N joins back
-///   to full message and event rows, within the same statement. Carrying
-///   `e.data` through the sort instead --
-///   which is what selecting the body inline does -- materializes every
-///   candidate body in the sorter to return fifty of them, and event bodies are
-///   the largest column in the database.
-/// - **Renderability is answered by `idx_events_home_prose`, not by parsing.**
-///   [`PROSE_SHAPE`] is the index's predicate, so the walk visits only rows
-///   that already qualify.
-/// - **Every filter that can drop a row sits above that branch's `LIMIT`.** The
-///   turn join, the turn's `start_reason`, and the attention-push exclusion all
-///   run inside the candidate walk. Below the `LIMIT` they would thin a page
-///   after it was counted, and a short page reads as "no more entries" to
-///   [`query_project_home`], truncating pagination early.
-/// - **Each branch carries the pagination cursor.** Without it the outer `LIMIT`
-///   could only be applied after the union had materialized the project's whole
-///   history.
-///
-/// The union is only correct because taking each branch's top-N still yields the
-/// global top-N; `pagination_merges_branches_in_global_order` walks a cursor
-/// across a page boundary to prove it.
 fn home_sql() -> String {
     let prose = PROSE_SHAPE;
     let hot_columns = HotRow::columns(Some("e"));
@@ -546,8 +501,6 @@ mod tests {
             })
         }).await.unwrap();
 
-        // Publishing maps the selected runs but does not evict them. Neither
-        // an empty catalog nor a populated, un-evicted one may add source reads.
         for catalogued in [false, true] {
             if catalogued {
                 publish_for_test(&db, "exec-1").await;
@@ -578,8 +531,6 @@ mod tests {
                 assert_eq!(db.read_transaction_count() - transactions, 1);
                 assert_eq!(db.live_connections(), 0);
             }
-            // The resource's project lookup shares the candidate checkout,
-            // matching the original two statements within one read.
             let statements = db.read_statement_count();
             let checkouts = db.read_checkout_count();
             let rendered = read_project_home(&db, "proj", &[], ReadLimits::Paged)
@@ -589,7 +540,6 @@ mod tests {
             assert_eq!(db.read_statement_count() - statements, 2);
             assert_eq!(db.read_checkout_count() - checkouts, 1);
 
-            // An empty candidate selection does not prime any source either.
             let statements = db.read_statement_count();
             let checkouts = db.read_checkout_count();
             let page = query_project_home(&db, "p", "proj", 512, Some((0, String::new())))
@@ -670,8 +620,6 @@ mod tests {
         );
         assert_eq!(db.live_connections(), 0);
 
-        // Keep a renderable hot candidate but change its body: a forced pack read
-        // must serve the packed text, not accidentally hydrate from the hot row.
         db.execute(
             "UPDATE events SET data='{\"content\":\"hot changed\"}' WHERE id=?1",
             (events.second_run.as_str(),),
@@ -693,10 +641,6 @@ mod tests {
         assert_eq!(db.live_connections(), 0);
     }
 
-    /// The bound Home's hot-only enumeration rests on: a thread's session job
-    /// owns no issue and neither does its host execution, so the real evictor
-    /// leaves its prose hot even once that execution is packed and catalogued,
-    /// and every page reads as it did.
     #[tokio::test]
     async fn thread_session_prose_is_never_archived_out_of_home() {
         use cairn_db::storage::history_pack::testing::{
@@ -751,9 +695,6 @@ mod tests {
         assert_eq!(pages().await, before);
     }
 
-    /// An evicted scope whose hot rows have not drained yet: the evictor marks
-    /// first and drains after a grace, so for that window the candidate walk
-    /// still finds the hot rows and hydration must answer from the pack.
     #[tokio::test]
     async fn evicted_home_candidates_use_pack_but_unmapped_candidates_keep_selected_hot_rows() {
         let (db, _) = packed_home_fixture("home-mixed-eviction").await;
@@ -809,8 +750,6 @@ mod tests {
 
         let (db, events) = packed_home_fixture("home-quarantine").await;
         let guard = HomeQuarantine(std::path::PathBuf::from("home-quarantine-test"));
-        // Install after packing, so the pack contains the original text and
-        // only the read-time gate can prevent it from reaching Home.
         quarantine().install_for(
             &guard.0,
             QuarantineSet::from_entries(
@@ -856,22 +795,6 @@ mod tests {
         assert_eq!(db.live_connections(), 0);
     }
 
-    /// The prose predicate must answer "not prose" for a body that is not JSON,
-    /// rather than raising.
-    ///
-    /// A partial index's predicate is evaluated on the WRITE path, once per
-    /// event inserted, so a form that raises would not fail a read -- it would
-    /// make the row unstorable. Nothing else in the system would notice if this
-    /// stopped holding: `events.data` is always valid JSON today, because the
-    /// `search_events_*` triggers already reject anything else and all 1.7M rows
-    /// of the reported workspace parse. But that invariant belongs to the search
-    /// index, and Home should not quietly acquire a second, differently-worded
-    /// reason to refuse an agent's transcript if it ever moves.
-    ///
-    /// The `CASE` in [`PROSE_SHAPE`] is what makes this hold. Turso's `AND`
-    /// evaluates both sides instead of short-circuiting, so the more obvious
-    /// `json_valid(data) AND json_type(data, ...)` spelling still reaches
-    /// `json_type` with the body that cannot be parsed.
     #[tokio::test]
     async fn the_prose_predicate_tolerates_a_body_that_is_not_json() {
         let db = migrated_test_db("home-prose-nonjson.db").await;
@@ -893,21 +816,6 @@ mod tests {
         assert_eq!(verdict, 0, "a body that is not JSON is not prose");
     }
 
-    /// The plan the whole cost argument rests on.
-    ///
-    /// Both properties below are ones Turso abandons SILENTLY, and a plan is the
-    /// only witness: every entry Home returns stays correct either way, so no
-    /// behavioural test can fail. Turso also keeps no table statistics, so it
-    /// has nothing to tell it the thread runs are the small side of the join --
-    /// which is precisely how the original query came to walk the entire corpus.
-    ///
-    /// - **`events` must never be SCANned.** A scan means the join inverted
-    ///   again: instead of visiting the project's thread runs and seeking each
-    ///   one's newest entries, the branch walks every event in the database and
-    ///   asks each one whether it belongs to a thread.
-    /// - **The walk must reach events through `idx_events_home_prose`.** Any
-    ///   other index answers `run_id` but not renderability, so each candidate
-    ///   has to be fetched from the table and JSON-parsed to be rejected.
     #[tokio::test]
     async fn home_plan_never_scans_the_event_corpus() {
         let db = migrated_test_db("home-plan.db").await;
@@ -951,14 +859,6 @@ mod tests {
         );
     }
 
-    /// Direct messages reach Home through a thread on either end: the sending
-    /// thread run, or a thread session among the recipients.
-    ///
-    /// The row is selected by key and joined back to afterwards, so the
-    /// join-back has to land on the same ends the candidate walk chose. A
-    /// message addressed TO a thread and one sent FROM a thread take opposite
-    /// arms of the `CASE`, which is what makes them worth asserting together. A
-    /// message to two threads appears once, attributed to the first.
     #[tokio::test]
     async fn direct_messages_resolve_their_thread_end() {
         let db = migrated_test_db("home-direct-messages.db").await;
@@ -966,24 +866,17 @@ mod tests {
         db.write(|conn| {
             Box::pin(async move {
                 for sql in [
-                    // A second thread, so a thread-to-thread message has a real
-                    // run on both ends rather than a NULL standing in.
                     "INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES ('t2','p','testing',1,1)",
                     "INSERT INTO jobs(id,project_id,thread_id,status,uri_segment,created_at,updated_at) VALUES ('j3','p','t2','complete','thread',1,1)",
                     "INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES ('r3','j3','exited',1,1)",
-                    // Sent by a thread to something that is not a thread.
                     "INSERT INTO messages(id,channel_type,sender_name,sender_run_id,content,created_at) VALUES ('from','direct','general','r','sent from a thread',30)",
                     "INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at) VALUES ('from',0,'outsider-job','outsider',30)",
-                    // Sent to a thread by something that is not a thread.
                     "INSERT INTO messages(id,channel_type,sender_name,sender_run_id,content,created_at) VALUES ('to','direct','someone','outsider','sent to a thread',20)",
                     "INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at) VALUES ('to',0,'j','r',20)",
-                    // Between two threads.
                     "INSERT INTO messages(id,channel_type,sender_name,sender_run_id,content,created_at) VALUES ('both','direct','general','r','thread to thread',10)",
                     "INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at) VALUES ('both',0,'j3','r3',10)",
-                    // To two threads from outside: once, attributed to the first.
                     "INSERT INTO messages(id,channel_type,sender_name,sender_run_id,content,created_at) VALUES ('cc','direct','someone','outsider','to two threads',5)",
                     "INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at) VALUES ('cc',0,'j3','r3',5),('cc',1,'j','r',5)",
-                    // Between two runs that are not threads: not Home's business.
                     "INSERT INTO messages(id,channel_type,sender_name,sender_run_id,content,created_at) VALUES ('neither','direct','someone','outsider','not a thread at either end',40)",
                     "INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at) VALUES ('neither',0,NULL,'other',40)",
                 ] {
@@ -1029,13 +922,6 @@ mod tests {
         );
     }
 
-    /// An entry already delivered as an attention push must not appear again.
-    ///
-    /// The exclusion has to sit INSIDE the branch's candidate walk, above its
-    /// `LIMIT`. Below it, a page would be counted before the pushes were removed
-    /// from it, and [`query_project_home`] reads a short page as "nothing older
-    /// remains" -- so a run of pushed entries would not merely thin one page, it
-    /// would truncate the reader's scrollback at that point.
     #[tokio::test]
     async fn delivered_attention_pushes_stay_out_of_home() {
         let db = migrated_test_db("home-attention-pushes.db").await;
@@ -1094,9 +980,6 @@ mod tests {
         .unwrap();
     }
 
-    /// The union is only correct if taking the top-N of each branch still yields
-    /// the global top-N. Interleave two sources across a page boundary and walk
-    /// the cursor to prove ordering and completeness survive the pushdown.
     #[tokio::test]
     async fn pagination_merges_branches_in_global_order() {
         let db = migrated_test_db("home-branch-pagination.db").await;
@@ -1108,7 +991,6 @@ mod tests {
                     "INSERT INTO jobs(id,project_id,thread_id,status,uri_segment,created_at,updated_at) VALUES ('j','p','t','complete','thread',1,1)",
                     "INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES ('r','j','exited',1,1)",
                     "INSERT INTO turns(id,session_id,run_id,sequence,start_reason,created_at,updated_at) VALUES ('tu','s','r',1,'initial',1,1)",
-                    // events at 10 and 30, messages at 20 and 40: the branches interleave.
                     "INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at,turn_id) VALUES ('e10','r',1,10,'user','{\"content\":\"e10\"}',10,'tu'),('e30','r',2,30,'user','{\"content\":\"e30\"}',30,'tu')",
                     "INSERT INTO messages(id,channel_type,channel_id,sender_name,content,created_at) VALUES ('m20','thread','t','someone','m20',20),('m40','thread','t','someone','m40',40)",
                 ] {

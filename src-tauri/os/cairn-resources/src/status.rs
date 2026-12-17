@@ -1,5 +1,3 @@
-//! Store-backed snapshots of the facts an address names.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -755,8 +753,6 @@ async fn read_scoped(
     Ok(facts)
 }
 
-/// Resolve one generation of the address chain. Shared prefixes and aliases
-/// feed the same bound key only once, regardless of how many targets use it.
 async fn advance(
     conn: &TrackedConnection,
     step: &'static KeyStep,

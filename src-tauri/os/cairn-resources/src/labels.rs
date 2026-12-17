@@ -1,5 +1,3 @@
-//! Label resource reads.
-
 use cairn_db::turso::params;
 use cairn_uri::build_label_uri;
 
