@@ -31,11 +31,9 @@ pub fn fingerprint(state: &AgentCardState) -> Result<String, serde_json::Error> 
 
 #[cfg(test)]
 thread_local! {
-    /// Job ids this thread derived card state for, in order.
     static DERIVED_JOBS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Derive a card from current project-database truth without touching a worktree or VCS.
 pub async fn derive_agent_state(
     db: &LocalDb,
     job_id: &str,
@@ -222,19 +220,12 @@ pub async fn mark_pin_attempt(
     db.execute("UPDATE channel_state_card SET pinned=CASE WHEN ?4 IS NULL THEN 1 ELSE 0 END,pin_attempted_at=?5,pin_error=?4,updated_at=?5 WHERE provider=?1 AND conversation=?2 AND subject_uri=?3",params![provider,conversation,subject_uri,error,now]).await.map(|n|n==1).map_err(|e|e.to_string())
 }
 
-/// One conversation's unrecovered pin failure, for operator-facing health.
 pub struct PinFailure {
     pub conversation: String,
     pub target_uri: String,
     pub error: String,
 }
 
-/// The provider's most recent pin failure that no later successful pin in the
-/// same conversation has recovered, ignoring attempts older than `since`.
-///
-/// The window matters because a card is pinned at most once: without it, a
-/// permission gap the operator had already fixed would describe the bridge
-/// forever whenever the affected threads had no further cards to pin.
 pub async fn latest_pin_failure(
     db: &LocalDb,
     provider: &str,
@@ -282,7 +273,6 @@ pub async fn mark_failure(
     db.execute("UPDATE channel_state_card SET attempts=attempts+1,status=CASE WHEN attempts+1>=?6 THEN 'failed' ELSE status END,next_attempt_at=?5,last_error=?4,updated_at=?7 WHERE provider=?1 AND conversation=?2 AND subject_uri=?3",params![provider,conversation,subject_uri,error,next_attempt_at,MAX_ATTEMPTS,now]).await.map(|n|n==1).map_err(|e|e.to_string())
 }
 
-/// The jobs that already have a card, keyed by conversation.
 async fn carded_jobs(
     db: &LocalDb,
     provider: &str,
@@ -303,22 +293,14 @@ async fn carded_jobs(
 }
 
 const RECONCILE_BATCH: i64 = 50;
-/// A card's budget for posting and editing. Pinning is deliberately outside it:
-/// a pin is decoration, and a card that cannot be pinned must still be able to
-/// spend every one of these attempts keeping its content current.
 const MAX_ATTEMPTS: i64 = 8;
 
-/// Converges Discord cards for one project database. The local database owns
-/// bindings and retry state; the project database remains the source of agent truth.
 pub async fn reconcile_discord_cards(
     project_db: &LocalDb,
     ledger_db: &LocalDb,
     provider: &dyn cairn_core::channels::ChannelProvider,
     now: i64,
 ) -> Result<(), String> {
-    // Discovery only creates cards, and `ensure` ignores one that exists, so a
-    // job that already has a card in a conversation has nothing to discover
-    // there; keeping its card current is the due pass's work.
     let held = held_project_keys(project_db).await?;
     let bindings = cairn_core::channels::ledger::list_active_bindings(ledger_db).await?;
     let bound = held_issue_bindings(&bindings, &held);
@@ -403,10 +385,6 @@ async fn reconcile_one(
         state.phase,
         AgentPhase::Succeeded | AgentPhase::Failed | AgentPhase::Stopped
     );
-    // Converged means the content matches and the one-time pin question has
-    // been answered — not that the pin succeeded. A card whose pin failed is
-    // as finished as one whose pin worked; only a card that has never been
-    // attempted still has provider work waiting for it here.
     if record.rendered_fingerprint.as_deref() == Some(desired) && record.pin_attempted_at.is_some()
     {
         if settled && record.status != "settled" {
@@ -485,9 +463,6 @@ async fn reconcile_one(
     Ok(())
 }
 
-/// The lowercased keys of the projects this database holds. The ledger is
-/// shared by every project database the loop visits, and a binding or card
-/// whose project is not among these has no jobs here to read.
 async fn held_project_keys(db: &LocalDb) -> Result<HashSet<String>, String> {
     db.query_all("SELECT lower(key) FROM projects", (), |row| row.text(0))
         .await
@@ -495,8 +470,6 @@ async fn held_project_keys(db: &LocalDb) -> Result<HashSet<String>, String> {
         .map_err(|error| error.to_string())
 }
 
-/// The active Discord bindings to an issue of a project in `held`, in ledger
-/// order, with the project key and issue number their target names.
 fn held_issue_bindings<'a>(
     bindings: &'a [cairn_core::channels::ledger::ActiveBinding],
     held: &HashSet<String>,
@@ -519,10 +492,6 @@ fn held_issue_bindings<'a>(
         .collect()
 }
 
-/// Every cardable job on the bound issues, in one statement however many
-/// bindings there are, keyed by lowercased project key and issue number and in
-/// creation order. The statement filters keys and numbers independently, so
-/// pairs no binding names are dropped here rather than in SQL.
 async fn bound_issue_jobs(
     db: &LocalDb,
     bound: &[(&cairn_core::channels::ledger::ActiveBinding, &str, i64)],
@@ -784,11 +753,6 @@ mod tests {
         assert_eq!(*provider.posts.lock().unwrap(), 1);
         assert_eq!(*provider.pins.lock().unwrap(), 1);
 
-        // A live card is re-examined every sweep by design: its agent's state
-        // can change under it. What must not survive the failed pin is provider
-        // work — an unpinned card is converged once its content matches, or it
-        // would re-walk the post/edit/pin path on every sweep for the rest of
-        // the run.
         reconcile_discord_cards(&db, &db, &provider, 20)
             .await
             .unwrap();
@@ -819,8 +783,6 @@ mod tests {
         );
         assert_eq!(card.attempts, 0);
 
-        // The whole point of the issue: the card is still live-edited, and still
-        // settles, having never been pinned.
         db.execute(
             "UPDATE jobs SET status='complete', completed_at=40 WHERE id='j'",
             (),
@@ -841,8 +803,6 @@ mod tests {
     #[tokio::test]
     async fn a_pin_failure_is_reported_until_a_later_pin_in_that_channel_succeeds() {
         let db = cairn_core_base::storage::migrated_test_db("state-card-pin-health.db").await;
-        // A success that predates the failure, and a success in a different
-        // channel, are both irrelevant to whether this channel is repaired.
         db.execute(
             "INSERT INTO channel_state_card(provider, conversation, subject_uri, target_uri,
                  project_key, job_id, pinned, pin_attempted_at, pin_error, status,
@@ -914,8 +874,6 @@ mod tests {
         assert!(ensure(&db, &card).await.is_err());
     }
 
-    /// The card reads verdict fields projected in SQL; the board reads the full
-    /// parse. Both must classify every shape of result identically.
     #[tokio::test]
     async fn projected_verdict_facts_classify_like_the_full_parse() {
         use cairn_core::execution::check_parsers::{
@@ -1074,8 +1032,6 @@ mod tests {
     #[tokio::test]
     async fn discovery_derives_only_for_jobs_without_a_card() {
         let db = seeded_reconcile_db("state-card-discovery-skip.db").await;
-        // Three more bound issues whose finished jobs already have cards, each
-        // with a check row a derivation would have read.
         let mut script = String::new();
         for n in 8..11 {
             script.push_str(&format!(
@@ -1120,9 +1076,6 @@ mod tests {
         );
     }
 
-    /// Bindings across two projects in two databases, every job already
-    /// carded: an idle pass costs the same few statements per database however
-    /// many bindings the ledger holds, and derives nothing.
     #[tokio::test]
     async fn an_idle_discovery_pass_costs_a_constant_number_of_statements() {
         let ledger = cairn_core_base::storage::migrated_test_db("state-card-idle-ledger.db").await;
@@ -1176,8 +1129,6 @@ mod tests {
         );
     }
 
-    /// A binding whose project lives in another database is discovered only
-    /// in that database, and its card is derived only there.
     #[tokio::test]
     async fn a_binding_is_discovered_only_in_the_database_holding_its_project() {
         let ledger = seeded_reconcile_db("state-card-held-ledger.db").await;
@@ -1202,7 +1153,6 @@ mod tests {
         assert_eq!(take_derived_jobs(), ["j", "j"]);
         assert_eq!(*provider.posts.lock().unwrap(), 1);
 
-        // The live card is due again, but the other database cannot hold it.
         reconcile_discord_cards(&other, &ledger, &provider, 20)
             .await
             .unwrap();

@@ -1,10 +1,3 @@
-//! iMessage channel provider backed by the `imsg` command-line tool.
-//!
-//! Process execution is deliberately isolated behind [`IMessageExecutor`]. The
-//! local implementation uses Cairn's canonical process service, while a fleet
-//! adapter can implement the same narrow contract without duplicating provider
-//! behavior or command construction.
-
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -31,16 +24,12 @@ use cairn_core_base::services::{ProcessSpawner, SpawnConfig};
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 const PLACED_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const PLACED_WATCH_KEY: &str = "imsg-watch";
-/// What the watch calls itself on a surface that shows running work. The key
-/// above addresses it; this names it.
 const PLACED_WATCH_ROLE: &str = "watch";
-/// Receiving clients silently ignore edits after the fifth edit to one message.
+// WHY: Messages clients ignore edits after the fifth.
 const MAX_PROPAGATING_EDITS: u8 = 5;
 const UNSEND_WINDOW: Duration = Duration::from_secs(2 * 60);
 const EDIT_WINDOW: Duration = Duration::from_secs(15 * 60);
 
-/// Keep markdown as Cairn's authoring format while producing both clean channel
-/// text and the native IMCore formatting ranges supported by `imsg send-rich`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct TextFormat {
     start: usize,
@@ -85,12 +74,6 @@ fn render_channel_text(markdown: &str) -> RenderedText {
     };
     let mut open_styles: Vec<(&'static str, usize)> = Vec::new();
     let mut link: Option<String> = None;
-    // The open list stack, each entry carrying the next ordinal for an ordered
-    // list and `None` for a bullet list. Numbering is load-bearing rather than
-    // decorative: the text floor for an ask is a numbered list whose closing line
-    // tells the operator to "reply with a number", and the reply parser maps that
-    // number back to an option by position. Rendering every item as a bullet took
-    // the numbers off the operator's screen while the parser still expected them.
     let mut list_ordinals: Vec<Option<u64>> = Vec::new();
     let options = Options::ENABLE_STRIKETHROUGH;
 
@@ -120,8 +103,6 @@ fn render_channel_text(markdown: &str) -> RenderedText {
                 }
             }
             Event::Start(Tag::List(first_ordinal)) => {
-                // A list always opens on its own line, including one nested
-                // inside an item, whose text would otherwise run into it.
                 if !rendered.text.is_empty() {
                     ensure_newlines(&mut rendered.text, 1);
                 }
@@ -141,8 +122,6 @@ fn render_channel_text(markdown: &str) -> RenderedText {
             Event::End(TagEnd::Item) => ensure_newlines(&mut rendered.text, 1),
             Event::End(TagEnd::List(_)) => {
                 list_ordinals.pop();
-                // A nested list ends inside its parent item, so it takes a line
-                // break; only the outermost list closes with a blank line.
                 ensure_newlines(
                     &mut rendered.text,
                     if list_ordinals.is_empty() { 2 } else { 1 },
@@ -272,8 +251,7 @@ pub struct CommandResult {
     pub stderr: String,
 }
 
-/// The reusable placement seam for iMessage processes. Implementations must
-/// preserve argument boundaries and yield watch output one JSON line at a time.
+// WHY: implementations pass args as argv and yield watch output one JSON line at a time.
 #[async_trait]
 pub trait IMessageExecutor: Send + Sync {
     fn placement_health(&self) -> Option<ChannelHealth> {
@@ -287,8 +265,6 @@ pub trait IMessageExecutor: Send + Sync {
     }
 
     async fn run(&self, args: Vec<String>) -> Result<CommandResult, String>;
-    /// Run `sh` with `args` where imsg runs: the one read-only query over the
-    /// Messages database that read receipts need (see `imessage_receipts`).
     async fn run_shell(&self, _args: Vec<String>) -> Result<CommandResult, String> {
         Err("this iMessage placement cannot read the Messages database".to_string())
     }
@@ -482,8 +458,7 @@ impl IMessageExecutor for PlacedProcessExecutor {
         lines: mpsc::Sender<Result<String, String>>,
         started: oneshot::Sender<()>,
     ) -> Result<(), String> {
-        // A deterministic stop/start converges after a runner restart and ensures
-        // the new durable cursor is the only live watch specification.
+        // WHY: a resident watch can outlive a runner restart, so stop it before starting.
         let _ = self.lease.stop_resident(PLACED_WATCH_KEY).await;
         let mut subscription = self
             .lease
@@ -646,8 +621,6 @@ impl IMessageProvider {
         })
     }
 
-    /// Starts a watch at the durable row cursor. The caller owns restart policy
-    /// and persists the rowid returned by [`parse_watch_line`] after processing.
     pub fn spawn_watch(
         self: &Arc<Self>,
         since_rowid: i64,
@@ -746,10 +719,8 @@ impl IMessageProvider {
                 .expect("iMessage watch lock poisoned");
             merge_poll_options(&mut state.options, &options);
             if let Some(votes) = poll.get("votes").and_then(Value::as_array) {
-                // A vote event carries no option set of its own - it names the chosen
-                // option inline. Cairn never sees the creation event that would have
-                // populated the option map (its own poll is from_me), so the label on
-                // the vote is the only thing standing between an answer and a raw UUID.
+                // WHY: imsg never emits the creation of Cairn's own poll, so the vote's inline
+                // label is the only label source.
                 let labelled = votes
                     .iter()
                     .filter_map(|vote| {
@@ -816,7 +787,6 @@ impl IMessageProvider {
                     )));
                 }
             }
-            // Poll creation and option-set mutation events are state updates, not asks.
             return Ok(None);
         }
 
@@ -862,9 +832,6 @@ impl IMessageProvider {
         .map(|_| ())
     }
 
-    /// Edits a message in place. `imsg edit` addresses both the chat and the message,
-    /// so the conversation travels with the guid; a chat imsg cannot resolve has no
-    /// message to edit.
     pub async fn edit(&self, conversation: &str, guid: &str, text: &str) -> Result<(), String> {
         {
             let mut counts = self
@@ -908,11 +875,6 @@ impl IMessageProvider {
         result
     }
 
-    /// Only `imsg send` addresses a conversation by bare handle; `poll send` wants a
-    /// chat guid and `history` a chat rowid. The configured recipient is a handle, so
-    /// both are resolved against the chats imsg reports rather than synthesized. A
-    /// handle with no chat yet resolves to nothing, which keeps the ask on the text
-    /// floor - and that send creates the chat, making the next ask pollable.
     async fn poll_sent_ids(
         &self,
         conversation: &str,
@@ -921,9 +883,8 @@ impl IMessageProvider {
     ) -> Result<SentIds, String> {
         let mut ids = parse_sent_ids(send_stdout)
             .ok_or_else(|| "imsg poll send returned no message guid".to_string())?;
-        // The poll is already on the wire. Caption reconciliation enriches its
-        // binding for replies and cleanup, but must never turn that successful
-        // send into a retry that would duplicate the poll.
+        // WHY: the poll is already on the wire; a failed caption lookup must not become a send
+        // error.
         if let Some(chat) = self.resolve_chat(conversation).await {
             if let Ok(history) = self
                 .executor
@@ -1038,9 +999,6 @@ impl IMessageProvider {
             .await
     }
 
-    /// Sends through the IMCore bridge (`send-rich`) when it is ready and the
-    /// text has formatting or replies to `reply_to`, a message guid; otherwise
-    /// as plain `send`, which can neither format nor reply.
     async fn send_rendered(
         &self,
         conversation: &str,
@@ -1117,7 +1075,6 @@ impl ChannelProvider for IMessageProvider {
             open_options: ready,
             edit_in_place: ready,
             max_text_len: None,
-            // Only the IMCore bridge's `send-rich --reply-to` replies natively.
             native_reply: self.rich_text_ready.load(Ordering::Acquire),
         }
     }
@@ -1152,9 +1109,6 @@ impl ChannelProvider for IMessageProvider {
                 OutboundAsk::Notify { .. } => None,
             };
             if let Some((text, options)) = poll {
-                // A Messages poll balloon needs at least two options; imsg rejects a
-                // single `--option`. A one-option ask takes the numbered-text floor
-                // rather than failing the delivery outright.
                 if options.len() >= 2 {
                     if let Some(chat) = self.resolve_chat(&message.conversation).await {
                         let mut args = vec![
@@ -1244,15 +1198,6 @@ impl ChannelProvider for IMessageProvider {
     }
 }
 
-/// Classifies `imsg status --json`. Ready is the gate that lets a question go out as a
-/// native poll, so it asserts poll capability specifically: a bridge that is connected
-/// but cannot carry polls is Degraded, because the numbered-text floor is what it can
-/// actually deliver. Absent IMCore advanced features - SIP re-enabled, or Messages
-/// started without the bridge - are the silent-failure mode this classification names.
-///
-/// The schema is imsg's own; `cairn-mcp/tests/fixtures/imsg-status-0.13.4.json` holds a
-/// payload captured from the real binary and is what the tests parse. An imsg upgrade
-/// may move these keys, so recapture that fixture rather than guessing at key names.
 fn parse_status(stdout: &str) -> ChannelHealth {
     let Ok(value) = serde_json::from_str::<Value>(stdout) else {
         return ChannelHealth::Unavailable {
@@ -1269,8 +1214,6 @@ fn parse_status(stdout: &str) -> ChannelHealth {
     }
 }
 
-/// True when the bridge advertises polls on either surface it reports them on: the
-/// IMCore selectors it resolved, or the RPC methods it accepts.
 fn reports_poll_support(value: &Value) -> bool {
     let selector = value
         .get("selectors")
@@ -1289,10 +1232,6 @@ fn reports_poll_support(value: &Value) -> bool {
     selector || rpc
 }
 
-/// Names which capability is missing in our own words. imsg's `message` field is quoted
-/// as attributed context, never used as the reason itself: it describes the connection,
-/// not the capability, so on its own it produced health strings that asserted
-/// availability while the provider was refusing to send polls.
 fn degraded_reason(value: &Value, advanced: bool) -> String {
     let version = string_at(value, &["version"]).unwrap_or_else(|| "unknown version".into());
     let sip = string_at(value, &["sip"]).unwrap_or_else(|| "unknown".into());
@@ -1309,18 +1248,12 @@ fn degraded_reason(value: &Value, advanced: bool) -> String {
     reason
 }
 
-/// The identity of a conversation as imsg reports it: `guid` addresses `poll send`,
-/// `id` addresses `history`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chat {
     pub guid: String,
     pub id: i64,
 }
 
-/// Finds the one-to-one chat for a handle in `imsg chats --json`, which emits one chat
-/// object per line. Handles are normalized on both sides so a formatted number and its
-/// canonical form address the same chat. A group that merely contains the handle is not
-/// that conversation and is never matched.
 fn find_chat(stdout: &str, conversation: &str) -> Option<Chat> {
     let wanted = normalize_imessage_handle(conversation);
     stdout
@@ -1372,9 +1305,6 @@ fn parse_sent_ids(stdout: &str) -> Option<SentIds> {
     })
 }
 
-/// Recovers the guid of a message imsg sent but did not report, by matching its text in
-/// `imsg history --json` - which, like `watch` and `chats`, emits one message object per
-/// line rather than a single document.
 fn reconcile_history(stdout: &str, rendered: &str) -> Option<SentIds> {
     let rows: Vec<Value> = stdout
         .lines()
@@ -1464,33 +1394,20 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    /// Captured from `imsg status --json` on a bglab-mac bridge that was connected and
-    /// sending polls (imsg 0.13.4, bridge_version 2). Health classification is parsed
-    /// from this rather than from hand-written JSON: the imagined schema this parser
-    /// used to look for was how a fully-ready bridge shipped as permanently Degraded.
     const REAL_STATUS: &str = include_str!("../../tests/fixtures/imsg-status-0.13.4.json");
 
-    /// Shapes captured from the same bridge: `imsg chats --json` emits one chat per
-    /// line, and `imsg poll send --json` answers with the balloon's `messageGuid` and
-    /// no guid for the caption it sends afterward. Handles here are examples; the keys
-    /// and framing are the binary's.
     const REAL_CHATS: &str = include_str!("../../tests/fixtures/imsg-chats-0.13.4.jsonl");
     const REAL_POLL_SEND: &str = include_str!("../../tests/fixtures/imsg-poll-send-0.13.4.json");
     const REAL_HISTORY: &str = include_str!("../../tests/fixtures/imsg-history-0.13.4.jsonl");
     const REAL_POLL_VOTE: &str =
         include_str!("../../tests/fixtures/imsg-watch-poll-vote-0.13.4.jsonl");
 
-    /// The real payload with one field edited, so a not-ready case still differs from
-    /// the real binary's output only in the way the scenario claims it does.
     fn status_with(mutate: impl FnOnce(&mut serde_json::Map<String, Value>)) -> String {
         let mut value: Value = serde_json::from_str(REAL_STATUS).expect("fixture is valid JSON");
         mutate(value.as_object_mut().expect("fixture is a JSON object"));
         value.to_string()
     }
 
-    /// The captured history preserves the uppercase project key that was actually sent.
-    /// Tests using the lowercase canonical message must mock the history produced by that
-    /// send, because production reconciliation deliberately matches rendered text exactly.
     fn canonical_message_history() -> String {
         REAL_HISTORY.replacen("[CAIRN-3373", "[cairn-3373", 1)
     }
@@ -1619,9 +1536,6 @@ mod tests {
         );
     }
 
-    /// The numbered floor is the operator's whole affordance for answering by
-    /// number, and the reply parser resolves a number back to an option by
-    /// position, so the ordinals have to survive rendering.
     #[test]
     fn channel_text_keeps_ordered_list_numbering_and_nests_under_a_bullet_list() {
         assert_eq!(
@@ -1746,7 +1660,6 @@ mod tests {
         let calls = fake.calls.lock().unwrap();
         assert_eq!(calls[1][0], "send");
         assert_eq!(calls[2][0], "chats");
-        // `history` takes a chat rowid; the handle `send` accepts is rejected here.
         assert_eq!(&calls[3][..4], &["history", "--json", "--chat-id", "2"]);
     }
 
@@ -1780,8 +1693,6 @@ mod tests {
             .any(|pair| { pair == ["--text", "Bold and inline_code\n\n- cairn://p/cairn/3550"] }));
     }
 
-    /// A reply goes through the bridge with `--reply-to`, even for plain text,
-    /// and the provider says it replies natively only while the bridge is ready.
     #[tokio::test]
     async fn a_reply_rides_send_rich_with_its_original_guid() {
         let fake = Arc::new(FakeExecutor::new([
@@ -1890,15 +1801,12 @@ mod tests {
             *text = "Which `path`?".into();
         }
         let ids = provider.send(&markdown_message).await.unwrap();
-        // imsg sends the caption itself and reports only the balloon's guid, so the ask
-        // binds to the poll a vote actually arrives against.
         assert_eq!(ids.primary_guid, "3892DF46-42FE-41FB-960B-292F16EF7FB0");
         assert_eq!(ids.caption_guid.as_deref(), Some("caption-guid"));
         let calls = fake.calls.lock().unwrap();
         assert_eq!(calls[1][0], "chats");
         assert_eq!(&calls[2][..2], &["poll", "send"]);
         assert!(calls[2].contains(&"--json".to_string()));
-        // `poll send` addresses a chat guid; the bare handle `send` takes is rejected.
         assert!(calls[2]
             .windows(2)
             .any(|pair| pair == ["--chat", "any;-;+15551234567"]));
@@ -1946,9 +1854,6 @@ mod tests {
             ]));
     }
 
-    /// A handle imsg has no chat for has nothing to hold a balloon, so the first ask to
-    /// a new recipient takes the text floor - and that send is what creates the chat,
-    /// which is why the guid is still recoverable afterward.
     #[tokio::test]
     async fn a_chat_that_does_not_exist_yet_takes_the_text_floor() {
         let fake = Arc::new(FakeExecutor::new([
@@ -1981,8 +1886,6 @@ mod tests {
         assert_eq!(find_chat(REAL_CHATS, "+15557654321"), None);
     }
 
-    /// A vote event names its own option; the poll that would have populated the option
-    /// map was sent by Cairn and never comes back through the watch stream.
     #[test]
     fn a_real_poll_vote_resolves_to_the_option_label_not_its_uuid() {
         let provider = IMessageProvider::new(
@@ -2009,8 +1912,6 @@ mod tests {
         assert!(changes[0].selected);
     }
 
-    /// Messages renders a poll balloon only with at least two options, so a one-option
-    /// ask has to reach the operator as text instead of failing the delivery.
     #[tokio::test]
     async fn single_option_ask_takes_the_text_floor_a_poll_cannot_hold() {
         let floor = r#"{"guid":"m1","chat_id":2,"is_from_me":true,"text":"[cairn-3373 · builder]\n\nWhich path?\n\n1. New\n\nReply to this message with a number or your answer."}"#;

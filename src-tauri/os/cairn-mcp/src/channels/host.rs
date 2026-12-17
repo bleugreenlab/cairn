@@ -1,5 +1,3 @@
-//! Provider supervision, operator entry points, and channel status projection.
-
 use super::{discord_surfaces, imessage, router, state_card};
 use cairn_channels::{
     address, discord, telegram, ChannelHealth, ChannelLiveness, ChannelProvider, OperatorPresence,
@@ -50,8 +48,6 @@ struct SessionContinuity {
     running_since: Option<Instant>,
 }
 
-/// How far back a pin failure still describes the bridge. Pinning is attempted
-/// once per card, so an unrecovered failure has to age out on its own.
 const PIN_FAILURE_WINDOW: i64 = 7 * 24 * 60 * 60;
 
 fn discord_pin_degradation(failure: &state_card::PinFailure) -> String {
@@ -159,9 +155,7 @@ pub async fn configured_conversations_json(
         .expect("conversation rows serialize")
 }
 
-/// The verified desktop operator reading a resource under `cairn://channels`.
-/// Callers must already have checked the desktop operator credential: this is
-/// the one door that reads the channels tree as the operator.
+// WHY: callers have already verified the desktop operator credential.
 pub async fn read_as_operator(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     target: &str,
@@ -169,8 +163,7 @@ pub async fn read_as_operator(
     orch.resources().operator_read(orch, target).await
 }
 
-/// The verified desktop operator writing under `cairn://channels` (the purpose
-/// patch). Callers must already have checked the desktop operator credential.
+// WHY: callers have already verified the desktop operator credential.
 pub async fn write_as_operator(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     target: &str,
@@ -185,8 +178,7 @@ pub async fn write_as_operator(
         .await
 }
 
-/// The operator's `agent_text` toggle on one binding. Callers must already have
-/// established operator authority; see `resources::channels::set_agent_text`.
+// WHY: callers have already established operator authority.
 pub async fn set_conversation_agent_text(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     conversation: &str,
@@ -252,8 +244,7 @@ async fn supervise_discord(orch: cairn_core::internal::orchestrator::Orchestrato
             }
             continue;
         }
-        // The provider builds its client on the shared TLS config; wait for
-        // the boot-time root load here rather than inside the constructor.
+        // WHY: await the boot-time TLS root load before the provider builds its client.
         cairn_tls::ready().await;
         let provider = discord::DiscordProvider::new(
             token.unwrap().unwrap().expose().to_string(),
@@ -370,21 +361,8 @@ pub struct ChannelRuntimeStatus {
     pub last_send_error: Option<String>,
     pub pending_count: i64,
     pub failed_count: i64,
-    /// Asks this provider is deliberately NOT carrying, because a live agent
-    /// watcher already holds them (CAIRN-4732). What makes "the channel went
-    /// quiet because the parents are handling it" legible as something other
-    /// than "the channel is broken".
     pub held_by_agent_count: i64,
-    /// How long the longest-held of those has been sat on, in seconds.
-    ///
-    /// The count alone cannot tell a parent that is busy from one that is
-    /// wedged, and liveness-only routing has no answer for the second. This is
-    /// the reading an escalation bound would eventually be chosen from, which is
-    /// why it ships before any bound does.
     pub oldest_held_ask_age_seconds: Option<i64>,
-    /// One entry per ambient conversation of this provider: whether any route
-    /// acts on its unaddressed messages. An ambient channel whose messages
-    /// nothing consumes is still logged, and this is what says so.
     pub ambient: Vec<AmbientConversationStatus>,
 }
 
@@ -393,8 +371,6 @@ pub struct ChannelRuntimeStatus {
 pub struct AmbientConversationStatus {
     pub project: String,
     pub conversation: String,
-    /// The enabled routes whose triggers take this conversation's unaddressed
-    /// messages, by id.
     pub consuming_routes: Vec<String>,
     pub detail: Option<String>,
 }
@@ -552,7 +528,6 @@ fn feed_state(liveness: Option<ChannelLiveness>, now: i64) -> &'static str {
     }
 }
 
-/// Starts the configured external channel service on runner hosts.
 pub fn spawn_configured(orch: cairn_core::internal::orchestrator::Orchestrator) {
     cairn_core::routes::spawn_attention_minter(orch.clone());
     cairn_core::routes::feedback::spawn(orch.clone());
@@ -656,8 +631,8 @@ async fn spawn_imessage(
                 heartbeat_timeout_ms: 5 * 60 * 1000,
                 reclaim_grace_ms: 60 * 1000,
             },
-            // Its `imsg` helpers run unconfined (`ResidentLaunch::command`):
-            // they need the Messages account and its TCC grants.
+            // WHY: imsg needs the Messages account and its TCC grants, so its helpers run
+            // unconfined.
             false,
         )
         .await
@@ -815,8 +790,7 @@ async fn supervise_telegram(orch: cairn_core::internal::orchestrator::Orchestrat
             .chat_id
             .parse::<i64>()
             .expect("validated Telegram chat ID");
-        // The provider builds its client on the shared TLS config; wait for
-        // the boot-time root load here rather than inside the constructor.
+        // WHY: await the boot-time TLS root load before the provider builds its client.
         cairn_tls::ready().await;
         let provider = telegram::TelegramProvider::new(
             token.unwrap().unwrap().expose().to_string(),

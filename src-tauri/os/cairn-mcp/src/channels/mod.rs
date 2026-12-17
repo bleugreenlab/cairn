@@ -1,10 +1,3 @@
-//! Channel runtime above the engine: provider supervision, the router, the
-//! Discord surface reconciler, the iMessage provider, and state cards.
-//!
-//! The engine owns what these read and write in `cairn_core::channels`: the
-//! ledger, bindings, submission queue, admission and presence state, and the
-//! router wakes.
-
 pub mod discord_surfaces;
 mod host;
 pub mod imessage;
