@@ -86,7 +86,7 @@ impl Delivery {
     pub(crate) async fn notify(self, orch: &Orchestrator) {
         if let Some((execution_id, approved)) = &self.verdict {
             if let Ok(db) =
-                crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await
+                cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await
             {
                 crate::orchestrator::merge_queue::repair::on_review_verdict(
                     orch,

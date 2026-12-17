@@ -1312,7 +1312,7 @@ mod tests {
             return;
         }
 
-        let jj_binary_path = crate::jj::tests::jj_bin().and_then(|jj| {
+        let jj_binary_path = cairn_core_base::jj::tests::jj_bin().and_then(|jj| {
             if Path::new(&jj).is_absolute() {
                 Some(jj)
             } else {
@@ -1356,7 +1356,7 @@ mod tests {
         assert!(committed.lines().any(|path| path == ".cairn/config.yaml"));
         assert_eq!(git_stdout(repo.path(), &["status", "--porcelain"]), "");
         if jj_binary_path.is_some() {
-            let store_dir = crate::jj::project_store_dir(config_dir.path(), repo.path());
+            let store_dir = cairn_core_base::jj::project_store_dir(config_dir.path(), repo.path());
             let head = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
             assert_eq!(
                 cairn_vcs::resolve_coordinate(&store_dir, "main")

@@ -249,14 +249,16 @@ impl Supervisor {
         orch: &Orchestrator,
         project: &Project,
     ) -> Result<MergeQueueSettings, String> {
-        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store =
+            cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
         let branch = project.default_branch.clone();
-        let tip =
-            tokio::task::spawn_blocking(move || crate::jj::bookmark_commit(&jj, &store, &branch))
-                .await
-                .map_err(|error| format!("read the default bookmark: {error}"))?
-                .ok_or_else(|| format!("the store has no `{}` bookmark", project.default_branch))?;
+        let tip = tokio::task::spawn_blocking(move || {
+            cairn_core_base::jj::bookmark_commit(&jj, &store, &branch)
+        })
+        .await
+        .map_err(|error| format!("read the default bookmark: {error}"))?
+        .ok_or_else(|| format!("the store has no `{}` bookmark", project.default_branch))?;
         if let Some((cached, settings)) = self.tips.get(&project.id) {
             if *cached == tip {
                 return settings.clone();

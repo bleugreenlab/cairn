@@ -43,9 +43,9 @@ impl PoolHost for CorePoolHost {
     fn server_exited(&self, server_id: &str, reaped: bool) {
         let db = self.orch.db.local.clone();
         let server_id = server_id.to_string();
-        let closed = crate::storage::run_db_blocking(move || async move {
+        let closed = cairn_core_base::storage::run_db_blocking(move || async move {
             let gone = reaped
-                || crate::storage::pool_server(&db, &server_id)
+                || cairn_core_base::storage::pool_server(&db, &server_id)
                     .await
                     .map_err(|error| error.to_string())?
                     .and_then(|row| Some((row.pid?, row.start_token?)))
@@ -53,9 +53,13 @@ impl PoolHost for CorePoolHost {
                         cairn_common::process_identity::process_presence(pid, &token).is_gone()
                     });
             if gone {
-                crate::storage::close_pool_server(&db, &server_id, chrono::Utc::now().timestamp())
-                    .await
-                    .map_err(|error| error.to_string())?;
+                cairn_core_base::storage::close_pool_server(
+                    &db,
+                    &server_id,
+                    chrono::Utc::now().timestamp(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
             }
             Ok::<_, String>(gone)
         });
@@ -68,7 +72,7 @@ impl PoolHost for CorePoolHost {
         }
         crate::execution::jobs::promote_private_lane(
             &self.orch,
-            crate::storage::CODEX_POOL_SERVER_LANE,
+            cairn_core_base::storage::CODEX_POOL_SERVER_LANE,
         );
     }
     /// A call on a lost server fails closed, as it always has, so a parked

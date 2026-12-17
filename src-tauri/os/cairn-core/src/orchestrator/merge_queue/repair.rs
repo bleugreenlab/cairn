@@ -314,7 +314,7 @@ async fn notify_filer(
                         return Ok(());
                     }
                     drop(rows);
-                    crate::issues::comments::insert_conn(
+                    cairn_core_base::issues::comments::insert_conn(
                         conn,
                         &key,
                         &issue_id,

@@ -1294,9 +1294,9 @@ pub async fn publication_authority_in(
 /// the repair's own execution. One predicate for every commit path, the
 /// commit gate, the seal, run publication and the base-advance preparer.
 pub(crate) async fn merge_queue_hold(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
-) -> crate::storage::DbResult<Option<(String, String)>> {
+) -> cairn_core_base::storage::DbResult<Option<(String, String)>> {
     db.query_opt(
         "SELECT q.id, q.state FROM jobs j
            JOIN merge_queue_entries q ON q.issue_id = j.issue_id

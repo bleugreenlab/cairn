@@ -311,7 +311,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = lost_key_store(home.path());
         let db = Arc::new(
-            crate::storage::LocalDb::open_migrated_for_test(home.path().join("slots.db"))
+            cairn_core_base::storage::LocalDb::open_migrated_for_test(home.path().join("slots.db"))
                 .await
                 .unwrap(),
         );

@@ -34,7 +34,7 @@ fn absent() -> String {
 fn advance_main(fx: &MergeFixture, config: &str) -> String {
     let next = head_on(fx, &base(fx), &[(".cairn/config.yaml", config)]);
     git(fx._proj.path(), &["update-ref", "refs/heads/main", &next]);
-    cairn_core::internal::jj::ensure_project_store(&fx.jj, &fx.store, fx._proj.path()).unwrap();
+    cairn_core_base::jj::ensure_project_store(&fx.jj, &fx.store, fx._proj.path()).unwrap();
     assert_eq!(base(fx), next, "the store follows main");
     next
 }

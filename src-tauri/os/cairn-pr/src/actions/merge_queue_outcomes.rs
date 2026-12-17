@@ -149,7 +149,7 @@ mod tests {
     use super::*;
     use crate::actions::test_support::{migrated_db, test_orchestrator};
     use cairn_core::internal::orchestrator::merge_queue::ports::EjectionKind;
-    use cairn_core::internal::services::testing::MockGitClient;
+    use cairn_core_base::services::testing::MockGitClient;
     use cairn_db::storage::merge_queue::{self as queue, CheckIn, NewEntry};
     use cairn_db::storage::merge_queue_fixes::{self as fixes, NewFix};
 

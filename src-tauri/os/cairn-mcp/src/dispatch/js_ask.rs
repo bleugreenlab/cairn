@@ -466,15 +466,11 @@ pub(super) async fn ask(
 ) -> Result<crate::js_cell::BindingResult, String> {
     let request = parse(args)?;
     let checked = admit_js_child(orch, parent).await?;
-    let run = match cairn_core::internal::callback::run_context::lookup_run_routed(
-        &orch.db,
-        checked.request(),
-    )
-    .await
-    {
-        Ok((run, _)) if !run.job_id.is_empty() => run,
-        _ => return Err(format!("{NEEDS_RUN}.")),
-    };
+    let run =
+        match cairn_core_base::run_context::lookup_run_routed(&orch.db, checked.request()).await {
+            Ok((run, _)) if !run.job_id.is_empty() => run,
+            _ => return Err(format!("{NEEDS_RUN}.")),
+        };
     let choice = cell.choice(
         orch,
         &run.project_id,

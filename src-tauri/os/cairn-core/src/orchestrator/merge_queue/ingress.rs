@@ -92,7 +92,7 @@ async fn store_dir(
         .await
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .ok_or_else(|| format!("project {project_id} does not exist"))?;
-    Ok(crate::jj::project_store_dir(
+    Ok(cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         Path::new(&repo_path),
     ))
@@ -306,7 +306,7 @@ pub async fn withdraw_issue(
     which: EntryMatch<'_>,
     reason: WithdrawReason,
 ) -> Result<Option<Withdrawal>, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let entry = store::active_entry_for_issue(&db, issue_id)

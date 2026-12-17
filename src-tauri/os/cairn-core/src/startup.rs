@@ -303,7 +303,7 @@ async fn remote_objects_stranded(local: &LocalDb) -> Option<i64> {
 
 /// Opens bucket storage before the hosts start archival maintenance.
 pub async fn install_bucket_store(
-    local: &LocalDb,
+    local: &Arc<LocalDb>,
     config_dir: &Path,
     storage: &Result<StorageSettings, String>,
 ) -> Option<Arc<crate::buckets::BucketBlobStore>> {

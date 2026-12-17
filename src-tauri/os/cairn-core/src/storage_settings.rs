@@ -13,7 +13,7 @@ use cairn_common::identity::{
 use cairn_common::operator_act::OperatorActType;
 use cairn_db::turso::params;
 
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// Which half of `storage:` a save wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,9 +129,11 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
                     ],
                 )
                 .await?;
-            crate::storage::next_i64(&mut rows, 0)
+            cairn_core_base::storage::next_i64(&mut rows, 0)
                 .await?
-                .ok_or_else(|| crate::storage::DbError::Row("no journal row was returned".into()))
+                .ok_or_else(|| {
+                    cairn_core_base::storage::DbError::Row("no journal row was returned".into())
+                })
         })
     })
     .await
@@ -279,7 +281,7 @@ mod tests {
                  FROM storage_settings_events WHERE id = ?1",
                 params![id],
                 |row| {
-                    use crate::storage::RowExt;
+                    use cairn_core_base::storage::RowExt;
                     Ok((
                         row.opt_text(0)?,
                         row.opt_text(1)?,

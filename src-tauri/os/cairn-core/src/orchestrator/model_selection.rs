@@ -1008,7 +1008,7 @@ impl Orchestrator {
         let dbs = self.db.clone();
         let job_id = job_id.to_string();
         let row = run_db_blocking(move || async move {
-            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.query_opt(
@@ -1017,7 +1017,7 @@ impl Orchestrator {
                   WHERE j.id = ?1",
                 (job_id.clone(),),
                 |row| {
-                    use crate::storage::RowExt;
+                    use cairn_core_base::storage::RowExt;
                     Ok((row.opt_text(0)?, row.opt_text(1)?))
                 },
             )

@@ -2189,7 +2189,7 @@ pub(crate) async fn review_artifact_ref(
 /// `artifact:{version}:{updated_at}` fingerprint arm 2 gives it. `None` when
 /// no gate is parked.
 async fn parked_gate_ref(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     project_key: &str,
     number: i32,
     job_id: &str,
@@ -2200,7 +2200,7 @@ async fn parked_gate_ref(
 /// The artifact `sql` selects for `job_id` (`?1`), in
 /// [`review_artifact_ref_select`]'s columns, resolved to its node-artifact URI.
 async fn artifact_ref(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     project_key: &str,
     number: i32,
     job_id: &str,
