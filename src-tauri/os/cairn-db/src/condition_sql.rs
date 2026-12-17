@@ -1,22 +1,3 @@
-//! The SQL predicates that decide whether a condition evaluation still matters.
-//!
-//! Several projections must agree on when a blocked condition is waiting on
-//! someone: the execution status, the issue's `needs_approval` attention, the
-//! attention item's blocked owner, and the guard on recording a new evaluation.
-//! They live in different crates, so the predicates are macros that expand to
-//! string literals, usable inside `concat!` to build `&'static str` queries.
-//!
-//! The same holds for gated executions: the gate sweep and the gate census must
-//! agree on which held executions are still waiting to start, so that
-//! predicate lives here too.
-
-/// True when issue `resolved_issue` is resolved: merged, closed or done. This is the
-/// ONE definition of the issue half of execution liveness. [`live_execution_sql!`]
-/// (and so the gate sweep's [`awaiting_release_sql!`]) excludes an execution on
-/// such an issue, and filing an execution refuses such an issue, so release and
-/// filing cannot disagree about which issues take no new work. It reads the
-/// resolution timestamps, not `status`. Expects an `issues` row aliased
-/// `resolved_issue`.
 #[macro_export]
 macro_rules! resolved_issue_sql {
     () => {
@@ -24,10 +5,6 @@ macro_rules! resolved_issue_sql {
     };
 }
 
-/// The issue statuses a resolution writes, as an SQL list body: the ONE
-/// spelling of "resolved" for queries that read `issues.status` rather than the
-/// timestamps [`resolved_issue_sql!`] reads. Use inside `concat!`, e.g.
-/// `concat!("i.status NOT IN (", resolved_issue_statuses_sql!(), ")")`.
 #[macro_export]
 macro_rules! resolved_issue_statuses_sql {
     () => {
@@ -35,14 +12,6 @@ macro_rules! resolved_issue_statuses_sql {
     };
 }
 
-/// True when job `j` is a sub-agent task: a job whose node a delegation
-/// materialized (`delegated_packets.materialized_node_ids`) or whose result a
-/// packet awaits. A task's outcome is delivered to its parent as the task's
-/// result, and the parent answers it, so a task's failure is never by itself
-/// its execution's or its issue's failure: the parent's own outcome decides
-/// those. The execution status projection and the issue failure briefing both
-/// read this, so the failure they report is the same job. Expects a `jobs` row
-/// aliased `j`.
 #[macro_export]
 macro_rules! delegated_task_job_sql {
     () => {
@@ -50,9 +19,6 @@ macro_rules! delegated_task_job_sql {
     };
 }
 
-/// True when execution `e` can still act: neither superseded nor withdrawn,
-/// and its issue (if any) not resolved ([`resolved_issue_sql!`]). Expects an
-/// `executions` row aliased `e`.
 #[macro_export]
 macro_rules! live_execution_sql {
     () => {
@@ -64,12 +30,8 @@ macro_rules! live_execution_sql {
     };
 }
 
-/// True when execution `e` is in a status an execution runs in: `running` or
-/// `paused`. Only such an execution can join the run queue's list, so the
-/// queue's facts read is bounded by it beside the list's own rows. It is
-/// spelled exactly as the partial `idx_executions_live`'s predicate, which is
-/// what lets Turso substitute that index. Expects an `executions` row aliased
-/// `e`.
+// WHY: spelled exactly as idx_executions_live's predicate, which lets Turso
+// substitute that partial index.
 #[macro_export]
 macro_rules! runnable_execution_status_sql {
     () => {
@@ -77,9 +39,6 @@ macro_rules! runnable_execution_status_sql {
     };
 }
 
-/// True when execution `e` was filed with `after:` gates and has not been
-/// released. On its own this does NOT mean the execution will start: see
-/// [`awaiting_release_sql!`]. Expects an `executions` row aliased `e`.
 #[macro_export]
 macro_rules! gated_unreleased_sql {
     () => {
@@ -87,12 +46,6 @@ macro_rules! gated_unreleased_sql {
     };
 }
 
-/// True when execution `e` is waiting to start: gated, unreleased, and still
-/// live. This is the ONE definition of "held" — the gate sweep releases exactly
-/// these, and the gate census lists exactly these as held. A gated, unreleased
-/// execution that fails it (superseded, or its issue resolved) can never start,
-/// and every surface says so instead of calling it waiting. Expects an
-/// `executions` row aliased `e`.
 #[macro_export]
 macro_rules! awaiting_release_sql {
     () => {
@@ -104,19 +57,9 @@ macro_rules! awaiting_release_sql {
     };
 }
 
-/// The executions that have gate rows, as the row source of a statement that
-/// LISTS gated or held executions. [`gated_unreleased_sql!`] implies it (and so
-/// [`awaiting_release_sql!`] does), so ANDing it changes no result; it lets
-/// the planner walk `execution_gates` and seek each execution through
-/// `idx_executions_hold_facts` instead of scanning `executions`, whose every
-/// row read costs that row's snapshot (cairn/5894). The list is deduplicated,
-/// so an execution with several gates comes back once.
-///
-/// Only as a top-level WHERE conjunct: under OR, CASE or NOT, Turso rebuilds or
-/// probes the list per row (cairn/5332), which is why the predicates keep their
-/// EXISTS. Name no `INDEXED BY` on `e` beside it: the pinned Turso serves a
-/// forced index only through an equality, so the hint turns each seek into a
-/// scan of the whole index. Expects an `executions` row aliased `e`.
+// WHY: Turso probes a list under OR, CASE or NOT per row and serves a forced
+// index only through equality, so this stays a top-level WHERE conjunct and
+// names no INDEXED BY.
 #[macro_export]
 macro_rules! gated_execution_source_sql {
     () => {
@@ -124,12 +67,6 @@ macro_rules! gated_execution_source_sql {
     };
 }
 
-/// The executions with an UNSATISFIED gate row: [`gated_execution_source_sql!`]
-/// narrowed to the rows `idx_execution_gates_unsatisfied` holds, which grow
-/// with live work rather than with history. A source only for a statement
-/// whose predicate requires an unsatisfied authored gate; an execution whose gates are all satisfied
-/// but which is still unreleased is still held, and this would miss it. The
-/// same placement rules apply. Expects an `executions` row aliased `e`.
 #[macro_export]
 macro_rules! unsatisfied_gate_source_sql {
     () => {
@@ -137,11 +74,6 @@ macro_rules! unsatisfied_gate_source_sql {
     };
 }
 
-/// True when prompt `p` is an open question on its job `j`'s current turn:
-/// unanswered, unwithdrawn, on a live job, on a turn that was not cancelled.
-/// Expects `prompts p`, `jobs j` (resolved as `COALESCE(p.job_id, r.job_id)`)
-/// and `turns pt` (the prompt's turn, LEFT JOINed). The notification center
-/// lists exactly these as questions.
 #[macro_export]
 macro_rules! open_prompt_sql {
     () => {
@@ -149,19 +81,6 @@ macro_rules! open_prompt_sql {
     };
 }
 
-/// True when question `p` waits on the operator: unanswered and unwithdrawn,
-/// and either asked non-blocking (`p.background = 1`) by a job that is still
-/// live, or a blocking question holding its job ([`open_prompt_sql!`]).
-///
-/// The two predicates answer different questions and must not be merged.
-/// [`open_prompt_sql!`] is "this question holds its job":
-/// [`job_awaits_operator_sql!`] count on it, and a non-blocking asker is not
-/// held, since its turn moves on by design. This one is "the operator owes
-/// this question an answer", for the surfaces that list questions to the
-/// operator: the notification center, a questions listing's open state, the
-/// thread seed and the children census. An MCP tool's input request (owned by
-/// its durable wait, `mcp_wait_id`) is the wait's to surface, not this one's.
-/// Expects `prompts p`, `jobs j` and `turns pt` as [`open_prompt_sql!`] does.
 #[macro_export]
 macro_rules! pending_question_sql {
     () => {
@@ -173,15 +92,9 @@ macro_rules! pending_question_sql {
     };
 }
 
-/// True when permission request `pr` owns a turn wait, regardless of status.
-/// Independent queue cards ask the operator without suspending the caller.
-/// Legacy tool inputs need not be JSON.
-///
-/// The permission predicates compare JSON values with `=` and fold the
-/// conjunction's NULL (a missing key) to false with `COALESCE`, rather than
-/// comparing null-safely with `IS`: a NULL then has one spelled-out meaning,
-/// and the predicate never rests on how the engine plans a null-safe
-/// comparison. `condition_sql::tests` holds the truth table.
+// WHY: the permission predicates compare with = and fold a missing key's NULL
+// to false with COALESCE rather than IS, so they never rest on how the engine
+// plans a null-safe comparison.
 #[macro_export]
 macro_rules! permission_owns_wait_sql {
     () => {
@@ -191,9 +104,6 @@ macro_rules! permission_owns_wait_sql {
     };
 }
 
-/// Whether `pr` is an agent's fenced run batch, not a terminal permission
-/// or a provider-native prompt. Legacy tool inputs can be non-JSON. A batch
-/// without an `origin` is not a terminal's.
 #[macro_export]
 macro_rules! batch_fence_permission_sql {
     () => {
@@ -206,8 +116,6 @@ macro_rules! batch_fence_permission_sql {
     };
 }
 
-/// Whether `pr` is an authority card whose answer continues its caller: every
-/// authority card but an independent queue-move ask.
 #[macro_export]
 macro_rules! resuming_authority_permission_sql {
     () => {
@@ -218,9 +126,6 @@ macro_rules! resuming_authority_permission_sql {
     };
 }
 
-/// An answered permission and its unstarted response turn, before the
-/// permission's kind is narrowed. Aliases: `pr` for the permission and `t` for
-/// the response turn.
 #[macro_export]
 macro_rules! answered_permission_successor_sql {
     () => {
@@ -230,8 +135,6 @@ macro_rules! answered_permission_successor_sql {
     };
 }
 
-/// An answered batch permission still owns its unstarted response turn.
-/// Aliases: `pr` for the permission and `t` for the response turn.
 #[macro_export]
 macro_rules! batch_permission_owns_successor_sql {
     () => {
@@ -242,13 +145,6 @@ macro_rules! batch_permission_owns_successor_sql {
     };
 }
 
-/// An answered batch or authority permission still owns its unstarted
-/// response turn: boot keeps that turn for the answer's recovery rather than
-/// sweeping it as orphaned, and answers the call through it. An authority
-/// card owns only the turn its own answer minted or joined
-/// (`successor_turn_id`), never one a later call of the same turn minted
-/// after this card was answered inline.
-/// Aliases: `pr` for the permission and `t` for the response turn.
 #[macro_export]
 macro_rules! permission_owns_successor_sql {
     () => {
@@ -263,12 +159,6 @@ macro_rules! permission_owns_successor_sql {
     };
 }
 
-/// True when wait `w` is a parked resume gate: a producer's `write` of a
-/// `context-self` artifact under confirmPolicy `user`, still waiting on its gate
-/// owner's answer. The chain a confirmation targets reads it directly, and the
-/// pending-approval census and the issue's `needs_approval` attention reach it
-/// through [`pending_approval_artifact_sql!`]. Expects an `agent_waits` row
-/// aliased `w`.
 #[macro_export]
 macro_rules! pending_artifact_gate_sql {
     () => {
@@ -276,16 +166,6 @@ macro_rules! pending_artifact_gate_sql {
     };
 }
 
-/// True when job `j` has stopped on its own resume gate and is waiting on its
-/// gate owner rather than working: its current turn yielded for a host wait,
-/// that turn parked a resume gate ([`pending_artifact_gate_sql!`]) whose
-/// version is stored and unconfirmed, and the gate is the only wait the job
-/// holds. A wait pending or resolving beside it (a parallel `run` or
-/// `waitFor` call) is work still in flight, and a gate whose version was never
-/// stored (a crash between the wait and the store) waits on nothing a gate
-/// owner could review. The review evaluator reads such a job as rested, and
-/// its startup re-arm finds it here. A provider-limit hold yields with another
-/// reason and never matches. Expects a `jobs` row aliased `j`.
 #[macro_export]
 macro_rules! parked_on_resume_gate_sql {
     () => {
@@ -308,24 +188,8 @@ macro_rules! parked_on_resume_gate_sql {
     };
 }
 
-/// True when artifact `a` is job `j`'s gated artifact waiting on its approver:
-/// `j` is top-level and has not ended, owns no pull request (a PR's lifecycle
-/// is its own approval), and `a` is the unconfirmed newest version of its chain,
-/// a terminal chain (`resumes_producer = 0`) or a resume gate whose parked wait
-/// ([`pending_artifact_gate_sql!`]) still names that version. A legacy chain
-/// with a NULL `output_name` is compared among its own versions by the `u`
-/// probe, because `NULL = NULL` is never true.
-///
-/// The pending-approval census (`cairn_core::execution::approvals`), the
-/// issue's `needs_approval` attention and the attention wake's detail URI all
-/// read this one rule, so an issue needs approval exactly when the approvals
-/// list shows one. Whether the issue is resolved stays outside it: the status
-/// projection writes `issues.status`, so it must not read it, and a resolved
-/// issue's progress outranks its attention anyway.
-///
-/// Expects `jobs` aliased `j` and `artifacts` aliased `a`. Every artifact
-/// column it takes is in `idx_artifacts_awaiting_confirmation`, so a reader
-/// that seeks `a` on `job_id` never reads an artifact row.
+// WHY: every artifact column read here is in idx_artifacts_awaiting_confirmation,
+// so a seek on job_id never reads the artifact row.
 #[macro_export]
 macro_rules! pending_approval_artifact_sql {
     () => {
@@ -351,7 +215,6 @@ macro_rules! pending_approval_artifact_sql {
     };
 }
 
-/// True when permission request `pr` is still a card the operator can decide.
 #[macro_export]
 macro_rules! pending_permission_card_sql {
     () => {
@@ -359,7 +222,6 @@ macro_rules! pending_permission_card_sql {
     };
 }
 
-/// True when permission request `pr` still suspends its caller.
 #[macro_export]
 macro_rules! pending_permission_sql {
     () => {
@@ -371,9 +233,6 @@ macro_rules! pending_permission_sql {
     };
 }
 
-/// True when job `j` waits on the operator: an open question on its current
-/// turn ([`open_prompt_sql!`]) or a pending permission request
-/// ([`pending_permission_sql!`]). Expects a `jobs` row aliased `j`.
 #[macro_export]
 macro_rules! job_awaits_operator_sql {
     () => {
@@ -387,9 +246,6 @@ macro_rules! job_awaits_operator_sql {
     };
 }
 
-/// True when job `j` has an active launch or resume hold. Held work is not placeable,
-/// but remains nonterminal, so its execution stays live. Expects a `jobs` row
-/// aliased `j`.
 #[macro_export]
 macro_rules! job_held_sql {
     () => {
@@ -401,9 +257,6 @@ macro_rules! job_held_sql {
     };
 }
 
-/// A live execution held entirely at pending job launch, even after release.
-/// The hold table supplies candidate execution ids; runnable siblings exclude it.
-/// Expects execution alias `e`.
 #[macro_export]
 macro_rules! launch_held_execution_sql {
     () => {
@@ -423,12 +276,6 @@ macro_rules! launch_held_execution_sql {
     };
 }
 
-/// True when hold `supply_hold` is an active launch or resume hold that still
-/// owns job `j`: a launch hold's job is still `pending`, a resume hold's job
-/// still rests on the refused head. A hold whose node moved on (an operator's
-/// start or continue) holds nothing, even before the scheduler retires it.
-/// Expects a `provider_limit_holds` row aliased `supply_hold` and a `jobs`
-/// row aliased `j`.
 #[macro_export]
 macro_rules! supply_hold_owns_job_sql {
     () => {
@@ -436,11 +283,6 @@ macro_rules! supply_hold_owns_job_sql {
     };
 }
 
-/// True when job `j` has not ended: `pending`, `running`, `blocked` or `idle`.
-/// A job that waits on the operator (a question, a permission, a PR or plan
-/// awaiting review) is always one of these, so it is covered; `idle` is
-/// resumable, which is how a long-running coordinator child waits. Expects a
-/// `jobs` row aliased `j`.
 #[macro_export]
 macro_rules! nonterminal_job_sql {
     () => {
@@ -448,11 +290,6 @@ macro_rules! nonterminal_job_sql {
     };
 }
 
-/// True when issue `i` is an OPEN child for listings: unresolved, with a
-/// released live execution and nonterminal job, or an open PR. Includes both
-/// running and waiting work. This is a listing predicate, not queue admission.
-/// The caller adds `i.parent_thread_id = ?`. Expects an `issues` row aliased `i`;
-/// intentionally independent of device scope.
 #[macro_export]
 macro_rules! open_thread_child_sql {
     () => {
@@ -468,9 +305,6 @@ macro_rules! open_thread_child_sql {
     };
 }
 
-/// True when condition row `ce` is blocked and its node has no routed row, so
-/// the condition is still routed nowhere. Expects a `condition_evaluations` row
-/// aliased `ce`.
 #[macro_export]
 macro_rules! still_blocked_condition_sql {
     () => {
@@ -482,8 +316,6 @@ macro_rules! still_blocked_condition_sql {
 mod tests {
     use crate::storage::{LocalDb, RowExt};
 
-    /// The permission predicates as they were spelled with null-safe `IS`,
-    /// whose SQLite answers the `=` and `COALESCE` spellings must keep.
     const OWNS_WAIT_WITH_IS: &str = "(CASE WHEN json_valid(pr.tool_input) THEN NOT (
         json_extract(pr.tool_input, '$.kind') IS 'authority_request' AND
         json_type(pr.tool_input, '$.queue_move_ask') IS 'true') ELSE 1 END)";
@@ -504,7 +336,6 @@ mod tests {
             .unwrap();
         let batch = r#""verb":"run","descriptor":"ls","request":{}"#;
         let authority = r#""kind":"authority_request""#;
-        // (tool_input, owns a wait, is a fenced batch, is a resuming authority card)
         let table = [
             ("not json".to_string(), [1, 0, 0]),
             ("{}".to_string(), [1, 0, 0]),
@@ -569,7 +400,6 @@ mod tests {
         }
     }
 
-    /// A project, a thread `th`, and a parent issue 9 for grandchildren.
     async fn world() -> LocalDb {
         let db = crate::storage::migrated_test_db("open-thread-child.db").await;
         db.execute_script(
@@ -586,7 +416,6 @@ mod tests {
         db
     }
 
-    /// A direct child of `th` with no execution: a backlog child.
     async fn child(db: &LocalDb, number: i32) {
         db.execute_script(format!(
             "INSERT INTO issues(id, project_id, number, title, status, progress, attention,
@@ -598,7 +427,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A started execution on issue `number` whose one job has `status`.
     async fn started(db: &LocalDb, number: i32, lifecycle: &str, status: &str) {
         db.execute_script(format!(
             "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq,
@@ -651,8 +479,6 @@ mod tests {
     async fn a_child_counts_while_it_has_live_work_or_an_open_pr() {
         let db = world().await;
 
-        // Failed at preparation with no PR (cairn/4741's shape): the job
-        // failed and its run ended `job_preparation_failed`.
         child(&db, 1).await;
         started(&db, 1, "canonical", "failed").await;
         db.execute_script(
@@ -663,32 +489,25 @@ mod tests {
         .await
         .unwrap();
 
-        // Failed, but its PR is open.
         child(&db, 2).await;
         started(&db, 2, "canonical", "failed").await;
         pr(&db, 2, "open").await;
 
-        // A PR awaiting review leaves its job blocked.
         child(&db, 3).await;
         started(&db, 3, "canonical", "blocked").await;
         pr(&db, 3, "open").await;
 
-        // A coordinator child waiting idle.
         child(&db, 4).await;
         started(&db, 4, "canonical", "idle").await;
 
-        // Only a superseded execution, its job never ended.
         child(&db, 5).await;
         started(&db, 5, "superseded", "running").await;
 
-        // A withdrawn execution cannot regain liveness through stale job state.
         child(&db, 13).await;
         started(&db, 13, "withdrawn", "running").await;
 
-        // A backlog child.
         child(&db, 6).await;
 
-        // A grandchild: its parent is an issue, not the thread.
         db.execute_script(
             "INSERT INTO issues(id, project_id, number, title, status, progress, attention,
                                 parent_issue_id, created_at, updated_at)
@@ -698,7 +517,6 @@ mod tests {
         .unwrap();
         started(&db, 7, "canonical", "running").await;
 
-        // Merged, and closed, with work still running.
         child(&db, 8).await;
         started(&db, 8, "canonical", "running").await;
         child(&db, 10).await;
@@ -711,12 +529,10 @@ mod tests {
         .await
         .unwrap();
 
-        // A closed PR with failed jobs.
         child(&db, 11).await;
         started(&db, 11, "canonical", "failed").await;
         pr(&db, 11, "closed").await;
 
-        // A held execution (gated, unreleased) is not work under way.
         child(&db, 12).await;
         db.execute_script(
             "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
@@ -729,8 +545,6 @@ mod tests {
 
         assert_eq!(counted(&db).await, vec![2, 3, 4]);
 
-        // A restart makes the failed child count again. It takes the attempt,
-        // superseding the failed execution, as a launch does.
         db.execute_script(
             "UPDATE executions SET lifecycle = 'superseded' WHERE id = 'e1';
              INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)

@@ -1,13 +1,8 @@
-//! Immutable operator source and its exact carrying event boundary.
-//!
-//! Writers call this inside the event transaction. Source snapshots are captured
-//! at trusted ingestion, never reconstructed from a provider's user-shaped frame.
 use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// The visible wake carrier; agent-only attention receipts are not chat hits.
 pub(crate) const VISIBLE_ATTENTION_CARRIER: &str = "attention:briefing";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,8 +62,6 @@ impl OperatorSource {
         Ok(())
     }
 
-    /// The composer attests the meaning of the ranges; this checks their bytes
-    /// against the exact delivered composition, not the rendered Markdown.
     pub fn authored_text(&self, content: &str) -> Result<String, String> {
         self.validate_content(content)?;
         Ok(std::iter::once(self.text.as_str())
@@ -98,7 +91,6 @@ pub struct OperatorDelivery {
     pub created_at: i64,
 }
 
-/// Parse shipment-time authenticated ownership, never display-name attribution.
 pub fn author_principal(provenance: &str) -> Option<cairn_common::identity::PrincipalRef> {
     let value: serde_json::Value = serde_json::from_str(provenance).ok()?;
     if value.get("kind")?.as_str()? != "operator" {
@@ -119,7 +111,6 @@ impl OperatorDelivery {
         author_principal(&self.author_provenance).as_ref() == Some(actor)
     }
 
-    /// Corrupt or unknown provider metadata is absence, never permission to rewind.
     pub fn checkpoint<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
         self.provider_checkpoint
             .as_deref()
@@ -127,9 +118,6 @@ impl OperatorDelivery {
     }
 }
 
-/// Bind typed provider metadata to this exact physical revision. A conflicting
-/// second observation cannot silently replace an already bound checkpoint.
-/// Generic serde keeps the storage crate below the provider implementation.
 pub async fn set_provider_checkpoint_conn<T: Serialize>(
     conn: &TrackedConnection,
     delivery_id: &str,
@@ -172,8 +160,6 @@ fn from_row(row: &crate::turso::Row) -> DbResult<OperatorDelivery> {
     })
 }
 
-/// Load the sparse ledger once per rebuild, not once per event. On a live
-/// drain the carrier's unique key prefix narrows this to its own items.
 pub(crate) async fn search_deliveries(
     db: &LocalDb,
     event_id: Option<&str>,
@@ -223,8 +209,6 @@ pub(crate) async fn search_deliveries(
     .await
 }
 
-/// Match only the physical delivery's own item, with the same byte validation
-/// as ingestion. Other items in a wake never contribute text to the projection.
 pub(crate) fn authored_event_text(
     event: &crate::models::Event,
     job_id: Option<&str>,
@@ -278,9 +262,6 @@ pub(crate) fn authored_event_text(
     (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
-/// Record a complete trusted source at a carrying boundary. Ordering is allocated
-/// under the caller's write transaction, across every session and run of the job.
-/// Replaying the same identity is allowed only for the identical immutable source.
 pub async fn record_conn(conn: &TrackedConnection, delivery: &OperatorDelivery) -> DbResult<()> {
     let mut rows = conn
         .query(
@@ -307,7 +288,8 @@ pub async fn record_conn(conn: &TrackedConnection, delivery: &OperatorDelivery) 
         return Ok(());
     }
     drop(rows);
-    // ORDER BY uses the (job_id, delivery_order) key rather than scanning MAX.
+    // WHY: ORDER BY on (job_id, delivery_order) reads the key; MAX would scan the
+    // job's ledger.
     let mut rows = conn
         .query(
             "SELECT delivery_order FROM operator_deliveries WHERE job_id = ?1
@@ -346,9 +328,6 @@ pub async fn record_conn(conn: &TrackedConnection, delivery: &OperatorDelivery) 
     Ok(())
 }
 
-/// Install the corrected physical revision under the replacement owner's
-/// transaction. The prior source is never overwritten; the operation records
-/// the logical predecessor relationship.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_replacement_conn(
     conn: &TrackedConnection,
@@ -400,7 +379,6 @@ pub async fn record_replacement_conn(
         .ok_or_else(|| DbError::Row("replacement delivery not recorded".into()))
 }
 
-/// Load the exact immutable delivery referenced by a retained replacement draft.
 pub async fn by_id_conn(
     conn: &TrackedConnection,
     delivery_id: &str,
@@ -414,8 +392,6 @@ pub async fn by_id_conn(
     rows.next().await?.map(|row| from_row(&row)).transpose()
 }
 
-/// The newest recorded delivery. Eligibility must also be revalidated under the
-/// replacement transaction's launch authority; this is not an admission token.
 pub async fn latest_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -432,7 +408,6 @@ pub async fn latest_conn(
     rows.next().await?.map(|row| from_row(&row)).transpose()
 }
 
-/// The job's deliveries ordered after `delivery_order`, oldest first.
 pub async fn after_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -463,8 +438,6 @@ pub async fn latest(db: &LocalDb, job_id: &str) -> DbResult<Option<OperatorDeliv
     .await
 }
 
-/// Join only a shipment-era, explicitly operator-authored queue source. An old
-/// queue row or a forged user frame cannot manufacture an editable delivery.
 pub async fn record_queued_event_conn(
     conn: &TrackedConnection,
     queue_id: &str,
@@ -505,11 +478,6 @@ pub async fn record_queued_event_conn(
     record_conn(conn, &delivery).await
 }
 
-/// Record the individual thread inputs a push bundle carried: the operator's,
-/// complete, and a person's nobody verified, incomplete (its row says so; no
-/// principal or source is inferred here). Ordinals
-/// address the original push order, including non-operator items. The delivered
-/// receipt check prevents a superseded generation from acquiring a ledger row.
 pub async fn record_push_event_conn(
     conn: &TrackedConnection,
     push_id: &str,
@@ -571,12 +539,6 @@ pub async fn record_push_event_conn(
     record_thread_source_conn(conn, &delivery).await
 }
 
-/// Record the thread message a launch carried as its own `user` event: a
-/// thread's opening, delivered by a job's first launch rather than a push. The
-/// carrier must be a top-level `user` event on a run of the message's job, with
-/// the push path's authorization: the `messages` row bound to that job. Its
-/// stored content must equal the message's byte for byte, so a launch that
-/// framed the text records nothing and the message stays unedited.
 pub async fn record_thread_event_conn(
     conn: &TrackedConnection,
     message_id: &str,
@@ -625,12 +587,6 @@ pub async fn record_thread_event_conn(
     record_thread_source_conn(conn, &delivery).await
 }
 
-/// Record a thread message's delivery. A thread message is one input, but a
-/// wake whose receipts did not settle can carry it to the agent again; the
-/// first carrier keeps the delivery and a later one with the same job, source
-/// and provenance is a logged no-op. A second carrier of a delivery a
-/// replacement has taken as its target or revision, or any other reuse of the
-/// id, is an error.
 async fn record_thread_source_conn(
     conn: &TrackedConnection,
     delivery: &OperatorDelivery,
@@ -814,8 +770,6 @@ mod tests {
 
     #[tokio::test]
     async fn trusted_sources_order_individual_deliveries_without_backfill() {
-        // Exercise the real migration against only its parent/source tables,
-        // rather than paying for every unrelated application migration.
         let temp = tempfile::tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(temp.path().join("operator-ledger.db"))
             .await
@@ -911,7 +865,6 @@ mod tests {
             changed.source_payload = "{}".into();
             assert!(record_conn(conn, &changed).await.is_err());
 
-            // A thread message a launch carried on its own `user` event.
             let operator = r#"{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}"#;
             for (id, job, content, payload, provenance) in [
                 ("open", "j", "opening", r#"{"text":"opening","generated":"","attachmentUris":[]}"#, operator),
@@ -956,25 +909,20 @@ mod tests {
             assert!(opening.source_queue_id.is_none());
             assert!(author_principal(&opening.author_provenance).is_some());
 
-            // Launch then push: the first carrier keeps the delivery.
             conn.execute("INSERT INTO attention_pushes (id,recipient,content_ref,wake,boundary,key,created_at,delivered_event_id)
                 VALUES ('dup-push','j','ref','passive','event','direct:c2:operator_message:open',1,'bundle2'),
                        ('first-push','j','ref','passive','event','direct:c3:operator_message:pushed',1,'bundle3')", ()).await?;
             record_push_event_conn(conn, "dup-push", "bundle2", 0).await?;
             assert_eq!(by_id_conn(conn, "open").await?.unwrap().event_id, "launch");
-            // Push then launch: likewise.
             record_push_event_conn(conn, "first-push", "bundle3", 0).await?;
             record_thread_event_conn(conn, "pushed", "pushed-launch").await?;
             assert_eq!(by_id_conn(conn, "pushed").await?.unwrap().event_id, "bundle3");
-            // A prompt proven unsent drops its revision-0 row, and redelivery records.
             conn.execute("DELETE FROM operator_deliveries WHERE id = 'pushed' AND current_revision = 0", ()).await?;
             record_thread_event_conn(conn, "pushed", "pushed-launch").await?;
             assert_eq!(by_id_conn(conn, "pushed").await?.unwrap().event_id, "pushed-launch");
-            // A delivery a replacement took as its target is never carried again.
             conn.execute("INSERT INTO message_replacements (id,target_delivery_id) VALUES ('op','open')", ()).await?;
             assert!(record_thread_event_conn(conn, "open", "again").await.is_err());
             assert_eq!(by_id_conn(conn, "open").await?.unwrap().event_id, "launch");
-            // A person nobody verified holds the latest-input position, never an edit.
             record_thread_event_conn(conn, "unv", "unv-ev").await?;
             let quiet = latest_conn(conn, "j").await?.unwrap();
             assert_eq!(quiet.id, "unv");
