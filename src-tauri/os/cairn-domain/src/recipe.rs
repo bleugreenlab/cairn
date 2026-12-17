@@ -6,8 +6,10 @@ pub fn is_recipe_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
+
+pub const RECIPE_ID_SHAPE: &str = "a recipe id is a plain name of ASCII letters, digits, `-` and `_` (the recipe file's name without its extension), never a path or a file name";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -934,6 +936,14 @@ impl RecipeNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipe_ids_are_ascii_words() {
+        assert!(is_recipe_id("plan_build-2"));
+        for id in ["", "réviseur", "日本", "٣", "a/b", "..", "x.yaml"] {
+            assert!(!is_recipe_id(id), "{id:?}");
+        }
+    }
 
     #[test]
     fn decoded_config_respects_node_kind_when_fields_for_other_kinds_are_present() {

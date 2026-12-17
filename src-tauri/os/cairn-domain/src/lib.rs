@@ -25,6 +25,7 @@ mod run;
 mod search;
 mod session;
 mod skill;
+mod slug;
 mod snapshot;
 mod thread;
 mod trigger_event;
@@ -92,13 +93,15 @@ pub use recipe::{
     ContextNodeConfig, Continuity, CreateRecipe, EventFilter, NodeConfig, NodePosition, Recipe,
     RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeTrigger, RecipeVersionInfo,
     ScheduleAt, ScheduleConfig, ScheduleEvery, ScheduleInterval, SchedulePeriod, SchemaConfig,
-    TriggerConfig, TriggerScope, UpdateRecipe,
+    TriggerConfig, TriggerScope, UpdateRecipe, RECIPE_ID_SHAPE,
 };
 pub use recipe::{
     CONTEXT_IN_HANDLE, CONTEXT_OUT_HANDLE, CONTEXT_REF_HANDLE, CONTEXT_SELF_HANDLE, PUBLISH_HANDLE,
 };
 
 pub use recipe_file::{RecipeFile, RecipeFileValidation};
+
+pub use slug::slugify;
 
 pub use artifact::Artifact;
 

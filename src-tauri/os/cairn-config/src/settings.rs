@@ -1954,8 +1954,8 @@ fn trimmed_model(value: Option<String>) -> Option<String> {
 fn validate_default_recipe(settings: &Settings) -> Result<(), String> {
     match settings.default_recipe.as_deref() {
         Some(id) if !cairn_domain::is_recipe_id(id) => Err(format!(
-            "defaultRecipe '{id}' is not a recipe id: a recipe id is a plain name of letters, \
-             digits, `-` and `_` (the recipe file's name without its extension)"
+            "defaultRecipe '{id}' is not a recipe id: {}",
+            cairn_domain::RECIPE_ID_SHAPE
         )),
         _ => Ok(()),
     }
@@ -2778,6 +2778,10 @@ mod tests {
 
         current.default_recipe = Some("recipes/build.yaml".into());
         validate_default_recipe(&current).unwrap_err();
+
+        current.default_recipe = Some("réviseur".into());
+        let refusal = validate_default_recipe(&current).unwrap_err();
+        assert!(refusal.contains("ASCII"), "{refusal}");
     }
 
     #[test]

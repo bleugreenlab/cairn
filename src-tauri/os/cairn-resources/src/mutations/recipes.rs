@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use cairn_uri::{build_project_recipe_uri, build_recipe_uri};
 
 use cairn_core::config::recipes::{self as config_recipes, FileRecipe};
-use cairn_core::config::slugify;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::models::slugify;
 use cairn_core::models::RecipeFile;
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 

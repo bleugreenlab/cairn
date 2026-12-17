@@ -369,10 +369,8 @@ pub fn list_recipes(roots: &LibraryRoots) -> Result<Vec<ConfigResult<FileRecipe>
     Ok(library::active(list_recipe_rows(roots)?))
 }
 
-/// What a recipe id is, for refusals that name the rule.
-const RECIPE_ID_SHAPE: &str = "a recipe id is a plain name of letters, digits, `-` and `_` (the recipe file's name without its extension), never a path or a file name";
-
 pub use crate::models::is_recipe_id;
+use crate::models::RECIPE_ID_SHAPE;
 
 /// The refusal for a string that is not a recipe id, naming the recipe it
 /// most plausibly meant when one resolves (`./deploy` and

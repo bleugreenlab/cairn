@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use cairn_config::library::{LibraryKind, Origin};
 use cairn_core::agents::{agent_to_markdown, parse_agent_markdown, AgentExportData};
-use cairn_core::config::{agents::FileAgent, slugify};
+use cairn_core::config::agents::FileAgent;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_core::models::slugify;
 use cairn_core::models::RecipeFile;
 use cairn_core::skills::{parse_skill_markdown, replace_section_in_prompt, validate_skill_name};
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
@@ -132,7 +133,10 @@ fn validate_id(kind: LibraryKind, id: &str) -> Result<(), String> {
         validate_skill_name(id)?;
     }
     if kind == LibraryKind::Recipe && !cairn_core::config::recipes::is_recipe_id(id) {
-        return Err(format!("Invalid recipe id: {id:?}"));
+        return Err(format!(
+            "Invalid recipe id {id:?}: {}",
+            cairn_core::models::RECIPE_ID_SHAPE
+        ));
     }
     Ok(())
 }

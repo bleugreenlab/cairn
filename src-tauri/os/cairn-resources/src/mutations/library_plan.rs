@@ -440,7 +440,7 @@ async fn plan_other(
         match kind {
             LibraryKind::Response => {
                 content = Some(super::responses::markdown(payload, None)?);
-                cairn_core::config::slugify(
+                cairn_core::models::slugify(
                     super::payload_trimmed_non_empty_str(payload, "name", &[])
                         .ok_or("payload.name is required")?,
                 )

@@ -1,5 +1,6 @@
 use crate::allotment::{parse_allotment, retired_model_key, AllotmentEntry};
 use crate::models::{Fence, LegacyOnEscape, LegacySandbox};
+use cairn_domain::slugify;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,17 +59,6 @@ pub struct ParsedAgent {
     pub seed_budget_tokens: Option<i32>,
     pub seed_eras: Option<i32>,
     pub read_only: bool,
-}
-
-fn slugify(name: &str) -> String {
-    name.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
@@ -338,11 +328,6 @@ This is the agent's system prompt.
         assert_eq!(agent.id, "test-agent");
         assert!(!agent.id_generated);
         assert_eq!(agent.name, "Test Agent");
-    }
-
-    #[test]
-    fn test_slugify() {
-        assert_eq!(slugify("DB Reader!"), "db-reader");
     }
 
     #[test]

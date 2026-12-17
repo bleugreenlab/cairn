@@ -58,7 +58,7 @@ pub(super) async fn create(
 ) -> Result<String, String> {
     let name =
         super::payload_trimmed_non_empty_str(pay, "name", &[]).ok_or("payload.name is required")?;
-    let id = cairn_core::config::slugify(name);
+    let id = cairn_core::models::slugify(name);
     reject(r, &id, p)?;
     let roots = scope_roots(o, p).await?;
     let layer = roots.project_origin().unwrap_or(Origin::Workspace);

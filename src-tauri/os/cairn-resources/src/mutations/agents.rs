@@ -5,9 +5,9 @@ use cairn_uri::{build_agent_uri, build_project_agent_uri};
 
 use cairn_core::agents::{agent_to_markdown, parse_agent_markdown, AgentExportData};
 use cairn_core::config::agents::{self as config_agents, FileAgent};
-use cairn_core::config::slugify;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::models::slugify;
 use cairn_core::models::{Fence, LegacyOnEscape, LegacySandbox};
 
 fn payload_string_array(
@@ -140,9 +140,6 @@ pub(super) async fn apply_agent_create(
     let name = super::payload_trimmed_non_empty_str(payload, "name", &[])
         .ok_or("payload.name is required and must be a non-empty string")?;
     let id = slugify(name);
-    if id.is_empty() {
-        return Err("Could not derive an agent id from payload.name".to_string());
-    }
 
     let roots = super::scope_roots(orch, request, explicit_project).await?;
     let layer = super::write_layer(payload, &roots, explicit_project)?.unwrap_or(Origin::Workspace);

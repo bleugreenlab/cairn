@@ -6,8 +6,8 @@ use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
-use crate::config::{skills as config_skills, slugify, ConfigResult};
-use crate::models::{CreateSkillConfig, SkillConfig, UpdateSkillConfig};
+use crate::config::{skills as config_skills, ConfigResult};
+use crate::models::{slugify, CreateSkillConfig, SkillConfig, UpdateSkillConfig};
 
 use super::config_resource::{self, merge_optional, ConfigResource};
 use super::config_store_write::ProjectWrite;

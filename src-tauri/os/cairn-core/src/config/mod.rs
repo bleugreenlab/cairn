@@ -126,18 +126,6 @@ pub fn ensure_config_dirs(config_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Generate a slug from a name, preserving Unicode letters and digits.
-pub fn slugify(name: &str) -> String {
-    name.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
 /// Get a recipe by ID from files (for use by execution and snapshot builders).
 ///
 /// This loads recipes from YAML files rather than the database, since files

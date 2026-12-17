@@ -3,6 +3,7 @@
 //! This module handles parsing skill markdown files for import/export.
 //! Supports both the Agent Skills spec (agentskills.io) format and legacy Cairn format.
 
+use crate::models::slugify;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -158,18 +159,6 @@ pub struct ParsedSkill {
     pub prompt: String,
     pub allowed_tools: Option<Vec<String>>,
     pub bundles: Vec<String>,
-}
-
-/// Generate a slug from a name (for ID generation)
-fn slugify(name: &str) -> String {
-    name.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 /// Validate a skill name against the Agent Skills spec rules.
@@ -554,9 +543,10 @@ Do something simple.
     }
 
     #[test]
-    fn test_slugify() {
-        assert_eq!(slugify("DB Reader!"), "db-reader");
-        assert_eq!(slugify("Multi   Space"), "multi-space");
+    fn generated_skill_ids_are_valid_skill_names() {
+        for name in ["DB Reader!", "Réviseur", "日本", "!!!"] {
+            validate_skill_name(&slugify(name)).unwrap();
+        }
     }
 
     #[test]
