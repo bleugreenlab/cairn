@@ -3182,12 +3182,14 @@ mod prompt_answer_tests {
                 header: Some("Confirm".to_string()),
                 options: vec![option("Yes"), option("No")],
                 multi_select: false,
+                action: None,
             },
             Question {
                 question: "Pick flags".to_string(),
                 header: None,
                 options: vec![option("A"), option("B")],
                 multi_select: true,
+                action: None,
             },
         ]
     }
@@ -3265,6 +3267,7 @@ mod prompt_answer_tests {
             header: None,
             options: vec![],
             multi_select: false,
+            action: None,
         }];
         let text = "  Yes.\n\n1. a\n2. b\n";
         let answers =

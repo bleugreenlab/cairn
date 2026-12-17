@@ -354,6 +354,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Creates a conversation owned by the operator",
     ),
     fixed(
+        "start_onboarding_thread",
+        OperatorCredential,
+        Evidence::Any,
+        "Starts the operator's first-run conversation",
+    ),
+    fixed(
         "update_thread",
         OperatorCredential,
         Evidence::Any,

@@ -10984,6 +10984,7 @@ mod tests {
                 header: None,
                 options: vec![],
                 multi_select: false,
+                action: None,
             }],
         };
         crate::authorization::prompts::ask_questions(

@@ -307,6 +307,7 @@ async fn ask_questions_handler_emits_typed_question_event() {
                 },
             ],
             multi_select: false,
+            action: None,
         }],
     };
     let request = McpCallbackRequest {

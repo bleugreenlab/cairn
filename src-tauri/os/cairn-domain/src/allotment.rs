@@ -893,12 +893,7 @@ pub fn convert_tiers(
     decision_model: Option<&str>,
 ) -> Conversion {
     let mut notes: Vec<String> = Vec::new();
-    let mut tiers: Vec<&str> = Vec::new();
-    for tier in legacy.tiers {
-        if !tiers.contains(&tier.as_str()) {
-            tiers.push(tier);
-        }
-    }
+    let tiers = distinct_tiers(legacy);
     let pools: Vec<Pool> = tiers
         .iter()
         .enumerate()
@@ -911,6 +906,8 @@ pub fn convert_tiers(
         })
         .collect();
 
+    let cell = |backend: &str, tier: &str| grid_cell(legacy, backend, tier);
+    let ladder = grid_rungs(legacy, &tiers, enabled);
     let cell = |backend: &str, tier: &str| -> Option<&Preset> {
         legacy
             .backends
@@ -1004,6 +1001,87 @@ pub fn convert_tiers(
         },
         decision_model,
         notes,
+    }
+}
+
+fn distinct_tiers<'a>(legacy: &LegacyTiers<'a>) -> Vec<&'a str> {
+    let mut tiers: Vec<&str> = Vec::new();
+    for tier in legacy.tiers {
+        if !tiers.contains(&tier.as_str()) {
+            tiers.push(tier);
+        }
+    }
+    tiers
+}
+
+fn grid_cell<'a>(legacy: &LegacyTiers<'a>, backend: &str, tier: &str) -> Option<&'a Preset> {
+    legacy
+        .backends
+        .get(backend)
+        .and_then(|tiers| tiers.get(tier))
+}
+
+fn grid_rungs(
+    legacy: &LegacyTiers<'_>,
+    tiers: &[&str],
+    backends: &[String],
+) -> Vec<(usize, Rung, Vec<String>)> {
+    let mut ladder: Vec<(usize, Rung, Vec<String>)> = Vec::new();
+    for (rank, tier) in tiers.iter().enumerate() {
+        for backend in backends {
+            let Some(preset) = grid_cell(legacy, backend, tier) else {
+                continue;
+            };
+            let selection = ModelSelection::new(backend.clone(), preset.model.clone());
+            let rung = Rung {
+                model: selection.clone(),
+                band: Some(tier.to_string()),
+                options: preset
+                    .options
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != EFFORT_OPTION)
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            };
+            let here = format!("{backend}/{tier}");
+            match ladder
+                .iter_mut()
+                .find(|(_, known, _)| known.model == selection)
+            {
+                Some(existing) if rank > existing.0 => {
+                    let previous = format!("{backend}/{}", tiers[existing.0]);
+                    existing.2.push(previous);
+                    existing.0 = rank;
+                    existing.1 = rung;
+                }
+                Some(existing) => existing.2.push(here),
+                None => ladder.push((rank, rung, Vec::new())),
+            }
+        }
+    }
+    ladder
+}
+
+impl ModelsConfig {
+    pub fn place_provider(&mut self, legacy: &LegacyTiers<'_>, provider: &str) -> Vec<String> {
+        if self
+            .ladder
+            .iter()
+            .any(|rung| rung.model.backend == provider)
+        {
+            return Vec::new();
+        }
+        let tiers = distinct_tiers(legacy);
+        let mut placed = Vec::new();
+        for (_, rung, _) in grid_rungs(legacy, &tiers, &[provider.to_string()]) {
+            let in_band = rung.band.as_deref().is_some_and(|band| self.is_band(band));
+            if !in_band || self.rung(&rung.model).is_some() {
+                continue;
+            }
+            placed.push(model_ref(&rung.model));
+            self.ladder.push(rung);
+        }
+        placed
     }
 }
 

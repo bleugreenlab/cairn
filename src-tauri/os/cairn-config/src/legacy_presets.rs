@@ -69,6 +69,16 @@ fn default_opencode_presets() -> HashMap<String, Preset> {
     ])
 }
 
+// WHY: Google publishes no capability order for the Gemini 4 models agy
+// serves, so their tiers follow their published price.
+fn default_agy_presets() -> HashMap<String, Preset> {
+    tiers([
+        ("sm", cell("gemini-4-hydrogen", None)),
+        ("md", cell("gemini-4-neon", None)),
+        ("lg", cell("gemini-4-carbon", None)),
+    ])
+}
+
 pub fn default_grid(max_thinking: Option<i32>) -> HashMap<String, HashMap<String, Preset>> {
     HashMap::from([
         ("claude".to_string(), default_claude_presets(max_thinking)),
@@ -77,6 +87,10 @@ pub fn default_grid(max_thinking: Option<i32>) -> HashMap<String, HashMap<String
         (
             cairn_models_types::catalog::OPENCODE_BACKEND_KEY.to_string(),
             default_opencode_presets(),
+        ),
+        (
+            cairn_models_types::catalog::AGY_BACKEND_KEY.to_string(),
+            default_agy_presets(),
         ),
     ])
 }

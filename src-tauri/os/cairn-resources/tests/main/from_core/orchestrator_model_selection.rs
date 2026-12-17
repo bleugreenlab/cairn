@@ -732,3 +732,48 @@ async fn a_workspace_converts_once_and_previews_read_its_pools() {
         .unwrap_err();
     assert!(refusal.contains("'xl' is not a pool"), "{refusal}");
 }
+
+#[test]
+fn a_provider_added_to_an_empty_ladder_gives_lg_a_selection() {
+    let mut empty = ModelsConfig {
+        ladder: Vec::new(),
+        ..models()
+    };
+    let catalog = catalog();
+    let selection = |models: &ModelsConfig| {
+        let ctx = SelectionContext {
+            models,
+            catalog: &catalog,
+            requirements: &NoLaunchRequirements,
+            supply: SupplyInputs {
+                store: None,
+                project_id: None,
+                assignments: &[],
+                provider_windows: &|_| None,
+                now: chrono::Utc::now().timestamp(),
+            },
+        };
+        select(
+            &ctx,
+            &parse_allotment(&["lg"]).unwrap(),
+            VerbKind::Session,
+            &ResolvedConstraints::default(),
+            &TopOfAllotment,
+        )
+    };
+    assert!(selection(&empty).is_err());
+
+    let tiers: Vec<String> = cairn_config::legacy_presets::LEGACY_TIERS
+        .iter()
+        .map(|tier| tier.to_string())
+        .collect();
+    let backends = cairn_config::legacy_presets::default_grid(Some(31999));
+    let grid = cairn_config::allotment::LegacyTiers {
+        tiers: &tiers,
+        tier_defaults: &Default::default(),
+        backends: &backends,
+    };
+    empty.place_provider(&grid, "claude");
+    let record = selection(&empty).unwrap();
+    assert_eq!(model_ref(&record.chosen), "claude/opus");
+}

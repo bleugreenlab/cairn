@@ -241,6 +241,7 @@ mod tests {
                         },
                     ],
                     multi_select: false,
+                    action: None,
                 }],
             },
             true,

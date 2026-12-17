@@ -704,7 +704,7 @@ fn normalize_question_shape(
         }
         let mut question = serde_json::Map::new();
         let mut moved = Vec::new();
-        for key in ["question", "options", "multiSelect", "header"] {
+        for key in ["question", "options", "multiSelect", "header", "action"] {
             if let Some(value) = map.remove(key) {
                 question.insert(key.into(), value);
                 moved.push(key);
@@ -718,7 +718,7 @@ fn normalize_question_shape(
             "a flat single question means one entry in questions",
         ));
     } else {
-        let orphaned: Vec<_> = ["options", "multiSelect", "header"]
+        let orphaned: Vec<_> = ["options", "multiSelect", "header", "action"]
             .into_iter()
             .filter(|key| map.contains_key(*key))
             .collect();

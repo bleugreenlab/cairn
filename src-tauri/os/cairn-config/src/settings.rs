@@ -1539,6 +1539,7 @@ pub fn update_settings(
         }
         apply_settings_update(&mut current, input);
         drop_removed_providers(&mut current, &enabled_before);
+        place_added_providers(&mut current, &enabled_before, &file.legacy_grid());
         validate_enabled_providers(&current, enablement_changed, provider_names)?;
         if default_recipe_changed {
             validate_default_recipe(&current)?;
@@ -1565,6 +1566,21 @@ fn drop_removed_providers(settings: &mut Settings, enabled_before: &[String]) {
                     dropped.join(", ")
                 );
             }
+        }
+    }
+}
+
+fn place_added_providers(settings: &mut Settings, enabled_before: &[String], grid: &LegacyGrid) {
+    let Some(models) = settings.models.as_mut() else {
+        return;
+    };
+    for provider in &settings.enabled_providers {
+        if enabled_before.contains(provider) {
+            continue;
+        }
+        let placed = models.place_provider(&grid.as_tiers(), provider);
+        if !placed.is_empty() {
+            log::info!("Adding {provider} put {} on the ladder", placed.join(", "));
         }
     }
 }
@@ -4170,6 +4186,71 @@ routeCallsViaOpenRouter: true
             .all(|rung| rung.model.backend != "codex"));
         assert_eq!(band(&models, "myth"), ["claude/fable"]);
         assert_eq!(converted(temp.path()), models);
+    }
+
+    fn set_enabled(dir: &std::path::Path, keys: &[&str]) -> ModelsConfig {
+        update_settings(
+            dir,
+            UpdateSettings {
+                enabled_providers: Some(enabled(keys)),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap()
+        .models
+        .unwrap()
+    }
+
+    #[test]
+    fn adding_a_provider_places_its_shipped_cells_on_the_ladder() {
+        let temp = TempDir::new().unwrap();
+        write_settings(temp.path(), "enabledProviders: [codex]\n");
+        migrate(temp.path(), &[]);
+        assert!(converted(temp.path()).ladder.is_empty());
+
+        let models = set_enabled(temp.path(), &["codex", "claude"]);
+        models.validate().unwrap();
+        assert_eq!(band(&models, "lg"), ["claude/opus"]);
+        assert_eq!(band(&models, "md"), ["claude/sonnet"]);
+        assert_eq!(band(&models, "sm"), ["claude/haiku"]);
+        assert!(models
+            .ladder
+            .iter()
+            .all(|rung| rung.model.backend != "codex"));
+        assert_eq!(converted(temp.path()), models);
+
+        let removed = set_enabled(temp.path(), &["codex"]);
+        assert!(removed.ladder.is_empty());
+        let again = set_enabled(temp.path(), &["codex", "claude"]);
+        assert_eq!(band(&again, "lg"), ["claude/opus"]);
+
+        let agy = set_enabled(temp.path(), &["codex", "claude", "agy"]);
+        assert_eq!(band(&agy, "lg"), ["agy/gemini-4-carbon", "claude/opus"]);
+    }
+
+    #[test]
+    fn adding_a_provider_never_moves_what_the_user_placed() {
+        let temp = TempDir::new().unwrap();
+        write_settings(
+            temp.path(),
+            "enabledProviders: [codex]\nmodels:\n  pools:\n    - {id: lg, band: true}\n    - {id: md, band: true}\n    - {id: sm, band: true}\n  ladder:\n    - {model: claude/opus, band: md}\n",
+        );
+        let models = set_enabled(temp.path(), &["codex", "claude"]);
+        assert_eq!(band(&models, "md"), ["claude/opus"]);
+        assert!(band(&models, "lg").is_empty());
+        assert_eq!(models.ladder.len(), 1);
+
+        let mut ladder = ModelsConfig::default();
+        ladder.pools = models.pools.clone();
+        ladder.ladder = vec![crate::allotment::Rung {
+            model: crate::allotment::parse_model_ref("codex/gpt-5.6-sol").unwrap(),
+            band: Some("sm".into()),
+            options: Default::default(),
+        }];
+        let grid = load_settings_file(temp.path()).unwrap().legacy_grid();
+        assert!(ladder.place_provider(&grid.as_tiers(), "codex").is_empty());
+        assert_eq!(band(&ladder, "sm"), ["codex/gpt-5.6-sol"]);
     }
 }
 

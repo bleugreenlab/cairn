@@ -583,7 +583,7 @@ pub(crate) const TASK_DESCRIPTION: KeySpec = KeySpec::new(
     KeyType::Str,
     "short title for what this task is",
 );
-pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array(&KeyType::Object), "canonical nested form; a single flat question string with options, multiSelect and header is also accepted; string options become {label} with Adjusted");
+pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array(&KeyType::Object), "canonical nested form; a single flat question string with options, multiSelect, header and action is also accepted; string options become {label} with Adjusted. A question may carry `action` instead of options, which the user answers by doing it in the app with one button: {kind:\"choose_folder\"} answers `Chose folder <absolute path>`, {kind:\"connect_github\"} answers `GitHub connected as <login>`, {kind:\"sign_in\", provider:\"claude\"|\"codex\"} installs that provider if needed and answers `Signed in to <provider> as <account>`");
 pub(crate) const ANSWER: KeySpec = KeySpec::new(
     "answer",
     KeyType::Any,

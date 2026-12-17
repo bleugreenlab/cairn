@@ -696,6 +696,7 @@ fn input_prompt(requests: serde_json::Value) -> crate::callback::types::AskUserP
                 recommended: false,
             }],
             multi_select: false,
+            action: None,
         }],
     }
 }

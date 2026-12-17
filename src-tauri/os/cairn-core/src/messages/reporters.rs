@@ -74,7 +74,16 @@ pub(crate) const MERGE_QUEUE: Reporter = Reporter {
     urgency_reason: "Each notice is a head that cannot land until someone acts.",
 };
 
+pub(crate) const ONBOARDING: Reporter = Reporter {
+    name: "onboarding",
+    uri: "cairn://reporters/onboarding",
+    reports: "The first-run kickoff to the workspace's general thread, once, when the operator finishes adding providers: it points the Thread agent at cairn://skills/onboarding so the agent speaks first.",
+    urgency: DeliveryUrgency::Steer,
+    urgency_reason: "The operator is looking at the new thread, waiting for its first message.",
+};
+
 pub const ALL: &[Reporter] = &[
+    ONBOARDING,
     MAIN_CADENCE,
     MERGE_QUEUE,
     JJ_BRANCH_RECOVERY,
