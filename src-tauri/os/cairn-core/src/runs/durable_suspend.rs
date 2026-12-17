@@ -2899,6 +2899,7 @@ async fn resolve_inner(
     // The election. A sibling call of this same turn still parked means this
     // resolver is not the last one out, and it is finished here.
     if stood_down_for_active_sibling(db, r).await? {
+        crate::execution::gates::resume_gate::review_if_gate_left_alone(orch, db, &r.job_id).await;
         return Ok(());
     }
 

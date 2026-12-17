@@ -623,7 +623,10 @@ pub async fn has_owed_action_conn(
 ///
 /// Settled iff, across every job of the issue's executions:
 /// - no job has a live latest turn (Running/Pending/Yielded, *including* a
-///   self-suspended own-work wait — a yielded turn reads live), and
+///   self-suspended own-work wait — a yielded turn reads live), except a job
+///   parked on its own resume gate
+///   ([`cairn_db::parked_on_resume_gate_sql!`]): it has stopped and waits on
+///   its gate owner, whom the review exists to wake, and
 /// - no job is Pending **and** DAG-ready — a claimable job is imminent work; this
 ///   is what covers the builder-end → review-start gap once the pr node fires its
 ///   open port and the review job becomes ready. A job held for want of supply is
@@ -693,7 +696,15 @@ async fn issue_settled_conn(
 
     let jobs = super::persistence::load_jobs_for_issue_conn(conn, issue_id).await?;
     for job in &jobs {
-        if super::recompute::turn_facts(conn, &job.id).await?.live() {
+        let facts = super::recompute::turn_facts(conn, &job.id).await?;
+        // The resume-gate exemption is this question's alone: the job still
+        // reads Running everywhere else, because its session continues once
+        // the gate is answered. A yielded head is never a watchdog cut, so
+        // the exemption cannot reach a cut awaiting its recovery.
+        if facts.live()
+            && !(facts.work_state == Some(crate::models::TurnState::Yielded)
+                && cairn_db::artifacts::parked_on_resume_gate_conn(conn, &job.id).await?)
+        {
             return Ok(false);
         }
         if job.status == "pending" && is_job_dag_ready_conn(conn, job).await? {
@@ -1468,6 +1479,74 @@ mod tests {
             conn.execute("UPDATE action_runs SET status='blocked' WHERE id='pr-action'", ()).await?;
             assert!(issue_settled_conn(conn, "child").await?, "the open PR and the Idle builder are at rest");
             assert!(!has_owed_action_conn(conn, "e-1").await?);
+            Ok(())
+        })).await.unwrap();
+    }
+
+    /// A job parked on its own resume gate has stopped for its gate owner, so
+    /// its issue rests. A wait beside the gate, a provider-limit yield, or a
+    /// gate whose version was never stored is still not at rest.
+    #[tokio::test]
+    async fn a_resume_gate_park_rests_the_issue_and_other_waits_do_not() {
+        let db = test_db().await;
+        db.write(|conn| Box::pin(async move {
+            seed(conn).await;
+            for sql in [
+                "INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,status,created_at,updated_at)
+                   VALUES('j-1','e-1','agent','child','p-1','running',1,1)",
+                "INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+                   VALUES('s-1','j-1','claude','open',1,1,1)",
+                "INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
+                   VALUES('r-1','p-1','j-1','s-1','live',1,1)",
+                "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,yield_reason,start_reason,created_at,updated_at)
+                   VALUES('t-1','s-1','r-1','j-1',1,'yielded','wait','initial',1,1)",
+                "UPDATE jobs SET current_session_id='s-1', current_turn_id='t-1' WHERE id='j-1'",
+                "INSERT INTO artifacts(id,job_id,artifact_type,data,version,output_name,confirmed,resumes_producer,created_at,updated_at)
+                   VALUES('plan-1','j-1','plan','{}',1,'plan',0,1,1,1)",
+            ] {
+                conn.execute(sql, ()).await?;
+            }
+            let wait = |id: &'static str, kind: &'static str, condition: &'static str| {
+                format!(
+                    "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
+                     VALUES('{id}','j-1','r-1','s-1','t-1','call-{id}','{condition}','pending',1,'{kind}')"
+                )
+            };
+            assert!(
+                !issue_settled_conn(conn, "child").await?,
+                "a yielded wait with no parked gate is work in flight"
+            );
+            conn.execute(
+                &wait("gate", "artifact_gate", r#"{"kind":"artifact_gate","artifact_job_id":"j-1","output_name":"plan","version":1,"artifact_uri":"cairn://p/cairn/2/1/agent/plan"}"#),
+                (),
+            ).await?;
+            assert!(issue_settled_conn(conn, "child").await?, "parked on its gate: at rest");
+
+            conn.execute(
+                &wait("batch", "run_batch", r#"{"kind":"run_batch","request_id":"req"}"#),
+                (),
+            ).await?;
+            assert!(
+                !issue_settled_conn(conn, "child").await?,
+                "a batch parked beside the gate is work in flight"
+            );
+            conn.execute("UPDATE agent_waits SET state='resolving' WHERE id='batch'", ()).await?;
+            assert!(!issue_settled_conn(conn, "child").await?, "and so is one resolving");
+            conn.execute("DELETE FROM agent_waits WHERE id='batch'", ()).await?;
+            assert!(issue_settled_conn(conn, "child").await?);
+
+            conn.execute("UPDATE turns SET yield_reason='provider_limit' WHERE id='t-1'", ()).await?;
+            assert!(
+                !issue_settled_conn(conn, "child").await?,
+                "a provider-limit hold is not a gate park"
+            );
+            conn.execute("UPDATE turns SET yield_reason='wait' WHERE id='t-1'", ()).await?;
+
+            conn.execute("DELETE FROM artifacts WHERE id='plan-1'", ()).await?;
+            assert!(
+                !issue_settled_conn(conn, "child").await?,
+                "a gate whose version was never stored waits on nothing reviewable"
+            );
             Ok(())
         })).await.unwrap();
     }

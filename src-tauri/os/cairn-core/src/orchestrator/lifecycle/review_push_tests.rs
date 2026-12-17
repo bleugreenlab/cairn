@@ -3,9 +3,10 @@
 use super::create_review_push_for_pr_open;
 use super::record_bounded_rearm_lookup_failure;
 use super::review_push::{
-    bounded_rearm_candidates, rearm_candidate_jobs_sql, rearm_one_bounded_failed_review,
-    resolve_producing_job_sql, review_artifact_ref_sql, spawn_turn_end_checks,
-    BOUNDED_REARM_CANDIDATES_SQL, DORMANT_INFRA_RETRY_COOLDOWN_SECONDS, REPLAY_PREDECESSOR_SQL,
+    bounded_rearm_candidates, parked_gate_ref_sql, rearm_candidate_jobs_sql,
+    rearm_one_bounded_failed_review, resolve_producing_job_sql, review_artifact_ref_sql,
+    spawn_turn_end_checks, BOUNDED_REARM_CANDIDATES_SQL, DORMANT_INFRA_RETRY_COOLDOWN_SECONDS,
+    REPLAY_PREDECESSOR_SQL,
 };
 use super::review_push_testing::*;
 use crate::db::DbState;
@@ -537,6 +538,12 @@ async fn review_readiness_statements_seek_by_job() {
         (
             "review_artifact_ref",
             review_artifact_ref_sql(),
+            vec![Value::Text("j-prod".to_string())],
+            "SEARCH a USING INDEX idx_artifacts_job_review",
+        ),
+        (
+            "parked_gate_ref",
+            parked_gate_ref_sql(),
             vec![Value::Text("j-prod".to_string())],
             "SEARCH a USING INDEX idx_artifacts_job_review",
         ),

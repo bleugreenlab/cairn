@@ -478,6 +478,17 @@ async fn end_turn(orch: &Orchestrator) {
 
 /// A write the builder makes from its own session, through the write handler.
 async fn write_as_builder(orch: &Orchestrator, cwd: &str, payload: serde_json::Value) -> String {
+    write_as_builder_call(orch, cwd, payload, None).await
+}
+
+/// [`write_as_builder`] as provider call `tool_use_id`, which a write that
+/// parks (a resume gate) binds its wait to.
+async fn write_as_builder_call(
+    orch: &Orchestrator,
+    cwd: &str,
+    payload: serde_json::Value,
+    tool_use_id: Option<&str>,
+) -> String {
     let request = McpCallbackRequest {
         callback_id: None,
         answer_bound_ms: None,
@@ -486,7 +497,7 @@ async fn write_as_builder(orch: &Orchestrator, cwd: &str, payload: serde_json::V
         run_id: Some(RUN.to_string()),
         tool: "write".to_string(),
         payload,
-        tool_use_id: None,
+        tool_use_id: tool_use_id.map(str::to_string),
         origin: None,
     };
     cairn_mcp::handlers::write::handle_write(orch, &request).await
@@ -1728,4 +1739,332 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
         stale.contains(&format!("approved `{h2}`, not head `{h3}`")),
         "{stale}"
     );
+}
+
+/// The Lead's resume-gated plan, as the Lead's node addresses it.
+const PLAN: &str = "cairn://p/sub/2/1/builder/plan";
+
+/// The Lead writes its `plan` as provider call `call`, through the write
+/// handler. A resume gate's write parks the Lead's turn on its gate owner.
+async fn write_plan(orch: &Orchestrator, mode: &str, content: &str, call: &str) -> String {
+    write_as_builder_call(
+        orch,
+        "",
+        json!({"changes": [{"target": PLAN, "mode": mode,
+                            "payload": {"title": "Plan", "content": content}}]}),
+        Some(call),
+    )
+    .await
+}
+
+/// The filer's review notices once one carries a fingerprint starting `prefix`.
+async fn await_review(db: &LocalDb, prefix: &str, context: &str) -> Vec<(String, String)> {
+    let found = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let found = reviews(db).await;
+            if found.iter().any(|(_, fp)| fp.starts_with(prefix)) {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    match found {
+        Ok(found) => found,
+        Err(_) => panic!(
+            "the filer was never told `{prefix}`: {:?} ({context})",
+            reviews(db).await
+        ),
+    }
+}
+
+async fn content_ref(db: &LocalDb, push: &str) -> Option<String> {
+    text(
+        db,
+        &format!("SELECT content_ref FROM attention_pushes WHERE id = '{push}'"),
+    )
+    .await
+}
+
+/// The Lead's `plan` version `version`, unconfirmed and resume-gated.
+async fn seed_plan_version(db: &LocalDb, version: i64, confirmed: bool) {
+    db.execute(
+        "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, resumes_producer, data, version,
+                                output_name, created_at, updated_at)
+         VALUES (?1, ?2, 'plan', ?3, 1, '{\"title\":\"Plan\",\"content\":\"seeded\"}', ?4, 'plan', 30, 30)",
+        params![
+            format!("plan-v{version}"),
+            BUILDER,
+            i64::from(confirmed),
+            version
+        ],
+    )
+    .await
+    .unwrap();
+}
+
+/// A wait `id` of the Lead on `turn-1`, which has yielded for a host wait, as
+/// a park leaves them. `gate` names the plan version an `artifact_gate` waits
+/// on; `None` seeds an ordinary `run` batch wait.
+async fn seed_wait(db: &LocalDb, id: &str, gate: Option<i64>) {
+    let (kind, condition) = match gate {
+        Some(version) => (
+            "artifact_gate",
+            json!({"kind": "artifact_gate", "artifact_job_id": BUILDER, "output_name": "plan",
+                   "version": version, "artifact_uri": PLAN}),
+        ),
+        None => (
+            "run_batch",
+            json!({"kind": "run_batch", "request_id": "req-1"}),
+        ),
+    };
+    db.execute_script(
+        "UPDATE turns SET state = 'yielded', yield_reason = 'wait' WHERE id = 'turn-1';",
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id,
+                                  condition_json, state, created_at, kind)
+         VALUES (?1, ?2, ?3, ?4, 'turn-1', ?5, ?6, 'pending', 30, ?7)",
+        params![
+            id,
+            BUILDER,
+            RUN,
+            SESSION,
+            format!("call-{id}"),
+            condition.to_string(),
+            kind
+        ],
+    )
+    .await
+    .unwrap();
+}
+
+/// A submission-gated Lead that writes plan v1 parks on its resume gate, and
+/// the park itself wakes the filer, its gate owner, with that version: before
+/// any pull request exists, under the version's own fingerprint. Evaluating
+/// again announces nothing new.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_leads_plan_parked_at_its_gate_wakes_the_filer_before_any_pr() {
+    let Some(f) = fixture_with(lead_snapshot).await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+
+    let reply = write_plan(&orch, "create", "first", "call-plan-1").await;
+    let announced = await_review(&f.db, "artifact:1:", &reply).await;
+    assert_eq!(announced.len(), 1, "{announced:?}");
+    assert!(
+        announced[0].1.starts_with("artifact:1:"),
+        "the notice names plan v1: {announced:?}"
+    );
+    assert_eq!(
+        content_ref(&f.db, &announced[0].0).await.as_deref(),
+        Some(PLAN)
+    );
+    assert_eq!(
+        count(&f.db, "SELECT COUNT(*) FROM pr_submissions").await,
+        0,
+        "nothing was submitted"
+    );
+
+    cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE).await;
+    assert_eq!(
+        reviews(&f.db).await,
+        announced,
+        "the same park is one notice"
+    );
+}
+
+/// A restart loses the park's edge; the startup re-arm finds the parked Lead,
+/// though it reads `running`, and announces the waiting version once.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn the_startup_rearm_announces_a_parked_gate_once() {
+    let Some(f) = fixture_with(lead_snapshot).await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    seed_plan_version(&f.db, 1, false).await;
+    seed_wait(&f.db, "gate", Some(1)).await;
+
+    let orch = f.orch(github());
+    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
+    let announced = reviews(&f.db).await;
+    assert_eq!(
+        announced
+            .iter()
+            .filter(|(_, fp)| fp.starts_with("artifact:1:"))
+            .count(),
+        1,
+        "{announced:?}"
+    );
+    assert_eq!(announced.len(), 1, "{announced:?}");
+
+    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
+    assert_eq!(
+        reviews(&f.db).await,
+        announced,
+        "a second boot adds nothing"
+    );
+}
+
+/// Only a gate park on its own, at a stored version, rests the Lead: an
+/// ordinary batch wait, a batch parked beside the gate, and a gate whose
+/// version was never stored announce nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn only_a_lone_gate_park_at_a_stored_version_is_announced() {
+    let Some(f) = fixture_with(lead_snapshot).await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let orch = f.orch(github());
+    let evaluate =
+        || cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE);
+    // v1 was answered with feedback and stays unconfirmed; the gate now waits
+    // on a v2 that a crash kept from being stored.
+    seed_plan_version(&f.db, 1, false).await;
+    seed_wait(&f.db, "gate", Some(2)).await;
+    evaluate().await;
+    assert!(reviews(&f.db).await.is_empty(), "an unstored version");
+
+    f.db.execute("DELETE FROM agent_waits", ()).await.unwrap();
+    seed_wait(&f.db, "batch", None).await;
+    evaluate().await;
+    assert!(reviews(&f.db).await.is_empty(), "an ordinary wait is work");
+
+    f.db.execute("DELETE FROM artifacts WHERE id = 'plan-v1'", ())
+        .await
+        .unwrap();
+    seed_plan_version(&f.db, 1, false).await;
+    seed_wait(&f.db, "gate", Some(1)).await;
+    evaluate().await;
+    assert!(
+        reviews(&f.db).await.is_empty(),
+        "a batch beside the gate is work"
+    );
+
+    f.db.execute("DELETE FROM agent_waits WHERE id = 'batch'", ())
+        .await
+        .unwrap();
+    evaluate().await;
+    let announced = reviews(&f.db).await;
+    assert!(
+        announced.len() == 1 && announced[0].1.starts_with("artifact:1:"),
+        "the lone gate park is announced: {announced:?}"
+    );
+}
+
+/// After submission 1 is announced, the Lead revises its plan and parks on
+/// v2: the filer hears v2, not the submission again. Confirming v2 resumes the
+/// Lead, and its next rest falls back to submission 1, whose notice was
+/// already settled, so nothing more is said. The filer here is mid-turn, so
+/// the v2 notice replaces the undelivered submission row under the same key.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_revised_plan_after_submission_is_announced_and_its_confirmation_is_not() {
+    let Some(f) = fixture_with(lead_snapshot).await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+    seed_plan_version(&f.db, 1, true).await;
+
+    opened_at_h1(&f, &orch).await;
+    end_turn(&orch).await;
+    let first = current(&f.db).await.unwrap();
+    let submitted = await_review(&f.db, &first.fingerprint(), "submission 1").await;
+    assert_eq!(
+        submitted
+            .iter()
+            .map(|(_, fp)| fp.clone())
+            .collect::<Vec<_>>(),
+        vec![first.fingerprint()]
+    );
+
+    open_turn(&orch, "turn-2").await;
+    let reply = write_plan(&orch, "replace", "revised", "call-plan-2").await;
+    let announced = await_review(&f.db, "artifact:2:", &reply).await;
+    let latest = announced.last().expect("a notice");
+    assert!(
+        latest.1.starts_with("artifact:2:"),
+        "the newest notice names plan v2, not submission 1: {announced:?}"
+    );
+    assert_eq!(content_ref(&f.db, &latest.0).await.as_deref(), Some(PLAN));
+
+    let v2 = text(
+        &f.db,
+        &format!("SELECT id FROM artifacts WHERE job_id = '{BUILDER}' AND output_name = 'plan' AND version = 2"),
+    )
+    .await
+    .expect("plan v2 was stored");
+    let operator = cairn_core::internal::execution::checkpoints::Confirmer::Operator(
+        cairn_common::identity::PrincipalRef::Machine {
+            device_id: "desk".into(),
+        },
+    );
+    cairn_core::internal::execution::checkpoints::confirm_gated_artifact_as(
+        &orch,
+        BUILDER,
+        &operator,
+        cairn_core::internal::execution::checkpoints::ConfirmTarget {
+            artifact_id: Some(v2),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the parked version confirms");
+    resumed_turn(&orch, "turn-2").await;
+    end_turn(&orch).await;
+    assert_eq!(
+        reviews(&f.db).await,
+        announced,
+        "submission 1 was already announced"
+    );
+}
+
+/// A newer, settled job on the same issue with reviewable output of its own
+/// does not hide the parked Lead's plan, live or after a restart: the parked
+/// gate is the review owed.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_newer_reviewable_job_does_not_hide_a_parked_plan() {
+    let Some(f) = fixture_with(lead_snapshot).await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    f.db.execute_script(format!(
+        "INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, uri_segment, status,
+                           created_at, updated_at)
+           VALUES ('job-other', '{EXECUTION}', '{ISSUE}', '{project}', 'other', 'other', 'complete', 50, 50);
+         INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name,
+                                created_at, updated_at)
+           VALUES ('notes-v1', 'job-other', 'notes', 0, '{{}}', 1, 'notes', 50, 50);",
+        project = f.project_id,
+    ))
+    .await
+    .unwrap();
+    seed_plan_version(&f.db, 1, false).await;
+    seed_wait(&f.db, "gate", Some(1)).await;
+
+    let orch = f.orch(github());
+    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
+    let announced = reviews(&f.db).await;
+    assert!(
+        announced.len() == 1 && announced[0].1.starts_with("artifact:1:"),
+        "{announced:?}"
+    );
+    assert_eq!(
+        content_ref(&f.db, &announced[0].0).await.as_deref(),
+        Some(PLAN)
+    );
+    cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE).await;
+    assert_eq!(reviews(&f.db).await, announced);
 }

@@ -276,6 +276,38 @@ macro_rules! pending_artifact_gate_sql {
     };
 }
 
+/// True when job `j` has stopped on its own resume gate and is waiting on its
+/// gate owner rather than working: its current turn yielded for a host wait,
+/// that turn parked a resume gate ([`pending_artifact_gate_sql!`]) whose
+/// version is stored and unconfirmed, and the gate is the only wait the job
+/// holds. A wait pending or resolving beside it (a parallel `run` or
+/// `waitFor` call) is work still in flight, and a gate whose version was never
+/// stored (a crash between the wait and the store) waits on nothing a gate
+/// owner could review. The review evaluator reads such a job as rested, and
+/// its startup re-arm finds it here. A provider-limit hold yields with another
+/// reason and never matches. Expects a `jobs` row aliased `j`.
+#[macro_export]
+macro_rules! parked_on_resume_gate_sql {
+    () => {
+        concat!(
+            "(EXISTS (SELECT 1 FROM turns gate_turn
+                       WHERE gate_turn.id = j.current_turn_id
+                         AND gate_turn.state = 'yielded' AND gate_turn.yield_reason = 'wait')
+              AND EXISTS (SELECT 1 FROM agent_waits w
+                           WHERE w.job_id = j.id AND w.predecessor_turn_id = j.current_turn_id AND ",
+            $crate::pending_artifact_gate_sql!(),
+            "
+                             AND EXISTS (SELECT 1 FROM artifacts gate_version
+                                          WHERE gate_version.job_id = w.job_id
+                                            AND gate_version.output_name = json_extract(w.condition_json, '$.output_name')
+                                            AND gate_version.version = json_extract(w.condition_json, '$.version')
+                                            AND gate_version.confirmed = 0))
+              AND (SELECT COUNT(*) FROM agent_waits live_wait
+                    WHERE live_wait.job_id = j.id AND live_wait.state IN ('pending', 'resolving')) = 1)"
+        )
+    };
+}
+
 /// True when artifact `a` is job `j`'s gated artifact waiting on its approver:
 /// `j` is top-level and has not ended, owns no pull request (a PR's lifecycle
 /// is its own approval), and `a` is the unconfirmed newest version of its chain,

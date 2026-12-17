@@ -157,7 +157,10 @@ impl Admitted {
     }
 
     /// The version is stored: arm the resolver once the park lands. Feedback
-    /// that arrived while the park was handing off is answered first.
+    /// that arrived while the park was handing off is answered first. The
+    /// landed park is also when the producer stops for its gate owner, so the
+    /// issue's review is evaluated then, and the owner is told which version
+    /// waits.
     pub fn start(self, orch: &Orchestrator) {
         let orch = orch.clone();
         let Admitted {
@@ -173,6 +176,7 @@ impl Admitted {
                 );
                 return;
             }
+            evaluate_review_on_park(&orch, &db, &record.job_id).await;
             if catch_up_feedback(&orch, &db, &record).await {
                 return;
             }
@@ -342,6 +346,55 @@ fn writes_named_artifact(tool: &str, input: &Value, name: &str) -> bool {
                         })
                 })
             })
+}
+
+/// Evaluate the review of `job_id`'s issue now that its resume gate has parked:
+/// the wait, the yielded turn and the stored version the evaluator reads are
+/// all in place. Detached, because the caller goes on to hold the gate open
+/// until it is answered. Feedback answering the gate at the same moment is
+/// harmless: the evaluator then finds nothing parked, or the answer closes the
+/// review it pushed as it closes any answered gate's.
+async fn evaluate_review_on_park(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
+    let issue_id = match db
+        .query_opt(
+            "SELECT issue_id FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| row.opt_text(0),
+        )
+        .await
+    {
+        Ok(Some(Some(issue_id))) => issue_id,
+        Ok(_) => return,
+        Err(error) => {
+            log::warn!("review on resume-gate park of job {job_id}: {error}");
+            return;
+        }
+    };
+    let review_orch = orch.clone();
+    orch.spawn_detached(async move {
+        crate::orchestrator::lifecycle::evaluate_review_readiness(&review_orch, &issue_id).await;
+    });
+}
+
+/// A sibling call of a parked gate's turn settled without resuming the turn.
+/// When the gate is now the job's only wait, the producer has just come to
+/// rest on it, and its gate owner is owed the review the park itself could
+/// not send while the sibling was in flight.
+pub(crate) async fn review_if_gate_left_alone(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
+    let owned = job_id.to_string();
+    let parked = db
+        .read(move |conn| {
+            let job_id = owned.clone();
+            Box::pin(
+                async move { cairn_db::artifacts::parked_on_resume_gate_conn(conn, &job_id).await },
+            )
+        })
+        .await;
+    match parked {
+        Ok(true) => evaluate_review_on_park(orch, db, job_id).await,
+        Ok(false) => {}
+        Err(error) => log::warn!("review after a sibling of job {job_id}'s gate settled: {error}"),
+    }
 }
 
 /// Resolve a parked gate's call once its gate owner answers. A call another
@@ -1355,6 +1408,101 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(confirmed, 0);
+        }
+
+        /// A batch parked beside the gate holds the review back while it is in
+        /// flight. When it settles through its resolver first, the turn stays
+        /// parked on the gate alone, and that stand-down wakes the gate owner
+        /// with the waiting version.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_sibling_settling_beside_the_gate_wakes_its_gate_owner() {
+            let (orch, record) = parked(true).await;
+            let db = orch.db.local.clone();
+            db.execute_script(
+                "INSERT INTO issues (id,project_id,number,title,status,created_at,updated_at)
+                   VALUES ('parent','p',2,'Parent','active',1,1);
+                 INSERT INTO jobs (id,project_id,issue_id,node_name,status,created_at,updated_at,uri_segment)
+                   VALUES ('job-filer','p','parent','Coordinator','running',1,1,'coordinator');
+                 INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at)
+                   VALUES ('session-filer','job-filer','open','handle-filer',1,1);
+                 INSERT INTO turns (id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
+                   VALUES ('turn-filer','session-filer','job-filer',1,'running','initial',1,1);
+                 UPDATE jobs SET current_session_id = 'session-filer', current_turn_id = 'turn-filer'
+                  WHERE id = 'job-filer';
+                 UPDATE issues SET parent_issue_id = 'parent', parent_job_id = 'job-filer' WHERE id = 'i';
+                 INSERT INTO wake_subscriptions (id, job_id, source_kind, source_ref, state, created_by,
+                                                 created_at, updated_at, one_shot)
+                   VALUES ('sub-filer','job-filer','issue','cairn://p/prj/1','active','agent',1,1,0);",
+            )
+            .await
+            .unwrap();
+            let sibling = Record {
+                id: "wait-2".into(),
+                tool_use_id: "tool-2".into(),
+                condition: Condition::Duration,
+                deadline: Some(chrono::Utc::now().timestamp_millis() - 1000),
+                ..record
+            };
+            durable_suspend::insert(&db, &sibling).await.unwrap();
+            let reviews = || {
+                db.query_all(
+                    "SELECT COALESCE(fingerprint, '') FROM attention_pushes
+                      WHERE recipient = 'job-filer' AND key = 'review:cairn://p/prj/1'",
+                    (),
+                    |row| row.text(0),
+                )
+            };
+            crate::orchestrator::lifecycle::evaluate_review_readiness(&orch, "i").await;
+            assert!(
+                reviews().await.unwrap().is_empty(),
+                "a batch beside the gate is work in flight"
+            );
+
+            durable_suspend::drive_resolution(
+                &orch,
+                &db,
+                &sibling,
+                r#"{"outcome":"elapsed"}"#,
+                false,
+            )
+            .await;
+            let announced = match tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let found = reviews().await.unwrap();
+                    if !found.is_empty() {
+                        return found;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            {
+                Ok(found) => found,
+                Err(_) => {
+                    let waits = db
+                        .query_all("SELECT id, state FROM agent_waits ORDER BY id", (), |row| {
+                            Ok((row.text(0)?, row.text(1)?))
+                        })
+                        .await
+                        .unwrap();
+                    crate::orchestrator::lifecycle::evaluate_review_readiness(&orch, "i").await;
+                    panic!(
+                        "the stand-down woke no one; waits {waits:?}; a direct evaluation now gives {:?}",
+                        reviews().await.unwrap()
+                    );
+                }
+            };
+            assert_eq!(announced.len(), 1, "{announced:?}");
+            assert!(announced[0].starts_with("artifact:1:"), "{announced:?}");
+            let gate: String = db
+                .query_one(
+                    "SELECT state FROM agent_waits WHERE id = 'wait-1'",
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gate, "pending", "the gate still waits on its owner");
         }
 
         /// A second write of the job cannot park beside the first: the one
