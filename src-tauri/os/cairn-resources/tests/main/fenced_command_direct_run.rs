@@ -1,7 +1,3 @@
-//! A run request the filer's own `run` already runs is carried out through
-//! that `run` and never filed (cairn/9530), end to end through the `write`
-//! verb on a real test executor.
-
 use crate::mcp_run_execution_fixtures::*;
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
@@ -10,8 +6,6 @@ use cairn_core::models::Fence;
 use cairn_mcp::handlers::write::handle_write;
 use serde_json::{json, Value};
 
-/// The test executor's own reference: the filing names it, as an agent names
-/// a machine.
 const EXECUTOR: &str = "test-executor";
 
 fn filing(cwd: &str, run_id: &str, payload: Value) -> McpCallbackRequest {
@@ -33,10 +27,6 @@ async fn requests_filed(db: &cairn_core_base::storage::LocalDb) -> i64 {
     count(db, "SELECT COUNT(*) FROM requests").await
 }
 
-/// Under fence `allow`, a waiting filing runs on the named executor through
-/// `run`, answers with its output under one `Adjusted:` line, and files
-/// nothing. A command that exits non-zero still ran: the item is applied and
-/// the run's text carries its exit status.
 #[tokio::test]
 async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
     let run_id = "direct-run-allow";
@@ -60,8 +50,6 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
     }
     assert_eq!(requests_filed(&db).await, 0, "{report}");
 
-    // A cwd the checkout lacks fails its `cd` and runs nothing more, and the
-    // item is still applied: the command ran.
     let report = file(
         &orch,
         &cwd,
@@ -78,7 +66,6 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
     assert!(report.contains("Exit code"), "{report}");
     assert!(!report.contains("\nunreachable"), "{report}");
 
-    // A cwd that leaves the checkout is refused as filing refuses it.
     let report = file(
         &orch,
         &cwd,
@@ -93,9 +80,6 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
     assert_eq!(requests_filed(&db).await, 0, "{report}");
 }
 
-/// A filing that does not wait answers with the batch's handle at once; the
-/// batch runs on detached, recorded with why, and its result arrives as a
-/// notice. Nothing is filed and the call never parks.
 #[tokio::test]
 async fn wait_false_answers_with_the_batch_handle_at_once() {
     let run_id = "direct-run-nowait";
@@ -130,10 +114,6 @@ async fn wait_false_answers_with_the_batch_handle_at_once() {
     assert_eq!(requests_filed(&db).await, 0, "{report}");
 }
 
-/// Whether a filing reached the operator-request path: it was filed, or that
-/// path refused it as unavailable here, either because the kind's consumer is
-/// not registered on this orchestrator or because the executor's credential
-/// floor is not measured refused. Only the filing path says either.
 async fn reached_filing(db: &cairn_core_base::storage::LocalDb, report: &str) -> bool {
     requests_filed(db).await == 1
         || report
@@ -141,9 +121,6 @@ async fn reached_filing(db: &cairn_core_base::storage::LocalDb, report: &str) ->
             .contains("fenced_command is unavailable")
 }
 
-/// `sandbox: "none"` and a declared filing ask for what only the operator's
-/// act gives, so even under fence `allow` they reach the filing path, as does
-/// an ordinary command from a fenced run.
 #[tokio::test]
 async fn a_sandbox_none_declared_or_fenced_filing_is_filed_as_before() {
     let run_id = "direct-run-unsandboxed";
@@ -158,8 +135,6 @@ async fn a_sandbox_none_declared_or_fenced_filing_is_filed_as_before() {
     assert!(!report.contains("Ran directly"), "{report}");
     assert!(reached_filing(&db, &report).await, "{report}");
 
-    // A declared filing is the operator's act by definition, so it reaches
-    // the filing path too.
     let report = file(
         &orch,
         &cwd,
@@ -190,10 +165,6 @@ fn fenced_agent() -> cairn_core::models::AgentSnapshot {
     }
 }
 
-/// Under fence `ask`, a check the project declares and a dev command the
-/// operator accepted each run through `run`, named by their own posture, and
-/// nothing is filed. A `cd` prefix the filing's `cwd` adds makes the same
-/// command no longer the declared one, so it is filed instead.
 #[tokio::test]
 async fn a_declared_check_and_an_accepted_dev_command_run_under_a_fence() {
     let run_id = "direct-run-carveouts";
@@ -252,14 +223,10 @@ async fn a_declared_check_and_an_accepted_dev_command_run_under_a_fence() {
     assert!(reached_filing(&db, &report).await, "{report}");
 }
 
-/// A waiting filing whose run outlives its call's window never parks the
-/// write: it answers with the batch's handle, recorded with why, and no wait
-/// is written.
 #[tokio::test]
 async fn a_waiting_run_past_its_window_detaches_and_never_parks() {
     let run_id = "direct-run-past-window";
     let (_temp, db, orch, cwd) = setup(run_id).await;
-    // A short stated bound leaves the nested run no window to hold past.
     let request = McpCallbackRequest {
         answer_bound_ms: Some(6_000),
         ..filing(

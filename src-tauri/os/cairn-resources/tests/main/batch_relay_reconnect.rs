@@ -1,23 +1,3 @@
-//! A running batch keeps its CLI relay across a link bounce of the machine
-//! running it (cairn/5631).
-//!
-//! The batch runs on a real, non-colocated `ExecutorRuntime` and reaches the
-//! runner as the `cairn` CLI does: one HTTP call per `cairn read cairn:~`, to
-//! its relay over the lineage socket, authorized by the runner's own
-//! `authorize_mcp_relay` for the batch's context. The bounce is the runner's
-//! side of a real one: the link closes (`relay_link_closed`, then the
-//! disconnect), the machine attaches again at a new generation, and its first
-//! frame names what it still serves (`reattach_relays`).
-//!
-//! The batch prints nothing while a bounce is in progress, so these tests
-//! depend on neither reading of output during a gap; only on a call waiting
-//! for the reattach.
-//!
-//! Like the other executor-cell suites these cannot run nested inside a Cairn
-//! worktree fence, and each records a declared skip there (skip-manifest.toml).
-//! The batch also spawns wrapped in a Seatbelt profile on macOS, so a process
-//! that cannot nest one records a declared skip as well.
-
 use crate::common;
 use crate::node_scratch_acceptance_fixtures::{node, MACHINE_A};
 
@@ -27,8 +7,6 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 
-/// A batch that makes `reads` relayed `cairn read cairn:~` calls, the `i`th
-/// once the test writes `go-<i>`, leaving each call's status and body behind.
 fn reading_batch(dir: &Path, reads: usize) -> String {
     let dir = dir.display();
     format!(
@@ -53,9 +31,6 @@ fn go(dir: &Path, read: usize) {
     std::fs::write(dir.join(format!("go-{read}")), "").unwrap();
 }
 
-/// The `read`th call's status and body, once it has answered. A batch that
-/// ends first, having failed to start or died before the call, is reported by
-/// its own reply rather than as a call that went unanswered.
 async fn answered(dir: &Path, read: usize, batch: &mut JoinHandle<String>) -> (String, String) {
     let status = dir.join(format!("status-{read}"));
     let settled = || {
@@ -70,7 +45,7 @@ async fn answered(dir: &Path, read: usize, batch: &mut JoinHandle<String>) -> (S
             return answer;
         }
         if batch.is_finished() {
-            // The batch may have written this status just before it ended.
+            // WHY: the batch may have written this status just before it ended.
             if let Some(answer) = settled() {
                 return answer;
             }
@@ -84,9 +59,6 @@ async fn answered(dir: &Path, read: usize, batch: &mut JoinHandle<String>) -> (S
     panic!("read {read} never answered");
 }
 
-/// Two bounces under one running batch. A call made in each gap waits for the
-/// reattach and then succeeds; nothing is refused, and the batch's result is
-/// accepted at the end on the link it finished under.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_batch_keeps_its_relay_across_link_bounces() {
     if common::skip_if_fenced("a_running_batch_keeps_its_relay_across_link_bounces")

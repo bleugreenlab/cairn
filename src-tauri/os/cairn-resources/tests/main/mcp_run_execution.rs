@@ -1,6 +1,3 @@
-//! The mcp_run_execution tests that reach the resource or callback surface; the
-//! rest stay in cairn-core's `tests/main/mcp_run_execution.rs`.
-
 use crate::common;
 use crate::mcp_run_execution_fixtures::*;
 
@@ -18,11 +15,6 @@ use cairn_mcp::handlers::run::handle_run;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-// ---- A workflow run across waves (CAIRN-5367) -----------------------------
-
-/// The script a two-wave workflow runs. Each wave is three concurrent host
-/// calls; `write` throws on a refused one, which exits the script non-zero.
-/// Between the waves it marks that the first landed and waits to be released.
 const TWO_WAVE_SCRIPT: &str = r#"import { parallel, output } from "@cairn/harness";
 import { write } from "@cairn/sdk";
 import { existsSync, writeFileSync } from "node:fs";
@@ -41,10 +33,6 @@ await wave(2);
 await output("both waves landed");
 "#;
 
-/// Whether this host can confine a workflow runtime, which starts under the
-/// credential floor's profile. A process that cannot nest a Seatbelt profile
-/// is the declared `nested-sandbox-exec` gap, recorded as a skip; any other
-/// host that cannot confine fails the test.
 fn workflow_confines_here(test: &str) -> bool {
     let here = cairn_sandbox::nested_sandbox_here();
     if here.declines() {
@@ -58,7 +46,6 @@ fn workflow_confines_here(test: &str) -> bool {
     true
 }
 
-/// What became of a run, for a failure message.
 async fn run_story(db: &LocalDb, run_id: &str) -> String {
     db.query_opt_text(
         "SELECT COALESCE(r.status, '') || ' / ' || COALESCE(r.exit_reason, '') || ' / ' ||
@@ -82,20 +69,6 @@ async fn progress_entries(db: &LocalDb, job_id: &str, wave: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// A two-wave workflow, end to end on a real Bun runtime. Its host calls are
-/// answered in both waves, a delegated child settling between them wakes
-/// nothing, the stale-run reaper leaves it alone however old it looks, and its
-/// clean exit with its output stored completes the run and answers its caller.
-///
-/// The run this pins lost on all three counts: the reaper settled it because a
-/// workflow runtime was invisible to the liveness check, each settled child
-/// queued a wake that tried to resume the script as an agent, and its exit read
-/// as having written nothing because only an agent's write was ever marked.
-///
-/// No provider can run a real child agent under test, so the child an
-/// `agent()` call would have spawned is stood in for by a background packet on
-/// the workflow job, settled through the completion path a finished child
-/// takes. That path is where the wake came from.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_two_wave_workflow_survives_its_children_settling_and_the_reaper() {
     use cairn_core::internal::runs::reap::{
@@ -165,10 +138,8 @@ async fn a_two_wave_workflow_survives_its_children_settling_and_the_reaper() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(progress_entries(&db, &job_id, "wave-1").await, 3);
-        // The runtime can be answering calls before its spawn returns, while
-        // the spawn's launch claim still covers the run. Once the run reads
-        // live the claim is gone and the bound lease alone stands behind it,
-        // which is the cover the reaper must see.
+        // WHY: the runtime can answer calls before its spawn returns; once the run reads live
+        // the launch claim is gone and only the bound lease covers it, which the reaper must see.
         loop {
             let status = db
                 .query_opt_text("SELECT status FROM runs WHERE id = ?1", (run_id.clone(),))
@@ -190,7 +161,6 @@ async fn a_two_wave_workflow_survives_its_children_settling_and_the_reaper() {
             "a live workflow run holds no launch claim"
         );
 
-        // A background child of the workflow finishes.
         let execution_id = db
             .query_opt_text(
                 "SELECT execution_id FROM jobs WHERE id = ?1",
@@ -245,7 +215,6 @@ async fn a_two_wave_workflow_survives_its_children_settling_and_the_reaper() {
             .expect("the child's packet");
         assert_eq!(delegated_packets::status_str(&child.status), "completed");
 
-        // Long past the reaper's grace, with a process behind it all along.
         let long_ago = chrono::Utc::now().timestamp() - STALE_RUN_GRACE_SECS - 60;
         db.execute(
             "UPDATE runs SET created_at = ?1, started_at = ?1 WHERE id = ?2",
@@ -253,8 +222,6 @@ async fn a_two_wave_workflow_survives_its_children_settling_and_the_reaper() {
         )
         .await
         .unwrap();
-        // Swept for the workflow's job alone: the caller is a fixture run with
-        // no process behind it, which a full sweep would rightly settle.
         assert_eq!(
             reap_stale_runs_for_job(&orch, &db, &job_id),
             0,
@@ -332,8 +299,6 @@ async fn a_two_wave_workflow_survives_its_children_settling_and_the_reaper() {
         }
     };
     let (answer, ()) = tokio::join!(handle_run(&orch, &invoke), drive);
-    // The caller answers inline unless the waves outlasted its inline budget,
-    // in which case the completed packet above is the answer it resumes with.
     let answer = run_text(&answer);
     assert!(
         answer.contains("both waves landed") || answer.contains(DURABLE_SUSPEND),
@@ -341,19 +306,8 @@ async fn a_two_wave_workflow_survives_its_children_settling_and_the_reaper() {
     );
 }
 
-// ---- REPL sessions ----------------------------------------------------------
-
-/// The environment a REPL hands its executor names Cairn's own keys and nothing
-/// of the runner's machine.
-///
-/// The vector crosses to whichever executor holds the owner's cell, which may
-/// be an enrolled remote, and the executor layers it over its own environment,
-/// so any machine fact here overrides that machine's value. The REPL once built
-/// this vector with the host-spawn helper, which shipped the runner's
-/// `CAIRN_HOME`, `UV_CACHE_DIR`, jj/git worktree variables, and build-service
-/// env to every cell. Asserting on the composed specification rather than on a
-/// child's environment is deliberate: a colocated test executor shares this
-/// process's `HOME`, so a child could not tell a shipped value from its own.
+// WHY: a colocated test executor shares this process's HOME, so the composed specification
+// is asserted rather than a child's environment.
 #[tokio::test]
 async fn a_repl_ships_only_cairn_identity_to_its_executor() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
@@ -399,8 +353,6 @@ async fn a_repl_ships_only_cairn_identity_to_its_executor() {
         value("CAIRN_WORKTREE_BRANCH").as_deref(),
         Some("agent/RHG-1-builder-0")
     );
-    // Its callback route and capability come from the resident relay as it
-    // starts, so the spec names neither.
     let unexpected: Vec<&str> = spec
         .env
         .iter()
@@ -416,21 +368,14 @@ async fn a_repl_ships_only_cairn_identity_to_its_executor() {
         unexpected.is_empty(),
         "a REPL must not carry the runner's environment: {unexpected:?}"
     );
-    // The eval-server's stdout is one JSON frame per line.
     assert_eq!(
         spec.stdout_framing,
         cairn_common::executor_protocol::ResidentStreamFraming::Lines
     );
-    // The deps still reach the interpreter's own launch, not its environment.
     assert_eq!(spec.program, "uv");
     assert!(spec.args.windows(2).any(|pair| pair == ["--with", "numpy"]));
 }
 
-/// A REPL create pinned by a string reaches resident placement with the
-/// selector its object gives. With a repository and an attached executor but
-/// no Windows machine, both `"windows"` and `{os:"windows"}` are refused by
-/// placement, in the same words, naming the platform: a selector dropped on the
-/// way, or swapped for another, would be placed or refused otherwise.
 #[tokio::test]
 async fn a_repl_pinned_by_a_string_is_placed_by_its_object() {
     if common::skip_if_fenced("a_repl_pinned_by_a_string_is_placed_by_its_object") {
@@ -475,16 +420,9 @@ async fn a_repl_pinned_by_a_string_is_placed_by_its_object() {
     );
 }
 
-// A REPL answers every send even when a registered secret begins with a
-// newline.
-//
-// The runner registers its MCP secret as 32 raw random bytes, so one install in
-// 256 has a secret whose first byte is `\n`. A byte-stream scrubber withholds
-// any trailing run that is a proper prefix of a registered form, which for that
-// install is the newline closing every response frame: the eval-server has
-// answered, but the line never completes, and the send waits out its bound.
-// Registering such a value here makes that install deterministic. The guard is
-// held for the test's lifetime, and nextest runs each test in its own process.
+// WHY: one install in 256 draws an MCP secret whose first byte is `\n`; the scrubber withholds
+// a trailing proper prefix of a registered form, so a REPL's response line would never
+// complete. The registered guard lives for the test, which relies on nextest's process per test.
 #[tokio::test]
 async fn repl_answers_when_a_registered_secret_begins_with_a_newline() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
@@ -558,9 +496,7 @@ async fn repl_answers_when_a_registered_secret_begins_with_a_newline() {
     }
 }
 
-// A typescript REPL rejects `deps` (a uv-only affordance) with a clear message.
-// The deps guard fires before the bun probe, so this is deterministic without
-// bun installed.
+// WHY: the deps guard fires before the bun probe, so this needs no bun installed.
 #[tokio::test]
 async fn repl_typescript_rejects_deps() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
@@ -602,8 +538,6 @@ async fn repl_typescript_rejects_deps() {
     };
 }
 
-// Mirror `setup_without_executor` but inject a retained `CapturingEmitter` so a
-// test can assert on the `repl-exchange` / `repl-state` events the funnel emits.
 async fn setup_with_emitter(
     run_id: &str,
     emitter: Arc<cairn_core_base::services::testing::CapturingEmitter>,
@@ -622,8 +556,7 @@ async fn setup_with_emitter(
 
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let db_state = Arc::new(DbState::new(db.clone(), search_index));
-    // build() wraps its emitter in a fresh Arc, so swap in ours via struct update
-    // to keep a handle for event assertions.
+    // WHY: build() wraps its emitter in a fresh Arc, so struct update keeps this handle.
     let base = TestServicesBuilder::new()
         .with_process(RealProcessSpawner)
         .build();
@@ -650,11 +583,6 @@ async fn setup_with_emitter(
     (temp, db, orch, cwd)
 }
 
-// The send funnel records each exchange as ONE durable row (inserted pending,
-// updated in place on settle) and announces both writes as `db-change` — the
-// app-wide invalidation path, which is what keeps the REPL pane fresh whether or
-// not it is mounted. A language-mismatched send fails closed before any exchange
-// is recorded. Guarded to skip if no python interpreter is available.
 #[tokio::test]
 async fn repl_funnel_records_history_and_emits_events() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
@@ -704,9 +632,6 @@ async fn repl_funnel_records_history_and_emits_events() {
     assert_eq!(exchange.origin, ReplOrigin::User);
     assert!(exchange.duration_ms.is_some());
 
-    // Both the pending insert and the settle announce themselves on the one
-    // app-wide invalidation channel. This is the regression guard for the
-    // original bug: nothing here is scoped to an open REPL pane.
     let changes = emitter.events_named("db-change");
     assert!(
         changes
@@ -727,8 +652,6 @@ async fn repl_funnel_records_history_and_emits_events() {
     assert_eq!(history[0].status, ReplExchangeStatus::Success);
     assert_eq!(history[0].value.as_deref(), Some("8"));
 
-    // The namespace snapshot rode back on the eval response and landed on the
-    // row, so a read can report what is bound without asking the interpreter.
     let record =
         cairn_core::internal::execution::repl::store::load(&orch.db.local, &ctx.job_id, "fn")
             .await
@@ -751,7 +674,6 @@ async fn repl_funnel_records_history_and_emits_events() {
         "the read banner must list bindings"
     );
 
-    // A language mismatch fails closed without recording a phantom exchange.
     let mismatch = send_recorded(
         &orch,
         &ctx.job_id,
@@ -776,8 +698,6 @@ async fn repl_funnel_records_history_and_emits_events() {
     }
 }
 
-/// A settled exchange row for the durable-lifecycle tests, written the way the
-/// send funnel writes one: inserted pending, then updated in place.
 async fn seed_exchange(
     db: &cairn_core_base::storage::LocalDb,
     repl_id: &str,
@@ -810,10 +730,6 @@ async fn seed_exchange(
     store::settle(db, repl_id, &exchange).await.expect("settle");
 }
 
-// A REPL's durable identity outlives its process: a dead session keeps its fate
-// and its transcript, reads as EXITED rather than missing, refuses to reopen as a
-// different language, and resumes as the next generation continuing the same
-// transcript. Deterministic — no interpreter involved.
 #[tokio::test]
 async fn repl_row_outlives_the_process_and_resumes_as_a_new_generation() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
@@ -850,7 +766,6 @@ async fn repl_row_outlives_the_process_and_resumes_as_a_new_generation() {
     assert_eq!(dead.exit_reason, Some(ReplExitReason::Died));
     assert_eq!(dead.exchange_count, 2, "the transcript survives death");
 
-    // Reopening as a DIFFERENT interpreter is refused before anything spawns.
     repl_host::open_repl(
         &orch,
         &ctx.job_id,
@@ -865,8 +780,6 @@ async fn repl_row_outlives_the_process_and_resumes_as_a_new_generation() {
     .await
     .expect_err("a different interpreter must be refused");
 
-    // Resuming bumps the generation, inherits the recorded deps, and continues
-    // the one transcript.
     let resumed = store::begin(db, &ctx.job_id, None, "lex", dead.interpreter, &dead.deps)
         .await
         .expect("resume");
@@ -883,16 +796,6 @@ async fn repl_row_outlives_the_process_and_resumes_as_a_new_generation() {
     );
 }
 
-// A thread session is branchless by construction: it is commit-fenced, owns no
-// branch and no PR. `spawn_session` used to read the job's branch, fall back to
-// its base branch, and refuse a job with neither — a refusal no thread could ever
-// satisfy, so REPL in a thread pane's + menu was dead and so was
-// `write cairn:~/repl/<slug>` from a thread agent. A branchless owner now lands
-// in the project's live checkout, exactly where its terminals already run, while
-// an issue node's job keeps resolving its own branch.
-
-/// The project a seeded job belongs to, so a test can address the same project a
-/// thread session would hang off.
 async fn project_id_for_job(db: &LocalDb, job_id: &str) -> String {
     let job_id = job_id.to_string();
     db.read(move |conn| {
@@ -909,13 +812,6 @@ async fn project_id_for_job(db: &LocalDb, job_id: &str) -> String {
     .expect("read project id")
 }
 
-/// A thread and its session job: `uri_segment = 'thread'` with no parent, and
-/// NULL branch/base_branch — the branchless shape a thread session always has.
-///
-/// `execution` binds the job to an execution and a run of its own, which is what
-/// a thread looks like once it has delegated a sub-agent task and the only shape
-/// in which its worktree fence resolves at all. A thread that has never delegated
-/// carries neither, so nothing confines it — tracked as CAIRN-3871.
 async fn seed_thread_session_job(
     db: &LocalDb,
     project_id: &str,
@@ -962,8 +858,6 @@ async fn seed_thread_session_job(
     .expect("seed thread session job");
 }
 
-/// The project's live checkout path, which is the tree a branchless owner's
-/// processes run in.
 async fn repo_path_for_project(db: &LocalDb, project_id: &str) -> String {
     let project_id = project_id.to_string();
     db.read(move |conn| {
@@ -983,9 +877,6 @@ async fn repo_path_for_project(db: &LocalDb, project_id: &str) -> String {
     .expect("read repo path")
 }
 
-/// Re-stamp the seeded execution's agent with a fence. The fixture's default is
-/// `allow` (which deliberately applies no confinement anywhere), so a test about
-/// what confinement is applied has to ask for a fence that applies some.
 async fn set_seeded_fence(db: &LocalDb, execution_id: &str, fence: &str) {
     let execution_id = execution_id.to_string();
     let fence = fence.to_string();
@@ -1019,13 +910,6 @@ async fn set_seeded_fence(db: &LocalDb, execution_id: &str, fence: &str) {
     .expect("stamp fence");
 }
 
-// The fence a REPL spawns under belongs to its OWNER, not to whoever asked for
-// it. A REPL opened from a node or thread pane's `+` menu carries no run context
-// at all, and deriving the fence identity from the caller answered "nobody's
-// agent operation": no policy was built, the resident spec declared itself
-// unconfined, and the interpreter could write whatever checkout it landed in —
-// including, for a branchless owner, the operator's live tree. A terminal has
-// always resolved the job's latest run from the job row for exactly this reason.
 #[tokio::test]
 async fn repl_sandbox_follows_the_owner_fence_when_the_caller_has_no_run_context() {
     use cairn_common::executor_protocol::ProcessSandboxMode;
@@ -1038,8 +922,6 @@ async fn repl_sandbox_follows_the_owner_fence_when_the_caller_has_no_run_context
     let repo_path = repo_path_for_project(&db, &project_id).await;
     set_seeded_fence(&db, &format!("exec-{run_id}"), "ask").await;
 
-    // An issue node's REPL, opened the way the UI opens one: confined to the
-    // agent's own checkout, which it may write.
     let (mode, policy) = repl::repl_sandbox(
         &orch,
         &ctx.job_id,
@@ -1057,8 +939,6 @@ async fn repl_sandbox_follows_the_owner_fence_when_the_caller_has_no_run_context
         "a REPL in the agent's own execution home writes that checkout"
     );
 
-    // A branchless owner's REPL, opened the same way: the live checkout is its
-    // worktree and is NOT writable, and no session grant may reopen it.
     seed_thread_session_job(
         &db,
         &project_id,
@@ -1092,9 +972,6 @@ async fn repl_sandbox_follows_the_owner_fence_when_the_caller_has_no_run_context
     );
 }
 
-// No interpreter survives a runner restart, so every row still marked running is
-// a lie: the startup reap records it as exited via host_restart and settles the
-// sends that were in flight, instead of leaving them pending forever.
 #[tokio::test]
 async fn repl_startup_reap_marks_running_rows_and_settles_inflight_sends() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
@@ -1148,9 +1025,6 @@ async fn repl_startup_reap_marks_running_rows_and_settles_inflight_sends() {
     );
 }
 
-// End-to-end: stopping a live REPL keeps it readable, resuming it continues the
-// same transcript as generation 2, and the namespace genuinely starts empty.
-// Guarded to skip if no python interpreter is available.
 #[tokio::test]
 async fn repl_stop_keeps_the_transcript_and_resume_starts_an_empty_namespace() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
@@ -1213,7 +1087,6 @@ async fn repl_stop_keeps_the_transcript_and_resume_starts_an_empty_namespace() {
         "stopping must not discard the transcript"
     );
 
-    // Resume with NO payload: interpreter and deps are inherited from the row.
     let resumed = repl_host::open_repl(
         &orch,
         &ctx.job_id,
@@ -1231,7 +1104,6 @@ async fn repl_stop_keeps_the_transcript_and_resume_starts_an_empty_namespace() {
     assert_eq!(resumed.info.generation, 2);
     assert_eq!(resumed.info.interpreter, "python");
 
-    // The transcript continues; the namespace does not.
     let gone = send_recorded(
         &orch,
         &ctx.job_id,
@@ -1263,10 +1135,6 @@ async fn repl_stop_keeps_the_transcript_and_resume_starts_an_empty_namespace() {
     }
 }
 
-// The registry's identity-guarded ops keep a close+recreate-during-a-send safe:
-// an obsolete operation holding the old session must not evict or clobber the
-// replacement generation installed under the same slug. Guarded to skip if no
-// python interpreter is available.
 #[tokio::test]
 async fn repl_registry_guards_close_recreate_during_inflight() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
@@ -1296,8 +1164,6 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
     orch.repl_state
         .insert(ctx.job_id.clone(), "fn".to_string(), a.clone());
 
-    // User stops the busy REPL and recreates the same slug while A's send is
-    // still notionally in flight: close (remove + stop/release A), then install B.
     orch.repl_state.remove(&ctx.job_id, "fn");
     a.stop_and_release(&orch).await;
     let Ok(b) = repl::spawn_session(
@@ -1319,8 +1185,6 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
         .repl_state
         .insert_if_absent(ctx.job_id.clone(), "fn".to_string(), b.clone()));
 
-    // A's obsolete Dead/Timeout cleanup (remove_if with the OLD Arc) must not
-    // evict the replacement B.
     assert!(
         !orch.repl_state.remove_if(&ctx.job_id, "fn", &a),
         "an obsolete outcome must not evict the replacement generation"
@@ -1334,7 +1198,6 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
         "the replacement generation must survive"
     );
 
-    // A concurrent create racing B must not clobber it either.
     let Ok(c) = repl::spawn_session(
         &orch,
         &ctx.job_id,
@@ -1364,7 +1227,6 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
     assert!(Arc::ptr_eq(&current, &b));
     c.stop_and_release(&orch).await;
 
-    // The live session's own close (remove_if with the current Arc) still works.
     assert!(orch.repl_state.remove_if(&ctx.job_id, "fn", &b));
     b.stop_and_release(&orch).await;
 }
@@ -1398,7 +1260,6 @@ async fn repl_funnel_dead_session_unregisters_and_emits_exited() {
         eprintln!("skipping repl_funnel_dead: no python/uv available");
         return;
     };
-    // Stop and release the executor lease out from under the registry, then send.
     session.stop_and_release(&orch).await;
     orch.repl_state
         .insert(ctx.job_id.clone(), "dead".to_string(), session);
@@ -1465,8 +1326,6 @@ async fn repl_delete_discards_an_exited_repl_and_its_transcript() {
         .expect("idempotent");
 }
 
-/// Tests that ran in cairn-core's integration binary until the callback
-/// handlers they reach moved to cairn-mcp.
 mod callback_surface {
     use crate::common;
     use crate::mcp_run_execution_fixtures::*;
@@ -1481,25 +1340,12 @@ mod callback_surface {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    /// What a batch says when it reached placement and found no execution
-    /// environment there.
-    ///
-    /// Deliberately the agent-facing phrase and not the typed reason behind it:
-    /// substrate vocabulary such as `ExecutorUnavailable` must never appear in text
-    /// an agent reads, so asserting on the type's name pins a leak rather than the
-    /// contract, and passes only for as long as the leak lasts. The refusal is built
-    /// in `mcp::handlers::run`.
     const REACHED_PLACEMENT: &str = "environment could not be reached";
 
     fn one_command(command: &str) -> Value {
         json!({ "commands": [{ "command": command }] })
     }
 
-    /// The canon invariant (tenet 1246), end to end: a read-shaped item is served
-    /// as a read from the job's head coordinate with no executor in the fleet at
-    /// all. This orchestrator has nothing to place work onto, so if any part of a
-    /// batch reached lease acquisition or slot placement it could not have
-    /// succeeded.
     #[tokio::test]
     async fn read_shaped_items_are_served_as_labeled_reads_without_any_executor() {
         let (_temp, _db, orch, cwd) = setup_without_executor("run-read-served").await;
@@ -1538,8 +1384,6 @@ mod callback_surface {
             );
         }
 
-        // Exit status follows the shell: a miss is 1, a pipeline is its last
-        // stage's 0, a search over a missing path is 2, a missing file is 1.
         for (command, status) in [
             ("rg nomatch .", Some(1)),
             ("rg nomatch . | head -5", None),
@@ -1548,7 +1392,6 @@ mod callback_surface {
         ] {
             let text = run(one_command(command)).await;
             match status {
-                // A failed item leads the result with the line naming it.
                 Some(code) => assert!(
                     text.starts_with(&format!(
                         "1 of 1 item failed: item 1 exited {code}.\n\n↳ read "
@@ -1562,7 +1405,6 @@ mod callback_surface {
             }
         }
 
-        // Several items compose into one result, each under its own header.
         let text = run(json!({ "commands": [
         { "command": "rg initial ." },
         { "command": "cat README.md" },
@@ -1574,7 +1416,6 @@ mod callback_surface {
             "each item renders under its header: {text}"
         );
 
-        // A sequential stop-on-error batch stops after its first failing read.
         let text = run(json!({
             "sequential": true,
             "stop_on_error": true,
@@ -1587,9 +1428,6 @@ mod callback_surface {
         );
     }
 
-    /// A read-shaped item is served under its caller's read budget: a program's run
-    /// gets a body past the model-context frame whole, and a model-facing run of
-    /// the same item gets read's framed page with its continue footer.
     #[tokio::test]
     async fn a_served_read_past_the_context_frame_reaches_a_program_whole() {
         use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
@@ -1935,16 +1773,10 @@ mod callback_surface {
         );
     }
 
-    /// A failed batch is fixed by naming it and the edit, not by sending it
-    /// again: the re-run is a batch of its own, numbered after its source,
-    /// recording where it came from, and its page shows what it ran. An edit
-    /// that does not apply, and a handle that names nothing, run nothing.
     #[tokio::test]
     async fn a_failed_batch_is_rerun_by_handle_with_one_edit() {
         let run_id = "run-rerun";
         let (_temp, db, orch, cwd) = setup_without_executor(run_id).await;
-        // The handle rides beside the batch's own text, which code reads as
-        // the batch produced it; the model is shown its line first, as here.
         let call = |payload: Value| {
             let request = request(&cwd, Some(run_id), payload);
             let orch = &orch;
@@ -2034,16 +1866,12 @@ mod callback_surface {
         assert_eq!(batches().await.len(), 2, "a refused re-run records nothing");
     }
 
-    /// The same fixture proves the assertion above has teeth. Anything without a
-    /// read equivalent, and any batch holding one, still needs the executor that
-    /// does not exist.
     #[tokio::test]
     async fn shapes_without_a_read_equivalent_reach_placement() {
         let (_temp, _db, orch, cwd) = setup_without_executor("run-read-machine").await;
 
         let batches = [
             one_command("echo hello"),
-            // A read beside a non-read: one batch, one substrate.
             json!({ "commands": [{ "command": "rg initial ." }, { "command": "echo hello" }] }),
             one_command("rg initial . | awk '{print $1}'"),
             one_command("rg -m1 initial ."),
@@ -2063,9 +1891,6 @@ mod callback_surface {
         }
     }
 
-    /// A read that only a fence permission could open is never asked about: the
-    /// item runs on a machine instead, where its own containment applies, and no
-    /// permission request is ever recorded.
     #[tokio::test]
     async fn a_read_that_would_need_a_fence_permission_goes_to_a_machine_unasked() {
         let mut agent = agent_snapshot();
@@ -2076,8 +1901,6 @@ mod callback_surface {
             .find(|path| path.ends_with(".ssh"))
             .expect("~/.ssh is denied by default")
             .join("cairn-run-read-probe");
-        // The deny list matches a path by where it resolves, so the probe has to
-        // exist inside the denied directory rather than resolve to its parent.
         std::fs::create_dir_all(denied.parent().unwrap()).unwrap();
         std::fs::write(&denied, "probe\n").unwrap();
 
@@ -2102,39 +1925,23 @@ mod callback_surface {
         );
     }
 
-    // ---- One call in, one final result out (CAIRN-3099) ----------------------
-
-    /// A grace window no real batch beats, so the suspended path is exercised
-    /// without waiting the production two minutes. Shortening grace process-wide is
-    /// safe: a concurrent batch with no parked-able run falls back to awaiting
-    /// inline and returns exactly the envelope it always did.
+    // WHY: shortening grace process-wide is safe: a batch with no parkable run still awaits inline.
     const IMMEDIATE_GRACE_MS: &str = "1";
 
-    /// Serializes the tests that shorten the grace window against each other, and
-    /// keeps the override's window as narrow as one `handle_run` call. Async-aware
-    /// because the guard is deliberately held across that call's await.
+    // WHY: async because the guard is held across handle_run's await.
     static GRACE_OVERRIDE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// The provider tool-use id recorded on a turn's seeded `run` tool call — the id
-    /// an MCP-hosted callback can only reach by correlating with the transcript.
-    /// One per turn, as a provider's own ids are: `agent_waits` holds
-    /// `UNIQUE(run_id, tool_use_id)`, so reusing one across turns would make a
-    /// second suspension fail on the constraint rather than on its own merits.
+    // WHY: `agent_waits` holds UNIQUE(run_id, tool_use_id), so an id reused across turns would
+    // fail a second suspension on the constraint.
     fn provider_tool_use_id(turn_id: &str) -> String {
         format!("toolu-provider-{turn_id}")
     }
 
-    /// Record the assistant event carrying the `run` tool call a batch came from,
-    /// the way a live turn's transcript does. This is what an MCP-hosted callback
-    /// correlates against to find the call its suspension must answer.
     async fn record_run_tool_call(db: &LocalDb, run_id: &str, turn_id: &str, batch: &Value) {
         let id = provider_tool_use_id(turn_id);
         record_run_tool_calls(db, run_id, turn_id, &[(&id, batch)]).await
     }
 
-    /// Record one assistant event carrying SEVERAL `run` tool calls, in the order the
-    /// provider emitted them — the shape 1.8% of real assistant events have, and the
-    /// only shape in which two calls can be indistinguishable.
     async fn record_run_tool_calls(
         db: &LocalDb,
         run_id: &str,
@@ -2162,8 +1969,6 @@ mod callback_surface {
                 (id.clone(), run_id.clone(), turn_id.clone(), event.clone());
             Box::pin(async move {
                 conn.execute(
-                // `events(run_id, sequence)` is UNIQUE, and a run records more
-                // than one turn here, so allocate rather than hardcode.
                 "INSERT INTO events(id,run_id,turn_id,sequence,timestamp,event_type,data,created_at)
                  VALUES(?1,?2,?3,
                    (SELECT COALESCE(MAX(sequence), -1) + 1 FROM events WHERE run_id = ?2),
@@ -2178,18 +1983,11 @@ mod callback_surface {
         .unwrap();
     }
 
-    /// Seed the session and turn a durable suspension binds to, register a warm
-    /// process carrying that turn the way a live agent's run does, and record the
-    /// `run` tool call `batch` came from. Without the session and turn a batch has
-    /// nothing to park; without the recorded tool call an MCP-hosted callback has no
-    /// call to bind its suspension to. Either way the batch keeps awaiting inline.
     async fn seed_suspendable_run(db: &LocalDb, orch: &Orchestrator, run_id: &str, batch: &Value) {
         seed_suspension_context(db, orch, run_id).await;
         record_run_tool_call(db, run_id, &format!("turn-{run_id}"), batch).await;
     }
 
-    /// The same, with the turn's `run` tool calls stated explicitly, for the tests
-    /// about which of several calls a suspension may claim.
     async fn seed_suspendable_run_with_calls(
         db: &LocalDb,
         orch: &Orchestrator,
@@ -2261,14 +2059,6 @@ mod callback_surface {
         orch.process_state.begin_turn(run_id, &turn_id);
     }
 
-    // ---- No room to run is a wait, not an error (CAIRN-3258) -----------------
-
-    /// A machine that can run `concurrency_units` commands at once, and an
-    /// executor queue budget of one second.
-    ///
-    /// The short budget is what makes the test about placement rather than about
-    /// queueing: a batch with nowhere to run is genuinely turned away, over and
-    /// over, instead of quietly waiting its turn in the executor's queue.
     async fn setup_impatient_machine(
         run_id: &str,
         memory_budget_bytes: u64,
@@ -2300,10 +2090,6 @@ mod callback_surface {
         (temp, db, orch, cwd, project_id)
     }
 
-    /// A busy machine is a queue to wait in, but a constraint no executor in the
-    /// fleet can satisfy is not: waiting would park the agent on something nobody is ever going to clear. So
-    /// it still refuses, it names what could not be satisfied, and it never parks
-    /// the call.
     #[tokio::test]
     async fn an_unsatisfiable_executor_selector_still_refuses_instead_of_queueing() {
         if common::skip_if_fenced(
@@ -2342,10 +2128,6 @@ mod callback_surface {
         );
     }
 
-    /// A string selector reaches the host as written, and the host reads it
-    /// against its fleet: a platform runs the batch where `{os}` would, with
-    /// the conversion reported once, and a name the fleet does not know (which
-    /// the fleet-less preflight let through) is refused before anything runs.
     #[tokio::test]
     async fn the_host_reads_a_string_selector_against_its_fleet() {
         if common::skip_if_fenced("the_host_reads_a_string_selector_against_its_fleet") {
@@ -2405,27 +2187,6 @@ mod callback_surface {
         );
     }
 
-    /// Rewrite a seeded issue-owned run into the PRODUCTION shape of a thread
-    /// session: `jobs.issue_id` NULL with `jobs.thread_id` set, the run detached from
-    /// the issue, and no issue row left anywhere in the chain.
-    ///
-    /// The execution SURVIVES the conversion, detached from the issue. A live thread
-    /// session job carries one — a passive host holding the thread's agent snapshot,
-    /// stamped on by `ensure_host_agent_snapshot` the first time the session acts —
-    /// and `execution_id` is machinery rather than ownership, so the job stays
-    /// thread-owned with it (`threads::classify_owner`). Deleting it produced a
-    /// shape no live thread has: the run → job → execution → snapshot walk that
-    /// resolves a fence and an OS sandbox policy found nothing, and every batch such
-    /// a fixture ran was refused before it started.
-    ///
-    /// The branch and base commit go, because a thread runs on the base branch and
-    /// owns no agent branch of its own.
-    ///
-    /// `execute_script`, not `execute`: this is several statements and `execute`
-    /// runs only the first, which would leave an ordinary issue-owned job that every
-    /// thread guard then correctly declines to refuse. The conversion is asserted
-    /// rather than assumed for the same reason — an issue-shaped fixture asserting
-    /// thread behavior is the exact false confidence this sweep exists to remove.
     async fn convert_run_to_thread_session(db: &LocalDb, run_id: &str, thread_name: &str) {
         let issue_id = format!("issue-{run_id}");
         db.execute_script(format!(
@@ -2452,10 +2213,6 @@ mod callback_surface {
             Some(issue_id.as_str()),
             "the job under test must actually belong to the thread"
         );
-        // A real thread mints its own database beside the main one the moment it is
-        // created (`db_store::initialize_for_creation`). This fixture fabricates the
-        // thread row directly, so it has to place the store the same way; without it
-        // the thread's batches reach for the developer's live data directory.
         point_thread_store_at_fixture(db, &issue_id);
     }
 
@@ -2470,20 +2227,6 @@ mod callback_surface {
         );
     }
 
-    /// Fail-closed means ahead of every branch that can act, not merely early in
-    /// the executing path.
-    ///
-    /// A workflow target is the shape that proves the difference. It is a
-    /// DELEGATION, not a subprocess: `handle_run` dispatches it before the batch's
-    /// items are ever resolved, starting a workflow node and durably suspending the
-    /// caller. A thread refusal placed after that dispatch reads as early and is not
-    /// fail-closed — the thread's `commit_msg` would be silently ignored while the
-    /// side effect happened anyway.
-    ///
-    /// The ordinary-issue arm is what gives this teeth. The identical batch
-    /// demonstrably reaches workflow dispatch, since only that branch can answer
-    /// about a workflow at all, so the thread's refusal is the guard firing first
-    /// rather than a target that was never recognized as a workflow.
     #[tokio::test]
     async fn a_thread_is_refused_before_a_workflow_target_can_suspend_the_caller() {
         let batch = json!({
@@ -2532,7 +2275,6 @@ mod callback_surface {
         );
     }
 
-    /// Every `agent_waits` row, oldest first: (tool_use_id, state, resolution).
     async fn wait_rows(db: &LocalDb) -> Vec<(String, String, Option<String>)> {
         db.read(|conn| {
         Box::pin(async move {
@@ -2553,14 +2295,10 @@ mod callback_surface {
     .unwrap()
     }
 
-    /// The native tool loop knows its own provider id and supplies it, so its
-    /// batches must park on that id rather than going looking for one.
     #[tokio::test]
     async fn a_supplied_tool_use_id_is_used_as_given() {
         let (_temp, db, orch, cwd) = setup("run-native-loop").await;
         let batch = json!({ "commands": [{ "command": "echo native" }] });
-        // Deliberately records a DIFFERENT batch as the turn's tool call: a supplied
-        // id must not be second-guessed against the transcript.
         seed_suspendable_run(
             &db,
             &orch,
@@ -2595,10 +2333,6 @@ mod callback_surface {
         );
     }
 
-    /// Identity, not recency. A turn's assistant event routinely carries several
-    /// tool calls, so a suspension must bind to the call whose batch it is running —
-    /// here deliberately not the newest one in the event. Binding by recency would
-    /// deliver this batch's result to a sibling call.
     #[tokio::test]
     async fn a_suspension_binds_to_its_own_call_among_siblings() {
         let (_temp, db, orch, cwd) = setup("run-sibling").await;
@@ -2636,18 +2370,15 @@ mod callback_surface {
 
     #[tokio::test]
     async fn tree_bound_item_without_resolvable_context_fails_before_execution() {
-        // Depends on the same real subprocess timeout-kill lifecycle as the sub-task
-        // timeout case. Under the agent worktree fence, an inherited sandbox denial
-        // can win before the timeout path this test is meant to exercise.
+        // WHY: under the agent worktree fence an inherited sandbox denial can win before the
+        // timeout path.
         if common::skip_if_fenced(
             "tree_bound_item_without_resolvable_context_fails_before_execution",
         ) {
             return;
         }
         let (_temp, db, orch, _cwd) = setup("run-nokill").await;
-        // A cwd that maps to no job (and run_id None) yields no run context, so the
-        // request cannot establish executor repository authority. The seeded repo
-        // is a worktree, so use an independent throwaway repo instead.
+        // WHY: the seeded repo is a worktree; only a loose repo with no job leaves no run context.
         let loose = tempfile::tempdir().unwrap();
         init_git_repo(loose.path());
         let cwd = loose.path().display().to_string();

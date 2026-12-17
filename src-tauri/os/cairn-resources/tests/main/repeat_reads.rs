@@ -1,5 +1,3 @@
-//! Repeated model-facing reads return their content at the dispatch boundary.
-
 use crate::common;
 
 use std::sync::{Arc, Mutex};
@@ -10,7 +8,6 @@ use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_mcp::dispatch::dispatch_tool;
 
-/// Register the run before its serving turn begins.
 fn register_run(orch: &Orchestrator, run_id: &str) {
     let mut processes = orch.process_state.processes.lock().unwrap();
     let child = Arc::new(Mutex::new(None));
@@ -31,7 +28,6 @@ async fn active_turn_fixture() -> (tempfile::TempDir, Orchestrator) {
     (temp, orch)
 }
 
-/// A read as the agent's own `read` tool sends it.
 fn read_request(run_id: &str, path: &str) -> McpCallbackRequest {
     let mut payload = serde_json::json!({ "path": path });
     stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
@@ -52,7 +48,6 @@ fn read_request(run_id: &str, path: &str) -> McpCallbackRequest {
 async fn repeated_reads_return_full_content_in_one_turn() {
     let (_temp, orch) = active_turn_fixture().await;
 
-    // A real file we can mutate between reads.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("content.txt");
     std::fs::write(&path, "before").unwrap();
@@ -64,7 +59,6 @@ async fn repeated_reads_return_full_content_in_one_turn() {
         "first read returns content: {first}"
     );
 
-    // The identical unwindowed model-facing read still returns the whole body.
     let unchanged = dispatch_tool(&orch, &request).await.into_inner().content;
     assert!(
         unchanged.contains("before"),
@@ -90,7 +84,6 @@ async fn repeated_reads_return_full_content_in_one_turn() {
         assert!(bodies[1].contains("second-target-body"), "{}", bodies[1]);
     }
 
-    // Mutate the file; the same call must now re-fetch the fresh content.
     std::fs::write(&path, "after").unwrap();
     let changed = dispatch_tool(&orch, &request).await.into_inner().content;
     assert!(

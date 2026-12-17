@@ -1,8 +1,3 @@
-//! Portable node scratch acceptance that reaches the resource surface: a
-//! terminal held through `write`, and a batch cancelled at its own address
-//! (cairn/5253, cairn/5784, cairn/7097). The machines and node they run on are
-//! cairn-core's `node_scratch_acceptance_fixtures`.
-
 use crate::common;
 use crate::node_scratch_acceptance_fixtures::*;
 
@@ -15,13 +10,8 @@ use cairn_db::storage::RowExt;
 use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;
 
-/// The guess half (tenet 1395): a batch a holder's affinity sends to the
-/// runner's machine founds its home under nothing, because a guess is not a
-/// declaration, while the batch itself still goes where the guess said.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scratch_affinity_guess_places_the_batch_and_never_selects_its_home() {
-    // The held terminal and the batch both spawn wrapped in a Seatbelt profile,
-    // which a process that cannot nest one sees refused at `sandbox_apply`.
     if common::skip_if_fenced(
         "a_scratch_affinity_guess_places_the_batch_and_never_selects_its_home",
     ) || cairn_sandbox::skip_without_nested_sandbox(
@@ -41,8 +31,6 @@ async fn a_scratch_affinity_guess_places_the_batch_and_never_selects_its_home() 
     )
     .await;
 
-    // Capture the home acquisition too: the batch's eventual pin can hide
-    // the room hold that originally sent its home elsewhere.
     let candidates = node.orch().fleet.capture_placement_candidates_for_test();
     let guessed = node.shell("r-1", None, "echo \"tmp=$TMPDIR\"").await;
     assert!(
@@ -57,9 +45,6 @@ async fn a_scratch_affinity_guess_places_the_batch_and_never_selects_its_home() 
     );
 }
 
-// ── Cancelling a batch around its publication ──────────────────────────────
-
-/// One `run_batch_detached` row, as the branch's hold reads it.
 #[derive(Debug)]
 struct DetachedRow {
     request_id: String,
@@ -93,7 +78,6 @@ async fn detached_rows(db: &LocalDb) -> Vec<DetachedRow> {
     .unwrap()
 }
 
-/// The first detached row matching `ready`, waiting up to a minute for one.
 async fn detached_row(
     node: &Node,
     what: &str,
@@ -115,7 +99,6 @@ async fn detached_row(
     );
 }
 
-/// Cancel a batch at its own address, as its node does.
 async fn cancel_batch(node: &Node, request_id: &str) -> String {
     handle_write(
         node.orch(),
@@ -138,12 +121,6 @@ async fn cancel_batch(node: &Node, request_id: &str) -> String {
     .await
 }
 
-/// A committing batch on [`MACHINE_A`] whose call is dropped once `reached`
-/// says the batch got where the test wants it, so it runs on detached, as
-/// the batch in cairn/7097's specimen did. Returns its detached row.
-///
-/// `reached` carries no deadline of its own: a batch that answers before
-/// reaching the point fails here with its reply, which is the evidence.
 async fn detach_once<F: std::future::Future<Output = ()>>(
     node: &Arc<Node>,
     command: String,
@@ -182,15 +159,6 @@ async fn detach_once<F: std::future::Future<Output = ()>>(
     .await
 }
 
-/// A cancel stops a batch whose command is still running and never one whose
-/// result is already on its way to the runner (cairn/7097).
-///
-/// Everything runs for real on an isolated machine: the command, the seal of
-/// its tree into a delta, the managed-object upload over HTTP, the runner's
-/// cancel at the batch's own address, and publication onto the node's branch.
-/// The one seam is the runner's delta route in this suite's object server,
-/// which holds an upload that has reached it ([`DeltaGate`]) and then judges it
-/// by the authority that stands once the cancel has happened.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result() {
     if common::skip_if_fenced(
@@ -202,9 +170,6 @@ async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result
     }
     let marks_home = tempfile::tempdir().unwrap();
     let marks = marks_home.path();
-    // Setup commands are always fenced, and their one temp grant is the cell's
-    // own scratch: the command announces itself there, and the test finds it
-    // under the machine's home. The release file only has to be read.
     let setup_released = marks.join("setup-released");
     let setup_started = format!("cairn-setup-started-{}", std::process::id());
     let config = format!(
@@ -214,8 +179,6 @@ async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result
     );
     let node = Arc::new(node_with(Some(&config)).await);
 
-    // The setup gate holds only this first occupancy, so the same fixture
-    // exercises cancellation before an item and during one, then publication.
     let item_started = marks.join("prepared-item-started");
     let machines = node.machines.temp.path().to_path_buf();
     let preparing = detach_once(&node, format!("touch {}", item_started.display()), async {
@@ -259,8 +222,6 @@ async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result
     );
     std::fs::write(&setup_released, "").unwrap();
 
-    // Mid-command: the cancel kills the command, and nothing it wrote is sealed
-    // or uploaded.
     let started = marks.join("started");
     let running = detach_once(
         &node,
@@ -283,7 +244,6 @@ async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result
         "a batch cancelled mid-command uploads nothing"
     );
 
-    // Mid-upload: the cancel is recorded and the result lands anyway.
     node.machines.delta.close();
     let gate = node.machines.delta.clone();
     let uploading = detach_once(

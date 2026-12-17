@@ -24,19 +24,10 @@ use cairn_mcp::handlers::read::handle_read_file;
 use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;
 
-// The change/write path seals and discards through the jj VCS seam, so a
-// file-target test cwd must be a real `.jj` workspace over a shared store. These
-// tests resolve `jj` and self-skip with a note when it is unavailable, mirroring
-// `mcp::vcs`'s jj tests. Resource-only tests never touch the VCS and keep a
-// plain cwd.
-
 fn make_request(cwd: &str, payload: serde_json::Value) -> McpCallbackRequest {
     make_request_as_run(cwd, payload, None)
 }
 
-/// A delivery that died after sealing can leave its ledger row pending. A
-/// redelivery takes ownership of that row and settles its already-sealed report
-/// as the replay, without sealing the write a second time.
 #[tokio::test]
 async fn an_orphaned_ordinary_pending_report_settles_without_a_second_commit() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -59,7 +50,6 @@ async fn an_orphaned_ordinary_pending_report_settles_without_a_second_commit() {
     assert_successful_change(&first, 1);
     let sealed_head = repo.branch_head();
 
-    // Model the durable state left by a crash of the pending implementation.
     repo.orch
         .db
         .local
@@ -290,8 +280,6 @@ async fn logical_write_is_immediately_visible_to_ordinary_read_without_checkout_
     assert!(read.contains("after"), "{read}");
     assert!(!read.contains("before"), "{read}");
 
-    // A grep over the store's tree sets a line window aside and says so; over
-    // one stored file it searches the window and names it.
     let tree = handle_read_file(
         &repo.orch,
         &make_read_request(
@@ -315,11 +303,6 @@ async fn logical_write_is_immediately_visible_to_ordinary_read_without_checkout_
     );
 }
 
-/// A file write is prepared without the store lock and takes it only to seal
-/// (cairn/5069). When the branch moves after the write has read it, the seal's
-/// compare-and-set must send the write back to run under the lock: applying
-/// the patch prepared against the old head would silently drop the line the
-/// move added.
 #[tokio::test]
 async fn a_write_whose_branch_moves_before_its_seal_is_written_again_under_the_lock() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -631,12 +614,6 @@ async fn an_optimistic_write_restarts_when_only_its_base_coordinate_changes() {
     }
 }
 
-/// Two deliveries of one write call, where the first seals after the second
-/// read the replay ledger (without the lock) and before it read the head. The
-/// second then finds `old` gone from the moved head. It must still answer with
-/// the first delivery's recorded report rather than an anchor failure: the
-/// replay epoch is re-checked under the store lock before any optimistic
-/// outcome is returned, failures included (I5).
 async fn a_duplicate_delivery_sealed_inside_the_optimistic_window_replays(atomic: bool) {
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");
@@ -699,11 +676,6 @@ async fn a_duplicate_delivery_sealed_inside_the_optimistic_window_replays_non_at
     a_duplicate_delivery_sealed_inside_the_optimistic_window_replays(false).await;
 }
 
-/// A carried id reused for another input is answered with a change report
-/// that applied nothing and that its delivery formats as an error.
-/// `answer` refused its write without applying anything, every failure saying
-/// `why`: "different input" for a row another input recorded, or "cannot
-/// match to this input" for a row that cannot be checked either way.
 fn assert_input_not_verified(answer: &str, why: &str) {
     assert!(
         cairn_common::delivery::change_result_text(answer).is_error,
@@ -744,9 +716,6 @@ async fn change_raw_as_tool_use(
     handle_write(&repo.orch, &request).await
 }
 
-/// A carried id is the caller's assertion. Re-sent with the same input it is
-/// a re-delivery and replays; re-sent with other input it is refused before
-/// anything applies, never answered with the first input's report.
 #[tokio::test]
 async fn a_carried_id_replays_only_its_own_file_input() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -779,10 +748,6 @@ async fn a_carried_id_replays_only_its_own_file_input() {
     assert_eq!(repo.branch_head(), sealed_head, "nothing was sealed");
 }
 
-/// The optimistic seal's ledger re-check sends a delivery to the locked
-/// attempt when a row appeared while it interpreted. If that row was sealed by
-/// another input under the same carried id, the locked attempt refuses rather
-/// than replaying the other input's report, and its own edit never lands.
 #[tokio::test]
 async fn a_different_input_sealed_inside_the_optimistic_window_is_refused() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -817,9 +782,6 @@ async fn a_different_input_sealed_inside_the_optimistic_window_is_refused() {
     assert_eq!(repo.branch_head(), sealed_head);
 }
 
-/// A resource batch's claim is its first effect. A carried id whose claim
-/// belongs to another input is refused at the claim, so its item never
-/// dispatches.
 #[tokio::test]
 async fn a_carried_id_reused_for_another_resource_input_applies_nothing() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -860,10 +822,6 @@ async fn a_carried_id_reused_for_another_resource_input_applies_nothing() {
     }
 }
 
-/// A redelivery of a settled resource batch whose ledger row is present but
-/// cannot be read is refused retryably before anything dispatches: a read
-/// error never reads as "never seen" and applies the batch a second time.
-/// Once the row can be read, the same redelivery replays.
 #[tokio::test]
 async fn a_resource_redelivery_whose_ledger_row_cannot_be_read_applies_nothing() {
     use cairn_core::internal::callback::write_replay::fail_ledger_reads;
@@ -919,14 +877,6 @@ async fn a_resource_redelivery_whose_ledger_row_cannot_be_read_applies_nothing()
     assert_eq!(effects().await, 1);
 }
 
-/// A file-only seal records its row only after its commit lands, while a
-/// resource batch claims its row before dispatching. Under one carried id with
-/// different inputs, a resource claim landing in that window means both
-/// deliveries take effect. Each answer must still be its own: the file
-/// delivery reports its commit even though it lost the row, the resource
-/// delivery reports its append, the one row is the resource delivery's, and a
-/// later redelivery of the file input is refused rather than answered with the
-/// resource input's report or told its own earlier commit never happened.
 #[tokio::test]
 async fn a_resource_claim_inside_a_file_seal_window_leaves_each_its_own_answer() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -998,8 +948,6 @@ async fn a_resource_claim_inside_a_file_seal_window_leaves_each_its_own_answer()
         1
     );
 
-    // The row's digest is the resource input's: its redelivery replays, and
-    // the file input's redelivery is refused, applying nothing again.
     let resource_again = repo.change_report_as_tool_use(key, resource_input).await;
     assert!(resource_again["replayed"].is_string(), "{resource_again:?}");
     let file_again = change_raw_as_tool_use(&repo, key, file_input).await;
@@ -1012,19 +960,12 @@ async fn a_resource_claim_inside_a_file_seal_window_leaves_each_its_own_answer()
     assert_eq!(repo.read("notes.txt"), "new\n");
 }
 
-/// A delivery resolves its identity once, at entry, and keeps it through the
-/// final formatting `dispatch_tool` does after the handler returns. Here the
-/// provider's assistant event appears, naming a different id for this same
-/// input, while the handler is parked at its seal; the report is then too large
-/// for the run's limit, so formatting records and addresses it. It must do so
-/// under the carried id it began with, leaving one ledger row.
 #[tokio::test]
 async fn a_dispatched_write_keeps_its_entry_identity_through_a_cut_report() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");
         return;
     };
-    // A live process with a current turn, so a late event is findable.
     repo.orch.process_state.processes.lock().unwrap().register(
         "run-change".into(),
         cairn_core::internal::agent_process::process::RunHandle::test_handle(
@@ -1082,8 +1023,6 @@ async fn a_dispatched_write_keeps_its_entry_identity_through_a_cut_report() {
     assert_eq!(keys, vec![carried.to_string()]);
 }
 
-/// A row recorded before input digests were kept cannot be shown to be the
-/// carried id's own input, so the carried path refuses it and applies nothing.
 #[tokio::test]
 async fn a_carried_id_meeting_a_legacy_row_is_refused() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -1112,8 +1051,6 @@ async fn a_carried_id_meeting_a_legacy_row_is_refused() {
         notes_patch("notes.txt", "old", "new"),
     )
     .await;
-    // A row from before input digests is neither this input's nor provably
-    // another's, so the refusal must not claim the input differs.
     assert_input_not_verified(&answer, "cannot match to this input");
     assert_eq!(repo.read("notes.txt"), "old\n");
     assert_eq!(repo.branch_head(), head);
@@ -1237,10 +1174,8 @@ fn parse_report(result: &str) -> serde_json::Value {
         .and_then(Result::ok)
         .unwrap_or_else(|| panic!("Expected JSON ChangeReport, got: {result}"));
     let trailing = result[values.byte_offset()..].trim();
-    // These fixtures normally arm no checks, but planning can outlive the
-    // inline wait on a loaded host even when the wave eventually finds none.
-    // Match the whole pending envelope, not just "Checks:", so unrelated text
-    // or a second JSON value cannot be silently discarded.
+    // WHY: planning can outlive the inline wait on a loaded host even when no checks arm, so
+    // the whole pending envelope is matched rather than discarding unrelated trailing text.
     let pending = trailing
         .strip_prefix("Checks: ⋯ pending (")
         .and_then(|rest| {
@@ -1282,10 +1217,8 @@ fn assert_successful_change(report: &serde_json::Value, applied_count: usize) {
     );
 }
 
-/// The builder branch every [`ChangeTestRepo`] workspace is provisioned on.
 const CHANGE_BRANCH: &str = "agent/CHG-1-builder-0";
 
-/// A bare `origin` for `project`, configured as its remote.
 fn init_origin(project: &Path, origin: &Path) {
     let output = std::process::Command::new("git")
         .args(["init", "-b", "main", "--bare"])
@@ -1315,13 +1248,6 @@ struct ChangeTestRepo {
 }
 
 impl ChangeTestRepo {
-    /// Provision a jj-workspace-backed change test, or `None` to self-skip when
-    /// jj is unavailable. The cwd (`dir`) is a real `.jj` workspace over a shared
-    /// store backed by a throwaway project git repo.
-    ///
-    /// The default base is the same for every test, so the project, its origin,
-    /// the store and the workspace are copied from this run's template of them
-    /// rather than rebuilt.
     async fn try_new() -> Option<Self> {
         Self::provision(|project, origin, config, workspace| {
             let template = cairn_vcs::jj::testing::VcsTemplate::get(
@@ -1353,9 +1279,6 @@ impl ChangeTestRepo {
         .await
     }
 
-    /// [`Self::try_new`] over a base `prepare_base` shapes: it runs in the
-    /// project repo before the workspace exists, so what it commits is on the
-    /// builder's base commit and in the project's primary checkout alike.
     async fn try_new_on_base(prepare_base: impl FnOnce(&Path)) -> Option<Self> {
         Self::provision(|project, origin, config, workspace| {
             init_git_repo(project);
@@ -1366,8 +1289,6 @@ impl ChangeTestRepo {
         .await
     }
 
-    /// The test around a project, origin, config dir and workspace that
-    /// `provision` fills, after the orchestrator over that config exists.
     async fn provision(provision: impl FnOnce(&Path, &Path, &Path, &Path)) -> Option<Self> {
         let jj_bin = common::jj_bin()?;
         let dir = tempfile::tempdir().unwrap();
@@ -1403,8 +1324,6 @@ impl ChangeTestRepo {
         })
     }
 
-    /// Put an open, remote pull request on this branch, which is what makes
-    /// publication to origin mandatory rather than deferred.
     async fn open_remote_pr_on_branch(&self) {
         self.orch
             .db
@@ -1419,9 +1338,6 @@ impl ChangeTestRepo {
             .unwrap();
     }
 
-    /// Point `origin` at nothing, so the required push fails while the commit
-    /// itself still lands. The remote stays *configured*, so this is a genuine
-    /// publication failure rather than the benign no-remote case.
     fn break_origin(&self) {
         let output = std::process::Command::new("git")
             .args(["remote", "set-url", "origin", "/nonexistent/origin.git"])
@@ -1434,8 +1350,6 @@ impl ChangeTestRepo {
         );
     }
 
-    /// Seal the current working copy into a base commit, so a later delete or
-    /// edit operates against committed content rather than un-sealed `@` dirt.
     fn seal_base(&self, msg: &str) {
         let jj = jj::environment_with_binary(&self.jj_bin, self.config.path());
         jj::seal(&jj, self.dir.path(), msg, None).unwrap();
@@ -1522,8 +1436,6 @@ impl ChangeTestRepo {
         parse_report(&handle_write(&self.orch, &request).await)
     }
 
-    /// Drive `handle_write` carrying an explicit `tool_use_id`, the correlation
-    /// key a replayed delivery of the same tool call arrives under.
     async fn change_report_as_tool_use(
         &self,
         tool_use_id: &str,
@@ -1535,26 +1447,12 @@ impl ChangeTestRepo {
         parse_report(&handle_write(&self.orch, &request).await)
     }
 
-    /// `handle_write`'s raw answer. A refusal taken before any mutation applies
-    /// is prose, not a change report, so it cannot go through `change_report`.
     async fn change_raw(&self, payload: serde_json::Value) -> String {
         let mut request = make_request(self.cwd(), payload);
         request.run_id = Some("run-change".to_string());
         handle_write(&self.orch, &request).await
     }
 
-    /// Turn this fixture's issue into a thread, changing nothing else, and
-    /// return the thread's id. The kind is then the only difference between the
-    /// two directions asserted below.
-    ///
-    /// `execute_script`, not `execute`: this is several statements and `execute`
-    /// runs only the first. Re-pointing the job at the thread is the statement
-    /// that makes it thread-owned, so losing it left an ordinary issue-owned job
-    /// the fence then correctly declined to refuse (CAIRN-3874).
-    ///
-    /// The run is detached from the issue before the issue is deleted, because
-    /// `runs.issue_id` cascades — and because that IS a thread session's shape:
-    /// a job and a run, with no issue anywhere in the chain.
     async fn become_a_thread(&self) -> String {
         self.orch
             .db
@@ -1568,12 +1466,6 @@ impl ChangeTestRepo {
     }
 }
 
-/// A child issue's builder is how main gets repaired from inside Cairn when the
-/// project's `.cairn/config.yaml` does not parse, the state in which every batch
-/// placement is refused. A `write` reaches no executor, so it has to keep working
-/// there, along both paths a committing write's checks can take: no checks armed
-/// while the commit's own config is still broken, and a check that arms on the
-/// repair commit and is refused because the primary checkout is still broken.
 #[tokio::test]
 async fn a_builder_commits_and_repairs_main_while_the_project_config_does_not_parse() {
     const UNPARSEABLE: &str = "checks: [unterminated\n";
@@ -1601,8 +1493,6 @@ async fn a_builder_commits_and_repairs_main_while_the_project_config_does_not_pa
         return;
     };
 
-    // The broken file has to be what placement actually reads, or everything
-    // below passes for the wrong reason.
     cairn_core::config::project_settings::load_execution_project_policy(
         &cairn_config::project_source::ProjectConfigSource::InTree {
             checkout: repo.project.path(),
@@ -1624,8 +1514,6 @@ async fn a_builder_commits_and_repairs_main_while_the_project_config_does_not_pa
     )
     .await
     .expect("a write under a broken config must not hang");
-    // A commit whose own config does not parse arms no wave. Keep that
-    // assertion explicit even though parse_report accepts pending checks.
     let report: serde_json::Value =
         serde_json::from_str(&raw).expect("a broken config must not append a check summary");
     assert_successful_change(&report, 1);
@@ -1652,14 +1540,6 @@ async fn a_builder_commits_and_repairs_main_while_the_project_config_does_not_pa
     assert_eq!(repo.read(".cairn/config.yaml"), REPAIRED);
 }
 
-/// The tracked-writes half of the thread posture, at the `write` door.
-///
-/// A thread owns no branch, so its job runs ON the base branch and a commit from
-/// it publishes to the project's default branch with no pull request and no
-/// review surface. Both directions run the same batch against the same fixture,
-/// so the issue's kind is the only variable: an ordinary issue commits and the
-/// content is really on the branch, and the thread is refused before anything
-/// applies — the branch still holds exactly what the ordinary commit left there.
 #[tokio::test]
 async fn a_thread_cannot_commit_a_tracked_file_and_an_ordinary_issue_still_can() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -1686,10 +1566,6 @@ async fn a_thread_cannot_commit_a_tracked_file_and_an_ordinary_issue_still_can()
     );
 
     let thread_id = repo.become_a_thread().await;
-    // The conversion is the whole experiment, so it is asserted rather than
-    // assumed: a fixture that inserts a thread row but leaves the job
-    // issue-owned tests nothing, and every assertion below would pass for the
-    // wrong reason.
     assert_eq!(
         common::scalar_text_by_id(
             &repo.orch.db.local,
@@ -1720,11 +1596,6 @@ async fn a_thread_cannot_commit_a_tracked_file_and_an_ordinary_issue_still_can()
     );
 }
 
-/// A file write that names no `commit_msg` is given one from its targets, so
-/// what keeps a thread off the base branch is that the thread posture is
-/// asked of the call as it will be served, derived message included. Both
-/// doors that derive one are pinned: a plain write and a `mode:"apply"` of a
-/// preview taken while the job was still issue-owned.
 #[tokio::test]
 async fn a_thread_write_without_commit_msg_is_refused_by_the_thread_posture() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -1733,9 +1604,6 @@ async fn a_thread_write_without_commit_msg_is_refused_by_the_thread_posture() {
     };
     repo.write("posture.txt", "before\n");
     repo.seal_base("seed posture");
-    // The preview is taken while the job is still issue-owned, and its call
-    // and result are recorded as a live turn records them, so the apply finds
-    // it after the job becomes the thread's.
     let payload = json!({
         "changes": [{
             "target": "file:previewed.rs", "mode": "create",
@@ -1784,8 +1652,6 @@ async fn a_thread_write_without_commit_msg_is_refused_by_the_thread_posture() {
     assert!(foreign.starts_with(&format!(
         "mode=apply target {old_uri} is not an event of this run ("
     )));
-    // The fixture moved the same run to a thread. Address its event under its
-    // new home so the file-commit posture, not address ownership, is exercised.
     let thread_uri = old_uri.replace("/1/1/builder/chat/", "/change-thread/chat/");
     assert_ne!(thread_uri, old_uri);
     let applied = repo
@@ -1803,12 +1669,6 @@ async fn a_thread_write_without_commit_msg_is_refused_by_the_thread_posture() {
     assert_eq!(repo.branch_head(), head, "no commit was made");
 }
 
-/// A batch with file edits holds the store lock for its logical transaction and
-/// dispatches its resource items inside that hold. Both `cairn:~/rebase` actions
-/// take the same lock inline, so dispatched there they waited on their own
-/// batch until the callback socket gave up (cairn/5509). The batch is refused
-/// before any lock is taken. The test holds the lock itself, so a batch that
-/// reached any acquisition would wait instead of answering.
 #[tokio::test]
 async fn a_file_batch_with_a_rebase_item_is_refused_before_taking_the_store_lock() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -1874,10 +1734,6 @@ async fn a_file_batch_with_a_rebase_item_is_refused_before_taking_the_store_lock
     assert_eq!(repo.read("rebase-batch.txt"), "before\n");
 }
 
-/// A pull-request action pushes or merges through the store whose lock a file
-/// batch holds, so a batch that carries one is refused before anything applies,
-/// atomic or not: no file is edited, the branch does not move, and the pull
-/// request is not touched.
 #[tokio::test]
 async fn a_file_batch_with_a_pull_request_action_is_refused_before_anything_applies() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -1963,9 +1819,6 @@ async fn a_file_batch_with_a_pull_request_action_is_refused_before_anything_appl
     );
 }
 
-/// The store lock is not reentrant. A task that asks for it while holding it
-/// would otherwise queue behind itself forever; it must fail at once instead,
-/// and its unwind must release the lock for everyone else.
 #[tokio::test]
 async fn a_task_re_acquiring_the_store_lock_it_holds_fails_fast_and_releases_it() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -1992,10 +1845,6 @@ async fn a_task_re_acquiring_the_store_lock_it_holds_fails_fast_and_releases_it(
     .expect("the panicking task's guard must have been released");
 }
 
-/// The refusal is keyed on the `commit_msg`, which is the whole surface a
-/// tracked write needs — so a thread keeps every resource mutation it depends on
-/// to do its actual job (its record, children, messages, todos). A guard that fired on
-/// authorship rather than on the commit field would silence the thread.
 #[tokio::test]
 async fn a_thread_still_writes_resources() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2004,10 +1853,6 @@ async fn a_thread_still_writes_resources() {
     };
     repo.become_a_thread().await;
 
-    // Project messages, not the converted issue's: a first-class thread has no
-    // backing issue, so `cairn://p/chg/1/messages` names a row the conversion
-    // deletes. The target has to be one a thread session genuinely still writes,
-    // or the batch fails on a missing resource and says nothing about the guard.
     let report = repo
         .change_report(json!({
             "changes": [{
@@ -2030,9 +1875,6 @@ async fn a_thread_still_writes_resources() {
     );
 }
 
-/// `atomic` defaults to false, so an item whose payload key has no meaning is
-/// refused on its own and its valid sibling applies; under `atomic` the write
-/// stops at that item, as it does at any failure.
 #[tokio::test]
 async fn an_unknown_payload_key_refuses_only_its_own_item() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2083,10 +1925,6 @@ async fn an_unknown_payload_key_refuses_only_its_own_item() {
     );
 }
 
-/// The incident shape: a patch that inserts a block *before* an anchor and
-/// re-emits the anchor verbatim inside `new_string`. Such a patch is not
-/// idempotent — after it applies its `old_string` is still present, so a second
-/// delivery matches again, inserts a second copy, and reports success.
 fn anchor_preserving_insertion(commit_msg: &str) -> serde_json::Value {
     json!({
         "changes": [{
@@ -2147,8 +1985,6 @@ async fn orchestrator_with_config(config_dir: &Path) -> Orchestrator {
 
 const TEST_KEY: &str = include_str!("../../../cairn-core/tests/fixtures/test_rsa_key.pem");
 
-/// GitHub reporting the pull request [`bind_remote_pr_to_job`] binds as open,
-/// which a create-pr write confirms before it syncs prose into it.
 fn github_with_open_pull_request() -> MockHttpClient {
     let json = |status: u16, value: serde_json::Value| {
         HttpResponse::new(status, serde_json::to_vec(&value).unwrap())
@@ -2176,15 +2012,9 @@ fn github_with_open_pull_request() -> MockHttpClient {
         )
 }
 
-/// A file body carrying a real conflict, as an agent mid-resolution would send
-/// it if it forgot to finish.
 const MARKER_BODY: &str =
     "fn main() {\n<<<<<<< HEAD\n    ours();\n=======\n    theirs();\n>>>>>>> main\n}\n";
 
-/// The durable boundary CAIRN-3197 now guards at the ordinary write carrier:
-/// content containing conflict markers cannot become a commit. The refusal is
-/// whole-batch — the marker file is not published, and neither is its clean
-/// sibling, because half a resolution is not a landable state.
 #[tokio::test]
 async fn change_refuses_to_commit_content_carrying_conflict_markers() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2210,10 +2040,6 @@ async fn change_refuses_to_commit_content_carrying_conflict_markers() {
     );
 }
 
-/// The false-positive case the guard must not punish: literal markers in a
-/// document, committed on an explicit written reason. The default is refusal, so
-/// the same batch that fails above succeeds here purely because it explained
-/// itself.
 #[tokio::test]
 async fn change_commits_literal_markers_with_an_explicit_reason() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2238,9 +2064,6 @@ async fn change_commits_literal_markers_with_an_explicit_reason() {
     );
 }
 
-/// An all-whitespace reason is no reason at all. The escape is audited, so it
-/// has to actually say something; anything else is a silent boolean bypass
-/// wearing a string's clothes.
 #[tokio::test]
 async fn change_treats_a_blank_marker_reason_as_no_reason() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2261,9 +2084,6 @@ async fn change_treats_a_blank_marker_reason_as_no_reason() {
     assert_eq!(failure_count(&report), 1, "{report:?}");
 }
 
-/// A file write that names no `commit_msg` commits on its first call, under a
-/// message written from its targets, and a mode synonym is carried out as the
-/// mode it means; the report names both.
 #[tokio::test]
 async fn a_file_write_without_commit_msg_commits_under_a_message_from_its_targets() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2371,8 +2191,6 @@ async fn change_default_non_atomic_failures_are_reported_with_blocking_appends()
     let result = handle_write(&orch, &request).await;
     let report = parse_report(result.split("\n\n").next().unwrap());
 
-    // The request carries no run, so the task append spawns nothing: that is
-    // the append's own failure, reported beside the resource failure.
     assert_eq!(report["applied"].as_array().unwrap().len(), 0);
     assert_eq!(failure_count(&report), 2, "{report:?}");
     assert_eq!(report["failures"][0]["index"], 0);
@@ -2380,8 +2198,6 @@ async fn change_default_non_atomic_failures_are_reported_with_blocking_appends()
     assert!(report.get("blocking").is_none(), "{report:?}");
 }
 
-/// `mode:"apply"` without a `commit_msg` lands the previewed edits under a
-/// message written from the previewed targets, even with a legacy event address.
 #[tokio::test]
 async fn a_legacy_preview_address_still_applies_and_derives_a_commit_message() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2450,9 +2266,6 @@ async fn a_legacy_preview_address_still_applies_and_derives_a_commit_message() {
     );
 }
 
-/// The assistant event carrying a preview's tool use, emitted the way a
-/// provider batches calls: the `write` beside an unrelated `read` in one
-/// message.
 async fn record_preview_beside_a_read(
     db: &LocalDb,
     tool_use_id: &str,
@@ -2485,7 +2298,6 @@ fn late_preview_payload() -> serde_json::Value {
     })
 }
 
-/// Start a preview whose own tool-use event has not been persisted yet.
 fn spawn_preview(
     repo: &ChangeTestRepo,
     tool_use_id: &str,
@@ -2497,8 +2309,6 @@ fn spawn_preview(
     cairn_common::task::spawn(async move { handle_write(&orch, &request).await })
 }
 
-/// A completed parallel read is newer than the assistant event containing the
-/// unanswered no-ID write. Neither tool order nor home kind changes correlation.
 #[tokio::test]
 async fn a_preview_beside_a_completed_read_round_trips_for_every_home() {
     for thread in [false, true] {
@@ -2578,8 +2388,6 @@ async fn a_preview_beside_a_completed_read_round_trips_for_every_home() {
                 );
                 record_parallel_resource_result(&orch.db.local, 3, &preview_id, &result).await;
 
-                // A parseable event address is not authority to replay another
-                // home's transcript or another run at the same event sequence.
                 for foreign in [
                     uri.replacen(&home, "cairn://p/mcp/1/1/foreign", 1),
                     format!("{home}/chat/2/1"),
@@ -2701,8 +2509,6 @@ async fn parallel_write_previews_have_independent_addresses_hashes_and_status() 
         params![json!({"eventType":"assistant","toolUses":uses}).to_string()],
     ).await.unwrap();
 
-    // Drive concurrent MCP callbacks without provider IDs; each is correlated
-    // to its distinct input in the same event.
     let write = |payload| async {
         handle_write(
             &orch,
@@ -2794,10 +2600,6 @@ async fn parallel_write_previews_have_independent_addresses_hashes_and_status() 
     );
 }
 
-/// The reporter's shape: a provider dispatches the `write` while later tool
-/// uses of the same message are still streaming, and the message's event lands
-/// only when the stream finishes, past the plain grace period. The preview
-/// keeps waiting while the run's message stream is open.
 #[tokio::test]
 async fn a_preview_waits_past_its_grace_while_its_message_is_still_streaming() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2832,9 +2634,6 @@ async fn a_preview_waits_past_its_grace_while_its_message_is_still_streaming() {
     assert!(report["apply_uri"].is_string(), "{report:?}");
 }
 
-/// When the event never lands, the preview is still the successful preview it
-/// is: one change, no invented failure, not an error, and one sentence saying
-/// to retry the preview or write directly.
 #[tokio::test]
 async fn a_preview_whose_tool_use_never_lands_is_a_plain_success_without_apply_uri() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2860,9 +2659,6 @@ async fn a_preview_whose_tool_use_never_lands_is_a_plain_success_without_apply_u
     assert!(!repo.logical_exists("late.rs"));
 }
 
-/// A missed file patch says what the file holds instead of old_string: a
-/// whitespace-only difference is located and named (and not applied), and text
-/// an earlier item of the same write edited away is reported as such.
 #[tokio::test]
 async fn a_missed_file_patch_says_what_the_file_holds_instead() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2992,7 +2788,6 @@ async fn change_default_non_atomic_applies_matching_file_items() {
     assert_eq!(failure_count(&report), 1, "{report:?}");
     assert_eq!(report["failures"][0]["index"], 0);
     assert_eq!(report["partial_success"], true);
-    // The successful item still commits even though a sibling failed.
     assert_eq!(report["commit"]["status"], "committed", "{report:?}");
     assert_eq!(repo.read("bad.rs"), "old bad\n");
     assert_eq!(repo.read("good.rs"), "new good\n");
@@ -3077,17 +2872,6 @@ async fn change_unified_patch_applies_multi_file_envelope() {
     assert!(!repo.logical_exists("delete.rs"));
 }
 
-// ---------------------------------------------------------------------------
-// Write replay (the edit-echo)
-//
-// A single `handle_write` cannot double-apply: it snapshots the logical head,
-// computes whole-file replacement content, and publishes under a compare-and-swap
-// inside one store-lock epoch. The echo comes from a *second delivery* of the
-// same tool call — a socket that fired while the host went on to land the
-// commit, a provider-level retry, anything that re-issues the payload. These
-// tests pin the guard that makes the second delivery a no-op.
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn a_sealed_write_replays_without_preparing_its_now_missing_base_or_waiting_for_the_store() {
     for atomic in [false, true] {
@@ -3136,16 +2920,6 @@ async fn a_sealed_write_replays_without_preparing_its_now_missing_base_or_waitin
     }
 }
 
-/// The replay ledger claims its row inside the store lock, BEFORE the
-/// publication ladder's remaining rungs have run. So the report it records says
-/// `committed` even when the export or the required origin push then fails and
-/// the call actually answers `sealed locally; unpublished`.
-///
-/// A redelivery must not be handed that stale success. The row is deliberately
-/// immutable to competing deliveries, so if the claiming delivery does not
-/// correct it, nothing ever will, and the agent is told a head nobody outside
-/// Cairn can see has been published — the exact inversion the fail-closed
-/// publication contract exists to prevent.
 #[tokio::test]
 async fn a_write_whose_publication_failed_is_not_replayed_as_committed() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3191,9 +2965,6 @@ async fn a_write_whose_publication_failed_is_not_replayed_as_committed() {
     );
 }
 
-/// Bind an open remote pull request to this fixture's own job, so a create-pr
-/// artifact write on that job has a pull request to sync. The fixture's GitHub
-/// ([`github_with_open_pull_request`]) confirms it open.
 async fn bind_remote_pr_to_job(repo: &ChangeTestRepo) {
     let db = &repo.orch.db.local;
     db.execute(
@@ -3230,12 +3001,6 @@ fn file_and_create_pr_payload() -> serde_json::Value {
     })
 }
 
-/// A batch that edits files holds its store lock and branch reservation while
-/// it dispatches a create-pr artifact. The artifact's pull-request sync is
-/// network I/O, so it runs in completion: when it edits the pull request,
-/// neither lock is held. A sync that fails there is reported in the final
-/// report, the replay ledger carries that report, and a redelivery is answered
-/// with it without editing the pull request again.
 #[tokio::test]
 async fn a_mixed_batch_syncs_its_create_pr_artifact_after_releasing_its_locks() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3289,8 +3054,6 @@ async fn a_mixed_batch_syncs_its_create_pr_artifact_after_releasing_its_locks() 
     assert_eq!(edits.probes().len(), 1, "a redelivery edits nothing again");
 }
 
-/// When the batch's own branch push fails, its deferred create-pr syncs are
-/// reported unsynced and nothing pushes or edits the pull request again.
 #[tokio::test]
 async fn a_failed_branch_push_leaves_the_deferred_create_pr_sync_unsynced() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3327,8 +3090,6 @@ async fn a_failed_branch_push_leaves_the_deferred_create_pr_sync_unsynced() {
     );
 }
 
-/// The guard keys on the tool call, not on the payload: a genuine second edit
-/// the agent meant to make carries its own `tool_use_id` and must still apply.
 #[tokio::test]
 async fn distinct_tool_use_ids_still_apply_independently() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3358,8 +3119,6 @@ async fn distinct_tool_use_ids_still_apply_independently() {
     assert_ne!(first["commit"]["sha"], second["commit"]["sha"]);
 }
 
-/// Resource-only writes claim replay identity before dispatch, so a transport
-/// redelivery returns the settled first report without appending twice.
 #[tokio::test]
 async fn stop_after_real_file_write_settlement_replays_authoritative_provider_context() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3488,7 +3247,6 @@ async fn stop_after_real_resource_write_settlement_replays_exactly_once_provider
     );
 }
 
-/// Three message appends, `item-0` to `item-2`, as one guarded call.
 fn three_appends() -> serde_json::Value {
     json!({
         "changes": (0..3).map(|n| json!({
@@ -3542,9 +3300,6 @@ fn indices(report: &serde_json::Value, key: &str) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-/// The note on item `index` under a report's `unsettled` (a stopped write's
-/// items that neither applied nor failed), led by its state: `not_started: not
-/// applied: ...`. A stopped item is never also a failure.
 fn unsettled_note(report: &serde_json::Value, index: u64) -> String {
     assert!(
         report["failures"]
@@ -3574,7 +3329,6 @@ fn failure_error(report: &serde_json::Value, index: u64) -> String {
         .to_string()
 }
 
-/// A redelivery of the same call, bounded: a sealed row replays at once.
 async fn replay_within(repo: &ChangeTestRepo, request: &McpCallbackRequest) -> serde_json::Value {
     let replayed = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -3585,9 +3339,6 @@ async fn replay_within(repo: &ChangeTestRepo, request: &McpCallbackRequest) -> s
     parse_report(&replayed)
 }
 
-/// cairn/5844 V13a: an operator Stop between items 1 and 2 stops the write
-/// there. The stop's result and a replay both list 0-1 applied and 2 not
-/// applied, and nothing runs twice.
 #[tokio::test]
 async fn a_write_stopped_between_items_reports_exactly_what_it_applied() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3645,9 +3396,6 @@ async fn a_write_stopped_between_items_reports_exactly_what_it_applied() {
     );
 }
 
-/// cairn/5844 V13b: a write whose future is dropped between items (the
-/// transport aborting it) seals its row, so a replay reports 0-1 applied and
-/// 2 not applied.
 #[tokio::test]
 async fn a_write_dropped_between_items_seals_what_it_applied() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3675,9 +3423,6 @@ async fn a_write_dropped_between_items_seals_what_it_applied() {
     assert_eq!(item_counts(&repo).await, vec![1, 1, 0]);
 }
 
-/// cairn/5844 V13c: dropped after item 2's dispatcher returned but before it
-/// was recorded. Item 2 took effect; the replay calls it not confirmed and
-/// does not run it again.
 #[tokio::test]
 async fn a_write_dropped_during_an_item_reports_it_not_confirmed() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3710,8 +3455,6 @@ async fn a_write_dropped_during_an_item_reports_it_not_confirmed() {
     );
 }
 
-/// A file create at index 0, then the three `item-N` message appends at
-/// indices 1-3, as one guarded call.
 fn file_then_three_appends() -> serde_json::Value {
     let mut changes = vec![json!({
         "target": "file:mixed.txt",
@@ -3728,10 +3471,6 @@ fn file_then_three_appends() -> serde_json::Value {
     json!({ "changes": changes, "commit_msg": "mixed write" })
 }
 
-/// cairn/5877: a mixed file+resource write dropped between its resource items
-/// has already appended two messages but committed nothing. Its claimed row is
-/// sealed with exactly that, so a redelivery replays it: no message twice, the
-/// file item `not applied`, and no commit.
 #[tokio::test]
 async fn a_mixed_write_dropped_between_items_runs_nothing_twice() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3771,10 +3510,6 @@ async fn a_mixed_write_dropped_between_items_runs_nothing_twice() {
     assert!(!repo.logical_exists("mixed.txt"));
 }
 
-/// cairn/5877: an operator Stop between a mixed write's resource items stops it
-/// there, before its commit. The delivered report, the stop's result, and a
-/// replay all list the two appends applied and the file item and the last
-/// append `not applied`, and nothing is committed or run twice.
 #[tokio::test]
 async fn a_mixed_write_stopped_between_items_commits_nothing() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3828,14 +3563,6 @@ async fn a_mixed_write_stopped_between_items_commits_nothing() {
     assert_eq!(repo.branch_head(), head, "the replay committed nothing");
 }
 
-/// cairn/5877: a mixed write whose file edit fails while its appends succeed
-/// commits nothing, but its appends took effect. Its settled report is the
-/// answer: a redelivery replays it and appends nothing again.
-///
-/// Delivered to a model whose client limit the report exceeds, the result is
-/// held to that limit, keeps its failure line and error status, and ends on a
-/// `continue:` to the call's transcript event rather than anything that would
-/// run the write again.
 #[tokio::test]
 async fn a_mixed_write_whose_file_edit_failed_replays_without_rerunning_its_appends() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -3848,8 +3575,6 @@ async fn a_mixed_write_whose_file_edit_failed_replays_without_rerunning_its_appe
         "mode": "patch",
         "payload": {"old_string": "no such anchor", "new_string": "never"}
     });
-    // Enough further appends that the report outgrows the smallest declared
-    // limit, the one a run with no live session is held to.
     let changes = payload["changes"].as_array_mut().unwrap();
     changes.extend((0..120).map(|n| {
         json!({
@@ -3864,7 +3589,6 @@ async fn a_mixed_write_whose_file_edit_failed_replays_without_rerunning_its_appe
     let limit = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
     let report = handle_write(&repo.orch, &request).await;
     assert!(report.len() > limit, "the report outgrows the limit");
-    // What the dispatch boundary does to a report past its client's limit.
     let fitted =
         cairn_mcp::handlers::write::fit_report_to_delivery(&repo.orch, &request, report, limit)
             .await;
@@ -3901,8 +3625,6 @@ async fn a_mixed_write_whose_file_edit_failed_replays_without_rerunning_its_appe
     assert_eq!(repo.branch_head(), head, "nothing was committed");
 }
 
-/// A settled failure is replayed as the same failure. It is not treated as an
-/// empty claim that permits another pass through a partially effectful batch.
 #[tokio::test]
 async fn a_failed_resource_only_write_replays_its_failure() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -4105,8 +3827,6 @@ async fn change_preview_uses_logical_head_and_applies_without_a_checkout() {
     );
     let head = repo.branch_head();
     let empty = tempfile::tempdir().unwrap();
-    // One cwd has no checkout; the other has deliberately stale file bytes.
-    // Neither is authoritative for the branch's content.
     for cwd in [empty.path(), repo.dir.path()] {
         let payload = json!({
             "changes": [
@@ -4214,7 +3934,6 @@ async fn change_preview_uses_logical_head_and_applies_without_a_checkout() {
     }
 }
 
-/// Every `tool_result` recorded for `tool_use_id`, parsed.
 async fn tool_results_for(db: &LocalDb, tool_use_id: &str) -> Vec<serde_json::Value> {
     let tool_use_id = tool_use_id.to_string();
     db.read(move |conn| {
@@ -4238,7 +3957,6 @@ async fn tool_results_for(db: &LocalDb, tool_use_id: &str) -> Vec<serde_json::Va
     .unwrap()
 }
 
-/// End the fixture run's process as provider-silence recovery does.
 fn kill_for_silence(repo: &ChangeTestRepo) -> tokio::task::JoinHandle<Result<(), String>> {
     let orch = repo.orch.clone();
     tokio::task::spawn_blocking(move || {
@@ -4251,10 +3969,6 @@ fn kill_for_silence(repo: &ChangeTestRepo) -> tokio::task::JoinHandle<Result<(),
     })
 }
 
-/// cairn/6123: provider-silence recovery killed a process whose two-file write
-/// was still waiting to seal. The dropped callback aborted the write before it
-/// took any effect, and nothing ever answered the call. Now the kill answers
-/// it once, `none`, and the branch is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_cut_off_before_its_commit_is_answered_once_as_nothing_applied() {
     use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
@@ -4282,8 +3996,6 @@ async fn a_write_cut_off_before_its_commit_is_answered_once_as_nothing_applied()
         .await
         .expect("the write parks before it seals");
 
-    // The process is killed; its callback drops. Nothing has taken effect, so
-    // the transport aborts the write.
     assert_eq!(delivery.on_unanswered_drop(), DropAction::Abort);
     write.abort();
     assert!(write.await.unwrap_err().is_cancelled());
@@ -4304,10 +4016,6 @@ async fn a_write_cut_off_before_its_commit_is_answered_once_as_nothing_applied()
     assert!(!repo.logical_exists("two.txt"));
 }
 
-/// cairn/6123: a write whose commit was published when its process was killed,
-/// but whose ledger row was not yet recorded. Aborting it there left a landed
-/// commit no reader could decide. Its dropped callback now lets it finish and
-/// record its row, and the kill answers the call once, `landed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_cut_off_after_its_commit_finishes_and_is_answered_once_as_landed() {
     use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
@@ -4332,7 +4040,6 @@ async fn a_write_cut_off_after_its_commit_finishes_and_is_answered_once_as_lande
         .await
         .expect("the write parks after publishing its commit");
 
-    // The commit is the write's effect: the drop lets it finish.
     assert_eq!(delivery.on_unanswered_drop(), DropAction::Finish);
     let kill = kill_for_silence(&repo);
     resume.notify_one();
@@ -4365,10 +4072,6 @@ async fn a_write_cut_off_after_its_commit_finishes_and_is_answered_once_as_lande
     assert!(text.contains(sha), "{text}");
 }
 
-/// cairn/6123 with cairn/5877: a mixed write whose callback drops between its
-/// resource items is asked to stop at the next item, not aborted, so it seals
-/// its row itself (rolling back what its commit would have carried). The kill
-/// answers it `partial`, listing exactly the items that ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mixed_write_cut_off_between_items_stops_there_and_is_answered_partial() {
     use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
@@ -4415,10 +4118,6 @@ async fn a_mixed_write_cut_off_between_items_stops_there_and_is_answered_partial
     );
 }
 
-/// cairn/6123 review: a resource write whose call cannot be named holds no
-/// ledger claim, but its dispatched items are still effects. Once one has run,
-/// a dropped callback lets the write finish, and the write stops at its next
-/// item instead of being cut off mid-item or running on to the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_uncorrelated_resource_write_cut_off_between_items_stops_there() {
     use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
@@ -4426,7 +4125,6 @@ async fn an_uncorrelated_resource_write_cut_off_between_items_stops_there() {
         eprintln!("skipping: jj not resolvable");
         return;
     };
-    // No transcript record and no tool-use id: the call cannot be named.
     let request = make_request_as_run(repo.cwd(), three_appends(), Some("run-change"));
     let gate = gate_resource_item("run-change", "", 1, ItemPhase::BeforeDispatch);
     let delivery = Delivery::new();
@@ -4438,7 +4136,6 @@ async fn an_uncorrelated_resource_write_cut_off_between_items_stops_there() {
         .await
         .expect("the write parks before item 1");
 
-    // Item 0 took effect, so the drop must not abort the write.
     assert_eq!(delivery.on_unanswered_drop(), DropAction::Finish);
     gate.release();
     let delivered = parse_report(&write.await.unwrap());
@@ -4455,10 +4152,6 @@ async fn an_uncorrelated_resource_write_cut_off_between_items_stops_there() {
     assert_eq!(item_counts(&repo).await, vec![1, 0, 0]);
 }
 
-/// cairn/8800: a file-only write takes no ledger write before its seal, and
-/// its effect is its commit. While its bookkeeping is parked after that
-/// commit, its delivery already reads applied with the commit, and the late
-/// notice built from it says applied with the commit, never failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_write_parked_in_bookkeeping_reads_applied_with_its_commit() {
     use cairn_core::internal::callback::delivery::{
