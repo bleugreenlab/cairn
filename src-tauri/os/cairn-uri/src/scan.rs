@@ -1,32 +1,12 @@
-//! Finding the cairn:// URIs a human or an agent wrote into free text.
-//!
-//! Several paths have to act on the image URIs inside a body of prose: a user
-//! message's images are delivered to the model as native image blocks, and a
-//! read result's promoted-image trailer is lifted onto segment metadata. Each
-//! used to carry its own regex spelling out the URI's shape, so the written form
-//! of an image URI was encoded in three places and adding a form meant finding
-//! all of them.
-//!
-//! There is no second grammar here. A candidate is any `cairn://…` run of URI
-//! characters; [`super::parse_uri`] — the one parser — decides what it names. A
-//! new URI shape therefore reaches every text scanner the moment the parser
-//! learns it, workspace-level shapes like `cairn://posts/{id}` included.
-
 use super::parse::parse_uri;
 use super::types::CairnResource;
 
-/// One cairn:// URI found in text, with the resource it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UriMatch {
-    /// The URI exactly as written, so a caller can dedupe or replace it.
     pub uri: String,
     pub resource: CairnResource,
 }
 
-/// Stored-image destinations from actual Markdown image syntax, excluding
-/// fenced code blocks. This is deliberately narrower than [`scan_stored_images`]:
-/// callers that attach native image bytes must not reinterpret URI examples in
-/// prose or logs as attachments.
 pub fn scan_markdown_stored_images(text: &str) -> Vec<UriMatch> {
     let mut found = Vec::new();
     let mut fence: Option<(char, usize)> = None;
@@ -78,17 +58,12 @@ pub fn scan_markdown_stored_images(text: &str) -> Vec<UriMatch> {
     found
 }
 
-/// Characters that continue a URI in prose. Whitespace ends one; so do the
-/// closing delimiters of the markdown and HTML constructs a URI is embedded in.
 fn continues_uri(c: char) -> bool {
     !c.is_whitespace() && !matches!(c, ')' | ']' | '}' | '>' | '"' | '\'' | '`' | '<' | '(')
 }
 
-/// Trailing characters that are sentence punctuation rather than part of a URI.
 const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?'];
 
-/// Every stored-image URI written into `text`, in textual order, with duplicates
-/// preserved (callers that want uniqueness dedupe on [`UriMatch::uri`]).
 pub fn scan_stored_images(text: &str) -> Vec<UriMatch> {
     scan_uris(text)
         .into_iter()
@@ -96,7 +71,6 @@ pub fn scan_stored_images(text: &str) -> Vec<UriMatch> {
         .collect()
 }
 
-/// Every parseable cairn:// URI written into `text`, in textual order.
 pub fn scan_uris(text: &str) -> Vec<UriMatch> {
     let prefix = "cairn://";
     let mut found = Vec::new();
@@ -110,9 +84,6 @@ pub fn scan_uris(text: &str) -> Vec<UriMatch> {
             .map(|(index, _)| index)
             .unwrap_or(tail.len());
         let mut candidate = &tail[..end];
-        // Prose ends a URI with a period or comma far more often than a URI
-        // legitimately ends with one, so shrink past trailing punctuation until
-        // the parser recognizes what is left.
         loop {
             if let Some(resource) = parse_uri(candidate) {
                 found.push(UriMatch {
@@ -131,14 +102,6 @@ pub fn scan_uris(text: &str) -> Vec<UriMatch> {
     found
 }
 
-/// Every reference a reader could follow out of `text`: each parseable
-/// `cairn://` URI and each `file:` target, exactly as written and in textual
-/// order, duplicates preserved.
-///
-/// A `file:` candidate has no parser to consult, so it counts when a path
-/// follows the scheme and the scheme starts a word (`profile:` is prose, not a
-/// reference). Trailing sentence punctuation is shed from it as from a
-/// `cairn://` candidate.
 pub fn scan_reference_uris(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut index = 0;
@@ -160,8 +123,6 @@ pub fn scan_reference_uris(text: &str) -> Vec<String> {
             .unwrap_or(tail.len());
         let mut candidate = &tail[..end];
         let is_file = Some(start) == file && Some(start) != cairn;
-        // Prose punctuation is shed before the parser is asked, because some
-        // segments (a node name) would accept `builder,` as written.
         let shed = candidate.trim_end_matches(TRAILING_PUNCTUATION);
         if !is_file && shed.len() < candidate.len() && parse_uri(shed).is_some() {
             candidate = shed;
@@ -189,7 +150,6 @@ pub fn scan_reference_uris(text: &str) -> Vec<String> {
     found
 }
 
-/// The offset, relative to `from`, of the next `file:` that starts a word.
 fn file_scheme_start(text: &str, from: usize) -> Option<usize> {
     let mut offset = from;
     while let Some(found) = text[offset..].find("file:") {

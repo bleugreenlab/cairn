@@ -1,7 +1,5 @@
 use super::*;
 
-/// The operator's sketch, keystroke for keystroke: each line is typed at the
-/// prompt the previous line left behind.
 #[test]
 fn the_operators_sketch_resolves_step_by_step() {
     let project = resolve_relative(ROOT_URI, "p/cairn").unwrap();
@@ -14,8 +12,6 @@ fn the_operators_sketch_resolves_step_by_step() {
 
 #[test]
 fn dot_dot_climbs_past_segment_prefixes_that_name_nothing() {
-    // `cairn://p/cairn/4279/1` is not a resource, so a single pop would
-    // strand the cursor; the climb lands on the issue.
     assert_eq!(
         resolve_relative("cairn://p/cairn/4279/1/builder", "..").unwrap(),
         "cairn://p/cairn/4279"
@@ -24,7 +20,6 @@ fn dot_dot_climbs_past_segment_prefixes_that_name_nothing() {
         resolve_relative("cairn://p/cairn/4279", "..").unwrap(),
         "cairn://p/cairn"
     );
-    // `cairn://p` names nothing either, so the project climbs to the root.
     assert_eq!(resolve_relative("cairn://p/cairn", "..").unwrap(), ROOT_URI);
 }
 
@@ -94,9 +89,6 @@ fn a_query_string_rides_through_unchanged() {
 
 #[test]
 fn an_input_that_names_no_resource_is_rejected() {
-    // The parser is the sole judge: the shell never decides validity itself,
-    // which is also why a segment under a project resolves generously (it
-    // may name a thread) while these do not resolve at all.
     let error = resolve_relative(ROOT_URI, "nope").unwrap_err();
     assert!(error.contains("does not name a resource"), "{error}");
     assert!(resolve_relative("cairn://p/cairn/4279", "zz/builder").is_err());
@@ -120,8 +112,6 @@ fn segments_round_trip_through_the_root() {
     assert_eq!(nearest_ancestor(ROOT_URI), None);
 }
 
-/// What `cairn:~` names for text at each address: its node, its task (nested
-/// or under a thread), or its thread, and nothing for an address no agent owns.
 #[test]
 fn owning_home_is_the_node_task_or_thread_an_address_belongs_to() {
     for (uri, home) in [

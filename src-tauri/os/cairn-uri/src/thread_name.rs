@@ -1,8 +1,3 @@
-//! Stable project-level thread-name validation.
-
-/// Project-level resource segments that cannot be used as a thread's stable name.
-///
-/// This is the canonical list shared by creation and URI parsing.
 pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "actions",
     "agents",
@@ -49,13 +44,6 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "workflows",
 ];
 
-/// Every segment that can follow a thread's home and mean something other
-/// than a child thread: the union of the thread sub-paths
-/// [`crate::delegate_thread_descendant`] and the parser interpret, and the
-/// node sub-resource keywords ([`crate::RESERVED_NODE_SEGMENTS`]). A child
-/// thread may not take one of these names, because `cairn://p/P/parent/chat`
-/// must stay the parent's chat. `reserved_thread_segments_cover_every_sub_path`
-/// fails when a thread sub-path is added without its name here.
 pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
     "annotations",
     "arc",
@@ -64,8 +52,6 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
     "automations",
     "batches",
     "browser",
-    // A thread's buckets (`/buckets/<name>`); reserved before the resource
-    // exists so no child thread takes the name first.
     "buckets",
     "calls",
     "changed",
@@ -102,8 +88,6 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
     "writes",
 ];
 
-/// Whether `name` may be a child thread's name: a valid thread name that is
-/// not a thread sub-address. The refusal lists every reserved word.
 pub fn validate_child_thread_name(name: &str) -> Result<(), String> {
     if RESERVED_THREAD_SEGMENTS.contains(&name) {
         return Err(format!(

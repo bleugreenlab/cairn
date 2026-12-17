@@ -1,20 +1,9 @@
-//! The URI data model: scheme constants, the `CairnResource` enum, and the
-//! data-free `kind()` discriminant.
-
 use crate::ResourceKind;
 
 pub(crate) const PROJECT_SCOPE: &str = "p";
 
-/// Default browser slug when a browser URI omits an explicit `/SLUG` (e.g. the
-/// agent's `cairn:~/browser`). Keeps the shared browser a single canonical
-/// session; explicit slugs address additional browsers.
 pub const DEFAULT_BROWSER_SLUG: &str = "default";
 
-/// Reserved trailing segments under a node (or task) that name a specific
-/// resource rather than an artifact type. A trailing segment NOT in this set is
-/// interpreted as a type-named artifact (`.../{node}/plan`). This is the single
-/// source of truth shared by the URI parser and cairn-cmd's `cairn:~/<name>`
-/// resolution so e.g. `cairn:~/chat` can never be misread as an artifact write.
 pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "attachments",
     "chat",
@@ -25,8 +14,6 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "eras",
     "feed",
     "tasks",
-    // Parsed by its own node arm; unlisted, `…/task/{name}/calls` read as an
-    // artifact type-name instead of being answered as a collection.
     "calls",
     "wakes",
     "checks",
@@ -34,10 +21,6 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "writes",
     "questions",
     "question",
-    // A sub-resource the parser handles with its own arms, ordered ahead of the
-    // artifact catch-all — so parsing was correct without it, and its absence
-    // here was invisible until a second reader consulted this list as the whole
-    // keyword set and let `permissions` through as an artifact type-name.
     "permissions",
     "terminal",
     "repl",
@@ -53,25 +36,16 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "preview",
     "db",
     "metrics",
-    // Retired surfaces (tenet 1313): reserved so an address under them is
-    // refused with the service shape that replaced them, never read as an
-    // artifact type-name.
     "procedures",
     "automations",
     "pages",
     "services",
 ];
 
-/// True when `segment` is a reserved node/task sub-resource keyword (see
-/// [`RESERVED_NODE_SEGMENTS`]) and therefore not a valid artifact type-name.
 pub fn is_reserved_node_segment(segment: &str) -> bool {
     RESERVED_NODE_SEGMENTS.contains(&segment)
 }
 
-/// Whether `id` may name one write outcome (`.../writes/{id}`): a single
-/// opaque segment of 1 to 128 characters from `[A-Za-z0-9_-]`, the alphabet
-/// of a minted UUID and of a provider tool-use id (`toolu_01AbC`, `call_abc`).
-/// The id is never parsed for structure.
 pub fn is_valid_write_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
@@ -79,37 +53,16 @@ pub fn is_valid_write_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-/// What joins the generations of a task path.
-///
-/// A sub-agent task may delegate a task of its own, and that grandchild is
-/// addressed beneath its parent exactly as any task is beneath its owner:
-/// `…/{node}/task/{child}/task/{grandchild}`. A task's segment is unique only
-/// among its siblings, so a nested task cannot be addressed flat under the
-/// node. Every task-scoped variant therefore carries the whole chain in its
-/// `task_name` as a TASK PATH — `child/task/grandchild` — so each builder that
-/// renders `…/task/{task_name}` emits the nested address with no case of its
-/// own, and the parser folds the chain back into one value. A direct child's
-/// task path is just its segment.
 pub const TASK_PATH_SEPARATOR: &str = "/task/";
 
-/// The generations of a task path, outermost first: `a/task/b` yields `a`, `b`.
 pub fn task_path_segments(task_path: &str) -> impl Iterator<Item = &str> {
     task_path.split(TASK_PATH_SEPARATOR)
 }
 
-/// The task path of `child` delegated by the task at `parent`.
 pub fn join_task_path(parent: &str, child: &str) -> String {
     format!("{parent}{TASK_PATH_SEPARATOR}{child}")
 }
 
-/// Fold a nested task chain into one task path.
-///
-/// `segments[first]` is the first generation's segment, just after a `task`
-/// keyword. While the next two segments are `task, <name>`, the chain goes one
-/// generation deeper. Returns the folded path and the index of the first
-/// segment after it, or `None` when there is no second generation (a direct
-/// child needs no folding). A trailing lone `task` is not a generation: it is
-/// left for the caller's grammar to refuse.
 pub(crate) fn fold_task_path(segments: &[&str], first: usize) -> Option<(String, usize)> {
     let mut last = first;
     while last + 2 < segments.len() && segments[last + 1] == "task" {
@@ -118,11 +71,6 @@ pub(crate) fn fold_task_path(segments: &[&str], first: usize) -> Option<(String,
     (last > first).then(|| (segments[first..=last].join("/"), last + 1))
 }
 
-/// One question's coordinates, from a `NodeQuestion`, a `TaskQuestion` or a
-/// `ThreadQuestion` (see [`CairnResource::as_question`]). `task_name` is `Some`
-/// when a sub-agent task beneath `node_id` asked it. A thread's question has
-/// no stored node id to borrow: its `node_id` is the session coordinate,
-/// computed from the thread's home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionAddress<'a> {
     pub project: &'a str,
@@ -221,21 +169,9 @@ pub struct ThreadHome {
     child: Option<String>,
 }
 
-/// What joins a child home's two names in its session coordinate (see
-/// [`ThreadHome::session_coordinate`]). Two facts make the joined form
-/// unreachable from an address: `validate_thread_name` refuses `:` in either
-/// name, and the `(0, 0)` coordinate it rides in comes from no parse, because
-/// every issue and execution segment of a node URI goes through
-/// `parse_positive_i32`.
 const SESSION_COORDINATE_JOIN: char = ':';
 
 impl ThreadHome {
-    /// The home of the top-level thread `name`.
-    ///
-    /// `name` is a thread's stored or parsed name and is not validated again
-    /// here: the parser admits a segment only through
-    /// [`crate::thread_name::validate_thread_name`], and thread creation
-    /// refuses a name that fails it.
     pub fn top(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -243,9 +179,6 @@ impl ThreadHome {
         }
     }
 
-    /// The home of child thread `child` beneath top-level thread `parent`,
-    /// from a stored pair. Like [`Self::top`] it trusts names the store
-    /// admitted; [`Self::parse_child`] is the validating form.
     pub fn nested(parent: impl Into<String>, child: impl Into<String>) -> Self {
         Self {
             name: parent.into(),
@@ -253,52 +186,36 @@ impl ThreadHome {
         }
     }
 
-    /// The home of child `child` beneath `parent`, refusing a child name a
-    /// thread could not take or that collides with a thread sub-address
-    /// ([`crate::thread_name::validate_child_thread_name`]).
     pub fn parse_child(parent: &str, child: &str) -> Result<Self, String> {
         crate::thread_name::validate_thread_name(parent)?;
         crate::thread_name::validate_child_thread_name(child)?;
         Ok(Self::nested(parent, child))
     }
 
-    /// The top-level segment and the child segment, in address order. Both
-    /// parts, so a caller that keys anything on them has to say what it does
-    /// with a child.
     pub fn parts(&self) -> (&str, Option<&str>) {
         (&self.name, self.child.as_deref())
     }
 
-    /// The name of a top-level home, or `None` for a child's. For owners that
-    /// exist only at top level, which refuse a child by construction.
     pub fn top_level(&self) -> Option<&str> {
         self.child.is_none().then_some(self.name.as_str())
     }
 
-    /// The child segment, when the home is a child's.
     pub fn child(&self) -> Option<&str> {
         self.child.as_deref()
     }
 
-    /// Whether this is a child thread's home.
     pub fn is_child(&self) -> bool {
         self.child.is_some()
     }
 
-    /// The parent's home, when this is a child's.
     pub fn parent_home(&self) -> Option<ThreadHome> {
         self.child.as_ref().map(|_| Self::top(self.name.clone()))
     }
 
-    /// The thread's own name: a top-level thread's name, or a child's leaf.
-    /// Display only: it does not identify a child, whose leaf is unique only
-    /// beneath its parent.
     pub fn own_name(&self) -> &str {
         self.child.as_deref().unwrap_or(&self.name)
     }
 
-    /// The home's path beneath its project, as an address spells it and as a
-    /// label names it: `name` or `parent/child`. The one place a home renders.
     pub fn path(&self) -> String {
         match &self.child {
             Some(child) => format!("{}/{child}", self.name),
@@ -306,11 +223,6 @@ impl ThreadHome {
         }
     }
 
-    /// The `node_id` of this home's reserved `(0, 0, node_id)` session
-    /// coordinate (see [`crate::NodeAddress`]). A top-level home's is its
-    /// name, as it always was; a child's joins parent and child with
-    /// [`SESSION_COORDINATE_JOIN`]. Only [`Self::from_session_coordinate`]
-    /// reads it back. It is never rendered, labelled, routed or persisted.
     pub fn session_coordinate(&self) -> String {
         match &self.child {
             Some(child) => format!("{}{SESSION_COORDINATE_JOIN}{child}", self.name),
@@ -318,11 +230,6 @@ impl ThreadHome {
         }
     }
 
-    /// The home a `(0, 0, node_id)` session coordinate names. A coordinate
-    /// without the join is a top-level home, unvalidated as
-    /// [`Self::top`] is. One with it is a child's only when there is exactly
-    /// one join and both halves pass validation; anything else is `None`,
-    /// never quietly the parent.
     pub(crate) fn from_session_coordinate(node_id: &str) -> Option<Self> {
         let Some((parent, child)) = node_id.split_once(SESSION_COORDINATE_JOIN) else {
             return Some(Self::top(node_id));
@@ -366,7 +273,6 @@ pub enum OutputOwner {
         exec_seq: i32,
         node_id: String,
         request_id: String,
-        // The TypeScript schema emits a number; the Rust URI parser checks the u32 range.
         #[cfg_attr(feature = "schema", schemars(with = "i64"))]
         item: u32,
     },
@@ -377,7 +283,6 @@ pub enum OutputOwner {
         node_id: String,
         task_name: String,
         request_id: String,
-        // The TypeScript schema emits a number; the Rust URI parser checks the u32 range.
         #[cfg_attr(feature = "schema", schemars(with = "i64"))]
         item: u32,
     },
@@ -1897,8 +1802,6 @@ pub enum CairnResource {
 }
 
 impl CairnResource {
-    /// Data-free discriminant used to key the resource contract table
-    /// (gate dispatch + affordance rendering).
     pub fn kind(&self) -> ResourceKind {
         match self {
             Self::Settings => ResourceKind::Settings,

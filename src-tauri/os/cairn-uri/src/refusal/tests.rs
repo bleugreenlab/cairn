@@ -40,8 +40,6 @@ fn an_address_the_grammar_parses_is_not_refused() {
     }
 }
 
-/// A pack item's kind is a closed vocabulary: a word outside it is refused
-/// naming every library kind, and a singular slip is pointed at its plural.
 #[test]
 fn a_pack_item_kind_outside_the_library_kinds_names_them_all() {
     let refusal = unknown(classify_uri("cairn://packs/core/mcp/axon"));
@@ -61,9 +59,6 @@ fn a_pack_item_kind_outside_the_library_kinds_names_them_all() {
     ));
 }
 
-/// The specimen: a runner that predates the `dev` family is asked for a launch
-/// ticket. It names the family it lacks and the ones it has, rather than
-/// calling the address garbled.
 #[test]
 fn a_family_an_older_build_lacks_is_unknown_not_malformed() {
     let older = UriGrammar::without(is_dev);
@@ -155,9 +150,6 @@ fn the_query_does_not_take_part_in_classification() {
     assert_eq!(refusal.segment, "modles");
 }
 
-/// A sample's data values (its project, issue number, node, thread) are
-/// variables the parser takes any value for. If one were recorded as a fixed
-/// word, a real address with a different value would be refused as unknown.
 #[test]
 fn sample_values_are_never_mistaken_for_fixed_words() {
     let literals: BTreeSet<&str> = UriGrammar::current()

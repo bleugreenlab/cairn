@@ -10,9 +10,6 @@ fn uri_identity_canonicalization_preserves_non_project_segments() {
     assert_eq!(canonicalize_uri_identity("direct:ABC"), "direct:ABC");
 }
 
-/// `cairn://packs/<pack>/<kind>/<name>` names one pack's own version of a
-/// library item. The `<kind>` segment is a library kind's plural directory and
-/// nothing else, so an MCP server or a singular kind word names nothing.
 #[test]
 fn pack_item_addresses_parse_for_every_library_kind() {
     for kind in crate::LibraryKind::ALL {
@@ -104,7 +101,6 @@ fn parses_and_roundtrips_the_channels_tree() {
         Some(telegram)
     );
 
-    // Only a provider word opens the tree; the old enumeration is gone.
     assert_eq!(parse_uri("cairn://channels/conversations"), None);
     assert_eq!(parse_uri("cairn://channels/slack/x"), None);
 }
@@ -130,8 +126,6 @@ fn parses_and_roundtrips_the_operator() {
         message.label(&LabelContext::default()),
         "Message to operator 12"
     );
-    // A legacy link still parses, to reach the read that maps it, and its
-    // label shortens the storage id.
     let legacy = "cairn://operator/messages/0193a5e2-7c1d-7b1e-9f3a-5d2c8e4b6a10";
     let parsed = parse_uri(legacy).unwrap();
     assert_eq!(parsed.to_uri(), legacy);
@@ -141,7 +135,6 @@ fn parses_and_roundtrips_the_operator() {
     );
     assert_eq!(parse_uri("cairn://operator/messages"), None);
 
-    // The in-app channel is a provider word with no conversations of its own.
     assert_eq!(
         parse_uri("cairn://channels/app"),
         Some(CairnResource::ChannelsProvider {
@@ -194,22 +187,16 @@ fn the_thread_coordinate_renders_as_a_thread_address() {
         build_task_chat_uri("cairn", 0, 0, "thread-ux", "probe"),
         "cairn://p/cairn/thread-ux/task/probe/chat"
     );
-    // The task home a delegated child reports is the same address its own
-    // sub-resources hang off.
     assert_eq!(
         build_job_base_uri("cairn", 0, 0, "probe", Some("thread-ux")),
         build_thread_task_uri("cairn", &ThreadHome::top("thread-ux"), "probe")
     );
-    // An ordinary node coordinate is untouched.
     assert_eq!(
         build_node_uri("cairn", 12, 1, "builder"),
         "cairn://p/cairn/12/1/builder"
     );
 }
 
-/// The `(0, 0)` sentinel is only safe because no URI can spell it: every numeric
-/// segment of a node URI parses through `parse_positive_i32`. If that ever
-/// loosened, a real URI could collide with a thread's internal coordinate.
 #[test]
 fn thread_coordinate_is_unspellable() {
     for uri in [
@@ -253,7 +240,6 @@ fn parses_symbol_resources_all_forms() {
             symbol: Some("build_widget".to_string()),
         })
     );
-    // A `::`-qualified symbol survives as one segment.
     assert_eq!(
         parse_uri("cairn://p/cairn/12/1/builder/symbols/Foo::bar"),
         Some(CairnResource::NodeSymbols {
@@ -280,8 +266,6 @@ fn parses_symbol_resources_all_forms() {
     );
 }
 
-/// The executor verbs are gone, not aliased: their address is refused with the
-/// MCP server and selector that replace it, while the executor page still reads.
 #[test]
 fn an_executor_verb_address_is_refused_naming_its_replacement() {
     for uri in [
@@ -321,7 +305,6 @@ fn an_executor_verb_address_is_refused_naming_its_replacement() {
 #[test]
 fn symbols_segment_is_reserved_not_an_artifact() {
     assert!(is_reserved_node_segment("symbols"));
-    // `.../node/symbols` must parse as NodeSymbols, never a NodeArtifact named "symbols".
     assert!(matches!(
         parse_uri("cairn://p/cairn/12/1/builder/symbols"),
         Some(CairnResource::NodeSymbols { .. })
@@ -375,9 +358,6 @@ fn parses_and_builds_posts_resources() {
     );
 }
 
-/// A feed is addressed exactly where the home it belongs to is: under a node,
-/// under a sub-agent task, and — as an opaque thread path the core resolves —
-/// under a thread.
 #[test]
 fn parses_and_builds_the_home_feed() {
     let node = CairnResource::HomeFeed {
@@ -410,8 +390,6 @@ fn parses_and_builds_the_home_feed() {
         "cairn://p/cairn/42/2/builder/task/probe/feed"
     );
 
-    // Reserved, so a node artifact can never be named `feed`, and a thread's
-    // own feed renders at the thread address rather than a `0/0` coordinate.
     assert!(is_reserved_node_segment("feed"));
     assert_eq!(
         parse_uri("cairn://p/cairn/design-review/feed"),
@@ -459,7 +437,6 @@ fn parses_canonical_project_resources() {
 
 #[test]
 fn parses_and_roundtrips_node_and_task_messages() {
-    // Node `/messages` is the canonical node messaging target.
     let node = parse_uri("cairn://p/cairn/42/2/builder/messages");
     assert_eq!(
         node,
@@ -475,7 +452,6 @@ fn parses_and_roundtrips_node_and_task_messages() {
         "cairn://p/cairn/42/2/builder/messages"
     );
 
-    // Task `/messages` is the sub-agent analogue.
     let task = parse_uri("cairn://p/cairn/42/2/builder/task/review/messages");
     assert_eq!(
         task,
@@ -492,7 +468,6 @@ fn parses_and_roundtrips_node_and_task_messages() {
         "cairn://p/cairn/42/2/builder/task/review/messages"
     );
 
-    // `/messages` is not mistaken for a type-named artifact.
     assert_eq!(
         parse_uri("cairn://p/cairn/42/2/builder/messages").map(|r| r.kind()),
         Some(ResourceKind::NodeMessages)
@@ -523,7 +498,6 @@ fn parses_and_roundtrips_settings_family() {
     assert_eq!(ps.project(), Some("cairn"));
     assert_eq!(ps.issue_number(), None);
 
-    // `settings` is not parsed as an issue number.
     assert_eq!(
         parse_uri("cairn://p/cairn/settings").map(|r| r.kind()),
         Some(ResourceKind::ProjectSettings)
@@ -540,7 +514,6 @@ fn parses_and_roundtrips_websearch() {
     assert_eq!(CairnResource::SearchWeb.kind(), ResourceKind::SearchWeb);
     assert_eq!(CairnResource::SearchWeb.project(), None);
     assert_eq!(CairnResource::SearchWeb.issue_number(), None);
-    // The query rides in ?q=; parse_uri ignores the query like every resource.
     assert_eq!(
         parse_uri("cairn://search/web?q=rust async"),
         Some(CairnResource::SearchWeb)
@@ -561,16 +534,12 @@ fn parses_and_roundtrips_logs() {
     assert_eq!(CairnResource::Logs.to_uri(), "cairn://logs");
     assert_eq!(CairnResource::Logs.kind(), ResourceKind::Logs);
     assert_eq!(CairnResource::Logs.project(), None);
-    // Read-only logical resource: not a UI deep-link.
-    // Query strings do not affect resource identity.
     assert_eq!(
         parse_uri("cairn://logs?process=mcp&grep=ERROR"),
         Some(CairnResource::Logs)
     );
 }
 
-/// The fleet collection is workspace-scoped: machines are not owned by
-/// projects, so it sits at the root beside `cairn://skills`.
 #[test]
 fn parses_and_roundtrips_the_executor_collection() {
     assert_eq!(
@@ -583,10 +552,6 @@ fn parses_and_roundtrips_the_executor_collection() {
     assert_eq!(CairnResource::Executors.issue_number(), None);
 }
 
-/// A name in the URI is normalized by the same helper placement uses, so the
-/// address an agent reads out of the collection and a label an operator typed
-/// reach the same machine. Without that, a resource could be readable at one
-/// spelling and targetable only at another.
 #[test]
 fn an_executor_uri_normalizes_to_the_name_placement_accepts() {
     let expected = CairnResource::Executor {
@@ -602,14 +567,11 @@ fn an_executor_uri_normalizes_to_the_name_placement_accepts() {
     assert_eq!(expected.to_uri(), "cairn://executors/bglab-ub");
     assert_eq!(expected.kind(), ResourceKind::Executor);
     assert_eq!(expected.project(), None);
-    // A segment carrying nothing that can be part of an address is not an
-    // executor URI at all, rather than an executor named "".
     assert_eq!(parse_uri("cairn://executors/---"), None);
 }
 
 #[test]
 fn parses_type_named_node_artifact() {
-    // A trailing non-reserved segment is a type-named artifact.
     assert_eq!(
         parse_uri("cairn://p/cairn/42/2/builder/plan"),
         Some(CairnResource::NodeArtifact {
@@ -620,7 +582,6 @@ fn parses_type_named_node_artifact() {
             name: Some("plan".to_string()),
         })
     );
-    // Round-trips back to the same type-named URI.
     assert_eq!(
         CairnResource::NodeArtifact {
             project: "cairn".to_string(),
@@ -632,7 +593,6 @@ fn parses_type_named_node_artifact() {
         .to_uri(),
         "cairn://p/cairn/42/2/builder/plan"
     );
-    // The literal `artifact` keyword is the generic (name: None) alias.
     assert_eq!(
         parse_uri("cairn://p/cairn/42/2/builder/artifact"),
         Some(CairnResource::NodeArtifact {
@@ -647,7 +607,6 @@ fn parses_type_named_node_artifact() {
 
 #[test]
 fn reserved_segments_are_not_artifacts() {
-    // `chat` is reserved and must parse as NodeChat, never an artifact named "chat".
     assert_eq!(
         parse_uri("cairn://p/cairn/42/2/builder/chat"),
         Some(CairnResource::NodeChat {
@@ -680,9 +639,6 @@ fn parses_type_named_task_artifact() {
 
 #[test]
 fn parses_and_roundtrips_task_base() {
-    // The task job base — the analogue of a node base. Regression: this used
-    // to fall through to `None`, so a sub-agent's home URI was rejected and
-    // `cairn:~/...` shorthand could not resolve.
     let uri = "cairn://p/cairn/1174/1/planner/task/cairn-1171";
     let parsed = parse_uri(uri);
     assert_eq!(
@@ -695,13 +651,11 @@ fn parses_and_roundtrips_task_base() {
             task_name: "cairn-1171".to_string(),
         })
     );
-    // Round-trips back to the same string (distinct from the artifact form).
     assert_eq!(parsed.unwrap().to_uri(), uri);
 }
 
 #[test]
 fn task_base_built_by_build_job_base_uri_parses() {
-    // The exact path the orchestrator uses to stamp CAIRN_HOME_URI for a task.
     let built = build_job_base_uri("cairn", 1174, 1, "cairn-1171", Some("planner"));
     assert!(
         parse_uri(&built).is_some(),
@@ -711,8 +665,6 @@ fn task_base_built_by_build_job_base_uri_parses() {
 
 #[test]
 fn chat_full_uri_no_longer_parses() {
-    // The `full` segment was renamed to `raw`; the old spelling must 404 so
-    // the removal is deliberate rather than a silent dual-name.
     assert!(parse_uri("cairn://p/cairn/42/2/builder/chat/full").is_none());
     assert!(parse_uri("cairn://p/cairn/42/2/builder/task/Explore/chat/full").is_none());
 }
@@ -788,9 +740,6 @@ fn bare_browser_defaults_slug() {
 
 #[test]
 fn project_browser_arm_precedes_issue_arm() {
-    // A numeric project-browser slug must resolve as ProjectBrowser, not as
-    // an issue: the `[p, project, "browser", slug]` arm must precede the
-    // `[p, project, number]` issue arm.
     assert_eq!(
         parse_uri("cairn://p/cairn/browser/123"),
         Some(CairnResource::ProjectBrowser {
@@ -798,7 +747,6 @@ fn project_browser_arm_precedes_issue_arm() {
             slug: "123".to_string(),
         })
     );
-    // And a bare numeric segment is still an issue.
     assert_eq!(
         parse_uri("cairn://p/cairn/123"),
         Some(CairnResource::Issue {
@@ -855,8 +803,6 @@ fn parses_node_and_task_resources() {
     );
 }
 
-/// A sub-agent task's question nests under its parent node exactly as its
-/// permission does, and both shapes project to one [`QuestionAddress`].
 #[test]
 fn a_task_question_nests_under_its_parent_node() {
     let uri = "cairn://p/cairn/42/2/builder/task/probe/questions/q-1";
@@ -886,11 +832,6 @@ fn a_task_question_nests_under_its_parent_node() {
     assert_eq!(node.as_question().and_then(|q| q.task_name), None);
 }
 
-/// A task delegates as a node does: its own `tasks` collection is addressed
-/// beneath it, and the task it spawns nests beneath it by task path, so every
-/// task-level resource of a grandchild parses and builds back to itself. The
-/// collection is the address the delegation bug report saw refused as
-/// malformed.
 #[test]
 fn a_task_delegates_and_its_task_nests_beneath_it() {
     let task_tasks = "cairn://p/cairn/8050/1/builder/task/bound-final/tasks";
@@ -914,8 +855,6 @@ fn a_task_delegates_and_its_task_nests_beneath_it() {
     let grandchild = "cairn://p/cairn/42/2/builder/task/review/task/probe";
     assert_eq!(parse_uri(grandchild), Some(task("review/task/probe")));
     assert_eq!(task("review/task/probe").to_uri(), grandchild);
-    // Three generations fold the same way, and a task literally named `task`
-    // is still one generation.
     assert_eq!(
         parse_uri("cairn://p/cairn/42/2/builder/task/a/task/task/task/c"),
         Some(task("a/task/task/task/c"))
@@ -924,7 +863,6 @@ fn a_task_delegates_and_its_task_nests_beneath_it() {
         parse_uri("cairn://p/cairn/42/2/builder/task/task"),
         Some(task("task"))
     );
-    // A trailing lone `task` is no generation, and stays refused.
     assert_eq!(
         parse_uri("cairn://p/cairn/42/2/builder/task/review/task"),
         None
@@ -946,7 +884,6 @@ fn a_task_delegates_and_its_task_nests_beneath_it() {
         assert_eq!(parsed.to_uri(), uri);
     }
 
-    // Under a thread, the resolver folds the chain the same way.
     let thread = parse_uri("cairn://p/cairn/design-review/task/review/task/probe/tasks")
         .map(|resource| delegate_thread_descendant(resource).unwrap());
     assert_eq!(
@@ -1076,8 +1013,6 @@ fn rejects_legacy_roots_and_invalid_paths() {
     assert!(parse_uri("cairn://p").is_none());
     assert!(parse_uri("cairn://p/cairn/comments").is_none());
     assert!(parse_uri("cairn://p/cairn/42/pr").is_none());
-    // Note: a trailing non-reserved segment like `.../builder/diff` is now a
-    // valid type-named artifact (see parses_type_named_node_artifact), not an error.
     assert!(parse_uri("cairn://p/cairn/42/0/builder").is_none());
     assert!(parse_uri("cairn://").is_none());
 }
@@ -1165,8 +1100,6 @@ fn parses_first_class_thread_resources() {
     }
 }
 
-/// Retired surfaces stay reserved, so the thread resolver can refuse them with
-/// the service shape rather than read them as artifact type-names.
 #[test]
 fn retired_procedure_and_automation_segments_stay_reserved() {
     assert!(is_reserved_node_segment("procedures"));
@@ -1220,7 +1153,6 @@ fn parses_issue_comments_collection_and_member() {
     assert_eq!(member.project(), Some("cairn"));
     assert_eq!(member.issue_number(), Some(12));
     assert_eq!(member.to_uri(), "cairn://p/cairn/12/comments/3");
-    // A non-numeric comment tail is not a valid member URI.
     assert_eq!(parse_uri("cairn://p/cairn/12/comments/not-a-number"), None);
 
     let collection = parse_uri("cairn://p/cairn/12/comments").unwrap();
@@ -1249,9 +1181,6 @@ fn parses_single_execution_snapshot() {
     assert_eq!(resource.to_uri(), "cairn://p/cairn/42/executions/2");
 }
 
-/// `.../42/executions/2` and the node shape `.../42/2/builder` are both
-/// 5-segment URIs; the literal `executions` in the 4th slot must resolve to
-/// a single execution, never a node whose exec_seq parsed there.
 #[test]
 fn single_execution_does_not_shadow_node() {
     assert_eq!(
@@ -1271,13 +1200,9 @@ fn single_execution_does_not_shadow_node() {
             node_id: "builder".to_string(),
         })
     );
-    // A non-numeric exec_seq under `executions` is malformed, not a node.
     assert_eq!(parse_uri("cairn://p/cairn/42/executions/abc"), None);
 }
 
-/// `<node>/checks/requests` is the address agents are taught to wait on for
-/// every open request, so it must parse at the node and task level; `checks`
-/// alone keeps naming the lanes collection it always did.
 #[test]
 fn check_requests_uri_parses_beside_checks() {
     let node = "cairn://p/cairn/7322/1/builder/checks/requests";
@@ -1383,15 +1308,6 @@ fn project_check_results_uri_parses_and_round_trips() {
     assert_eq!(parse_uri("cairn://p/cairn/check-results/"), None);
 }
 
-/// Kinds whose canonical address still renders a storage id, each a known
-/// debt rather than a choice: model sessions and clients and inference
-/// verifications and generations are keyed by their UUID or hex id, and an
-/// image's content-hash permalink is its content-store key. cairn/7650 moved
-/// check requests, observations, messages, operator requests and run batches
-/// to numbers; cairn/7693 owns these. This list only shrinks: a new kind
-/// declares a short handle (docs/agent-facing-identifiers.md). A client's
-/// inbox is its client's address plus `/messages`, so it carries the same
-/// debt and leaves with it.
 const STORAGE_ID_SEGMENT_DEBT: &[ResourceKind] = &[
     ResourceKind::ModelsSession,
     ResourceKind::ModelsClient,
@@ -1401,15 +1317,8 @@ const STORAGE_ID_SEGMENT_DEBT: &[ResourceKind] = &[
     ResourceKind::ProjectImage,
 ];
 
-/// No canonical address renders a storage id (cairn/3143): every sampled
-/// address is free of a UUID-shaped segment and of a run of sixteen or more hex
-/// characters, outside the named debt above. The typed builders taking a
-/// number are what hold the line at mint sites; this catches a sample, and so
-/// a kind, that regressed.
 #[test]
 fn no_canonical_address_renders_a_storage_id() {
-    // Positive control: the predicate flags both storage-id shapes and passes
-    // the short handles canonical addresses use.
     assert!(is_storage_id_segment(
         "2ceba732-1436-45ad-aca2-7ecac587b852"
     ));
@@ -1439,7 +1348,6 @@ fn no_canonical_address_renders_a_storage_id() {
         "these canonical addresses render a storage id; give the kind a short handle \
          (a number allocated in filing order) and a typed builder: {offenders:#?}"
     );
-    // And the check itself bites: a UUID-shaped sample would have been caught.
     let uuid = CairnResource::ProjectCheckRequest {
         project: "cairn".into(),
         id: "2ceba732-1436-45ad-aca2-7ecac587b852".into(),
@@ -1520,14 +1428,6 @@ fn execution_output_item_index_is_canonical_and_not_a_query() {
     }
 }
 
-/// Every `CairnResource` variant survives its own canonical URI.
-///
-/// Driven by [`samples::every_resource_variant`], which is exhaustive over the
-/// enum by construction, so a variant added without a round-trip case fails to
-/// compile rather than going untested. The list this replaced was hand-written
-/// and could not fail when a case was MISSING — which is how `to_uri` came to
-/// render thread `procedures`, `automations`, and `db` addresses that
-/// `parse_uri` read back as anonymous thread paths (CAIRN-4725).
 #[test]
 fn round_trips_every_resource_family() {
     for sample in samples::every_resource_variant() {
@@ -1539,13 +1439,6 @@ fn round_trips_every_resource_family() {
                 parsed, sample.resource,
                 "{uri} must parse back into the variant that built it"
             ),
-            // A thread sub-resource. The parser owns none of the thread
-            // sub-path vocabulary: it stops at `Thread { path }` and hands the
-            // segments on untouched, and `thread::delegate_thread_descendant`
-            // is the single reader that names the
-            // variant. Asserting the re-render here is what makes the handoff
-            // LOSSLESS — the resolver receives exactly the address the builder
-            // wrote. `thread::tests` closes the other half of the trip.
             samples::RoundTrip::ThreadResolver => {
                 assert!(
                     matches!(parsed, CairnResource::Thread { .. }),
@@ -1596,7 +1489,6 @@ fn parses_job_todos_node_and_task_forms() {
 
 #[test]
 fn job_todos_uri_keeps_path_only_compatibility_with_queries() {
-    // parse_uri strips the query; query rejection is enforced at the handler.
     assert_eq!(
         parse_uri("cairn://p/cairn/42/2/builder/todos?limit=3"),
         Some(CairnResource::JobTodos {
@@ -1618,18 +1510,14 @@ fn parses_bug_resource() {
 
 #[test]
 fn parses_and_round_trips_dev_resources() {
-    // The collection entrypoint and its two sub-tools parse and round-trip.
     assert_eq!(parse_uri("cairn://dev"), Some(CairnResource::Dev));
     assert_eq!(parse_uri("cairn://dev/db"), Some(CairnResource::DevDb));
     assert_eq!(parse_uri("cairn://dev/pid"), Some(CairnResource::DevPid));
     assert_eq!(CairnResource::Dev.to_uri(), "cairn://dev");
     assert_eq!(CairnResource::DevDb.to_uri(), "cairn://dev/db");
     assert_eq!(CairnResource::DevPid.to_uri(), "cairn://dev/pid");
-    // The flat legacy name is replaced outright, not aliased.
     assert_eq!(parse_uri("cairn://dev-db"), None);
-    // An unknown sub-tool does not parse.
     assert_eq!(parse_uri("cairn://dev/bogus"), None);
-    // None of them carry project or navigation scope.
     for resource in [
         CairnResource::Dev,
         CairnResource::DevDb,
@@ -1641,7 +1529,6 @@ fn parses_and_round_trips_dev_resources() {
 
 #[test]
 fn parses_and_round_trips_mcp_resources() {
-    // Top-level: list servers.
     assert_eq!(
         parse_uri("cairn://mcp"),
         Some(CairnResource::Mcp {
@@ -1649,7 +1536,6 @@ fn parses_and_round_trips_mcp_resources() {
             resource: None,
         })
     );
-    // Server scope: list tools/resources.
     assert_eq!(
         parse_uri("cairn://mcp/playwright"),
         Some(CairnResource::Mcp {
@@ -1657,7 +1543,6 @@ fn parses_and_round_trips_mcp_resources() {
             resource: None,
         })
     );
-    // Tool target (for run).
     assert_eq!(
         parse_uri("cairn://mcp/playwright/browser_navigate"),
         Some(CairnResource::Mcp {
@@ -1665,7 +1550,6 @@ fn parses_and_round_trips_mcp_resources() {
             resource: Some("browser_navigate".to_string()),
         })
     );
-    // External resource URI tail kept intact, including '/' and '://'.
     let r = parse_uri("cairn://mcp/linear/issue://ABC-1/sub").unwrap();
     assert_eq!(
         r,
@@ -1675,8 +1559,6 @@ fn parses_and_round_trips_mcp_resources() {
         }
     );
     assert_eq!(r.to_uri(), "cairn://mcp/linear/issue://ABC-1/sub");
-    // The external resource tail may carry its own '?query', which must NOT
-    // be consumed as Cairn-side query params.
     let q = parse_uri("cairn://mcp/linear/https://api.example.com/items?limit=10").unwrap();
     assert_eq!(
         q,
@@ -1689,7 +1571,6 @@ fn parses_and_round_trips_mcp_resources() {
         q.to_uri(),
         "cairn://mcp/linear/https://api.example.com/items?limit=10"
     );
-    // Round-trip the simpler forms.
     for uri in [
         "cairn://mcp",
         "cairn://mcp/playwright",
@@ -1829,7 +1710,6 @@ fn workflow_resources_project_and_route() {
         .project(),
         Some("cairn")
     );
-    // Identity-only: workflows carry no issue number.
     assert_eq!(CairnResource::Workflows.issue_number(), None);
 }
 
@@ -1896,8 +1776,6 @@ fn round_trips_service_resources() {
     );
 }
 
-/// A literal `services` in the issue-number position must reach the service
-/// arms, and the numeric node arm of the same length must keep working.
 #[test]
 fn service_arms_coexist_with_numeric_issue_and_node_arms() {
     assert!(matches!(
@@ -1916,7 +1794,6 @@ fn service_arms_coexist_with_numeric_issue_and_node_arms() {
         parse_uri("cairn://p/cairn/12"),
         Some(CairnResource::Issue { number: 12, .. })
     ));
-    // The project key canonicalizes like every other project family.
     assert_eq!(
         parse_uri("cairn://p/CAIRN/services/echo"),
         Some(CairnResource::ProjectService {
@@ -1924,8 +1801,6 @@ fn service_arms_coexist_with_numeric_issue_and_node_arms() {
             service: "echo".to_string(),
         })
     );
-    // No other sub-resource exists beneath a service, and an empty service
-    // segment is not a service.
     assert_eq!(parse_uri("cairn://p/cairn/services/echo/calls"), None);
     assert_eq!(parse_uri("cairn://p/cairn/services//log"), None);
     assert_eq!(parse_uri("cairn://p/cairn/services/"), None);
@@ -2065,7 +1940,6 @@ fn parses_and_round_trips_recipe_resources() {
         assert_eq!(expected.to_uri(), uri);
         assert_eq!(expected.kind(), expected.clone().kind());
     }
-    // Project canonicalization on parse.
     assert_eq!(
         parse_uri("cairn://p/cairn/recipes"),
         Some(CairnResource::ProjectRecipes {
@@ -2160,11 +2034,6 @@ fn project_image_uri_round_trips_and_rejects_malformed_hashes() {
     assert!(parse_uri(&format!("cairn://p/cairn/images/{}", "A".repeat(64))).is_none());
 }
 
-/// Images and attachments are two spellings of one address family, at all three
-/// scopes. Each must round-trip, and neither may be swallowed by the arms that
-/// share its segment shape: an issue-scoped collection is a five-segment URI
-/// like a node, and a thread-scoped one is indistinguishable from a thread
-/// sub-path until the thread-name predicate runs.
 #[test]
 fn attachment_addresses_round_trip_at_every_scope() {
     for (uri, kind) in [
@@ -2211,9 +2080,6 @@ fn attachment_addresses_round_trip_at_every_scope() {
         assert_eq!(parsed.project_key(), Some("cairn"), "{uri}");
     }
 
-    // A thread whose name contains digits must not be read as an issue, and an
-    // issue number must not be read as a thread: the two scopes share a segment
-    // position, and confusing them would resolve the wrong ordinal namespace.
     assert_eq!(
         parse_uri("cairn://p/cairn/roadmap-2/attachments/1").unwrap(),
         CairnResource::ProjectAttachment {
@@ -2235,7 +2101,6 @@ fn attachment_addresses_round_trip_at_every_scope() {
         }
     );
 
-    // The permalink form carries no scope, because the hash IS the store key.
     let hash = "b".repeat(64);
     let permalink = format!("cairn://p/cairn/attachments/{hash}");
     assert_eq!(
@@ -2247,8 +2112,6 @@ fn attachment_addresses_round_trip_at_every_scope() {
     );
 }
 
-/// `attachments` is a reserved node segment, so an issue's attachment
-/// collection can never be misread as a node whose exec_seq happens to parse.
 #[test]
 fn an_issue_attachment_collection_is_never_read_as_a_node() {
     assert_eq!(
@@ -2258,7 +2121,6 @@ fn an_issue_attachment_collection_is_never_read_as_a_node() {
         ResourceKind::ProjectAttachments
     );
     assert!(crate::is_reserved_node_segment("attachments"));
-    // And no thread may take the name, or the thread arm would shadow the scope.
     assert!(crate::thread_name::validate_thread_name("attachments").is_err());
 }
 
@@ -2266,9 +2128,6 @@ fn an_issue_attachment_collection_is_never_read_as_a_node() {
 mod node_rebase_uri {
     use crate::{parse_uri, CairnResource};
 
-    /// `rebase` has to be a RESERVED node segment, not a type-named artifact.
-    /// Without that, `cairn:~/rebase` parses as an artifact lookup and the
-    /// resource is unreachable by the very name the wake tells agents to use.
     #[test]
     fn a_node_rebase_uri_round_trips() {
         let uri = "cairn://p/cairn/3352/1/builder/rebase";
@@ -2294,8 +2153,6 @@ mod node_rebase_uri {
         );
     }
 
-    /// A task's home-relative rebase must not silently resolve to something else:
-    /// the segment is reserved everywhere a node sub-resource can appear.
     #[test]
     fn rebase_is_never_parsed_as_an_artifact() {
         let resource = parse_uri("cairn://p/cairn/3352/1/builder/rebase").unwrap();
@@ -2550,7 +2407,6 @@ fn page_uris_parse_build_and_reserve_their_segment() {
         ResourceKind::NodePages
     );
 
-    // A thread's page renders at the thread's address and routes to its facet.
     let thread_page = CairnResource::NodePage {
         project: "cairn".into(),
         number: 0,
@@ -2563,7 +2419,6 @@ fn page_uris_parse_build_and_reserve_their_segment() {
         "cairn://p/cairn/devops/pages/release-board"
     );
 
-    // `pages` is a sub-resource, never an artifact type-name.
     assert!(crate::is_reserved_node_segment("pages"));
 }
 
@@ -2627,8 +2482,6 @@ fn write_outcome_uris_take_one_opaque_id_and_never_an_artifact() {
     for bad in ["", "a.b", "a~b", "a%2Fb", &"a".repeat(129)] {
         assert!(!is_valid_write_id(bad), "{bad:?}");
     }
-    // A bare `writes`, a bad id, or a multi-segment tail names no write and is
-    // never read as an artifact type-name.
     for uri in [
         "cairn://p/cairn/1/1/builder/writes",
         "cairn://p/cairn/1/1/builder/writes/",
@@ -2650,7 +2503,6 @@ fn write_outcome_uris_take_one_opaque_id_and_never_an_artifact() {
             "{uri}"
         );
     }
-    // The thread form resolves to the same item variants.
     let thread = parse_uri("cairn://p/cairn/design-review/writes/toolu_01AbC").unwrap();
     assert_eq!(
         crate::delegate_thread_descendant(thread).unwrap().kind(),

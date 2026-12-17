@@ -38,6 +38,9 @@ the provider's declared maximum, and slices the reply. A provider with no
 result-count role returns its configured results as one page. The explicit
 provider deadline is 15 seconds.
 
+The read boundary translates legacy web-search addresses to this scope and
+returns an adjustment notice. The URI parser recognizes the canonical scope only.
+
 A project or workspace ranked search is thin when its lexical lane finds no
 places, a query word is absent from the index, or no candidate place holds all
 of two or more distinctive words. Thinness does not depend on the displayed

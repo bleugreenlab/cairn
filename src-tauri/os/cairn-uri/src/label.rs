@@ -1,25 +1,3 @@
-//! The condensed label an address renders as wherever it is cited: a chip, a
-//! reference heading, a tool row.
-//!
-//! [`CairnResource::label`] is one exhaustive `match`, so a variant added to the
-//! enum without a label fails to compile here. The frontend renders every chip
-//! through this function (compiled to WebAssembly), and the kinds it labelled
-//! before it adopted the Rust grammar keep exactly the text they had;
-//! `tests::the_frontend_labels_are_reproduced` pins them.
-//!
-//! The style, extended to every other kind:
-//!
-//! - A project-scoped address leads with its lowercased project key, an issue
-//!   with `project/number`, and each narrower part follows after ` / `
-//!   (`cairn / tenets`, `cairn/42 / comment 3`).
-//! - A node-family address is `project/number / node`, then the task, then the
-//!   leaf the address names (`cairn/42 / builder / questions`). Its chat, and a
-//!   task's chat, name no leaf: the job is what a reader recognizes.
-//! - Anything owned by a thread is `project/thread / leaf`, where the leaf is
-//!   the address's last path segment (`cairn/uri-parity / questions`).
-//! - A workspace-level address names no project to set the case, so it leads
-//!   with a capitalized word (`Posts`, `Executor mac-mini`, `Models catalog`).
-
 use std::fmt::Display;
 
 use crate::percent::decode_component;
@@ -46,7 +24,6 @@ pub struct LabelContext {
     pub task_label: Option<String>,
 }
 
-/// The job a node-family address hangs beneath, as raw coordinates.
 struct Job<'a> {
     project: &'a str,
     number: i32,
@@ -91,23 +68,18 @@ fn key(project: &str) -> String {
     project.to_lowercase()
 }
 
-/// `cairn / leaf`.
 fn in_project(project: &str, leaf: impl Display) -> String {
     format!("{} / {leaf}", key(project))
 }
 
-/// `cairn/42`.
 fn issue(project: &str, number: i32) -> String {
     format!("{}/{number}", key(project))
 }
 
-/// `cairn/42 / leaf`.
 fn in_issue(project: &str, number: i32, leaf: impl Display) -> String {
     format!("{} / {leaf}", issue(project, number))
 }
 
-/// The owner an attachment ordinal is scoped to: `cairn/42`, `cairn/ui`, or
-/// the project itself.
 fn scope_base(project: &str, scope: &AttachmentScopeRef) -> String {
     match scope {
         AttachmentScopeRef::Issue(number) => issue(project, *number),
@@ -116,8 +88,6 @@ fn scope_base(project: &str, scope: &AttachmentScopeRef) -> String {
     }
 }
 
-/// One stored object. The permalink form names only the project: its own
-/// text is a content hash, which says nothing to a reader.
 fn attachment(project: &str, reference: &AttachmentRef, noun: &str) -> String {
     match reference {
         AttachmentRef::Scoped { scope, ordinal } => {
@@ -127,8 +97,6 @@ fn attachment(project: &str, reference: &AttachmentRef, noun: &str) -> String {
     }
 }
 
-/// `cairn/thread`, then ` / ` and the last path segment of `uri` beneath the
-/// thread, when there is one.
 fn thread(project: &str, home: &ThreadHome, uri: &str) -> String {
     let base = format!("{}/{}", key(project), home.path());
     let path = uri.split('?').next().unwrap_or(uri);
@@ -144,7 +112,6 @@ fn thread(project: &str, home: &ThreadHome, uri: &str) -> String {
     }
 }
 
-/// `Word`, or `Word id` when the address names one member.
 fn channel_provider_name(provider: &str) -> &str {
     match provider {
         "app" => "App",
@@ -155,9 +122,6 @@ fn channel_provider_name(provider: &str) -> &str {
     }
 }
 
-/// A handle segment as a label reads it: a number (`12`) or other short handle
-/// as written, and a legacy storage id, which old transcripts keep linking to,
-/// shortened to its first eight characters.
 fn handle_label(segment: &str) -> String {
     if is_storage_id_segment(segment) {
         segment.chars().take(8).collect()
@@ -173,7 +137,6 @@ fn workspace(word: &str, id: Option<&str>) -> String {
     }
 }
 
-/// `agent` → `Agent`, for a workspace label led by a kind's own word.
 fn capitalized(word: &str) -> String {
     let mut chars = word.chars();
     match chars.next() {
@@ -198,11 +161,8 @@ fn symbol_leaf(symbol: &Option<String>) -> String {
 }
 
 impl CairnResource {
-    /// The condensed label for this address. See the module docs for the style;
-    /// `ctx` supplies display names for the job a node-family address names.
     pub fn label(&self, ctx: &LabelContext) -> String {
         match self {
-            // ---- Workspace ----
             Self::Posts => "Posts".to_string(),
             Self::Post { id } => format!("Post {id}"),
             Self::PostComment {
@@ -336,8 +296,6 @@ impl CairnResource {
                 (None, None) => "MCP".to_string(),
             },
 
-            // ---- Project ----
-            // The bare project and its message stream are the project itself.
             Self::Project { project } | Self::ProjectMessages { project } => key(project),
             Self::ProjectMessage { project, id } => {
                 in_project(project, format!("message {}", handle_label(id)))
@@ -347,7 +305,6 @@ impl CairnResource {
             Self::ProjectThreads { project } => in_project(project, "threads"),
             Self::ProjectPosts { project } => in_project(project, "posts"),
             Self::ProjectTenets { project } => in_project(project, "tenets"),
-            // A number reads as a tenet's number; a migrated slug as written.
             Self::ProjectTenet { project, key } => {
                 if !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit()) {
                     in_project(project, format!("tenet #{key}"))
@@ -356,7 +313,6 @@ impl CairnResource {
                 }
             }
             Self::ProjectCamps { project } => in_project(project, "camps"),
-            // The project's standing camp reads as a phrase, not as a slug.
             Self::ProjectCamp { project, slug } if slug == "base" => {
                 in_project(project, "base camp")
             }
@@ -400,7 +356,6 @@ impl CairnResource {
                     None => format!("{parent} output"),
                 }
             }
-            // A project terminal is named by its slug alone.
             Self::ProjectTerminal { project, slug } => in_project(project, slug),
             Self::ProjectBrowser { project, slug } => {
                 in_project(project, format!("browser {slug}"))
@@ -499,7 +454,6 @@ impl CairnResource {
                 in_project(project, format!("action {action_id}"))
             }
 
-            // ---- Attachments ----
             Self::ProjectImages { project, scope } => {
                 format!("{} / images", scope_base(project, scope))
             }
@@ -511,8 +465,6 @@ impl CairnResource {
                 attachment(project, reference, "attachment")
             }
 
-            // ---- Issues ----
-            // An issue's message stream and its changed files are the issue.
             Self::Issue { project, number }
             | Self::IssueMessages { project, number }
             | Self::Changed { project, number } => issue(project, *number),
@@ -530,7 +482,6 @@ impl CairnResource {
                 exec_seq,
             } => in_issue(project, *number, format!("execution {exec_seq}")),
 
-            // ---- Threads ----
             Self::Thread { project, home, .. }
             | Self::ThreadDb { project, home }
             | Self::ThreadDbSchema { project, home }
@@ -544,8 +495,6 @@ impl CairnResource {
             | Self::ThreadChildren { project, home }
             | Self::ThreadQueue { project, home } => thread(project, home, &self.to_uri()),
 
-            // ---- Node and task jobs ----
-            // A job's chat names no leaf: the job is what a reader recognizes.
             Self::Node {
                 project,
                 number,
@@ -600,7 +549,6 @@ impl CairnResource {
                 Job::node(project, *number, *exec_seq, node_id),
                 Some(symbol_leaf(symbol)),
             ),
-            // A terminal is named by its slug alone.
             Self::NodeTerminal {
                 project,
                 number,
@@ -746,8 +694,6 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "questions"),
-            // One question or permission request reads as the kind, not its
-            // stored segment (`q-1`), which says nothing to a reader.
             Self::NodeQuestion {
                 project,
                 number,
@@ -755,8 +701,6 @@ impl CairnResource {
                 node_id,
                 ..
             } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "question"),
-            // A thread's questions label as its session's, which is how they
-            // read when the node family answered for them.
             Self::ThreadQuestions { project, home } => {
                 self.node_leaf(ctx, project, 0, 0, &home.session_coordinate(), "questions")
             }
@@ -1100,8 +1044,6 @@ impl CairnResource {
         )
     }
 
-    /// A node-family label: `cairn/42 / node [/ task] [/ leaf]`, or, when the
-    /// coordinate is a thread's, the thread and the address's last segment.
     fn job(&self, ctx: &LabelContext, job: Job<'_>, leaf: Option<String>) -> String {
         match NodeAddress::new(job.number, job.exec_seq, job.node_id) {
             NodeAddress::Thread { home } => thread(job.project, &home, &self.to_uri()),

@@ -1,16 +1,3 @@
-//! What kind of view an address opens in the app.
-//!
-//! [`CairnResource::surface`] is one exhaustive `match`, so a variant added to
-//! the enum without a surface fails to compile here. A [`Surface`] names a view
-//! and the fields it needs, never a router path: the frontend owns its router
-//! and turns each surface into a route there.
-//!
-//! A kind with no dedicated view is [`Surface::Read`], a generic pane showing
-//! the address's read output. The mapping follows what the frontend's
-//! navigation already does for the kinds it models; where that navigation sent
-//! an address to a nearby view that does not show it (a question to its node's
-//! chat), the surface is `Read` instead.
-
 use crate::{CairnResource, NodeAddress, ThreadHome};
 
 /// A view an address opens. With the `serde` feature this is the object
@@ -171,16 +158,11 @@ pub enum Surface {
     },
 }
 
-/// The segment a thread's node-family artifact uses for its Tenets facet:
-/// `cairn://p/{project}/{thread}/tenets` resolves to the thread session's
-/// artifact of that name, and the app opens the facet for it.
 const THREAD_TENETS: &str = "tenets";
 
 impl CairnResource {
-    /// The view this address opens. See the module docs.
     pub fn surface(&self) -> Surface {
         match self {
-            // ---- Workspace ----
             Self::Posts => Surface::Posts {
                 project: None,
                 post: None,
@@ -299,8 +281,6 @@ impl CairnResource {
             | Self::Searches
             | Self::Mcp { .. } => self.read(),
 
-            // ---- Project ----
-            // The bare project and its message stream open the issue list.
             Self::Project { project }
             | Self::ProjectMessages { project }
             | Self::ProjectIssues { project } => Surface::ProjectIssues {
@@ -316,13 +296,11 @@ impl CairnResource {
             Self::ProjectThreads { project } => Surface::ProjectThreads {
                 project: project.clone(),
             },
-            // Home is where the operator reads the merged headlines.
             Self::ProjectHome { project } | Self::ProjectHeadlines { project } => {
                 Surface::ProjectHome {
                     project: project.clone(),
                 }
             }
-            // One tenet opens the tab, which renders every tenet in full.
             Self::ProjectTenets { project } | Self::ProjectTenet { project, .. } => {
                 Surface::ProjectTenets {
                     project: project.clone(),
@@ -338,7 +316,10 @@ impl CairnResource {
             Self::ProjectSettings { project } => Surface::Settings {
                 project: Some(project.clone()),
             },
-            Self::ExecutionOutput { owner } => Surface::ExecutionOutput { owner: owner.clone(), uri: owner.uri() },
+            Self::ExecutionOutput { owner } => Surface::ExecutionOutput {
+                owner: owner.clone(),
+                uri: owner.uri(),
+            },
             Self::ProjectTerminal { project, slug } => Surface::ProjectTerminal {
                 project: project.clone(),
                 slug: slug.clone(),
@@ -348,8 +329,6 @@ impl CairnResource {
                 slug: slug.clone(),
             },
             Self::ProjectImage { .. } => Surface::Inline,
-            // A camp, its members and its posts are sections of one page; the
-            // camps collection opens base camp.
             Self::ProjectCamp { project, slug }
             | Self::ProjectCampMembers { project, slug }
             | Self::ProjectCampPosts { project, slug } => Surface::Camp {
@@ -389,7 +368,6 @@ impl CairnResource {
             | Self::ProjectService { .. }
             | Self::ProjectServiceStatus { .. }
             | Self::ProjectServiceLog { .. }
-            // The ledger has no dedicated pane; `Builds` renders rebuilds.
             | Self::ProjectPublish { .. }
             | Self::ProjectPublication { .. }
             | Self::ProjectPublicationLegLog { .. }
@@ -415,8 +393,6 @@ impl CairnResource {
             | Self::ProjectAttachments { .. }
             | Self::ProjectAttachment { .. } => self.read(),
 
-            // ---- Issues ----
-            // The overview shows the issue's messages and changed files.
             Self::Issue { project, number }
             | Self::IssueMessages { project, number }
             | Self::Changed { project, number } => Surface::IssueOverview {
@@ -429,8 +405,6 @@ impl CairnResource {
             | Self::IssueExecution { .. }
             | Self::IssuePreview { .. } => self.read(),
 
-            // ---- Threads ----
-            // A thread path the resolver leaves undelegated is the thread.
             Self::Thread { project, home, .. } => thread_chat(project, home.clone()),
             Self::ThreadChildren { .. }
             | Self::ThreadQueue { .. }
@@ -443,13 +417,9 @@ impl CairnResource {
             | Self::ThreadService { .. }
             | Self::ThreadServiceStatus { .. }
             | Self::ThreadServiceLog { .. }
-            // As a node's: rendered inside the chat that raised them, with no
-            // view of their own.
             | Self::ThreadQuestions { .. }
             | Self::ThreadQuestion { .. } => self.read(),
 
-            // ---- Node and task jobs ----
-            // A job's chat, at any depth, opens the chat.
             Self::Node {
                 project,
                 number,
@@ -570,10 +540,8 @@ impl CairnResource {
                     home,
                     page: name.clone(),
                 },
-                // A page on an issue node is a draft with no view of its own.
                 NodeAddress::Node { .. } => self.read(),
             },
-            // A task's artifact shows in the task's chat, as its return.
             Self::Task {
                 project,
                 number,
@@ -619,8 +587,6 @@ impl CairnResource {
                 task_name,
                 ..
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
-                // A thread's task has no chat view of its own; its thread's
-                // conversation is where it was spawned and where it returns.
                 NodeAddress::Thread { home } => thread_chat(project, home),
                 NodeAddress::Node { .. } => Surface::TaskChat {
                     project: project.clone(),
@@ -630,8 +596,6 @@ impl CairnResource {
                     task: task_name.clone(),
                 },
             },
-            // Questions and permission requests render inside the chat that
-            // raised them but have no view that shows one by itself.
             Self::NodeQuestions { .. }
             | Self::NodeQuestion { .. }
             | Self::NodePermissions { .. }

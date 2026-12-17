@@ -115,7 +115,6 @@ fn a_repeated_reference_is_reported_once_per_occurrence() {
 
 #[test]
 fn a_malformed_image_uri_yields_nothing() {
-    // A zero ordinal is not a reference, and neither is a truncated hash.
     assert!(uris("cairn://p/CAIRN/images/0 cairn://p/CAIRN/images/abc123").is_empty());
 }
 

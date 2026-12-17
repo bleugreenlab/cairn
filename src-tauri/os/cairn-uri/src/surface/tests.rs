@@ -24,8 +24,6 @@ fn node_chat() -> Surface {
     }
 }
 
-/// The views the frontend's `toRoute` and `useResourceNavigation` open
-/// today, kind by kind, including where this deliberately differs.
 #[test]
 fn each_address_opens_the_view_the_app_has_for_it() {
     let p = || "cairn".to_string();
@@ -160,8 +158,6 @@ fn each_address_opens_the_view_the_app_has_for_it() {
                 task: "review".into(),
             },
         ),
-        // Deliberate: the frontend sends these to the node's chat, which
-        // does not show one question or permission request by itself.
         (
             "cairn://p/cairn/42/1/builder/questions/q-1",
             read("cairn://p/cairn/42/1/builder/questions/q-1"),
@@ -174,7 +170,6 @@ fn each_address_opens_the_view_the_app_has_for_it() {
             "cairn://p/cairn/42/1/builder/batches",
             read("cairn://p/cairn/42/1/builder/batches"),
         ),
-        // Threads.
         ("cairn://p/cairn/general", thread("general")),
         ("cairn://p/cairn/general/chat", thread("general")),
         (
@@ -196,7 +191,6 @@ fn each_address_opens_the_view_the_app_has_for_it() {
                 page: "board".into(),
             },
         ),
-        // Deliberate: the frontend opens the thread's chat for these.
         (
             "cairn://p/cairn/general/questions",
             read("cairn://p/cairn/general/questions"),
@@ -205,7 +199,6 @@ fn each_address_opens_the_view_the_app_has_for_it() {
             "cairn://p/cairn/general/todos",
             read("cairn://p/cairn/general/todos"),
         ),
-        // Workspace views.
         ("cairn://requests", Surface::Requests { request: None }),
         (
             "cairn://requests/request_1-abc",
@@ -236,8 +229,6 @@ fn each_address_opens_the_view_the_app_has_for_it() {
     }
 }
 
-/// A `Read` pane reads the canonical address back, so it must name the
-/// same resource.
 #[test]
 fn a_read_surface_names_its_own_resource() {
     for sample in every_resource_variant() {
