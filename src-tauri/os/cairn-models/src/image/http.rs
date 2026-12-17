@@ -1,9 +1,6 @@
-//! The facet's HTTP image transport: the one caller of the image wires' POSTs.
-
 use crate::image_wire::{openai, openrouter, ImageWireError};
 use crate::interface::image::{ImageBody, ImagePost, ImageReply, ImageRoute, ImageTransport};
 
-/// Sends each image call straight to its provider.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HttpImages;
 

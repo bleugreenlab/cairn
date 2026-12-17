@@ -1,24 +1,3 @@
-//! The image verb over Codex: each image is drawn by a worker thread that
-//! calls Codex's own image tool (`image_gen.imagegen`) once.
-//!
-//! A worker is a tool-free Codex thread given back exactly one native tool
-//! ([`CodexNativeTools::ImageGeneration`]) on an app-server signed in to
-//! ChatGPT. Its instructions are to pass the composed prompt to the tool
-//! verbatim and answer `DONE`, or `FAILED: ` and the tool's error, which is
-//! the only place a moderation block's reason appears. The image itself comes
-//! back as the thread's `imageGeneration` item, read by the one-shot fold
-//! ([`OneShotAllow::ImageGeneration`]).
-//!
-//! One turn draws one image: asked for several, Codex calls the tool
-//! serially, so `count` images are `count` threads in parallel on the one
-//! server. A thread whose turn ends without an image is retried once on a
-//! fresh thread within the call's deadline, which bounds the whole call,
-//! thread and turn setup included, and no turn is started once the call has
-//! answered. Codex also saves every image under its home; each worker removes
-//! its thread's directory, and follows a turn that ended badly to its real end
-//! to remove any image it still writes (see [`DRAIN_QUIET`] for the one
-//! bounded residual).
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -47,8 +26,6 @@ use crate::wire::codex_app_server::{ImageGenerationFailure, ImageGenerationItem,
 use crate::wire::{MessageContent, MessageImage};
 use crossbeam_channel::Receiver;
 
-/// A worker thread's base instructions: the probe's (cairn/4905), with the
-/// tool called exactly once.
 pub const WORKER_INSTRUCTIONS: &str = "You are an image worker. Your only job is to call the \
 image_gen.imagegen tool exactly once, passing the text inside <prompt> verbatim as `prompt`. \
 When the user message attaches images, set num_last_images_to_include to the number of attached \
@@ -56,21 +33,12 @@ images. Never ask questions and never reply in prose; after the tool returns, re
 single word DONE. If the tool reports an error, reply with FAILED: followed by the tool error \
 text verbatim.";
 
-/// The worker's reasoning effort when the call's extras name none.
 pub const DEFAULT_WORKER_EFFORT: &str = "low";
 
-/// The one extra the Codex wire takes: there is no body for any other to
-/// ride in.
 const EFFORT_EXTRA: &str = "reasoning_effort";
 
-/// The id Codex's image offer is listed under: the image model that draws,
-/// not the worker that calls it.
 pub const CODEX_IMAGE_MODEL: &str = "gpt-image-2";
 
-/// Codex's image offer as a catalog row: it serves `image` alone, over the
-/// Codex app-server, so no session or completion is ever placed on it. A host
-/// lists it beside its Codex chat models; Codex's own model listing does not
-/// contain it.
 pub fn discovered_model() -> DiscoveredModel {
     DiscoveredModel {
         maker: None,
@@ -99,19 +67,16 @@ pub fn discovered_model() -> DiscoveredModel {
             verb: Verb::Image(ImageCapabilities::codex_image_gen()),
             wire: Wire::CodexAppServer,
         }]),
-        // An image offer has no token budget to meter.
         availability: None,
         availability_by_verb: Default::default(),
         tokenizer: None,
     }
 }
 
-/// What the worker's turn says: the composed prompt, for the tool verbatim.
 pub fn turn_text(prompt: &str) -> String {
     format!("<prompt>{prompt}</prompt>")
 }
 
-/// The worker's effort from the call's `codex-app-server` extras.
 pub fn worker_effort(extras: &Map<String, Value>) -> Result<String, ImageError> {
     if let Some(key) = extras.keys().find(|key| *key != EFFORT_EXTRA) {
         return Err(ImageError::InvalidRequest(format!(
@@ -127,8 +92,6 @@ pub fn worker_effort(extras: &Map<String, Value>) -> Result<String, ImageError> 
     }
 }
 
-/// The images and usage the workers produced. Outcomes are judged in order
-/// and the first failure decides the call: no partial result is returned.
 pub(super) fn read_reply(
     provider: &str,
     reply: &CodexImageReply,
@@ -179,7 +142,6 @@ fn read_draw(provider: &str, draw: &CodexDrawOutcome) -> Result<GeneratedImage, 
             message: format!("{provider}: the {limit_id} limit is used up{resets}"),
         });
     }
-    // The tool's own error reaches only the worker, which echoes it.
     let upstream = said
         .strip_prefix("FAILED:")
         .map(str::trim)
@@ -205,13 +167,6 @@ fn read_draw(provider: &str, draw: &CodexDrawOutcome) -> Result<GeneratedImage, 
     }
 }
 
-/// How a worker turn that did not end cleanly (a failed start, a timeout, a
-/// closed server, a forbidden tool) is followed after the call has let it go:
-/// its thread stays routed, and each image that still completes on it is
-/// removed, until the turn's own end (`turn/completed` or `turn/aborted`),
-/// the server's death, `DRAIN_QUIET` of silence, or `DRAIN_LIMIT` in all.
-/// Silence is the one residual: a turn that says nothing for that long and
-/// then writes an image leaves that copy, and the worker logs it.
 #[cfg(not(test))]
 const DRAIN_QUIET: Duration = Duration::from_secs(120);
 #[cfg(not(test))]
@@ -221,25 +176,11 @@ const DRAIN_QUIET: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
-/// The image transport a host holds for every route: Codex bodies run as
-/// worker threads on `server`, and every other body goes to `http`.
-///
-/// The server's process holds an access token only, so its owner answers its
-/// token refresh through the router's scoped handler: Cairn's pool, or a
-/// host's own over [`crate::codex::token_requests::token_request_reply`].
 pub struct CodexImages {
     pub session_host: Arc<dyn SessionHost>,
-    /// A server signed in (chatgptAuthTokens) as the account the call is
-    /// routed to; every image thread opens on it, routed by its router.
     pub server: Arc<ThreadRouter>,
-    /// The server's `CODEX_HOME`, on this machine. Codex saves every image
-    /// under its `generated_images/<thread>/`; each worker removes its
-    /// thread's directory however its turn ended, so the facet keeps nothing.
     pub codex_home: PathBuf,
     pub http: HttpImages,
-    /// The slot the call holds on its shared server for as long as the
-    /// transport lives, so a pool that bounds its threads per server counts
-    /// the call's workers, which open threads on the router directly.
     pub slot: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -258,12 +199,6 @@ impl ImageTransport for CodexImages {
 }
 
 impl CodexImages {
-    /// `turn.count` images, each on a worker thread of its own, the whole
-    /// call bounded by one deadline. The workers are not joined: a worker
-    /// still opening its thread or waiting on its turn when the deadline
-    /// passes is left to finish, and to clean up, on its own, so a slow
-    /// app-server request (each waits up to the client's own timeout) never
-    /// holds the call past its deadline.
     fn draw(
         &self,
         route: &CodexImageRoute,
@@ -316,7 +251,6 @@ impl CodexImages {
     }
 }
 
-/// Everything one image's worker needs, owned, so it can outlive the call.
 #[derive(Clone)]
 struct Worker {
     session_host: Arc<dyn SessionHost>,
@@ -325,24 +259,18 @@ struct Worker {
     route: CodexImageRoute,
     turn: Arc<CodexImageTurn>,
     deadline: Instant,
-    /// Set once the call has answered without this worker (its deadline
-    /// passed, or another image failed): no retry is started after it.
     abandoned: Arc<AtomicBool>,
 }
 
-/// How one worker turn ended, as far as the draw cares.
 enum Turn {
     Answered {
         reply: Box<OneShotReply>,
         images: Vec<ImageGenerationItem>,
     },
-    /// The turn failed without an answer: worth one retry.
     Missed(String),
 }
 
 impl Worker {
-    /// One image: a worker turn, retried once on a fresh thread if it ends
-    /// without one.
     fn draw_one(&self) -> Result<CodexDrawOutcome, ImageWireError> {
         let mut usage = Vec::new();
         let mut text = String::new();
@@ -354,8 +282,6 @@ impl Worker {
                 Turn::Answered { reply, images } => {
                     usage.extend(reply.usage);
                     text = reply.text;
-                    // A worker that called the tool again drew images nobody
-                    // asked for; the first is the one drawn for this call.
                     if let Some(image) = images.into_iter().next() {
                         return Ok(CodexDrawOutcome {
                             image: Some(image),
@@ -374,8 +300,6 @@ impl Worker {
         })
     }
 
-    /// What a failure at `stage` is, given the deadline: past it, the call
-    /// has timed out, whatever the request said.
     fn failed(&self, stage: &str, error: String) -> ImageWireError {
         if Instant::now() >= self.deadline {
             ImageWireError::Timeout
@@ -384,8 +308,6 @@ impl Worker {
         }
     }
 
-    /// Open a worker thread, route it, start its turn, fold it until the
-    /// deadline, and remove whatever Codex saved for it.
     fn worker_turn(&self) -> Result<Turn, ImageWireError> {
         if Instant::now() >= self.deadline {
             return Err(ImageWireError::Timeout);
@@ -420,18 +342,12 @@ impl Worker {
         let thread_id = launched.facts.backend_session_id.clone().ok_or_else(|| {
             ImageWireError::Transport("Codex opened an image thread without an id".to_string())
         })?;
-        // From here this worker owns whatever Codex saves for the thread.
-        // Routed before the turn starts, so none of its messages are dropped;
-        // `watch` keeps the channel to follow a turn that ends badly.
         let thread_dir = self.codex_home.join("generated_images").join(&thread_id);
         let (notifications, route) = self
             .server
             .register(&thread_id)
             .map_err(|taken| ImageWireError::Transport(taken.to_string()))?;
         let watch = notifications.clone();
-        // Checked again after setup: a call that answered while the thread
-        // was opening must not start a turn, which would spend the account's
-        // image allowance for nothing.
         if self.abandoned.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
             remove(&thread_dir, |path| std::fs::remove_dir_all(path));
             return Err(ImageWireError::Timeout);
@@ -460,13 +376,9 @@ impl Worker {
             .control
             .open_turn(&content, crate::interface::session::InputAuthor::Operator)
         {
-            // A failed start may still have been accepted (a lost response),
-            // so the thread is followed like any turn that ended badly.
             self.release(thread_dir, &[], Some((watch, route)));
             return Err(self.failed("could not start a Codex image turn", error));
         }
-        // Whatever the setup took comes out of the fold's time: a fold with
-        // none left interrupts the turn at once.
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         let turn = await_one_shot_with(launched, remaining, OneShotAllow::ImageGeneration);
         let unsettled = turn.reply.is_err().then_some((watch, route));
@@ -484,11 +396,6 @@ impl Worker {
         }
     }
 
-    /// Delete what Codex saved for a thread: every image item's file and the
-    /// thread's directory under `generated_images`. A turn that did not end
-    /// cleanly (`unsettled`) is followed to its end first, on a thread of its
-    /// own (see [`DRAIN_QUIET`]). Best effort: a copy that cannot be removed
-    /// is logged, never an error.
     fn release(
         &self,
         thread_dir: PathBuf,
@@ -509,8 +416,6 @@ impl Worker {
     }
 }
 
-/// Follow a thread whose turn the call let go until that turn ends, removing
-/// each image that completes on it, then the thread's directory.
 fn drain(client: &AppServerClient, watch: Receiver<Value>, route: ThreadRoute, thread_dir: &Path) {
     let until = Instant::now() + DRAIN_LIMIT;
     loop {
@@ -575,7 +480,6 @@ mod tests {
 
     const PNG_2X3: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVR4nGM8ISfHwMDAxMDAgKAAFEoBCqHkTQMAAAAASUVORK5CYII=";
 
-    /// A shared server's threads start no process of their own.
     struct NoProcessHost;
 
     impl SessionHost for NoProcessHost {
@@ -602,9 +506,6 @@ mod tests {
         json!({"method": method, "params": params})
     }
 
-    /// What the app-server says for one thread's turn after `item/started`.
-    /// `t1` answers without calling the tool; every other thread draws one
-    /// image, saved under `home`, its revised prompt naming its thread.
     fn rest_of_turn(thread: &str, home: &Path) -> Vec<Value> {
         let counts = json!({"totalTokens": 1040, "inputTokens": 1000,
             "cachedInputTokens": 800, "outputTokens": 40, "reasoningOutputTokens": 0});
@@ -670,8 +571,6 @@ mod tests {
                     let thread = request["params"]["threadId"].as_str().unwrap().to_string();
                     self.started.push(thread.clone());
                     match self.started.len() {
-                        // Hold the first turn until the second has started,
-                        // then interleave both threads' messages.
                         1 => {}
                         2 => {
                             let first = rest_of_turn(&self.started[0], &self.home);
@@ -751,8 +650,6 @@ mod tests {
         )
         .unwrap();
 
-        // Each thread's messages reached only its own fold: t1's worker saw
-        // no image, so it was retried as t3, and t2 and t3 each drew theirs.
         let drawn: BTreeSet<_> = result
             .images
             .iter()
@@ -760,7 +657,6 @@ mod tests {
             .collect();
         assert_eq!(drawn, BTreeSet::from(["t2".to_string(), "t3".to_string()]));
         assert_eq!(result.images[0].media_type, "image/png");
-        // Three worker turns' tokens: 3 x 1000 prompt, 3 x 40 output.
         assert_eq!(result.usage.prompt_tokens(), Some(3_000));
 
         let requests = requests.lock().unwrap();
@@ -776,8 +672,6 @@ mod tests {
             assert_eq!(params["ephemeral"], true);
             assert_eq!(params["environments"], json!([]));
             assert_eq!(params["sandbox"], "read-only");
-            // The worker runs in the system temp directory, which with every
-            // ancestor is declared untrusted like any Codex session's cwd.
             assert_eq!(
                 params["config"],
                 json!({
@@ -809,17 +703,13 @@ mod tests {
         assert_eq!(input[1]["type"], "image");
         assert_eq!(input[1]["url"], format!("data:image/png;base64,{PNG_2X3}"));
 
-        // Codex's own copies are gone, with their thread directories.
         let images = home.path().join("generated_images");
         assert_eq!(std::fs::read_dir(&images).unwrap().count(), 0);
-        // Every route was dropped with its turn.
         for thread in ["t1", "t2", "t3"] {
             assert!(!router.is_routed(thread), "{thread}");
         }
     }
 
-    /// The row serves `image` alone: no session or completion lands on it,
-    /// and an image request is admitted on it.
     #[test]
     fn the_catalog_row_serves_only_image_over_codex() {
         let row = discovered_model();
@@ -856,15 +746,10 @@ mod tests {
 
     type OnTurn = Box<dyn FnMut(&str, &mut Option<Sender<Value>>) + Send>;
 
-    /// A server that answers `thread/start` (threads `t1`, `t2`, ...) after
-    /// `open_delay` and `turn/start` after `turn_delay`, then lets `on_turn`
-    /// speak for that thread, or close the server by taking its sender.
     fn scripted(open_delay: Duration, turn_delay: Duration, on_turn: OnTurn) -> Arc<ThreadRouter> {
         scripted_with(open_delay, turn_delay, false, on_turn).0
     }
 
-    /// [`scripted`], optionally losing every `turn/start` response after the
-    /// turn was accepted, and with every request the server was sent.
     fn scripted_with(
         open_delay: Duration,
         turn_delay: Duration,
@@ -902,8 +787,6 @@ mod tests {
         (router, requests)
     }
 
-    /// One image on `router`, with Codex's home at `home`, and how long the
-    /// call took.
     fn draw_one(
         router: Arc<ThreadRouter>,
         home: &Path,
@@ -932,7 +815,6 @@ mod tests {
         (result, started.elapsed())
     }
 
-    /// Codex's saved copy of `thread`'s image, as `rest_of_turn` names it.
     fn saved(home: &Path, thread: &str) -> std::path::PathBuf {
         let dir = home.join("generated_images").join(thread);
         std::fs::create_dir_all(&dir).unwrap();
@@ -959,8 +841,6 @@ mod tests {
         )
     }
 
-    /// Whether `path` is gone within a few seconds: a worker the call has
-    /// already answered without cleans up on its own thread.
     fn eventually_gone(path: &Path) -> bool {
         let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until {
@@ -972,9 +852,6 @@ mod tests {
         false
     }
 
-    /// The deadline bounds the whole call: an app-server slow to open the
-    /// thread, or to start its turn, cannot hold it past its timeout, and
-    /// running out of time is a timeout, not a transport failure.
     #[test]
     fn the_deadline_bounds_thread_and_turn_setup() {
         let home = tempfile::tempdir().unwrap();
@@ -1032,8 +909,6 @@ mod tests {
         );
     }
 
-    /// A forbidden tool after an image fails that turn; the retry draws the
-    /// image, and neither thread leaves a copy behind.
     #[test]
     fn an_image_before_a_forbidden_tool_is_retried_and_leaves_no_copy() {
         let home = tempfile::tempdir().unwrap();
@@ -1071,9 +946,6 @@ mod tests {
         );
     }
 
-    /// An image the interrupted tool finishes well after its turn was let go
-    /// is removed when it completes, and the thread's directory once the turn
-    /// has really ended.
     #[test]
     fn an_image_that_lands_after_its_turn_was_let_go_is_removed() {
         let home = tempfile::tempdir().unwrap();
@@ -1089,7 +961,6 @@ mod tests {
                     server.send(forbidden_tool("t1")).unwrap();
                     let (landing, server) = (landing.clone(), server.clone());
                     std::thread::spawn(move || {
-                        // Long after the worker has moved on to its retry.
                         std::thread::sleep(Duration::from_millis(600));
                         std::fs::create_dir_all(&landing).unwrap();
                         let file = landing.join("exec-t1.png");
@@ -1121,8 +992,6 @@ mod tests {
         assert!(eventually_gone(&late), "t1's directory remains");
     }
 
-    /// A call that has answered starts no turn: a worker whose thread opened
-    /// only after the deadline removes it unused.
     #[test]
     fn no_turn_starts_after_the_call_has_answered() {
         let home = tempfile::tempdir().unwrap();
@@ -1134,7 +1003,6 @@ mod tests {
         );
         let (result, _) = draw_one(router, home.path(), Duration::from_millis(300));
         assert_eq!(result.unwrap_err(), ImageWireError::Timeout);
-        // Past the slow thread/start, when the worker would have gone on.
         std::thread::sleep(Duration::from_millis(1500));
         let methods: Vec<String> = requests
             .lock()
@@ -1146,8 +1014,6 @@ mod tests {
         assert!(!methods.contains(&"turn/start".to_string()), "{methods:?}");
     }
 
-    /// A turn/start whose response is lost may still have been accepted: the
-    /// thread is followed, and the image it draws leaves no copy.
     #[test]
     fn an_accepted_turn_whose_start_response_is_lost_leaves_no_copy() {
         let home = tempfile::tempdir().unwrap();

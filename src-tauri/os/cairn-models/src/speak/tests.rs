@@ -1,6 +1,3 @@
-//! The speech verb's streaming behaviour, against a scripted transport whose
-//! fakes record what they were sent and when they were dropped.
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,11 +25,9 @@ enum Sent {
     Finish,
 }
 
-/// How one scripted clip answers.
 #[derive(Clone)]
 struct ClipPlan {
     chunks: Vec<Vec<u8>>,
-    /// Waited before each chunk.
     delay: Duration,
     usage: Option<ClipUsage>,
 }
@@ -43,7 +38,6 @@ struct Log {
     stream_opened: AtomicBool,
     stream_dropped: AtomicBool,
     clip_inputs: Mutex<Vec<String>>,
-    /// Inputs whose audio ran out, in the order that happened.
     clips_completed: Mutex<Vec<String>>,
     live_clips: AtomicUsize,
     max_live: AtomicUsize,
@@ -59,8 +53,6 @@ impl Log {
     }
 }
 
-/// Chooses a clip's answer from its input text. Clip threads race to make
-/// their requests, so the call order is not the segment order.
 type Planner = dyn Fn(&str) -> ClipPlan + Send + Sync;
 
 struct ScriptedTransport {
@@ -107,7 +99,6 @@ impl SpeechTransport for ScriptedTransport {
     }
 }
 
-/// Answers every text it is sent with that text's bytes as audio.
 struct FakeStream {
     log: Arc<Log>,
     queue: VecDeque<UpstreamEvent>,
@@ -183,7 +174,6 @@ impl Iterator for FakeClip {
                 .push(self.input.clone());
             return None;
         }
-        // Wait like a provider generating, but notice a cancel at once.
         let started = Instant::now();
         while started.elapsed() < self.delay {
             if self.cancel.load(Ordering::SeqCst) {
@@ -218,7 +208,6 @@ fn scripted(
     (Arc::new(transport), log)
 }
 
-/// Every clip answers instantly with its input's bytes.
 fn echoing() -> (Arc<dyn SpeechTransport>, Arc<Log>) {
     scripted(|input| ClipPlan {
         chunks: vec![input.as_bytes().to_vec()],
@@ -256,7 +245,6 @@ fn segmented_call(text: SpeechText) -> SpeechCall {
     }
 }
 
-/// The next event, failing the test if none arrives in time.
 fn next(speech: &mut Speech) -> SpeechEvent {
     match speech.next_timeout(WAIT) {
         Some(Ok(event)) => event,
@@ -265,7 +253,6 @@ fn next(speech: &mut Speech) -> SpeechEvent {
     }
 }
 
-/// Audio as (segment, bytes) up to the end, and the end's usage.
 fn drain(speech: &mut Speech) -> (Vec<(u32, Vec<u8>)>, cairn_models_types::usage::MeteredUsage) {
     let mut audio = Vec::new();
     loop {
@@ -291,7 +278,6 @@ fn streaming_first_audio_arrives_before_input_ends() {
     let mut speech = speak(transport, native_call(text)).unwrap();
     assert_eq!(*speech.format(), AudioFormat::pcm(16_000));
     feed.push("Hello ").unwrap();
-    // The feed is still open: nothing has ended the input.
     let SpeechEvent::Audio(first) = next(&mut speech) else {
         panic!("expected audio first");
     };
@@ -326,7 +312,6 @@ fn streaming_drop_cancels_upstream() {
         );
         thread::sleep(Duration::from_millis(1));
     }
-    // The utterance is over, so the feed says so.
     wait_until("the feed is refused", || feed.push("more ").is_err());
     assert!(matches!(feed.push("x"), Err(SpeakError::Closed)));
 }
@@ -352,7 +337,6 @@ fn ending_the_feed_finishes_upstream_and_ends_with_usage() {
         usage.quantity(Charge::Input, BillingUnit::Characters),
         Some(9)
     );
-    // 9 bytes of 16 kHz PCM is a fraction of a second: one on the meter.
     let seconds = usage
         .measures
         .iter()
@@ -414,8 +398,6 @@ fn segmented_first_sentence_is_heard_while_the_second_is_fed() {
 
 #[test]
 fn streaming_order_holds_across_segments() {
-    // The first clip is slow and the second instant, so the second finishes
-    // generating first; its audio must still come out second.
     let (transport, log) = scripted(|input| match input {
         "One." => ClipPlan {
             chunks: vec![b"a1".to_vec(), b"a2".to_vec()],
@@ -497,7 +479,6 @@ fn usage_sums_across_segments() {
     let (transport, _log) = scripted(|input| {
         let first = input.starts_with("Twelve");
         ClipPlan {
-            // 2400 samples of 24 kHz PCM: a tenth of a second each.
             chunks: vec![vec![0; 4800]],
             delay: Duration::ZERO,
             usage: Some(ClipUsage {

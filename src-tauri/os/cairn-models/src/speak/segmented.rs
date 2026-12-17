@@ -1,14 +1,3 @@
-//! The segmented driver: the shared segmenter over the feed, one whole-text
-//! request per segment, at most [`MAX_IN_FLIGHT`] at once.
-//!
-//! A coordinator thread owns the order. Segment N streams to the caller while
-//! N+1 generates on its own thread; N+1's audio waits in its channel, in
-//! memory, and is released only once N has ended, so output order always
-//! holds however the requests race. Every chunk carries its segment index.
-//! Dropping the [`Speech`](crate::interface::speak::Speech) sets the shared
-//! cancel flag: the coordinator stops issuing requests and each clip thread
-//! drops its response at its next read, which closes its connection.
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,9 +12,7 @@ use crate::interface::speak::{
     SpeechRoute, SpeechText, SpeechTransport, SpeechWireError,
 };
 
-/// Requests alive at once: the one streaming and the one generating next.
 pub(super) const MAX_IN_FLIGHT: usize = 2;
-/// How long the coordinator waits on its channels before rechecking cancel.
 const TICK: Duration = Duration::from_millis(20);
 
 type Events = Sender<Result<SpeechEvent, SpeakError>>;
@@ -106,8 +93,6 @@ impl Coordinator {
                 return;
             }
 
-            // Wait on whichever is live: the feed, and the clip whose audio is
-            // next in order. Later clips' audio waits in their channels.
             let mut select = Select::new();
             let feed = (!input_done).then(|| select.recv(&text.receiver));
             let head = in_flight.front().map(|clip| select.recv(&clip.messages));
@@ -155,13 +140,11 @@ impl Coordinator {
         }
     }
 
-    /// Deliver `error` and stop every request still running.
     fn fail(&self, error: SpeakError) {
         self.cancel.store(true, Ordering::SeqCst);
         let _ = self.events.send(Err(error));
     }
 
-    /// Start the request for one segment on its own thread.
     fn issue(&self, segment: u32, input: String) -> InFlight {
         let (sender, messages) = crossbeam_channel::unbounded();
         let transport = self.transport.clone();

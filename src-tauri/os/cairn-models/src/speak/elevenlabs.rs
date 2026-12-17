@@ -1,14 +1,6 @@
-//! Routes onto ElevenLabs' stream-input WebSocket.
-
 use crate::interface::speak::SpeechRoute;
 use crate::speech_wire::elevenlabs::{ElevenLabsEndpoint, DEFAULT_BASE};
 
-/// The route to ElevenLabs with `api_key`, on its global endpoint or on
-/// `base` (a regional or data-residency host such as
-/// `wss://api.eu.residency.elevenlabs.io`). Operators paste the REST address,
-/// and Settings stores it as the API root (`https://api.elevenlabs.io/v1`), so
-/// an `https://` base is taken as its `wss://` equivalent and a trailing `/v1`
-/// is dropped: the socket's own path starts with it.
 pub fn route_for(api_key: &str, base: Option<&str>) -> SpeechRoute {
     let base = base
         .map(str::trim)
@@ -53,7 +45,6 @@ mod tests {
             base(route_for("k", Some("ws://127.0.0.1:9"))),
             "ws://127.0.0.1:9"
         );
-        // The API root Settings stores.
         assert_eq!(
             base(route_for("k", Some("https://api.elevenlabs.io/v1"))),
             "wss://api.elevenlabs.io"

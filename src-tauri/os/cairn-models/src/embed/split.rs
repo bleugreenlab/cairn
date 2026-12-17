@@ -1,14 +1,9 @@
-//! Cutting one request into consecutive requests an offer will take.
-
 use std::ops::Range;
 
 use cairn_models_types::embedding::BatchLimits;
 
 use crate::interface::embed::EmbedError;
 
-/// Consecutive ranges of `texts`, each within `limits`, covering every text
-/// in order. A single text longer than one request may carry is refused by
-/// its index: cutting it would embed something other than what was asked.
 pub(super) fn batches(
     texts: &[String],
     limits: &BatchLimits,

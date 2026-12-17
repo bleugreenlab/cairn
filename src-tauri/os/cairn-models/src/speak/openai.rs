@@ -1,12 +1,6 @@
-//! Routes onto OpenAI-compatible `audio/speech`.
-
 use crate::interface::speak::SpeechRoute;
 use crate::speech_wire::openai_speech::OpenAiSpeechEndpoint;
 
-/// The route to `{base_url}/audio/speech`: OpenAI at
-/// `https://api.openai.com/v1`, or a compatible server such as Kokoro-FastAPI
-/// at `http://host:8880/v1`. The key, when there is one, rides as a bearer
-/// token; `headers` are added after it.
 pub fn route_for(
     provider_name: &str,
     base_url: &str,

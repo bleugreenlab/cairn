@@ -1,9 +1,3 @@
-//! What an image call consumed, on the facet's meters.
-//!
-//! Every call counts the images it returned. Token and cost fields are
-//! measured only when the provider reported them: an absent meter was not
-//! reported, which is not the same as zero.
-
 use cairn_models_types::catalog::Modality;
 use cairn_models_types::usage::{BillingUnit, Charge, Measure, Meter, MeteredUsage};
 
@@ -92,16 +86,12 @@ pub fn openai(usage: Option<&openai::wire::ImagesUsage>, images: usize) -> Meter
             ));
         }
     }
-    // The Images API reports no cost.
     MeteredUsage {
         measures,
         cost_usd: None,
     }
 }
 
-/// A Codex image call: the images returned, and every worker turn's tokens
-/// summed meter by meter. Those are the worker model's text tokens, not the
-/// image model's, which Codex does not report; a subscription has no price.
 pub fn codex(turns: &[TurnUsage], images: usize) -> MeteredUsage {
     let mut measures = vec![images_returned(images)];
     for turn in turns {

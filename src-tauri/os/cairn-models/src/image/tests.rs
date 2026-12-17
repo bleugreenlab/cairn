@@ -1,7 +1,3 @@
-//! The image verb over a scripted transport: admission, lowerings, the wire
-//! calls each route builds, reply mapping, usage, errors, and offer
-//! selection.
-
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -52,8 +48,6 @@ fn reference(label: Option<&str>) -> Reference {
     }
 }
 
-/// An offer shaped like an OpenRouter image model: aspect ratios only, four
-/// references, edits as reference 1, no mask.
 fn openrouter_shaped() -> ImageCapabilities {
     ImageCapabilities {
         max_count: 4,
@@ -256,7 +250,6 @@ fn each_lowering_is_recorded_and_composed_only_when_applied() {
         lowerings[..],
         [Lowering::OrientationAsAspect { .. }]
     ));
-    // An aspect lowering changes the body, not the prompt.
     assert_eq!(
         compose_prompt("card art", &portrait, &lowerings),
         "card art"
@@ -357,7 +350,6 @@ fn codex_as_measured_admits_portrait_card_art_with_labels_and_refuses_masks_and_
     );
 }
 
-/// Replies with one canned reply and keeps every body it was sent.
 struct Scripted {
     reply: Result<ImageReply, ImageWireError>,
     sent: Mutex<Vec<(String, ImageBody)>>,
@@ -543,7 +535,6 @@ fn an_openrouter_call_sends_lowered_shape_and_references_and_reads_its_usage() {
     ));
 
     let first = &result.images[0];
-    // No media type in the reply: sniffed from the bytes.
     assert_eq!(first.media_type, "image/png");
     assert_eq!(first.size, Some(Pixels::new(2, 3)));
     assert_eq!(
@@ -569,7 +560,6 @@ fn an_openrouter_call_sends_lowered_shape_and_references_and_reads_its_usage() {
     );
     assert_eq!(result.usage.cost_usd, Some(0.04));
 
-    // A reply that names its media type is taken at its word.
     let transport = Scripted::replying(Ok(openrouter_reply(Some("image/svg+xml"), None)));
     let plain = ImageRequest::new("vector logo");
     let result = image(&transport, call(&route, &capabilities, &plain)).unwrap();
@@ -635,7 +625,6 @@ fn an_openai_call_generates_as_json_and_edits_as_multipart() {
         .fields
         .contains(&("prompt".into(), "add a boat\n\nImage 2: the boat".into())));
     assert_eq!(result.provenance.lowerings, vec![Lowering::LabelsInPrompt]);
-    // Without the breakdown, input is counted whole.
     assert_eq!(
         measure(
             &result.usage,
@@ -865,7 +854,6 @@ fn an_unset_model_takes_the_first_offer_that_admits_the_request() {
         "{text}"
     );
 
-    // A request no offer could fix is reported as itself.
     assert!(matches!(
         catalog.image_offer(None, &ImageRequest::new(" ")),
         Err(ImageError::InvalidRequest(_))
@@ -914,7 +902,6 @@ fn an_empty_catalog_refuses_naming_the_image_fixes() {
         pinned.contains("'opus' is offered only by claude, which cannot generate images"),
         "{pinned}"
     );
-    // Image offers never stand in for another verb.
     assert!(image_catalog()
         .offers_serving(VerbKind::Complete)
         .is_empty());
@@ -959,7 +946,6 @@ fn discovery_declares_what_every_endpoint_takes() {
         })
     );
 
-    // Two endpoints that disagree: the model takes only what both do.
     let gemini = endpoints("google/gemini-3-pro-image");
     assert_eq!(gemini.endpoints.len(), 2);
     let gemini = capabilities(&gemini.endpoints).unwrap();
@@ -969,8 +955,6 @@ fn discovery_declares_what_every_endpoint_takes() {
     let tencent = capabilities(&endpoints("tencent/hy-image-v3.5-preview").endpoints).unwrap();
     assert!(tencent.shape.pixels.is_some());
 
-    // An endpoint with no parameters at all: one image, no references, no
-    // aspect, the orientation said in the prompt.
     let mut bare = endpoints("openai/gpt-image-2").endpoints;
     bare[0].supported_parameters.clear();
     let bare = capabilities(&bare).unwrap();
@@ -981,7 +965,6 @@ fn discovery_declares_what_every_endpoint_takes() {
         bare.shape.orientation,
         Support::Lowered(Lowering::OrientationInPrompt)
     );
-    // The live listing carries a model with no endpoints: it serves nothing.
     assert_eq!(capabilities(&[]), None);
     let muse = discovered_model(
         &listed("meta/muse-image"),
@@ -1008,7 +991,6 @@ fn discovery_prices_agreed_meters_and_keeps_the_rest_unplaced() {
         Some("0.00003")
     );
     let qwen = pricing(&endpoints("qwen/qwen-image-2.1-turbo").endpoints);
-    // Only tiered output prices: none of them lands on a meter.
     assert_eq!(
         qwen.usd_per(Charge::Output, image, BillingUnit::Images),
         None
@@ -1023,7 +1005,6 @@ fn discovery_prices_agreed_meters_and_keeps_the_rest_unplaced() {
             .map(String::as_str),
         Some("0.0184")
     );
-    // Three endpoints pricing the same meter differently: each one kept.
     let gemini = pricing(&endpoints("google/gemini-3.1-flash-image").endpoints);
     assert_eq!(
         gemini.usd_per(Charge::Output, image, BillingUnit::Tokens),
@@ -1095,7 +1076,6 @@ fn an_edits_base_counts_against_the_input_image_limit_native_or_not() {
         ImageFeature::References
     );
 
-    // An offer that edits but takes no references still takes its base.
     let mut base_only = ImageCapabilities::openai_images_minimal();
     base_only.edit = Some(EditSupport {
         base: Support::Native,
@@ -1103,7 +1083,6 @@ fn an_edits_base_counts_against_the_input_image_limit_native_or_not() {
     });
     edit.references.clear();
     assert!(admit(&base_only, Wire::OpenAiImages, &edit).is_ok());
-    // ...but takes no reference, alone or beside the base.
     edit.references = references(1);
     assert_eq!(
         refused_feature(admit(&base_only, Wire::OpenAiImages, &edit)),
@@ -1111,8 +1090,6 @@ fn an_edits_base_counts_against_the_input_image_limit_native_or_not() {
     );
 }
 
-/// Each declaration a wire has no field for, refused before anything is
-/// posted rather than sent without the feature.
 #[test]
 fn a_declaration_the_wire_cannot_carry_is_refused_before_anything_is_sent() {
     let refused = |route: &ImageRoute, capabilities: ImageCapabilities, request: ImageRequest| {
@@ -1154,7 +1131,6 @@ fn a_declaration_the_wire_cannot_carry_is_refused_before_anything_is_sent() {
         refused(&openrouter, native_orientation, portrait.clone()),
         ImageFeature::Orientation
     );
-    // The OpenAI Images API has no aspect ratio to send an orientation as.
     assert_eq!(
         refused(&openai, openrouter_shaped(), portrait),
         ImageFeature::Orientation
@@ -1171,7 +1147,6 @@ fn a_declaration_the_wire_cannot_carry_is_refused_before_anything_is_sent() {
         base: png(),
         mask: Some(mask()),
     });
-    // OpenRouter has no mask, and no native edit, whatever is declared.
     assert_eq!(
         refused(&openrouter, ImageCapabilities::openai_gpt_image(), masked),
         ImageFeature::Edit
@@ -1190,7 +1165,6 @@ fn a_declaration_the_wire_cannot_carry_is_refused_before_anything_is_sent() {
 }
 
 mod codex_route {
-    //! The Codex route: what each worker is given, and how its outcomes map.
 
     use super::*;
     use crate::image::codex::{turn_text, WORKER_INSTRUCTIONS};
@@ -1308,7 +1282,6 @@ mod codex_route {
             Some("A tarot card of a tower")
         );
 
-        // The image counted, and both worker turns' text tokens summed.
         assert_eq!(
             measure(
                 &result.usage,

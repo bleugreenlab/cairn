@@ -1,13 +1,8 @@
-//! OpenAI's `embeddings` as an embed route: the route a host builds for an
-//! OpenAI-compatible deployment, and the reply read back into input order.
-
 use super::Reply;
 use crate::interface::complete::CompletionError;
 use crate::interface::embed::EmbedRoute;
 use crate::wire::embeddings::openai::{EmbeddingsEndpoint, EmbeddingsResponse};
 
-/// The route to `{base_url}/embeddings`, with a bearer `api_key` when the
-/// deployment takes one, plus any headers the provider adds.
 pub fn route_for(
     provider_key: &str,
     provider_name: &str,
@@ -33,9 +28,6 @@ pub fn route_for(
     })
 }
 
-/// The reply's vectors in input order. A server may answer out of order, so
-/// each is placed by its `index`; a reply that does not name exactly the
-/// positions `0..count` once each is refused rather than guessed at.
 pub(super) fn vectors(
     reply: EmbeddingsResponse,
     count: usize,

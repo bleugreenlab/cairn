@@ -1,11 +1,3 @@
-//! The facet's image implementation: one [`image`] over every route, through
-//! an [`ImageTransport`] so the call passes one seam.
-//!
-//! A call runs in order: [`admit`] the request against the offer's declared
-//! capabilities, [`compose_prompt`] for the lowerings that admits, build the
-//! wire call, post it, and map the reply onto images and metered usage.
-//! Nothing is stored: the result carries the bytes and the usage.
-
 mod admit;
 pub mod codex;
 pub mod http;
@@ -29,7 +21,6 @@ use crate::interface::image::{
     ImageReply, ImageResult, ImageRoute, ImageShape, ImageTransport, Provenance,
 };
 
-/// Draw what `call.request` asks for on `call.route`.
 pub fn image(
     transport: &dyn ImageTransport,
     call: ImageCall<'_>,
@@ -41,8 +32,6 @@ pub fn image(
     let extras = request.extras_for(wire);
     let provider = call.route.provider_name();
     let shaped = Shaped::from(request.shape, &lowerings);
-    // Every input image, in the order each wire numbers them: an edit's base
-    // is image 1 wherever it goes.
     let inputs = || -> Vec<&ImageInput> {
         request
             .edit
@@ -54,7 +43,6 @@ pub fn image(
 
     let body = match call.route {
         ImageRoute::OpenRouter(_) => {
-            // Admission over this wire refused a mask.
             let input_references = inputs()
                 .into_iter()
                 .map(|image| data_url(&image.media_type, &image.bytes))
@@ -73,8 +61,6 @@ pub fn image(
             )
         }
         ImageRoute::OpenAi(_) => {
-            // Admission over this wire refused any aspect ratio, so the
-            // shape is a size or nothing.
             let generation = openai_wire::Generation {
                 model: call.model,
                 prompt: &prompt_sent,
@@ -108,8 +94,6 @@ pub fn image(
                 )
             }
         }
-        // Admission over this wire refused a size, an aspect ratio and a
-        // mask; the shape, the labels and an edit ride in the prompt.
         ImageRoute::Codex(_) => ImageBody::Codex(CodexImageTurn {
             instructions: codex::WORKER_INSTRUCTIONS.to_string(),
             images: inputs().into_iter().cloned().collect(),
@@ -176,7 +160,6 @@ pub fn image(
     })
 }
 
-/// What the request's shape becomes on the wire, after its lowering.
 struct Shaped {
     aspect: Option<cairn_models_types::image::Ratio>,
     pixels: Option<Pixels>,
