@@ -1,5 +1,3 @@
-//! Profiles: how to run one model on a class of hardware.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_models_types::catalog::{Modalities, VerbKind};
@@ -8,13 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::inventory::ValidationError;
 use crate::record::RecordSource;
 
-crate::string_id!(
-    /// A profile's id, unique within the inventory.
-    InferenceProfileId
-);
+crate::string_id!(InferenceProfileId);
 
-/// How to run one model: its weights, the engine that serves it, and what
-/// the hardware must provide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InferenceProfile {
@@ -22,46 +15,25 @@ pub struct InferenceProfile {
     #[serde(default)]
     pub source: RecordSource,
     pub model: ModelRef,
-    /// The model name the engine serves it under. A profile Cairn writes
-    /// serves under the model's real name.
     pub served_name: String,
-    /// The id catalog matching uses (an OpenRouter slug).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_id: Option<String>,
-    /// The verbs this profile serves. `None` is unknown, which the records
-    /// adopted from bginf are, since its profiles never said; nothing guesses
-    /// them from the engine's flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verbs: Option<BTreeSet<VerbKind>>,
-    /// The decision protocol; absent means OpenAI chat logprobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide_wire: Option<DecideWire>,
-    /// How answers are measured; absent defaults to native for System One,
-    /// logprobs for OpenAI chat. Never inferred from the model's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide_measured_by: Option<cairn_models_types::decision::MeasuredBy>,
-    /// Its System One server builds and caches state segments
-    /// (`POST /v1/segments`). Only a System One decide wire can say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide_supports_segments: Option<bool>,
-    /// Its System One server takes a top-level `images` list. Only a System
-    /// One decide wire on a model whose declared input includes images can
-    /// say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide_supports_images: Option<bool>,
-    /// Its System One server answers under named post-context adapters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide_supports_post_context_adapters: Option<bool>,
-    /// What the model takes in and gives out. `None` is unknown, for the same
-    /// reason as `verbs`; what is served for an unknown profile is
-    /// decided by [`crate::served::resolve_capabilities`], never guessed from its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modalities: Option<Modalities>,
-    /// The weights' quantization as a label (`nvfp4`, `fp8`, `bf16`, `q8_0`).
-    /// `None` is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantization: Option<String>,
-    /// Where the profile came from.
     #[serde(default, skip_serializing_if = "ProfileOrigin::is_authored")]
     pub origin: ProfileOrigin,
     pub engine: Engine,
@@ -70,7 +42,6 @@ pub struct InferenceProfile {
     pub notes: Option<String>,
 }
 
-/// The wire protocol a profile answers decisions over.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecideWire {
     #[default]
@@ -89,47 +60,33 @@ impl DecideWire {
     }
 }
 
-/// Where a profile came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ProfileOrigin {
-    /// Written by hand.
     #[default]
     Authored,
-    /// Compiled from a published compose file at a pinned commit.
     #[serde(rename_all = "camelCase")]
     Imported {
         url: String,
         commit: String,
-        /// The compose file's path in the repository.
         compose: String,
-        /// The compose service it was compiled from.
         service: String,
     },
-    /// Written by a profile-generating agent session (tenet 1364) for the
-    /// model at a revision. Profiles the retired template matcher wrote load
-    /// as generated with no run, their `template` read as the starting
-    /// template.
     #[serde(rename_all = "camelCase")]
     Generated {
-        /// The generation run's node URI, stamped from the writer, never
-        /// taken from what it wrote.
+        // WHY: the writer stamps the run; a value in what the agent wrote is never taken.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run: Option<String>,
         model_revision: String,
-        /// The shipped template the agent started from, if any.
         #[serde(default, alias = "template", skip_serializing_if = "Option::is_none")]
         starting_template: Option<String>,
-        /// What the agent cited for how it runs the model.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sources: Vec<CitedSource>,
-        /// The operator's answers to the agent's questions.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answers: Vec<OperatorAnswer>,
     },
 }
 
-/// A source a generated profile cites.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CitedSource {
     pub url: String,
@@ -137,7 +94,6 @@ pub struct CitedSource {
     pub title: String,
 }
 
-/// One question a generation asked the operator, and the answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperatorAnswer {
     pub question: String,
@@ -158,31 +114,17 @@ impl ProfileOrigin {
     }
 }
 
-/// The model a profile serves, with its weight files pinned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRef {
-    /// The model's real name, the Hugging Face repository id of its checkpoint
-    /// (`deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`): the one name every caller
-    /// asks for it by (tenet 1336). A quantized repository the weights come
-    /// from is the profile's, not the model's name.
     pub name: String,
-    /// Container and native profiles pin at least one weight file; command
-    /// profiles may pin none, because their shell fetches whatever it fetches.
-    /// The files may come from a quantized derivative's repository rather
-    /// than the model's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weights: Vec<WeightFile>,
-    /// The other files of the weights' repository a server reads beside
-    /// them: vLLM's and MLX's configuration, tokenizer and chat template. A
-    /// GGUF file holds all of that itself, so a llama.cpp profile pins none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_files: Vec<ConfigFile>,
 }
 
 impl ModelRef {
-    /// Every repository a pinned file comes from, once each: the cache
-    /// directories a container's Hugging Face cache mount reaches.
     pub fn repos(&self) -> BTreeSet<&str> {
         self.weights
             .iter()
@@ -191,8 +133,6 @@ impl ModelRef {
             .collect()
     }
 
-    /// The repository and revision the weights come from: the first weight
-    /// file's, or the model's own name with no revision when none is pinned.
     pub fn weights_source(&self) -> (&str, Option<&str>) {
         match self.weights.first() {
             Some(weight) => (weight.repo.as_str(), Some(weight.revision.as_str())),
@@ -201,24 +141,18 @@ impl ModelRef {
     }
 }
 
-/// One weight file, pinned by Hugging Face repository, revision, path and
-/// content hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeightFile {
     pub repo: String,
     pub revision: String,
     pub path: String,
-    /// Lowercase hex SHA-256 of the file.
     pub sha256: String,
-    /// The file's size in bytes, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
 }
 
 impl WeightFile {
-    /// Validate the components used both in the Hub URL and the local cache.
-    /// This is lexical: the cache itself is trusted, including its symlinks.
     pub(crate) fn problem(&self) -> Option<&'static str> {
         if let Some(problem) = location_problem(&self.repo, &self.revision, &self.path) {
             return Some(problem);
@@ -230,11 +164,8 @@ impl WeightFile {
     }
 }
 
-/// One file of a weight repository a server reads beside the weights, pinned
-/// by repository, revision, path and hash. A file Hugging Face keeps in LFS
-/// (a large `tokenizer.json`) is pinned by its content's SHA-256; any other
-/// by its git blob id, the SHA-1 of `blob <size>\0` and its content, which is
-/// the only hash the Hub states for it.
+// WHY: the Hub states a SHA-256 only for LFS files; any other file is pinned by its git
+// blob id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigFile {
@@ -264,8 +195,6 @@ impl ConfigFile {
     }
 }
 
-/// Why a pinned file's repository, revision or path is unsafe to put in a
-/// Hub URL or a cache path.
 fn location_problem(repo: &str, revision: &str, path: &str) -> Option<&'static str> {
     {
         let repo_component = |part: &str| {
@@ -311,18 +240,11 @@ fn location_problem(repo: &str, revision: &str, path: &str) -> Option<&'static s
     None
 }
 
-/// The engine that serves the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Engine {
-    /// A container image pinned by digest, and everything needed to run it.
     Container(Container),
-    /// A pinned artifact run as a process on the machine itself: the only
-    /// way to Apple silicon's GPU, which no container reaches.
     Native(Native),
-    /// An operator's raw start and stop shell, run on the head as its
-    /// executor's account. Every profile adopted from bginf is one;
-    /// `description` is free text saying what the shell runs.
     Command {
         start: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,7 +263,6 @@ impl Engine {
         }
     }
 
-    /// The serving program, for the engines whose record names it.
     pub fn server(&self) -> Option<Server> {
         match self {
             Self::Container(container) => Some(container.server),
@@ -350,7 +271,6 @@ impl Engine {
         }
     }
 
-    /// The arguments the serving program is given; none for a command.
     pub fn args(&self) -> &[String] {
         match self {
             Self::Container(container) => &container.args,
@@ -367,95 +287,55 @@ impl Engine {
         }
     }
 
-    /// Whether Cairn renders it and verification can measure it: a
-    /// container or native engine, never an operator's opaque command.
     pub fn is_runnable_form(&self) -> bool {
         !matches!(self, Self::Command { .. })
     }
 }
 
-/// A native profile's complete runnable form: what [`crate::render`] turns
-/// into the start and stop scripts its machine runs. Native profiles run on
-/// one machine.
-///
-/// `args` and `env` may hold the placeholders in [`PLACEHOLDERS`]. Every
-/// pinned file is read from the machine's own Hugging Face cache, which
-/// `{cache}`, `{snapshot}` and `{weights}` name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Native {
     pub server: Server,
     pub artifact: Artifact,
-    /// The serving program: a path inside an unpacked archive
-    /// (`llama-b12283/llama-server`), or a console script of an installed
-    /// wheel (`mlx_lm.server`, `omlx`).
     pub program: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// The longest prompt, in tokens, the server is configured to accept,
-    /// for a server whose context is not set by a flag: oMLX's per-model
-    /// `max_context_window`, which the renderer writes into its model
-    /// settings. A server that takes a context flag states it in `args`
-    /// instead, so each profile has one source for it. Absent from a profile
-    /// that does not set it, so such a profile's canonical form, and the
-    /// digests taken of it, are what they were before the field existed.
+    // WHY: these two are skipped when unset so profiles written before the fields keep their
+    // canonical form, and the digests taken of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
-    /// The most bytes an oMLX server's SSD prefix cache may hold on disk
-    /// (its `ssd_cache_max_size`, GDN sidecars included), which the renderer
-    /// passes as `--paged-ssd-cache-max-size`; absent, it is
-    /// [`OMLX_DISK_CACHE_BYTES`]. Never oMLX's own `auto`, which grows to half
-    /// the free disk. Absent from a profile that does not set it, as
-    /// [`Self::context`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_cache_bytes: Option<u64>,
 }
 
-/// A downloadable build of a serving program, pinned by its content hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Artifact {
-    /// An `https` URL whose last path segment is the file's name.
     pub url: String,
-    /// The upstream release it is (`b12283`, `0.32.2`), as its publisher
-    /// names it.
     pub version: String,
-    /// Lowercase hex SHA-256 of the file.
     pub sha256: String,
     pub packaging: Packaging,
 }
 
-/// What the artifact file is, which says how it becomes runnable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Packaging {
-    /// A `.tar.gz` unpacked whole; [`Native::program`] is a path inside it.
     Archive,
-    /// A Python wheel installed, with its dependencies, into an environment
-    /// of its own by the `uv` Cairn provisions on every executor. The wheel
-    /// is pinned by its hash; its dependencies resolve only to releases
-    /// published before `resolvedBefore`, so the same profile installs the
-    /// same environment wherever it runs.
     #[serde(rename_all = "camelCase")]
     Wheel {
-        /// The Python version the environment is built on (`3.12`).
         python: String,
-        /// A date (`2026-10-17`) or UTC instant (`2026-10-17T00:00:00Z`).
         resolved_before: String,
     },
 }
 
 impl Artifact {
-    /// The file's name: the URL's last path segment.
     pub fn file_name(&self) -> &str {
         let path = self.url.split(['?', '#']).next().unwrap_or(&self.url);
         path.rsplit('/').next().unwrap_or(path)
     }
 
-    /// What is lexically wrong with the pin, so a script never fetches from
-    /// or writes to somewhere it should not.
     pub(crate) fn problem(&self) -> Option<&'static str> {
         if !is_sha256_hex(&self.sha256) {
             return Some("sha256 is not 64 lowercase hex digits");
@@ -513,10 +393,6 @@ impl Artifact {
     }
 }
 
-/// Whether a wheel named `name` installs on `python` (`3.12`), by its python
-/// tag: `py3` or another interpreter-neutral tag runs on any, a CPython tag
-/// (`cp312`, or a compressed `cp311.cp312`) only on the versions it names.
-/// A name without the five wheel fields is left to the installer.
 fn wheel_runs_on(name: &str, python: &str) -> bool {
     let fields: Vec<&str> = name.trim_end_matches(".whl").split('-').collect();
     if fields.len() < 5 {
@@ -527,7 +403,6 @@ fn wheel_runs_on(name: &str, python: &str) -> bool {
     !tags.split('.').any(|tag| tag.starts_with("cp")) || tags.split('.').any(|tag| tag == wanted)
 }
 
-/// `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ`: what `uv --exclude-newer` takes.
 fn is_cutoff(value: &str) -> bool {
     let shape = |text: &str, pattern: &str| {
         text.len() == pattern.len()
@@ -540,7 +415,6 @@ fn is_cutoff(value: &str) -> bool {
 }
 
 impl Native {
-    /// Every string the renderer fills placeholders in.
     fn templated(&self) -> impl Iterator<Item = &str> {
         self.args
             .iter()
@@ -548,7 +422,6 @@ impl Native {
             .map(String::as_str)
     }
 
-    /// What is wrong with the program the artifact runs, or how it is run.
     pub(crate) fn program_problem(&self) -> Option<&'static str> {
         let segment_ok = |part: &str| {
             !matches!(part, "" | "." | "..")
@@ -601,8 +474,6 @@ impl Native {
         }
     }
 
-    /// What is wrong with [`Self::disk_cache_bytes`]: a positive bound, and
-    /// only on the server that has the cache.
     fn disk_cache_problem(&self) -> Option<&'static str> {
         match self.disk_cache_bytes? {
             0 => Some("diskCacheBytes is a positive number of bytes"),
@@ -613,8 +484,6 @@ impl Native {
         }
     }
 
-    /// What is wrong with [`Self::context`]: a setting only a server with no
-    /// context flag takes, and never beside one in `args`.
     fn context_problem(&self) -> Option<&'static str> {
         let context = self.context?;
         if context == 0 {
@@ -635,14 +504,10 @@ impl Native {
     }
 }
 
-/// The console script an MLX server runs, which the renderer starts through
-/// a launcher of its own ([`crate::render`]).
 pub const MLX_PROGRAM: &str = "mlx_lm.server";
 
-/// The console script an oMLX server runs.
 pub const OMLX_PROGRAM: &str = "omlx";
 
-/// The `omlx serve` flags the renderer passes itself ([`crate::render`]).
 const OMLX_RENDERED_FLAGS: [&str; 6] = [
     "--model-dir",
     "--base-path",
@@ -652,25 +517,15 @@ const OMLX_RENDERED_FLAGS: [&str; 6] = [
     "--paged-ssd-cache-max-size",
 ];
 
-/// The `OMLX_*` variables that would move or resize the SSD cache the
-/// renderer bounds (oMLX 0.8.5 `GlobalSettings._apply_env_overrides`).
+// WHY: oMLX applies these variables over its settings file, so they would move or resize
+// the SSD cache the renderer bounds.
 const OMLX_RENDERED_ENV: [&str; 2] = ["OMLX_SSD_CACHE_DIR", "OMLX_SSD_CACHE_MAX_SIZE"];
 
-/// The SSD prefix cache bound an oMLX deployment gets when its profile sets
-/// no [`Native::disk_cache_bytes`]: 8 GiB. oMLX keeps the cache in
-/// `$base/cache` and evicts least recently used blocks (main KV and GDN
-/// sidecars on one budget) past this bound. Unbounded (`auto`, half the free
-/// disk) a 4B model's cache reached 103 GiB in two hours of agent traffic,
-/// about 37 KiB a prompt token; 8 GiB still holds a couple of hundred
-/// thousand tokens of recent prefixes, the shared system prompts and live
-/// conversations a prefix hit comes from, while a machine with a few
-/// deployments keeps tens of GiB, not hundreds. A profile whose model needs
-/// more (a long context on a large KV) states its own.
+// WHY: a measured bound; docs/backends.md gives the reading behind it.
 pub const OMLX_DISK_CACHE_BYTES: u64 = 8 << 30;
 
-/// Whether `name` can be an oMLX model id: oMLX names a model by its folder
-/// in `--model-dir`, and the served name is also a path segment of its load
-/// URL and a key of its settings file.
+// WHY: the folder is oMLX's model name, a segment of its load URL and a key of its
+// settings file.
 pub(crate) fn is_folder_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
@@ -679,18 +534,11 @@ pub(crate) fn is_folder_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// A container profile's complete runnable form: what
-/// [`crate::render`] turns into the start and stop scripts its head runs.
-///
-/// `args`, `env` and each rank's env may hold the placeholders in
-/// [`PLACEHOLDERS`], filled in per deployment and per rank when rendered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Container {
-    /// `name@sha256:<64 hex>`.
     pub image: String,
     pub server: Server,
-    /// Replaces the image's entrypoint; `Some` of an empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -701,27 +549,18 @@ pub struct Container {
     pub mounts: Vec<Mount>,
     #[serde(default)]
     pub host: HostOptions,
-    /// A repository checked out on every machine at a pinned commit, which
-    /// [`MountSource::Source`] mounts read from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<SourcePin>,
-    /// Extra env per rank, rank 0 (the head) first. On a profile of more than
-    /// one machine there is exactly one entry per machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ranks: Vec<BTreeMap<String, String>>,
 }
 
-/// The serving program an engine runs, which says how it is started,
-/// health-checked and benchmarked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Server {
     Vllm,
     LlamaCpp,
-    /// `mlx_lm.server`, Apple's MLX: native only, on Apple silicon.
     MlxLm,
-    /// oMLX's `omlx serve`, a batching MLX server: native only, on Apple
-    /// silicon.
     Omlx,
 }
 
@@ -735,7 +574,6 @@ impl Server {
         }
     }
 
-    /// Its name as people write it.
     pub fn label(self) -> &'static str {
         match self {
             Self::Vllm => "vLLM",
@@ -745,12 +583,6 @@ impl Server {
         }
     }
 
-    /// The environment variable the server reads its API key from, so Cairn
-    /// hands it the deployment's key without putting the key on a command
-    /// line: vLLM's `VLLM_API_KEY`, llama.cpp's `LLAMA_API_KEY` and oMLX's
-    /// `OMLX_API_KEY`, each the variable behind its `--api-key`. `None` for a
-    /// server that takes no key: `mlx_lm.server` has no authentication, so it
-    /// answers anyone who reaches its port.
     pub fn api_key_env(self) -> Option<&'static str> {
         match self {
             Self::Vllm => Some("VLLM_API_KEY"),
@@ -760,7 +592,6 @@ impl Server {
         }
     }
 
-    /// The port a deployment of it serves on unless placed otherwise.
     pub fn default_port(self) -> u16 {
         match self {
             Self::Vllm | Self::Omlx => 8000,
@@ -769,22 +600,10 @@ impl Server {
         }
     }
 
-    /// Whether it runs Apple's MLX: natively only, loading the weights'
-    /// snapshot directory, so it needs the repository's configuration files
-    /// beside them.
     pub fn is_mlx(self) -> bool {
         matches!(self, Self::MlxLm | Self::Omlx)
     }
 
-    /// Where the server lists the models it serves, so a health check can
-    /// tell the answer is its deployment's own model
-    /// ([`cairn_common::executor_protocol::DeploymentServes`]): oMLX's
-    /// `/v1/models/status`, whose entries say whether each is `loaded`, and
-    /// vLLM's `/v1/models`, which names only what it serves (verification
-    /// asks it for the profile's served name, and vLLM refuses any other).
-    /// `None` for llama.cpp and `mlx_lm.server`, which answer a request under
-    /// whatever name it gives, so their listing says nothing about which
-    /// server answered.
     pub fn models_path(self) -> Option<&'static str> {
         match self {
             Self::Omlx => Some("/v1/models/status"),
@@ -793,9 +612,6 @@ impl Server {
         }
     }
 
-    /// The path whose answer means the deployment serves its model. oMLX
-    /// answers `/v1/models` before any model is loaded, and its `/health`
-    /// answers 503 until its pinned model is.
     pub fn health_path(self) -> &'static str {
         match self {
             Self::Omlx => "/health",
@@ -804,20 +620,15 @@ impl Server {
     }
 }
 
-/// One bind mount into the container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "MountRecord")]
 pub struct Mount {
     pub from: MountSource,
-    /// The path inside the container.
     pub to: String,
-    /// Always true of a [`MountSource::HfCache`] mount: one written writable
-    /// reads as read-only.
     #[serde(default)]
     pub read_only: bool,
 }
 
-/// A mount as written, before a Hugging Face cache mount is made read-only.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MountRecord {
@@ -838,71 +649,37 @@ impl From<MountRecord> for Mount {
     }
 }
 
-/// Where a mount's host side is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MountSource {
-    /// A path within the profile's pinned [`Container::files`] checkout.
     Source { path: String },
-    /// The pinned repositories' directories in the machine's Hugging Face
-    /// cache (`$HF_HOME`, or `~/.cache/huggingface`), read-only: for each
-    /// repository [`ModelRef::repos`] names, `hub/models--<owner>--<name>`,
-    /// at the same place under the mount's `to`. Nothing else of the cache is
-    /// mounted, so its token and every other model's weights stay out of the
-    /// container, and no engine can change weights another profile loads.
-    /// Cairn fetches every pinned file before the container starts.
     HfCache,
 }
 
-/// How the container shares the host.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostOptions {
     #[serde(default)]
     pub ipc_host: bool,
-    /// Host networking, which every container Cairn runs needs: its server
-    /// listens on the machine's own address (`{host}`), which a container on
-    /// the runtime's bridge network does not have, so a profile without it
-    /// is refused when rendered.
     #[serde(default)]
     pub network_host: bool,
-    /// `/dev/shm` size as the runtime takes it (`64g`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_size: Option<String>,
-    /// Give the container the machine's GPUs, in whatever form its
-    /// accelerator family takes.
     #[serde(default)]
     pub gpus: bool,
-    /// Further host devices, as paths (`/dev/infiniband`, or
-    /// `host:container`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<String>,
-    /// Resource limits by name, as `soft:hard` (`memlock: "-1:-1"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ulimits: BTreeMap<String, String>,
 }
 
-/// A git repository pinned at a commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourcePin {
-    /// A clone URL (`https://github.com/<owner>/<repo>`).
     pub url: String,
-    /// The full 40-hex commit sha.
     pub commit: String,
 }
 
-/// The placeholders a container's or native engine's args and env may hold,
-/// filled in when it is rendered: the address the server listens on
-/// (`{host}`, the machine's own address as the orch reaches it, see
-/// [`crate::machine::Addresses::listen_on`]), the deployment's API port, the
-/// profile's served name, the weights' repository and revision, the rank and
-/// machine count, the fast-link address of the head and of the machine
-/// itself, and where the server reads the pinned files: the Hugging Face
-/// cache (`{cache}`, the cache mount's path in a container, the machine's own
-/// cache natively), the weights' snapshot directory in it (`{snapshot}`,
-/// which a server loading a whole repository takes), and the first weight
-/// file (`{weights}`).
 pub const PLACEHOLDERS: &[&str] = &[
     "host",
     "port",
@@ -918,10 +695,6 @@ pub const PLACEHOLDERS: &[&str] = &[
     "weights",
 ];
 
-/// Every `{name}` placeholder in `text`: a brace, a letter, letters, digits
-/// and dots, a brace. JSON in an argument (`{"method":...}`) is never one,
-/// and neither is a shell expansion (`${HEADLESS}`), which the container's
-/// own shell expands.
 pub fn placeholders(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
@@ -950,11 +723,6 @@ pub fn placeholders(text: &str) -> Vec<&str> {
     found
 }
 
-/// Whether `name` names a secret: any word (split at `_`) of `SECRET`,
-/// `PASSWORD`, `PASSWD`, `PASSPHRASE`, `CREDENTIAL(S)`, `APIKEY(S)` or `PAT`,
-/// or a last word of `TOKEN`, `KEY` or `KEYS` (`HF_TOKEN`, `VLLM_API_KEY`).
-/// `MAX_NUM_BATCHED_TOKENS` and `LONG_PREFILL_TOKEN_THRESHOLD` are counts, so
-/// `TOKENS` and a `TOKEN` before another word are not.
 pub fn is_secret_name(name: &str) -> bool {
     const ANYWHERE: &[&str] = &[
         "SECRET",
@@ -977,15 +745,8 @@ pub fn is_secret_name(name: &str) -> bool {
             .is_some_and(|last| matches!(*last, "TOKEN" | "KEY" | "KEYS"))
 }
 
-/// Every secret-named variable `value` reads in Compose's grammar (`$NAME`,
-/// `${NAME}`, `${NAME:-word}` and the other operators, nested words
-/// included), skipping the `$$` escape.
-///
-/// The renderer passes an engine's env as written and nothing at start
-/// expands it, so such a reference in an env value is the reference's own
-/// text standing where a credential should be.
-/// Only env is read: a container's args are shell text its own shell may
-/// expand from its env, so `${HF_TOKEN}` there is deliberate.
+// WHY: only env is read, because nothing expands env at start, while a container's args
+// are shell text its own shell expands from that env.
 pub fn secret_references(value: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut rest = value;
@@ -1009,7 +770,6 @@ pub fn secret_references(value: &str) -> Vec<&str> {
 }
 
 impl Container {
-    /// Every env value with its key and, for a rank's own env, its rank.
     pub fn env_entries(&self) -> impl Iterator<Item = (Option<usize>, &str, &str)> {
         self.env
             .iter()
@@ -1020,7 +780,6 @@ impl Container {
             }))
     }
 
-    /// Every string the renderer fills placeholders in.
     fn templated(&self) -> impl Iterator<Item = &str> {
         self.args
             .iter()
@@ -1034,12 +793,9 @@ impl Container {
     }
 }
 
-/// What the hardware must provide. Each optional field is `None` when
-/// unknown, which imported profiles mostly are; renderings say "unknown".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Requirements {
-    /// How many machines one deployment of this profile occupies (a gang).
     pub machines: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accelerator: Option<Accelerator>,
@@ -1094,26 +850,13 @@ impl AcceleratorRuntime {
     }
 }
 
-/// How a multi-machine deployment's machines talk to each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Interconnect {
-    /// The ordinary network between the machines.
     Lan,
-    /// A direct RDMA-capable link (the Sparks' ConnectX-7 cable).
     Rdma,
 }
 
-/// A profile's memory footprint on each machine, typed by memory kind.
-///
-/// On a unified-memory machine (a GB10 Spark, a Radeon 8060S, Apple silicon)
-/// the footprint is system RAM only; on a discrete card it is VRAM plus host
-/// RAM. The two byte types are distinct, so a requirement can never be
-/// compared against the wrong kind of memory.
-///
-/// This is a requirement, not a reading. The measured counterpart is the
-/// executor protocol's `GpuMemory::{Unified, Discrete}`, which is what the
-/// placement matcher compares against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MemoryPerMachine {
@@ -1126,17 +869,14 @@ pub enum MemoryPerMachine {
     },
 }
 
-/// Bytes of system RAM. Ordered only against itself:
-///
-/// ```compile_fail
-/// use cairn_inference::{SystemRamBytes, VramBytes};
-/// let fits = VramBytes(8 << 30) < SystemRamBytes(16 << 30);
-/// ```
+#[doc = "```compile_fail
+use cairn_inference::{SystemRamBytes, VramBytes};
+let fits = VramBytes(8 << 30) < SystemRamBytes(16 << 30);
+```"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SystemRamBytes(pub u64);
 
-/// Bytes of discrete-card VRAM. Ordered only against itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct VramBytes(pub u64);
@@ -1145,7 +885,6 @@ pub(crate) fn is_sha256_hex(value: &str) -> bool {
     is_lower_hex(value, 64)
 }
 
-/// Whether `value` is a full git commit sha: 40 lowercase hex digits.
 pub fn is_commit_sha(value: &str) -> bool {
     is_lower_hex(value, 40)
 }
@@ -1157,7 +896,6 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Whether `image` is pinned by digest: `name@sha256:<64 hex>`.
 pub fn is_pinned_image(image: &str) -> bool {
     image
         .rsplit_once("@sha256:")
@@ -1165,7 +903,6 @@ pub fn is_pinned_image(image: &str) -> bool {
 }
 
 impl InferenceProfile {
-    /// The declared measurement, or this decision wire's default.
     pub fn decision_measurement(&self) -> cairn_models_types::decision::MeasuredBy {
         use cairn_models_types::decision::MeasuredBy;
         self.decide_measured_by
@@ -1175,8 +912,6 @@ impl InferenceProfile {
             })
     }
 
-    /// What this profile's decide offer declares: its measurement, and the
-    /// optional System One inputs its server takes.
     pub fn decide_capabilities(&self) -> cairn_models_types::decision::DecideCapabilities {
         cairn_models_types::decision::DecideCapabilities {
             measured_by: self.decision_measurement(),
@@ -1188,7 +923,6 @@ impl InferenceProfile {
         }
     }
 
-    /// This profile's own problems, independent of the rest of the inventory.
     pub fn problems(&self) -> Vec<ValidationError> {
         let mut problems = Vec::new();
         let profile = || self.id.clone();
@@ -1513,9 +1247,6 @@ mod tests {
         assert!(serde_json::from_value::<InferenceProfile>(json).is_err());
     }
 
-    /// The optional System One inputs are keys only a profile that declares
-    /// them carries, claimable only over System One, and images only on a
-    /// model whose declared input includes them.
     #[test]
     fn decide_inputs_roundtrip_and_need_system_one() {
         use cairn_models_types::catalog::Modality;
@@ -1698,7 +1429,6 @@ mod tests {
     #[test]
     fn a_container_env_reading_a_secret_nothing_fills_is_refused_by_name_only() {
         let mut engine = container(format!("ghcr.io/org/server@sha256:{SHA}"));
-        // Args are the container's own shell text, expanded from its env.
         engine.args = vec![
             "bash".into(),
             "-c".into(),

@@ -1,8 +1,3 @@
-//! The test inventory, bginf's own test fixture (`ctl/test_ctl.py`) as Cairn
-//! records: `dsv4f-tp2` across sp1 and sp2, `qwen36-fast` on sp1 and
-//! `qwen3-embed-4b` on halo, with sp1's and halo's addresses. Each profile's model is
-//! registered under the profile's id, every fact unknown.
-
 use crate::deployment::Deployment;
 use crate::inventory::Inventory;
 use crate::machine::{MachineName, MachineRecord};
@@ -45,7 +40,6 @@ pub(crate) fn command_profile(id: &str, machines: u32) -> InferenceProfile {
     }
 }
 
-/// A deployment of the profile with the same id, headed on its first machine.
 pub(crate) fn deployment(id: &str, machines: &[&str]) -> Deployment {
     Deployment {
         id: id.into(),
@@ -68,7 +62,6 @@ pub(crate) fn machine(name: &str, address: &str) -> MachineRecord {
     }
 }
 
-/// A profile and its model, registered together.
 pub(crate) fn insert_command_profile(inventory: &mut Inventory, id: &str, machines: u32) {
     inventory.insert_model(Model::named(id));
     inventory.insert_profile(command_profile(id, machines));
@@ -84,7 +77,6 @@ pub(crate) fn test_inventory() -> Inventory {
         insert_command_profile(&mut inventory, id, nodes.len() as u32);
         inventory.insert_deployment(deployment(id, nodes));
     }
-    // Beside dsv4f-tp2 on sp1, so on a port of its own.
     inventory
         .deployments
         .get_mut(&"qwen36-fast".into())

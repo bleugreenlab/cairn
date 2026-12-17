@@ -1,84 +1,3 @@
-//! Rendering a profile into the scripts its head runs.
-//!
-//! The executor never sees an engine: it runs a start script, polls a health
-//! URL, and runs a stop script (`DeploymentOperation::{Start, Stop}`). So a
-//! container profile is rendered here, orch-side, into those scripts, and the
-//! wire is unchanged.
-//!
-//! Only the head acts. For a profile spanning machines the head's start script
-//! reaches each peer over `ssh -o BatchMode=yes` and starts its rank there,
-//! peers first and the head (rank 0) last, so the head's rendezvous finds its
-//! peers waiting. On every machine it checks out the profile's pinned source
-//! files, fetches and verifies pinned GGUF weights where the server cannot pin
-//! a revision itself, removes any stale container of the same name, and runs
-//! `cairn-<deployment>-r<rank>` detached with `--restart no`: what runs after
-//! a reboot is placement's decision, not the container runtime's. The head then
-//! waits for its own health URL, and if its container exits first it prints
-//! the engine's error lines and fails, so the executor's report quotes them.
-//!
-//! Stop and the failed-start cleanup remove every rank's container, which is
-//! idempotent.
-//!
-//! Every start reports what it does on stderr in cairn-common's versioned
-//! `inference_start_events` vocabulary (`events_prelude`, `CAIRN_FETCH`):
-//! the head first announces every rank's pinned files, then each rank says
-//! when each file is cached, transferring (sampled as it grows), verified or
-//! failed, when its source checkout, image pull or runtime install begins and
-//! ends, and when it launches its engine. A peer's stderr reaches the head's
-//! log over ssh, so the head's executor clocks the whole start from one log
-//! and splits its time into download, preparation and engine load.
-//!
-//! A native profile runs on its one machine as a process of the executor's
-//! account: the only way to Apple silicon's GPU. Its start fetches and
-//! verifies the pinned files as a container's does, into the machine's own
-//! Hugging Face cache, which `{cache}`, `{snapshot}` and `{weights}` name.
-//! It fetches the pinned artifact into `<inference>/artifacts/<sha256>`,
-//! checks it against its hash and
-//! makes it runnable there once: an archive unpacked whole, a wheel installed
-//! with its dependencies into an environment of its own by the `uv` Cairn
-//! provisions, resolving them only to releases published before the pin's
-//! cutoff. It then stops any server left under the deployment's name, starts
-//! the server detached with its pid, start time and artifact directory in
-//! `<inference>/run/<name>.pid`, and waits for health, failing with
-//! the server's error lines if it exits first. Stop sends that pid TERM, only
-//! while it is still the process that start launched, and waits for it to
-//! exit; it never kills it (see [`STOP_GRACE_SECS`]). The server runs offline
-//! (`HF_HUB_OFFLINE=1`). Unlike a
-//! container it can read whatever its account can, the machine's Hugging Face
-//! token included, which is why its artifact is pinned by hash and its
-//! runnable surface approved before a generated profile runs. The scripts
-//! use nothing beyond what macOS's bash 3.2 has.
-//!
-//! `<inference>` is the directory the head's executor names in
-//! [`INFERENCE_DIR_ENV`] for every script it runs, on its build root, where
-//! it also prunes what stopped servers leave there. A peer reached over ssh
-//! is not given the variable and uses its account's `~/.cairn/inference`.
-//!
-//! A deployment's API key never appears in a script. The head runs every
-//! script with it in [`API_KEY_ENV`], and the scripts only name that
-//! variable: the head's own health poll sends it as a bearer, and a server
-//! that takes a key ([`Server::api_key_env`]) is handed it in the variable it
-//! reads (a container through `-e NAME`, which copies the value from the
-//! runtime's own environment). A start given no key fails at once rather than
-//! run a server anyone on the network could use.
-//!
-//! A server listens on its machine's own address, the one the orch reaches
-//! it at (`{host}`, [`MachineAt::listen`]), never on every interface: on Linux
-//! before the fix for CVE-2026-143532 a local process, an agent's batch among
-//! them, can take a port bound to `0.0.0.0` over through IPv6
-//! `SO_REUSEPORT`. A profile written before `{host}` names `0.0.0.0`, and so
-//! does an operator's command start; the renderer reads that wildcard as the
-//! machine's address ([`EVERY_INTERFACE`]), so the profile, and the digest its
-//! verifications are bound to, stay as they are. A start polls its server's
-//! health at that address too, since nothing listens on the machine's
-//! loopback. A container shares the host's network to bind it.
-//!
-//! Every value placed in a script is single-quoted by [`quote`], so no profile
-//! field reaches the shell as syntax. An argument or env value may span lines
-//! (a published compose command often does); a peer's script travels in a
-//! heredoc whose delimiter is lengthened until no line of the script equals
-//! it. Names, paths, images and addresses may not hold a newline.
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -92,38 +11,23 @@ use crate::profile::{
     OMLX_DISK_CACHE_BYTES,
 };
 
-/// What the head runs for one deployment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendered {
     pub start: String,
-    /// `None` for a command profile that names no stop command.
     pub stop: Option<String>,
-    /// What runs after a failed start, on the head.
     pub cleanup: Option<String>,
 }
 
-/// One machine of a deployment, as the renderer reaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineAt {
     pub name: MachineName,
-    /// Where the head reaches it over ssh. Needed for every peer; the head's
-    /// own is used only for its health URL.
     pub address: Option<String>,
-    /// The address a server on it listens on, which `{host}` fills in:
-    /// [`crate::machine::Addresses::listen_on`].
     pub listen: Option<String>,
-    /// Its address on the pool's fast link, which `{head.link}` and
-    /// `{self.link}` fill in.
     pub link: Option<String>,
 }
 
-/// The wildcard address a profile written before `{host}`, or an operator's
-/// command start, names for its server to listen on. The renderer reads it
-/// as the machine's own address ([`listen_where`]).
 pub const EVERY_INTERFACE: &str = "0.0.0.0";
 
-/// `text` with every [`EVERY_INTERFACE`] in it replaced by `address`: the
-/// whole dotted quad only, never part of a longer address (`10.0.0.0.1`).
 fn listen_where(text: &str, address: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -144,31 +48,25 @@ fn listen_where(text: &str, address: &str) -> String {
     out
 }
 
-/// Why `machine` has no address for a server to listen on.
 fn no_listen_address(machine: &MachineName) -> String {
     format!(
         "machine {machine} has no address for its server to listen on: a server listens on the IP address the orch reaches its machine at, its machine record's or else the one its executor connects from, never on every interface, and {machine} has neither (a record naming a host rather than an IP address does not count); add a machine record with its IP address"
     )
 }
 
-/// The variable a deployment's head sets, in every script it runs for the
-/// deployment, to the deployment's API key.
 pub const API_KEY_ENV: &str = "CAIRN_INFERENCE_API_KEY";
 
-/// A start's first line after `set -euo pipefail`: no key, no start.
 const REQUIRE_KEY: &str = ": \"${CAIRN_INFERENCE_API_KEY:?this start was given no API key; the executor that ran it is older than the runner}\"\n";
 
-/// The header a curl in a script sends the key in, through a file descriptor
-/// rather than its argv.
+// WHY: the key travels through a file descriptor because a process's argv is visible to
+// every local user through `ps`.
 const KEY_HEADER: &str = "-H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\")";
 
-/// Single-quote `value` for a POSIX shell.
 pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-/// A container's name for one rank of a deployment: what docker and podman
-/// accept, the deployment id with anything else made a dash.
+// WHY: docker and podman accept only `[A-Za-z0-9_.-]` in a container name.
 pub fn container_name(deployment: &str, rank: usize) -> String {
     let id: String = deployment
         .chars()
@@ -183,9 +81,6 @@ pub fn container_name(deployment: &str, rank: usize) -> String {
     format!("cairn-{id}-r{rank}")
 }
 
-/// A deployment's machines in rank order: the head first, then the rest in
-/// the deployment's order. Rank `r` runs on the machine at position `r`, under
-/// [`container_name`]`(deployment, r)`.
 pub fn rank_order(deployment: &Deployment) -> Vec<&MachineName> {
     std::iter::once(&deployment.head)
         .chain(
@@ -197,8 +92,6 @@ pub fn rank_order(deployment: &Deployment) -> Vec<&MachineName> {
         .collect()
 }
 
-/// The engine names `machine` runs for `deployment`: one per rank placed
-/// there, in rank order.
 pub fn engine_names_on(deployment: &Deployment, machine: &str) -> Vec<String> {
     rank_order(deployment)
         .into_iter()
@@ -208,32 +101,18 @@ pub fn engine_names_on(deployment: &Deployment, machine: &str) -> Vec<String> {
         .collect()
 }
 
-/// The variable the head's executor runs every script of a deployment with,
-/// naming the directory the deployment's state goes in: cairn-common's
-/// `executor_paths::INFERENCE_DIR_ENV`, which this facet cannot depend on.
+// WHY: these mirror cairn-common's `executor_paths`, which this facet cannot depend on;
+// a test holds the two equal.
 pub const INFERENCE_DIR_ENV: &str = "CAIRN_INFERENCE_DIR";
 
-/// Where the renderer checks out a profile's pinned source files: under the
-/// executor's inference directory, or, on a peer, the account's
-/// `~/.cairn/inference` (cairn-common's `executor_paths::INFERENCE_SOURCES_DIR`).
 const SOURCES: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources";
 
-/// Where a native profile's artifacts are made runnable, one directory per
-/// artifact hash (`executor_paths::INFERENCE_ARTIFACTS_DIR`).
 const ARTIFACTS: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/artifacts";
 
-/// Where a native server's pid file, output and own state are kept, by its
-/// name (`executor_paths::INFERENCE_RUN_DIR`).
 const RUN: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/run";
 
-/// What `{cache}` fills in for a native engine before quoting: a mark that
-/// [`native_word`] turns into the script's `"$hf"`, the machine's Hugging
-/// Face cache, which only the running script knows.
 const CACHE_MARK: &str = "\u{1}hf\u{1}";
 
-/// A repository's directory within a Hugging Face cache: everything the hub
-/// library keeps of it (`blobs/`, `refs/`, `snapshots/`), and all a container
-/// is given of the cache.
 pub fn cache_dir(repo: &str) -> String {
     format!("hub/models--{}", repo.replace('/', "--"))
 }
@@ -246,14 +125,10 @@ fn cached_path(cache: &str, repo: &str, revision: &str, path: &str) -> String {
     )
 }
 
-/// The in-container path of a weight file, in a Hugging Face cache mounted at
-/// `cache`.
 pub fn cached_weight_path(cache: &str, weight: &WeightFile) -> String {
     cached_path(cache, &weight.repo, &weight.revision, &weight.path)
 }
 
-/// Render `profile` placed as `deployment`, its machines given in the
-/// deployment's order.
 pub fn render(
     profile: &InferenceProfile,
     deployment: &Deployment,
@@ -277,9 +152,6 @@ pub fn render(
     }
     match &profile.engine {
         Engine::Command { start, stop, .. } => {
-            // An operator's own command is run as written, except that it
-            // too listens on its head's address, not every interface. What
-            // a script it calls binds is outside Cairn's sight.
             let start = if listen_where(start, "") == *start {
                 start.clone()
             } else {
@@ -388,8 +260,6 @@ pub fn render(
     }
 }
 
-/// The deployment's machines in rank order: the head first, then the rest in
-/// the deployment's order.
 struct Ranks<'a> {
     machines: Vec<&'a MachineAt>,
 }
@@ -433,7 +303,6 @@ impl<'a> Ranks<'a> {
     }
 }
 
-/// Where a container reads the Hugging Face cache: its cache mount's path.
 fn container_cache(container: &Container) -> Option<&str> {
     container
         .mounts
@@ -442,8 +311,6 @@ fn container_cache(container: &Container) -> Option<&str> {
         .map(|mount| mount.to.as_str())
 }
 
-/// The values placeholders fill in for one rank, with the Hugging Face cache
-/// at `cache` as the server reads it.
 fn values(
     profile: &InferenceProfile,
     cache: Option<&str>,
@@ -498,8 +365,6 @@ fn why_unfilled(name: &str, ranks: &Ranks<'_>, rank: usize) -> String {
     }
 }
 
-/// `text` with every placeholder filled in, and [`EVERY_INTERFACE`] read as
-/// `{host}`.
 fn fill(
     profile: &InferenceProfile,
     text: &str,
@@ -531,7 +396,6 @@ fn fill(
     Ok(out)
 }
 
-/// The address rank `rank`'s server listens on, where its start polls it.
 fn listening<'a>(ranks: &Ranks<'a>, rank: usize) -> Result<&'a str, Refusal> {
     let machine = ranks.machines[rank];
     machine
@@ -557,27 +421,16 @@ fn mounts_cache(container: &Container) -> bool {
         .any(|mount| mount.from == MountSource::HfCache)
 }
 
-/// `hf_get <url> <file>`: download from Hugging Face on the host, with the
-/// machine's token when it has one (`$HF_TOKEN`, else the cache's `token`
-/// file), so a gated repository's files arrive without the container ever
-/// seeing the token. The header travels through a file descriptor, never
-/// argv, and curl drops it on a redirect to another host. It resumes a partial
-/// file another source left (`-C -`): the bytes are the same file's by
-/// construction, and the pin is checked over the whole.
+// WHY: `curl -L` drops a custom `Authorization` header on a redirect to another host, so
+// the token never reaches the CDN the hub redirects to.
 const HF_GET: &str = r#"hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token" ]; then HF_TOKEN="$(cat "$hf/token")"; fi; if [ -n "${HF_TOKEN:-}" ]; then curl -fsSL --retry 3 -C - -H @<(printf 'Authorization: Bearer %s\n' "$HF_TOKEN") -o "$2" "$1"; else curl -fsSL --retry 3 -C - -o "$2" "$1"; fi; }"#;
 
 const RUNTIME: &str = r#"if command -v docker >/dev/null 2>&1; then rt=docker; elif command -v podman >/dev/null 2>&1; then rt=podman; else echo "neither docker nor podman is installed on $(hostname)" >&2; exit 1; fi"#;
 
-/// What begins every event line a start prints: cairn-common's
-/// `inference_start_events::START_EVENT_MARKER`, which this facet cannot
-/// name, held equal to it by a test.
+// WHY: mirrors cairn-common's `inference_start_events::START_EVENT_MARKER`, which this facet
+// cannot depend on; a test holds the two equal.
 const EVENT_MARKER: &str = "cairn-inference-event/1 ";
 
-/// The helpers a start reports itself with, on stderr, so a peer's events
-/// reach the head's log over ssh like the head's own (see cairn-common's
-/// `inference_start_events`): `cairn_event <event> <rank> [<more JSON>]`,
-/// `cairn_begin`/`cairn_end` around a preparation step, and `cairn_size`, a
-/// file's size on GNU and BSD alike.
 fn events_prelude(out: &mut String) {
     let _ = write!(
         out,
@@ -589,10 +442,6 @@ cairn_size() {{ stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || ec
     );
 }
 
-/// `cairn_verify <file> <sha256|blob> <pin>`, whether a file matches its
-/// pin, and `cairn_learn <sha256|blob> <hash> <file>`, which tells the
-/// executor a file's verified hash at its current size and time through
-/// `$CAIRN_LOCAL_LEARNED`, when that is set.
 const CAIRN_VERIFY: &str = r#"cairn_progress_every=10
 cairn_verify() {
   case "$2" in
@@ -607,22 +456,6 @@ cairn_learn() {
   fi
 }"#;
 
-/// `cairn_local <rank> <file> <expected> <dest> <sha256|blob> <pin>`: place
-/// a file found elsewhere on the head's machine at `dest`, without a
-/// transfer, when one matches the pin. `$CAIRN_LOCAL_SOURCES` names the
-/// executor's private list of candidate files, one per line as
-/// `<size> <mtime> <sha256|-> <blob|-> <hint|-> <path>`, where `sha256` and
-/// `blob` are hashes Cairn verified for exactly that size and modification
-/// time, `hint` one the file's download metadata claims, and `#` lines
-/// roots the executor's account could not read. Only a file of the pinned
-/// size is a candidate; one whose verified hash differs is skipped unread,
-/// and the rest are tried verified first, then hinted, then unknown. A
-/// verified hash is trusted only while the file still has that size and
-/// time; any other candidate is hashed now, and every hash computed goes to
-/// `$CAIRN_LOCAL_LEARNED` for the executor to remember. A match is placed
-/// beside `dest` as an APFS clone on macOS or a reflink elsewhere, else a
-/// hardlink, else a copy, and kept only if the source was not modified
-/// meanwhile. The source itself is never moved or written.
 const CAIRN_LOCAL: &str = r#"cairn_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
 cairn_hash() {
   case "$2" in
@@ -687,32 +520,6 @@ if [ -n "${CAIRN_LOCAL_SOURCES:-}" ] && [ -r "$CAIRN_LOCAL_SOURCES" ]; then
   sed -n 's/^# //p' "$CAIRN_LOCAL_SOURCES" >&2
 fi"#;
 
-/// `cairn_fetch <rank> <file> <expected|-> <url> <dest> <sha256|blob> <pin>`:
-/// fetch one pinned file into `dest` unless it is there, verified against its
-/// pin and landing whole or not at all, saying so as it goes. While a
-/// transfer runs it samples the partial file's size every
-/// `cairn_progress_every` ticks of 0.2s.
-///
-/// On the head (rank 0) a file of the pinned size elsewhere on the machine
-/// that matches the pin is placed first, with no transfer ([`CAIRN_LOCAL`]).
-/// Then, when its executor was granted LAN peers that hold some of the
-/// start's files, `$CAIRN_BLOB_SOURCES` names a private file of lines
-/// `<sha256> <label> <url> <spki-pin|-> <token|->`, in preference order. A
-/// file pinned by sha256 is tried from each of its peer lines before Hugging
-/// Face, each attempt resuming the partial file the last one left; a peer
-/// that is unreachable, busy, stalls, fails or serves bytes that miss the pin
-/// is given up on with a `fetchFallback` event naming why. A peer's token
-/// reaches curl through a file descriptor, never argv, and never the Hugging
-/// Face request; a peer request never carries the Hugging Face token and
-/// follows no redirect. Peer ranks reach their machines over ssh without
-/// either file, so they fetch from Hugging Face. `source` rides on the fetch
-/// events only when the peer file is set, so an executor that predates peer
-/// sources reads the events it always read. A file that lands is reported to
-/// the executor with its pin ([`CAIRN_VERIFY`]'s `cairn_learn`).
-///
-/// A Hugging Face transfer or verification that fails says why, removes the
-/// partial file and ends the start; a checksum miss on bytes resumed from a
-/// peer's partial file is retried once from scratch first.
 const CAIRN_FETCH: &str = r#"cairn_watch() {
   local rank="$1" id="$2" f="$3" pid="$4" ticks=0
   while kill -0 "$pid" 2>/dev/null; do
@@ -843,8 +650,6 @@ cairn_fetch() {
 }
 "#;
 
-/// `$hf`, the machine's Hugging Face cache, [`HF_GET`] and [`CAIRN_FETCH`].
-/// Needs [`events_prelude`] before it.
 fn cache_prelude(out: &mut String) {
     out.push_str("hf=\"${HF_HOME:-$HOME/.cache/huggingface}\"\n");
     out.push_str(HF_GET);
@@ -856,8 +661,6 @@ fn cache_prelude(out: &mut String) {
     out.push_str(CAIRN_FETCH);
 }
 
-/// The event and fetch helpers exactly as a start renders them, for tests
-/// that run `cairn_fetch` against real servers.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn fetch_helpers() -> String {
     let mut out = String::new();
@@ -866,16 +669,14 @@ pub fn fetch_helpers() -> String {
     out
 }
 
-/// A pinned file as its events name it, `repo@revision/path`. It is printed
-/// inside a JSON string by the shell, unescaped, so it may hold nothing JSON
-/// would need escaped; the location checks already keep every real name
-/// within that, and this holds it for the events.
 fn file_id(
     profile: &InferenceProfile,
     repo: &str,
     revision: &str,
     path: &str,
 ) -> Result<String, Refusal> {
+    // WHY: the shell prints this id unescaped inside a JSON string; the location checks
+    // already keep every real name JSON-safe.
     let id = format!("{repo}@{revision}/{path}");
     if id
         .chars()
@@ -889,9 +690,6 @@ fn file_id(
     Ok(id)
 }
 
-/// The `fetchPlan` event of rank `rank`, printed literally so it can lead the
-/// head's script before any rank's helpers are defined: every pinned file,
-/// and their bytes when each pins its size.
 fn fetch_plan(out: &mut String, profile: &InferenceProfile, rank: usize) {
     let sizes: Vec<Option<u64>> = profile
         .model
@@ -912,8 +710,6 @@ fn fetch_plan(out: &mut String, profile: &InferenceProfile, rank: usize) {
     let _ = writeln!(out, "printf '%s\\n' {} >&2", quote(&line));
 }
 
-/// Fetch every pinned file into `$hf` before the server starts, as rank
-/// `rank`, and make each pinned repository's directory there.
 fn fetch_pinned(out: &mut String, profile: &InferenceProfile, rank: usize) -> Result<(), Refusal> {
     let mut fetch = |repo: &str,
                      revision: &str,
@@ -958,7 +754,6 @@ fn fetch_pinned(out: &mut String, profile: &InferenceProfile, rank: usize) -> Re
     Ok(())
 }
 
-/// The script one rank runs on its own machine.
 fn rank_script(
     profile: &InferenceProfile,
     container: &Container,
@@ -990,14 +785,10 @@ fn rank_script(
         );
     }
 
-    // Cairn fetches every pinned file before the container starts, since
-    // the container reaches the cache only read-only.
     if cache {
         fetch_pinned(&mut out, profile, rank)?;
     }
 
-    // The image is pulled as a step of its own, so its time is not taken
-    // for the engine's load.
     no_newline(profile, &container.image)?;
     let image = quote(&container.image);
     let _ = writeln!(
@@ -1051,13 +842,8 @@ fn rank_script(
             AcceleratorFamily::Amd => {
                 flags.extend(["--device".into(), "/dev/dri".into()]);
                 if accelerator.runtime == AcceleratorRuntime::Rocm {
-                    // ROCm's documented container surface: the compute
-                    // interface beside the render nodes, the video group, and
-                    // no seccomp filter, since the default profiles refuse the
-                    // NUMA memory-policy calls (mbind, set_mempolicy) the HSA
-                    // runtime makes. Podman refuses any group beside
-                    // keep-groups, which already carries the account's own
-                    // video and render membership into a rootless container.
+                    // WHY: the default seccomp profiles refuse the HSA runtime's `mbind` and
+                    // `set_mempolicy`, and podman refuses any group beside keep-groups.
                     flags.extend([
                         "--device".into(),
                         "/dev/kfd".into(),
@@ -1094,10 +880,9 @@ fn rank_script(
     for mount in &container.mounts {
         no_newline(profile, &mount.to)?;
         let host_side = match &mount.from {
-            // Each pinned repository's own directory, read-only, at its
-            // place under `to`: never the cache itself, which holds the
-            // token and every other model's weights.
             MountSource::HfCache => {
+                // WHY: only each repository's directory is mounted, because the cache root
+                // holds the Hugging Face token.
                 for repo in profile.model.repos() {
                     let dir = cache_dir(repo);
                     flags.extend([
@@ -1133,8 +918,8 @@ fn rank_script(
     }
     for (key, value) in &env {
         no_newline(profile, key)?;
-        // Validation refuses this too; a record written before it did must
-        // still not start a container holding a reference as its credential.
+        // WHY: validation refuses this too, but a record stored before it did must still not
+        // start with a reference as its credential.
         if let Some(reference) = secret_references(value).first() {
             let from_rank = container
                 .ranks
@@ -1152,16 +937,13 @@ fn rank_script(
         }
         flags.extend(["-e".into(), quote(&format!("{key}={}", fill(value)?))]);
     }
-    // Only the head serves the API. After the profile's env, so the key the
-    // head was given is the one the server takes.
+    // WHY: placed after the profile's env so it cannot override the key, offline mode or the
+    // read-only cache.
     let key_env = container.server.api_key_env().filter(|_| rank == 0);
     if let Some(name) = key_env {
         flags.extend(["-e".into(), name.into()]);
     }
     if cache {
-        // Every file is already there and the mount is read-only: the
-        // server must not try to fetch or write anything into it. Last, so
-        // the profile's env cannot undo it.
         flags.extend(["-e".into(), quote("HF_HUB_OFFLINE=1")]);
     }
     let mut command: Vec<String> = Vec::new();
@@ -1197,7 +979,6 @@ fn rank_script(
     Ok(out)
 }
 
-/// How many seconds the head's start waits between health checks.
 const HEALTH_POLL_SECS: u32 = 5;
 
 fn start_script(
@@ -1243,15 +1024,7 @@ fn start_script(
     Ok(out)
 }
 
-/// How an MLX server is started: `mlx_lm.server` itself, changed in two ways
-/// before it listens. It loads its model first, since otherwise it listens at
-/// once and loads in the background while its health already answers, so a
-/// start would be reported healthy, and its load timed, before the model is
-/// in memory. And it answers to the profile's served name as the model it
-/// loaded, since otherwise it takes a request's model as one to go and
-/// fetch. Both reach into `mlx_lm.server`'s module as the pinned mlx-lm
-/// 0.32.2 has it, so a profile pinning another release is verified before it
-/// is trusted, like any change. The served name is its first argument.
+// WHY: reaches into `mlx_lm.server` internals as the pinned mlx-lm 0.32.2 has them.
 const MLX_LAUNCHER: &str = "import sys
 import mlx_lm.server as server
 served = sys.argv.pop(1)
@@ -1268,11 +1041,8 @@ sys.argv[0] = 'mlx_lm.server'
 server.main()
 ";
 
-/// `uv`: the one Cairn provisions in its home, else one on the PATH.
 const UV: &str = r#"if [ -x "${CAIRN_HOME:-$HOME/.cairn}/bin/uv" ]; then uv="${CAIRN_HOME:-$HOME/.cairn}/bin/uv"; elif command -v uv >/dev/null 2>&1; then uv=uv; else echo "uv is not installed on $(hostname): Cairn provisions it with the executor, so update the executor" >&2; exit 1; fi"#;
 
-/// `value` single-quoted, with a filled-in `{cache}` turned into the script's
-/// `"$hf"`.
 fn native_word(value: &str) -> String {
     let word = quote(value).replace(CACHE_MARK, "'\"$hf\"'");
     match word.strip_prefix("''\"") {
@@ -1281,35 +1051,13 @@ fn native_word(value: &str) -> String {
     }
 }
 
-/// How long a native stop waits for its server to exit after TERM before it
-/// gives up, leaves the server running and fails. It never sends KILL: a
-/// process killed while it holds a large wired Metal allocation can leave
-/// that memory wired in the kernel until a reboot (oMLX issue 2184: 414 GiB
-/// stayed wired with no process left, where a TERM of the same healthy
-/// server released 424 GiB within seconds). Exit itself is quick: a process
-/// holding 2, 4 and 8 GiB of wired MLX arrays exited 0.06, 0.07 and 0.08 s
-/// after TERM on an M4 Pro. What takes long is the server's own graceful
-/// shutdown, which oMLX 0.8.4 (through uvicorn, with no shutdown timeout)
-/// holds open until its in-flight requests finish. Cairn cuts its own calls
-/// off before it sends the stop (`inference_control`'s stop order), so what
-/// can still hold it is a client outside Cairn. So the grace is as long
-/// as the executor lets a stop run ([`crate::control::STOP_TIMEOUT_SECS`]),
-/// less a minute for the rest of the script, and a stop that runs out
-/// fails rather than reporting a server stopped that still holds its
-/// memory, which a new server started beside it would find taken.
+// WHY: a stop sends TERM and never KILL, because a process killed while it holds wired Metal
+// memory can leave that memory wired until a reboot.
 pub const STOP_GRACE_SECS: u64 = 540;
 const _: () = assert!(STOP_GRACE_SECS + 60 <= crate::control::STOP_TIMEOUT_SECS);
 
-/// `$art`, `$run` and `$name`, which a native start and stop share;
-/// `launched_at`, a process's start time; and `stop_server`, which stops what
-/// runs under `$name` if it is still the process start launched: a pid whose
-/// process has since exited may have been reused by something else of the
-/// account's. Start records the process's start time beside its pid, since a
-/// server may retitle itself (oMLX's shows as `omlx-server`) so its command
-/// line no longer names the artifact. A pid file with no start time is
-/// matched by that command line. Where `ps` is refused (a sandboxed
-/// account), there is nothing to compare, and the pid is taken as the
-/// server's.
+// WHY: the start time identifies the pid across pid reuse and a server retitling itself;
+// where `ps` is refused, the pid is taken as the server's.
 fn native_prelude(out: &mut String, native: &Native, deployment: &Deployment) {
     let _ = writeln!(
         out,
@@ -1351,8 +1099,6 @@ stop_server() {{
     );
 }
 
-/// Fetch the artifact into `$art`, check its hash and make it runnable, once:
-/// `$art/.complete` marks one that was. Reported as the `runtime` step.
 fn install_artifact(out: &mut String, native: &Native) {
     let artifact = &native.artifact;
     let file = format!("\"$art\"/{}", quote(artifact.file_name()));
@@ -1405,9 +1151,6 @@ fn native_start_script(
     native_prelude(&mut out, native, deployment);
     install_artifact(&mut out, native);
 
-    // The server starts from an empty environment, never the executor's: that
-    // carries the Hugging Face token `hf_get` reads, provider keys and the
-    // executor's own settings, none of which a server is given in a container.
     let mut command: Vec<String> = [
         "nohup",
         "env",
@@ -1420,8 +1163,8 @@ fn native_start_script(
     .to_vec();
     for (key, value) in &native.env {
         no_newline(profile, key)?;
-        // Validation refuses this too; a record written before it did must
-        // still not start a server holding a reference as its credential.
+        // WHY: validation refuses this too, but a record stored before it did must still not
+        // start with a reference as its credential.
         if let Some(reference) = secret_references(value).first() {
             return Err(Refusal(
                 ValidationError::UnresolvedSecret {
@@ -1435,9 +1178,8 @@ fn native_start_script(
         }
         command.push(native_word(&format!("{key}={}", fill(value)?)));
     }
-    // Last, so the profile's env cannot undo them: the server takes the key
-    // the head was given, every pinned file is already in the cache, and the
-    // server fetches nothing.
+    // WHY: placed after the profile's env so it cannot override the key, offline mode or the
+    // read-only cache.
     if let Some(name) = native.server.api_key_env() {
         command.push(format!("'{name}='\"${API_KEY_ENV}\""));
     }
@@ -1468,10 +1210,6 @@ fn native_start_script(
             &fill("{snapshot}")?,
             native.context,
         );
-        // Without --no-hf-cache oMLX also offers, and loads on request,
-        // every model in the machine's Hugging Face cache. Without a
-        // --paged-ssd-cache-max-size its SSD prefix cache in `$base/cache`
-        // is `auto`, half the free disk.
         let disk_cache = native.disk_cache_bytes.unwrap_or(OMLX_DISK_CACHE_BYTES);
         command.extend([
             "'--model-dir'".into(),
@@ -1492,12 +1230,9 @@ fn native_start_script(
         command.join(" "),
     );
     let answered = match native.server {
-        // oMLX's health answers once its startup load has finished, whether
-        // or not the model loaded (a 507 when it does not fit is logged, not
-        // fatal), so the answer must count the model in. And it must be this
-        // server's: its status, asked with this deployment's key, lists the
-        // served name, which another deployment's server on the port does not.
         Server::Omlx => {
+            // WHY: oMLX's health answers before a failed load is known, and another
+            // deployment's server may hold the port, so the status must list the served name.
             let status = quote(&deployment.url(address, "/v1/models/status"));
             let listed = quote(&format!(
                 "\"id\": *\"{}\"",
@@ -1518,16 +1253,10 @@ fn native_start_script(
     Ok(out)
 }
 
-/// What start records of the server it launched, in `$run/$name.pid`: its
-/// pid, its start time, and the artifact directory it runs from. The executor
-/// reads all three (`cairn-exec`'s `inference_engines::PidFile`): the first
-/// two identify the live process, and the third keeps its runtime from being
-/// pruned while it runs.
+// WHY: the pid file's three lines are cairn-exec's `PidFile` contract.
 const RECORD_PID: &str =
     r#"printf '%s\n%s\n%s\n' "$pid" "$(launched_at "$pid")" "$art" >"$run/$name.pid""#;
 
-/// The server's last error lines from its log, else its last lines.
-/// `text` as an extended regular expression matching it literally.
 fn regex_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -1541,27 +1270,6 @@ fn regex_literal(text: &str) -> String {
 
 const ERROR_LINES: &str = r#"grep -E 'Error|error|ERROR|Exception' "$run/$name.log" | tail -n 6 || tail -n 10 "$run/$name.log""#;
 
-/// What an oMLX start makes before the server starts: `$models`, the folder
-/// given as `--model-dir`, whose one entry is the served name linked to the
-/// pinned snapshot (oMLX names a model by its folder), and `$base`, the
-/// deployment's own `--base-path` (oMLX keeps its settings, logs and caches
-/// there, never in the account's `~/.omlx`), whose model settings pin that
-/// model. A pinned model is loaded at startup and `/health` answers 503
-/// until the load has finished, so the executor, which polls health while
-/// start runs, cannot see the server healthy before its model is in memory,
-/// as it would one loaded through `POST /v1/models/{id}/load` after the
-/// server answers. A profile's [`Native::context`] is the model's
-/// `max_context_window` there: oMLX has no context flag, and that per-model
-/// setting is the limit it enforces on every prompt and reports as its
-/// `/v1/models` `max_model_len`. The settings file is the pinned release's
-/// (`version` 3 is oMLX 0.8.4's), so a profile pinning another release is
-/// verified before it is trusted, like any change.
-///
-/// The server's own settings (`$base/settings.json`) are oMLX's to write:
-/// the start passes the SSD cache bound as `--paged-ssd-cache-max-size`,
-/// which outranks the file and the environment and which oMLX 0.8.4 and
-/// 0.8.5 persist into the file at startup, so the file states the bound
-/// too. The same release caution holds for the flag.
 fn omlx_setup(out: &mut String, served: &str, snapshot: &str, context: Option<u64>) {
     let context = context
         .map(|tokens| format!(r#","max_context_window":{tokens}"#))
@@ -1654,8 +1362,6 @@ mod tests {
         }
     }
 
-    /// The head is rank 0 wherever the deployment lists it, and each other
-    /// machine keeps its place: what the start script's ssh loop runs.
     #[test]
     fn engine_names_follow_the_head_first_rank_order() {
         let mut spread = deployment("papr/embed", &["bginf-sp1", "bginf-sp2", "bbs"], 8000);
@@ -1847,8 +1553,6 @@ mod tests {
         profile
     }
 
-    /// Compare against a stored rendering; `CAIRN_UPDATE_SNAPSHOTS=1`
-    /// rewrites it.
     fn snapshot(name: &str, actual: &str) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/render")
@@ -2030,8 +1734,6 @@ mod tests {
         assert!(!start.contains("ssh "));
         assert!(start.contains("sha256sum -c"));
         assert!(start.contains("'/models/hub/models--Qwen--Qwen3-Embedding-4B-GGUF/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf'"));
-        // The embedder names 0.0.0.0, as every profile written before
-        // `{host}` does: it listens on the machine's address all the same.
         assert!(
             start.contains("--network host")
                 && start.contains("'--host' '10.20.20.43' '--port' '8090'")
@@ -2053,8 +1755,6 @@ mod tests {
             "only the whole address"
         );
 
-        // A container on the bridge network cannot bind the machine's
-        // address, and a port published from it listens everywhere.
         let mut bridged = embedder();
         let Engine::Container(container) = &mut bridged.engine else {
             unreachable!()
@@ -2065,7 +1765,6 @@ mod tests {
             .0;
         assert!(why.contains("bridge network"), "{why}");
 
-        // A machine with no address of its own renders no server.
         let mut unknown = fedora();
         unknown[0].listen = None;
         let why = render(
@@ -2080,7 +1779,6 @@ mod tests {
             "{why}"
         );
 
-        // An operator's command start listens on its head's address too.
         let mut command = embedder();
         command.engine = Engine::Command {
             start: "podman run --network host x --host 0.0.0.0 --port 8090".into(),
@@ -2095,8 +1793,6 @@ mod tests {
         render(&command, &deployment("embed", &["fedora"], 8090), &unknown).unwrap_err();
     }
 
-    /// Every `-v` a script's container runs pass, as `(host side, container
-    /// side)`.
     fn volumes(script: &str) -> Vec<(String, String)> {
         script
             .lines()
@@ -2277,7 +1973,6 @@ mod tests {
             "{refusal}"
         );
 
-        // Escaped and non-secret dollar text still renders, as written.
         let mut literal = embedder();
         if let Engine::Container(container) = &mut literal.engine {
             container
@@ -2366,7 +2061,6 @@ mod tests {
         })
     }
 
-    /// The embedder on a Mac: llama.cpp's own macOS build, run natively.
     fn metal_embedder() -> InferenceProfile {
         let mut profile = embedder();
         profile.id = "qwen3-embedding-4b-q8_0-llamacpp-metal-x1".into();
@@ -2402,7 +2096,6 @@ mod tests {
         profile
     }
 
-    /// Qwen3.6 from mlx-community's 4-bit quantization, served by MLX.
     fn mlx_chat() -> InferenceProfile {
         let mut profile = metal_embedder();
         profile.id = "qwen3.6-35b-a3b-4bit-mlxlm-metal-x1".into();
@@ -2454,7 +2147,6 @@ mod tests {
         }]
     }
 
-    /// `bash -n` of each script: it parses as the shell that runs it will.
     #[cfg(unix)]
     fn parses(scripts: &[&str]) {
         for script in scripts {
@@ -2554,7 +2246,6 @@ mod tests {
         );
     }
 
-    /// DeepSeek V4.1 Flash from mlx-community's oQ2e build, served by oMLX.
     fn omlx_chat() -> InferenceProfile {
         let mut profile = mlx_chat();
         profile.id = "deepseek-v4.1-flash-1017-oq2e-mtp-omlx-metal-x1".into();
@@ -2626,9 +2317,8 @@ mod tests {
             "a health answer with nothing loaded is a failed load"
         );
         assert!(start.find("ln -s").unwrap() < start.find("nohup env").unwrap());
-        // The server is exec'd, never wrapped, so `$!` is the engine itself,
-        // and its start time is recorded beside it: the executor attributes
-        // memory to the process this pid file names.
+        // WHY: the server is exec'd, never wrapped, so `$!` is the engine whose memory the
+        // executor attributes through this pid file.
         assert!(
             start.contains("'--no-hf-cache' >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" \"$art\" >\"$run/$name.pid\""),
             "{start}"
@@ -2639,11 +2329,6 @@ mod tests {
         ));
     }
 
-    /// oMLX 0.8.4 takes no context flag (`omlx serve`'s parser has none).
-    /// Its per-model `max_context_window` in the model settings (settings
-    /// `version` 3, `omlx/model_settings.py`) is the context: oMLX rejects a
-    /// longer prompt with a 400 (`omlx/server.py`, `validate_context_length`)
-    /// and reports it as `/v1/models` `max_model_len`.
     #[test]
     fn an_omlx_context_is_its_models_max_context_window() {
         let mut profile = omlx_chat();
@@ -2661,12 +2346,6 @@ mod tests {
         assert!(!start.contains("131072'"), "no flag carries it: {start}");
     }
 
-    /// oMLX's SSD prefix cache defaults to `auto`, half the free disk
-    /// (`omlx/settings.py` `CacheSettings.ssd_cache_max_size`), and holds
-    /// the GDN sidecars on the same budget (`omlx/cache/paged_ssd_cache.py`
-    /// `_tracked_ssd_size`). Every rendered start bounds it, by the
-    /// profile's `diskCacheBytes` or the default, and no profile can put
-    /// `auto` or another bound back.
     #[test]
     fn an_omlx_ssd_cache_is_always_a_finite_bound() {
         let bound = |start: &str| -> u64 {
@@ -2756,8 +2435,6 @@ mod tests {
         )));
     }
 
-    /// The rendered stop against a real process: it sends the server start
-    /// recorded TERM and returns only once that process has exited.
     #[cfg(unix)]
     #[test]
     fn a_native_stop_returns_once_its_server_has_exited() {
@@ -2768,8 +2445,6 @@ mod tests {
             .unwrap()
             .stop
             .unwrap();
-        // The server stands in as an orphaned sleep, as start's nohup leaves
-        // it, recorded the way start records it.
         let script = stop.replace(
             "stop_server || exit 1\n",
             "mkdir -p \"$run\"\n( sleep 300 </dev/null >/dev/null 2>&1 & echo $! >\"$run/sleeper\" )\npid=\"$(cat \"$run/sleeper\")\"\nprintf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\"\nstop_server || exit 1\nif kill -0 \"$pid\" 2>/dev/null; then echo still running; fi\nif [ -f \"$run/$name.pid\" ]; then echo pid file left; fi\n",
@@ -2789,8 +2464,6 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     }
 
-    /// The renderer spells the executor's inference layout itself, since this
-    /// facet cannot depend on cairn-common; the two must agree.
     #[test]
     fn the_scripts_keep_their_state_where_the_executor_says() {
         use cairn_common::executor_paths as executor;
@@ -2852,8 +2525,6 @@ mod tests {
         );
     }
 
-    /// The head announces every rank's fetch before any rank runs, as the
-    /// shell prints it.
     #[cfg(unix)]
     #[test]
     fn the_head_announces_every_ranks_fetch_first() {
@@ -2907,8 +2578,6 @@ mod tests {
         render(&profile, &deployment("embed", &["fedora"], 8090), &fedora()).unwrap_err();
     }
 
-    /// What the rendered fetch helper does in bash, and what it says on
-    /// stderr, parsed as the executor parses it.
     #[cfg(unix)]
     mod fetch_helper {
         use super::*;
@@ -2920,8 +2589,6 @@ mod tests {
             stdout: String,
         }
 
-        /// Run `body` after the rendered preludes, in a scratch directory
-        /// `$d` holding `$src`, 5000 zero bytes, whose sha256 is `$pin`.
         fn run(dir: &std::path::Path, body: &str) -> Ran {
             let mut script = String::from("set -euo pipefail\n");
             events_prelude(&mut script);
@@ -3090,11 +2757,6 @@ mod tests {
             ));
         }
 
-        /// A stub peer per URL: `busy` answers 503, `dead` never connects,
-        /// `good` serves `$src`, `bad` serves the wrong bytes, `cut` serves
-        /// 2000 bytes then fails, `range` answers 416 once and then serves.
-        /// Each call records the partial file's size when it began, and
-        /// whether it saw the Hugging Face token, in `$d/calls`.
         const PEERS: &str = r#"
 cairn_peer_get() {
   echo "$1 $(cairn_size "$4" 2>/dev/null || echo 0) token=$3 hf=${HF_TOKEN:-none}" >>"$d/calls"
@@ -3268,9 +2930,6 @@ export CAIRN_BLOB_SOURCES="$d/sources"
             assert!(calls(dir.path()).iter().all(|call| call.starts_with("hf ")));
         }
 
-        /// Local sources as the executor writes them: `local_line <path>
-        /// [verified sha256] [hint]` lists a file at its size and time. Hugging
-        /// Face serves `$src` and records each call in `$d/calls`.
         const LOCAL: &str = r#"
 hf_get() { echo hf >>"$d/calls"; cat "$src" >"$2"; }
 export CAIRN_LOCAL_SOURCES="$d/local" CAIRN_LOCAL_LEARNED="$d/learned"

@@ -1,4 +1,4 @@
-//! The public cairn-inference facet reaches neither the runtime nor the private crate.
+// WHY: shares cairn-models' facet-graph check, so moving that file breaks this test.
 #[path = "../../cairn-models/tests/support/facet_graph.rs"]
 mod facet_graph;
 

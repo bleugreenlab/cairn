@@ -1,20 +1,5 @@
-//! What an engine says about itself in its Prometheus metrics (`/metrics`).
-//!
-//! One reader for both engines Cairn runs. vLLM names its series `vllm:*` and
-//! llama.cpp's server `llamacpp:*` (and serves them only when started with
-//! `--metrics`), so the dialect is read from the series themselves, never
-//! from a profile. [`parse`] reads one scrape into an [`EngineSample`];
-//! [`summarize`] turns a window of scrapes into the rates and latencies a
-//! person reads: counters become rates by the difference between two scrapes
-//! (a counter that went down means the engine restarted, and says nothing),
-//! and histograms become p50 and p95 over the observations between them.
-//!
-//! A series with several label sets (one per engine, per model, per finish
-//! reason) is summed, except a usage fraction, which is the fullest one.
-
 use serde::Serialize;
 
-/// Whose metric names a scrape uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Dialect {
@@ -22,8 +7,6 @@ pub enum Dialect {
     LlamaCpp,
 }
 
-/// A cumulative histogram: each bucket's upper bound and how many
-/// observations fell at or below it, in ascending order, the last `+Inf`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Histogram {
     pub buckets: Vec<(f64, f64)>,
@@ -32,8 +15,6 @@ pub struct Histogram {
 }
 
 impl Histogram {
-    /// The observations made after `earlier`: `None` when the engine restarted
-    /// between the two (a count went down) or the buckets differ.
     pub fn since(&self, earlier: &Histogram) -> Option<Histogram> {
         if self.buckets.len() != earlier.buckets.len() || self.count < earlier.count {
             return None;
@@ -52,9 +33,6 @@ impl Histogram {
         })
     }
 
-    /// The `q` quantile (0 to 1), interpolated within its bucket as
-    /// Prometheus's `histogram_quantile` does; `None` with no observations.
-    /// One that falls in the `+Inf` bucket is the highest finite bound.
     pub fn quantile(&self, q: f64) -> Option<f64> {
         let total = self.buckets.last()?.1;
         if total <= 0.0 {
@@ -78,33 +56,26 @@ impl Histogram {
         Some(lower.0)
     }
 
-    /// The mean observation, `None` with none.
     pub fn mean(&self) -> Option<f64> {
         (self.count > 0.0).then(|| self.sum / self.count)
     }
 }
 
-/// One scrape of an engine's metrics. Every field is `None` when the engine
-/// does not report it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EngineSample {
     pub dialect: Option<Dialect>,
     pub requests_running: Option<f64>,
     pub requests_waiting: Option<f64>,
-    /// Requests finished since the engine started (vLLM only).
     pub requests_finished: Option<f64>,
     pub prompt_tokens: Option<f64>,
     pub generated_tokens: Option<f64>,
-    /// How full the KV cache is, 0 to 1.
     pub kv_cache_usage: Option<f64>,
-    /// How many tokens the KV cache holds (vLLM's `kv_cache_size_tokens`).
     pub kv_cache_tokens: Option<u64>,
     pub time_to_first_token: Option<Histogram>,
     pub request_latency: Option<Histogram>,
     pub time_per_output_token: Option<Histogram>,
 }
 
-/// One series line: its name, its raw label set, and its value.
 struct Series<'a> {
     name: &'a str,
     labels: &'a str,
@@ -144,7 +115,6 @@ fn series_line(line: &str) -> Option<Series<'_>> {
     })
 }
 
-/// The index of the brace closing a label set, quotes and escapes respected.
 fn closing_brace(labels: &str) -> Option<usize> {
     let mut quoted = false;
     let mut chars = labels.char_indices();
@@ -161,7 +131,6 @@ fn closing_brace(labels: &str) -> Option<usize> {
     None
 }
 
-/// The value of `key` in a raw label set, quotes and escapes respected.
 fn label(labels: &str, key: &str) -> Option<String> {
     let mut rest = labels;
     loop {
@@ -232,14 +201,6 @@ fn histogram(series: &[Series<'_>], base: &str) -> Option<Histogram> {
     })
 }
 
-/// The KV cache size an engine reports, which vLLM gives as the
-/// `kv_cache_size_tokens` label of its `vllm:cache_config_info` gauge. With
-/// several engines (one series per `engine` label) it is the smallest, since a
-/// request lands on one of them. `None` when no series reports it.
-///
-/// Nothing is derived in its absence. `num_gpu_blocks` × `block_size` beside
-/// it on the DeepSeek V4 Flash build gives 64,824 tokens against a reported
-/// 1,447,093, so the product does not measure the cache on every engine.
 pub fn kv_cache_tokens(metrics: &str) -> Option<u64> {
     series(metrics)
         .iter()
@@ -248,7 +209,6 @@ pub fn kv_cache_tokens(metrics: &str) -> Option<u64> {
         .min()
 }
 
-/// Read one scrape.
 pub fn parse(text: &str) -> EngineSample {
     let all = series(text);
     let dialect = if all.iter().any(|s| s.name.starts_with("vllm:")) {
@@ -294,7 +254,6 @@ pub fn parse(text: &str) -> EngineSample {
     sample
 }
 
-/// What a window of scrapes says, as a person reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineSummary {
@@ -308,8 +267,6 @@ pub struct EngineSummary {
     pub time_to_first_token_p95: Option<f64>,
     pub latency_p50: Option<f64>,
     pub latency_p95: Option<f64>,
-    /// One over the mean time per output token across the window: how fast it
-    /// decoded while it was decoding.
     pub decode_tokens_per_sec: Option<f64>,
 }
 
@@ -318,9 +275,6 @@ fn per_sec(earlier: Option<f64>, later: Option<f64>, secs: f64) -> Option<f64> {
     (later >= earlier && secs > 0.0).then(|| (later - earlier) / secs)
 }
 
-/// Summarize `samples` (scrape time in ms, oldest first). Rates come from the
-/// newest scrape and the newest one at least `rate_window_ms` older (else the
-/// oldest); latencies from every observation since the oldest.
 pub fn summarize(samples: &[(u64, EngineSample)], rate_window_ms: u64) -> EngineSummary {
     let Some((latest_at, latest)) = samples.last() else {
         return EngineSummary::default();
@@ -367,17 +321,12 @@ pub fn summarize(samples: &[(u64, EngineSample)], rate_window_ms: u64) -> Engine
 mod tests {
     use super::*;
 
-    /// The live `vllm:cache_config_info` series of DeepSeek V4 Flash on the
-    /// Sparks, read 2026-10-31.
     const DSV4_CACHE_CONFIG: &str = r#"# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig
 # TYPE vllm:cache_config_info gauge
 vllm:cache_config_info{_block_size_resolved="True",block_size="4",cache_dtype="nvfp4_ds_mla",calculate_kv_scales="False",enable_prefix_caching="True",engine="0",gpu_memory_utilization="0.835",hash_block_size="None",is_attention_free="False",kv_cache_dtype_skip_layers="[]",kv_cache_max_concurrency="1.3800562036958188",kv_cache_memory_bytes="None",kv_cache_size_tokens="1447093",kv_offloading_backend="native",kv_offloading_size="None",kv_sharing_fast_prefill="False",mamba_block_size="None",mamba_cache_dtype="auto",mamba_cache_mode="none",mamba_page_size_padded="None",mamba_ssm_cache_dtype="auto",num_cpu_blocks="None",num_gpu_blocks="16206",num_gpu_blocks_override="None",prefix_caching_hash_algo="sha256",skip_page_size_padded="None",sliding_window="128",user_specified_block_size="True",user_specified_mamba_block_size="False"} 1.0
 vllm:num_requests_running{engine="0",model_name="deepseek-v4-flash-vision-exp"} 0.0
 "#;
 
-    /// vLLM's series as its v1 engine exposes them, shaped from its metric
-    /// definitions: not yet a capture, since DeepSeek was stopped when this was
-    /// written. Two scrapes a minute apart.
     fn vllm(finished: f64, prompt: f64, generated: f64, ttft: [f64; 4], tpot: [f64; 3]) -> String {
         format!(
             r#"# TYPE vllm:num_requests_running gauge
@@ -404,8 +353,6 @@ vllm:time_per_output_token_seconds_sum{{engine="0",model_name="m"}} {}
         )
     }
 
-    /// llama.cpp's server series (`--metrics`), shaped from its server source:
-    /// it counts tokens but not requests.
     fn llamacpp(prompt: f64, predicted: f64) -> String {
         format!(
             "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.\n\
@@ -454,7 +401,6 @@ vllm:time_per_output_token_seconds_sum{{engine="0",model_name="m"}} {}
         assert_eq!(sample.dialect, Some(Dialect::Vllm));
         assert_eq!(sample.requests_running, Some(2.0));
         assert_eq!(sample.requests_waiting, Some(1.0));
-        // Every finish reason counts.
         assert_eq!(sample.requests_finished, Some(10.0));
         assert_eq!(sample.prompt_tokens, Some(1000.0));
         assert_eq!(sample.generated_tokens, Some(500.0));
@@ -529,18 +475,13 @@ vllm:time_per_output_token_seconds_sum{{engine="0",model_name="m"}} {}
         ));
         let samples = vec![(0, first), (30_000, middle), (90_000, last)];
         let summary = summarize(&samples, 60_000);
-        // The rate base is the newest scrape a minute or more older: 60 s.
         assert_eq!(summary.requests_per_min, Some(2.0));
         assert_eq!(summary.prompt_tokens_per_sec, Some(5.0));
         assert!((summary.generated_tokens_per_sec.unwrap() - 500.0 / 60.0).abs() < 1e-9);
         assert_eq!(summary.kv_cache_usage, Some(0.25));
-        // Latencies span the whole window: three first tokens, one under
-        // 0.1 s and two between 0.1 and 0.5 s. Rank 1.5 of 3 is a quarter of
-        // the way through that bucket, rank 2.85 most of the way.
         assert!((summary.time_to_first_token_p50.unwrap() - 0.2).abs() < 1e-9);
         assert!((summary.time_to_first_token_p95.unwrap() - 0.47).abs() < 1e-9);
         assert_eq!(summary.latency_p50, None);
-        // 40 output tokens in 0.8 s: 50 tokens per second.
         assert!((summary.decode_tokens_per_sec.unwrap() - 50.0).abs() < 1e-9);
     }
 
@@ -554,7 +495,6 @@ vllm:time_per_output_token_seconds_sum{{engine="0",model_name="m"}} {}
         let lone = summarize(&[(0, after)], 60_000);
         assert_eq!(lone.prompt_tokens_per_sec, None);
         assert_eq!(lone.requests_running, Some(1.0));
-        // llama.cpp counts no requests, so it has no request rate.
         let steady = summarize(
             &[
                 (0, parse(&llamacpp(0.0, 0.0))),
