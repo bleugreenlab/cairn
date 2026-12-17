@@ -1884,6 +1884,11 @@ pub mod slot {
             .ok_or_else(|| "the slot's grant binds no consumer".to_string())
     }
 
+    /// Why the sealed store cannot answer now, or `None` when it can.
+    pub(crate) fn store_unavailable() -> Option<String> {
+        crate::security::secret_store::unavailable()
+    }
+
     /// The slot `name` in `scope` as its last supply bound it, when that
     /// binding is admitted now. `Err` only when the store cannot answer.
     pub(crate) async fn filled(

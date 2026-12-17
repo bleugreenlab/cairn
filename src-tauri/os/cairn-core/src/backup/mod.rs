@@ -156,7 +156,7 @@ impl JobContext {
         purpose: StorageUsePurpose,
         cause: StorageCause,
     ) -> Result<Option<Self>, String> {
-        let settings = cairn_config::storage::load_storage_settings(&orch.config_dir)?;
+        let settings = in_force(orch)?;
         if !settings.backup_active() {
             return Ok(None);
         }
@@ -345,6 +345,19 @@ pub trait BackupJob: Send + Sync {
         publish_as: &Path,
         options: &RestoreOptions,
     ) -> Result<String, String>;
+}
+
+/// The storage settings backups run under: the backend this process booted
+/// with, which the archive uses until a restart, and the backup section read
+/// fresh, so schedule and retention edits apply on the next tick. A saved
+/// backend change never sends backups to a bucket the archive is not using.
+pub(crate) fn in_force(orch: &Orchestrator) -> Result<StorageSettings, String> {
+    let booted = orch.db.booted_storage().clone()?;
+    let saved = cairn_config::storage::load_storage_settings(&orch.config_dir)?;
+    Ok(StorageSettings {
+        backend: booted.backend,
+        backup: saved.backup,
+    })
 }
 
 /// The stream a name spells: `db`, `jj` or `secrets`.

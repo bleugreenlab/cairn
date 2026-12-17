@@ -146,7 +146,9 @@ pub struct BackendCheck {
     pub migration: Option<crate::archival::remote_migration::MigrationStatus>,
 }
 
-/// [`check`] against the workspace settings in `config_dir`, read fresh.
+/// [`check`] against the workspace settings in `config_dir`, read fresh. It
+/// deliberately tests the saved backend, not the one this process booted
+/// with, so the operator can test a backend change before restarting into it.
 pub async fn check_configured(
     db: Arc<LocalDb>,
     config_dir: &std::path::Path,
@@ -202,6 +204,129 @@ pub async fn check(
     })
 }
 
+/// A secret slot the storage backend may sign through: the label it was
+/// supplied with, the name `storage.backend.credentials.slot` refers to it
+/// by, and the project it is scoped to. Nothing else about the slot.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EligibleSlot {
+    pub label: String,
+    pub credential_ref: String,
+    pub project: Option<String>,
+}
+
+/// The slots a backend could use, or why the secret store cannot say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EligibleSlots {
+    Ready(Vec<EligibleSlot>),
+    Unavailable(String),
+}
+
+/// Every supplied slot whose standing grant binds the storage backend, and,
+/// with `origin`, that origin as its audience: the slots a backend there
+/// could sign through. Reads metadata only and never unseals a value.
+pub async fn eligible_backend_slots(
+    db: &Arc<LocalDb>,
+    origin: Option<&str>,
+) -> Result<EligibleSlots, String> {
+    let store = crate::security::broker::slot::store_unavailable();
+    eligible_backend_slots_in(db, origin, store).await
+}
+
+/// [`eligible_backend_slots`] given whether the sealed store can answer
+/// (`Some(reason)` when it cannot), asked before any row is read so an empty
+/// list never stands for a store that could not say.
+pub(crate) async fn eligible_backend_slots_in(
+    db: &Arc<LocalDb>,
+    origin: Option<&str>,
+    store_unavailable: Option<String>,
+) -> Result<EligibleSlots, String> {
+    use cairn_common::authorization::SlotConsumer;
+    use cairn_common::secret_slot::{HttpOrigin, SlotScope};
+    let origin = origin
+        .map(HttpOrigin::parse)
+        .transpose()
+        .map_err(|_| "the origin is not an origin like https://host:443".to_string())?;
+    if let Some(reason) = store_unavailable {
+        return Ok(EligibleSlots::Unavailable(reason));
+    }
+    let rows = cairn_db::storage::secret_slots::list_slots(db, crate::authorization::WORKSPACE_ID)
+        .await
+        .map_err(|error| format!("the secret slots could not be read: {error}"))?;
+    let mut slots = Vec::new();
+    for row in rows {
+        let admitted = match crate::security::broker::slot::filled(db, &row.scope, &row.name).await
+        {
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => continue,
+            Err(reason) => return Ok(EligibleSlots::Unavailable(reason)),
+        };
+        if admitted.consumer != SlotConsumer::StorageBackend
+            || origin
+                .as_ref()
+                .is_some_and(|origin| admitted.audience.as_ref() != Some(origin))
+        {
+            continue;
+        }
+        slots.push(EligibleSlot {
+            label: admitted.meta.label,
+            credential_ref: row.name,
+            project: match row.scope {
+                SlotScope::Workspace => None,
+                SlotScope::Project { project_id } => Some(project_id),
+            },
+        });
+    }
+    Ok(EligibleSlots::Ready(slots))
+}
+
+/// The archive drain as the storage settings page shows it: `None` when this
+/// process spawned no drain.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrainView {
+    /// Spawned and not yet completed.
+    pub active: bool,
+    pub objects_migrated: Option<i64>,
+    pub remaining_objects: Option<i64>,
+    pub remaining_bytes: Option<i64>,
+    pub bytes_freed: Option<i64>,
+    pub last_halt: Option<String>,
+    pub completed_at: Option<i64>,
+    pub last_pass_at: Option<i64>,
+}
+
+/// The drain this process spawned, from its stored totals; active with no
+/// counts before its first pass.
+pub async fn archive_drain(db: &crate::db::DbState) -> Result<Option<DrainView>, String> {
+    if !db.archive_drain_spawned() {
+        return Ok(None);
+    }
+    let status = crate::archival::remote_migration::status(&db.local).await?;
+    Ok(Some(match status {
+        None => DrainView {
+            active: true,
+            objects_migrated: None,
+            remaining_objects: None,
+            remaining_bytes: None,
+            bytes_freed: None,
+            last_halt: None,
+            completed_at: None,
+            last_pass_at: None,
+        },
+        Some(status) => DrainView {
+            active: status.completed_at.is_none(),
+            objects_migrated: Some(status.objects_migrated),
+            remaining_objects: status.remaining_objects,
+            remaining_bytes: status.remaining_bytes,
+            bytes_freed: Some(status.bytes_freed),
+            last_halt: status.last_halt,
+            completed_at: status.completed_at,
+            last_pass_at: status.last_pass_at,
+        },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +338,28 @@ mod tests {
             "credentials": {"slot": "s3.cairn"}
         }}))
         .unwrap()
+    }
+
+    /// A store that cannot answer is reported as such even when no slot rows
+    /// exist, so an empty list always means an empty answer.
+    #[tokio::test]
+    async fn an_unavailable_store_is_never_an_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            LocalDb::open_migrated_for_test(dir.path().join("slots.db"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            eligible_backend_slots_in(&db, None, Some("locked".into()))
+                .await
+                .unwrap(),
+            EligibleSlots::Unavailable("locked".into())
+        );
+        assert_eq!(
+            eligible_backend_slots_in(&db, None, None).await.unwrap(),
+            EligibleSlots::Ready(Vec::new())
+        );
     }
 
     /// The check reports the origin requests are sent to, which for a

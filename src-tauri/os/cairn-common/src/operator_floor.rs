@@ -15,15 +15,16 @@ pub enum FloorRule {
         classify: fn(&Value) -> VerificationLevel,
     },
     PerRequestKind,
-    /// The runner compares the in-force fence with the proposed edit.
-    StoredFence,
+    /// The runner compares the in-force state with the proposed edit: an
+    /// agent's fence, or the saved storage settings.
+    InForce,
 }
 
 impl FloorRule {
     pub fn maximum(self) -> VerificationLevel {
         match self {
             Self::Fixed(level) | Self::PerAct { max: level, .. } => level,
-            Self::StoredFence => LocalUserVerification,
+            Self::InForce => LocalUserVerification,
             Self::PerRequestKind => RequestKind::ALL
                 .into_iter()
                 .map(RequestKind::verification_floor)
@@ -244,6 +245,30 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         Evidence::Any,
         "Restores a snapshot into an empty directory outside live paths",
     ),
+    fixed(
+        "storage_settings_status",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads where this installation stores its data and whether a saved change waits for a restart",
+    ),
+    fixed(
+        "storage_backend_slots",
+        OperatorCredential,
+        Evidence::Any,
+        "Lists the labels of slots granted to the storage backend without unsealing a value",
+    ),
+    OperatorFloor {
+        command: "storage_backend_save",
+        rule: FloorRule::InForce,
+        evidence: Evidence::Any,
+        reason: "Changing where data is stored, or which slot signs for it, moves the installation's history; a cache budget alone does not",
+    },
+    OperatorFloor {
+        command: "storage_backup_save",
+        rule: FloorRule::InForce,
+        evidence: Evidence::Any,
+        reason: "Turning off, thinning or delaying backups reduces what can be recovered; increasing them does not",
+    },
     fixed(
         "answer_tenet",
         OperatorCredential,
@@ -498,7 +523,7 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
     ),
     OperatorFloor {
         command: "operator_settings_save",
-        rule: FloorRule::StoredFence,
+        rule: FloorRule::InForce,
         evidence: Evidence::Any,
         reason:
             "Settings saves that widen an agent definition's effective fence grant new authority",
@@ -559,7 +584,7 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
     ),
     OperatorFloor {
         command: "update_execution_agent",
-        rule: FloorRule::StoredFence,
+        rule: FloorRule::InForce,
         evidence: Evidence::Any,
         reason: "A snapshot edit that widens the in-force fence grants new authority",
     },
@@ -879,12 +904,12 @@ pub fn floor_for(command: &str, args: &Value) -> Option<VerificationLevel> {
         FloorRule::Fixed(level) => level,
         FloorRule::PerAct { classify, .. } => classify(args),
         // The runner resolves the kind from the stored request, never the args.
-        FloorRule::StoredFence
+        FloorRule::InForce
             if command == "operator_settings_save" && !is_agent_definition_save(args) =>
         {
             OperatorCredential
         }
-        FloorRule::PerRequestKind | FloorRule::StoredFence => rule.maximum(),
+        FloorRule::PerRequestKind | FloorRule::InForce => rule.maximum(),
     })
 }
 
@@ -913,6 +938,8 @@ pub fn local_verification_refusal(command: &str) -> String {
         "accept_operator_request" => "Accepting this request",
         "set_human_base_merge_policy" => "Changing base-merge approval",
         "set_conversation_agent_text" => "Changing who can send agent text",
+        "storage_backend_save" => "Changing where this installation stores its data",
+        "storage_backup_save" => "Turning off, thinning or delaying backups",
         "supply_secret_slot" => "Supplying a secret",
         "security_keys_revoke" => "Removing a security key",
         "security_keys_prepare_enrollment" => "Enrolling a security key",
@@ -1038,7 +1065,22 @@ mod tests {
     }
 
     #[test]
-    fn only_agent_definition_settings_saves_consult_the_stored_fence() {
+    fn storage_saves_leave_the_floor_to_the_in_force_settings() {
+        for command in ["storage_backend_save", "storage_backup_save"] {
+            assert!(matches!(
+                declaration(command).unwrap().rule,
+                FloorRule::InForce
+            ));
+            assert_eq!(floor_for(command, &json!({})), Some(LocalUserVerification));
+            assert!(!local_verification_refusal(command).starts_with(command));
+        }
+        for command in ["storage_settings_status", "storage_backend_slots"] {
+            assert_eq!(floor_for(command, &json!({})), Some(OperatorCredential));
+        }
+    }
+
+    #[test]
+    fn only_agent_definition_settings_saves_consult_the_in_force_fence() {
         for (command, args, expected) in [
             ("update_agent_config", json!({}), LocalUserVerification),
             ("delete_agent_config", json!({}), LocalUserVerification),

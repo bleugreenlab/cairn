@@ -6185,6 +6185,52 @@ mod secret_slot_supply {
         )
     }
 
+    /// The storage settings page's slot list names a storage-backend slot by
+    /// its label, reference and scope, filters by the audience its grant
+    /// binds, and carries nothing else about the slot.
+    #[tokio::test]
+    async fn eligible_backend_slots_name_only_label_reference_and_project() {
+        use crate::object_storage::{eligible_backend_slots, EligibleSlots};
+        let orch = installed().await;
+        let name = "s3.eligible";
+        let filed = file_slot(&orch, name, false).await;
+        supply(&orch, &filed.request, SECRET).await.unwrap();
+        let listed = |origin: Option<&'static str>| {
+            let db = orch.db.local.clone();
+            async move {
+                match eligible_backend_slots(&db, origin).await.unwrap() {
+                    EligibleSlots::Ready(slots) => slots,
+                    EligibleSlots::Unavailable(reason) => panic!("{reason}"),
+                }
+            }
+        };
+        let all = listed(None).await;
+        let slot = all
+            .iter()
+            .find(|slot| slot.credential_ref == name)
+            .expect("the supplied slot is listed");
+        assert_eq!(slot.label, "bglab S3");
+        assert_eq!(slot.project, None);
+        let json = serde_json::to_value(slot).unwrap();
+        let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["credentialRef", "label", "project"]);
+        assert!(!json.to_string().contains(SECRET) && !json.to_string().contains(ACCESS));
+        assert!(listed(Some(AUDIENCE))
+            .await
+            .iter()
+            .any(|slot| slot.credential_ref == name));
+        assert!(!listed(Some("http://other.lan:9000"))
+            .await
+            .iter()
+            .any(|slot| slot.credential_ref == name));
+        assert!(
+            eligible_backend_slots(&orch.db.local, Some("not an origin"))
+                .await
+                .is_err()
+        );
+    }
+
     /// While this Mac's key is active a fresh device-owner timestamp supplies
     /// nothing and stores nothing; once the key is removed the same supply
     /// stores the values.

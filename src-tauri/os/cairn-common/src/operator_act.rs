@@ -31,6 +31,10 @@ pub enum OperatorActType {
     SecurityKeyEnroll,
     #[serde(rename = "security_key.revoke")]
     SecurityKeyRevoke,
+    #[serde(rename = "storage.backend.set")]
+    StorageBackendSet,
+    #[serde(rename = "storage.backup.reduce")]
+    StorageBackupReduce,
 }
 
 impl OperatorActType {
@@ -47,6 +51,8 @@ impl OperatorActType {
             Self::MacKeyForcedRemovalCancel => "mac_key.forced_removal_cancel",
             Self::SecurityKeyEnroll => "security_key.enroll",
             Self::SecurityKeyRevoke => "security_key.revoke",
+            Self::StorageBackendSet => "storage.backend.set",
+            Self::StorageBackupReduce => "storage.backup.reduce",
         }
     }
 }
@@ -104,6 +110,18 @@ pub enum OperatorAct<'a> {
     SecurityKeyRevoke {
         key_id: &'a str,
         key_label: &'a str,
+    },
+    /// Changing `storage.backend`; `from` and `to` are the in-force and
+    /// proposed backend descriptors.
+    StorageBackendSet {
+        from: &'a str,
+        to: &'a str,
+    },
+    /// A `storage.backup` edit that reduces recovery depth; `from` and `to`
+    /// are the in-force and proposed backup descriptors.
+    StorageBackupReduce {
+        from: &'a str,
+        to: &'a str,
     },
 }
 
@@ -204,6 +222,14 @@ impl<'a> OperatorAct<'a> {
                 SecurityKeyRevoke,
                 vec![("key_id", Text(key_id)), ("key_label", Text(key_label))],
             ),
+            Self::StorageBackendSet { from, to } => (
+                StorageBackendSet,
+                vec![("from", Text(from)), ("to", Text(to))],
+            ),
+            Self::StorageBackupReduce { from, to } => (
+                StorageBackupReduce,
+                vec![("from", Text(from)), ("to", Text(to))],
+            ),
         }
     }
 }
@@ -231,7 +257,7 @@ impl EncodedAct {
     }
 }
 
-const MAX_TEXT_BYTES: usize = 4 * 1024;
+pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EncodingError {
@@ -255,6 +281,11 @@ fn ascii(text: &str) -> String {
         }
     }
     escaped
+}
+
+/// `text`'s length as an act's summary encodes it, escaped for display.
+pub fn escaped_len(text: &str) -> usize {
+    ascii(text).len()
 }
 
 fn variable(bytes: &mut Vec<u8>, value: &[u8]) -> Result<(), EncodingError> {
@@ -449,6 +480,29 @@ mod tests {
         ] {
             assert_vector(fixture(&act, summary).unwrap());
         }
+        let local = "local";
+        let s3 = "s3 endpoint=https%3A%2F%2Fs3.example.com region=us-east-1 bucket=cairn \
+                  prefix=%00 pathStyle=true slot=s3.cairn project=%00";
+        assert_vector(
+            fixture(
+                &OperatorAct::StorageBackendSet {
+                    from: local,
+                    to: s3,
+                },
+                &format!("Change where this installation stores its data: {local} -> {s3}"),
+            )
+            .unwrap(),
+        );
+        let from =
+            "enabled=true interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240";
+        let to = "enabled=false interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240";
+        assert_vector(
+            fixture(
+                &OperatorAct::StorageBackupReduce { from, to },
+                &format!("Reduce backup recovery depth: {from} -> {to}"),
+            )
+            .unwrap(),
+        );
         assert!(vectors.next().is_none(), "extra published vector");
     }
 

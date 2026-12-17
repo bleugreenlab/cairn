@@ -878,6 +878,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // performs by hand on the desktop. The record of who could reach every
     // stored secret, so kept.
     keep("secret_store_escrow_events", IDENTITY),
+    // One row per desktop save of storage settings: who changed where the
+    // installation's data lives, or reduced its backups, and how verified.
+    keep("storage_settings_events", IDENTITY),
     // One row per security key the operator enrolls by hand. Revoked keys are
     // tombstones kept so old acceptances that name them stay explicable.
     keep("security_keys", IDENTITY),

@@ -78,6 +78,12 @@ pub struct DbState {
     /// The install's thread-bucket blob store ([`install_bucket_store`]),
     /// unset when its storage settings could not be used.
     bucket_store: std::sync::OnceLock<Arc<crate::buckets::BucketBlobStore>>,
+    /// The storage settings this process booted with ([`Self::with_booted_storage`]):
+    /// the backend the archive and the bucket store were installed over, which
+    /// a saved change replaces only at the next start.
+    booted_storage: Box<Result<StorageSettings, String>>,
+    /// Whether this process spawned the archive drain into the S3 bucket.
+    archive_drain_spawned: std::sync::atomic::AtomicBool,
 }
 
 use crate::archival::remote::RemoteArchive;
@@ -101,12 +107,13 @@ use cairn_storage::backend::BlobBackend;
 pub async fn install_private_archive(
     local: &Arc<LocalDb>,
     config_dir: &Path,
+    storage: &Result<StorageSettings, String>,
 ) -> Option<Arc<RemoteArchive>> {
     let signed = Arc::new(std::sync::Mutex::new(None));
     let archive = install_archive_with(
         local,
         config_dir,
-        cairn_config::storage::load_storage_settings(config_dir),
+        storage.clone(),
         |settings: StorageSettings| {
             let local = local.clone();
             let signed = signed.clone();
@@ -143,8 +150,9 @@ pub async fn install_private_archive(
 pub async fn install_bucket_store(
     local: &Arc<LocalDb>,
     config_dir: &Path,
+    storage: &Result<StorageSettings, String>,
 ) -> Option<Arc<crate::buckets::BucketBlobStore>> {
-    crate::buckets::install_store(local, config_dir)
+    crate::buckets::install_store(local, config_dir, storage)
         .await
         .map(Arc::new)
 }
@@ -372,7 +380,31 @@ impl DbState {
             navigation_health: Arc::new(Mutex::new(NavigationHealth::default())),
             remote_archive: None,
             bucket_store: std::sync::OnceLock::new(),
+            booted_storage: Box::new(Ok(StorageSettings::default())),
+            archive_drain_spawned: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// This state with the storage settings the boot installed from.
+    pub fn with_booted_storage(mut self, storage: Result<StorageSettings, String>) -> Self {
+        self.booted_storage = Box::new(storage);
+        self
+    }
+
+    /// The storage settings this process booted with. Its backend is the one
+    /// in force until a restart; `Err` when they could not be used then.
+    pub fn booted_storage(&self) -> &Result<StorageSettings, String> {
+        &self.booted_storage
+    }
+
+    pub fn mark_archive_drain_spawned(&self) {
+        self.archive_drain_spawned
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn archive_drain_spawned(&self) -> bool {
+        self.archive_drain_spawned
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// This state with the bucket store [`install_bucket_store`] returned.
@@ -806,7 +838,7 @@ mod tests {
         let root = home.path().join("archive");
         {
             let db = storeless_private_db(home.path()).await;
-            install_private_archive(&db, home.path()).await;
+            install_private_archive(&db, home.path(), &Ok(StorageSettings::default())).await;
             assert!(db.content_store().is_some());
             assert!(root
                 .join(crate::storage::content_store::ARCHIVE_MARKER)
@@ -815,7 +847,7 @@ mod tests {
         std::fs::rename(&root, home.path().join("moved-away")).unwrap();
 
         let db = storeless_private_db(home.path()).await;
-        install_private_archive(&db, home.path()).await;
+        install_private_archive(&db, home.path(), &Ok(StorageSettings::default())).await;
         let store = db.content_store().unwrap();
         let error = store
             .get(&crate::storage::content_store::content_hash(b"x"))
@@ -829,7 +861,7 @@ mod tests {
 
         std::fs::rename(home.path().join("moved-away"), &root).unwrap();
         let db = storeless_private_db(home.path()).await;
-        install_private_archive(&db, home.path()).await;
+        install_private_archive(&db, home.path(), &Ok(StorageSettings::default())).await;
         assert!(db
             .content_store()
             .unwrap()

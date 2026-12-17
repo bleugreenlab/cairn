@@ -219,6 +219,7 @@ const CREDENTIAL: &[&str] = &[
     "security_key_proofs",
     "security_keys",
     "served_api_clients",
+    "storage_settings_events",
     "subscription_periods",
     "thread_db_grants",
     "upstream_contribution_acts",

@@ -188,15 +188,19 @@ impl BucketBlobStore {
 /// The bucket store `config_dir`'s storage settings configure: local unless
 /// `storage.backend` is S3. `None` (logged) when the settings cannot be used;
 /// the bucket service then refuses every call naming why.
-pub(crate) async fn install(local: &Arc<LocalDb>, config_dir: &Path) -> Option<BucketBlobStore> {
-    let settings = match cairn_config::storage::load_storage_settings(config_dir) {
+pub(crate) async fn install(
+    local: &Arc<LocalDb>,
+    config_dir: &Path,
+    storage: &Result<StorageSettings, String>,
+) -> Option<BucketBlobStore> {
+    let settings = match storage {
         Ok(settings) => settings,
         Err(error) => {
             log::error!("buckets: storage settings unusable ({error}); bucket storage is off");
             return None;
         }
     };
-    match open(local, config_dir, &settings).await {
+    match open(local, config_dir, settings).await {
         Ok(store) => Some(store),
         Err(error) => {
             log::error!("buckets: {error}; bucket storage is off");

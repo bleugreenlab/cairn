@@ -3851,6 +3851,7 @@ impl Orchestrator {
                     archive.description(),
                     MIGRATE_FIRST_PASS_DELAY.as_secs(),
                 );
+                self.db.mark_archive_drain_spawned();
                 let db = self.db.local.clone();
                 cairn_common::task::spawn(async move {
                     tokio::time::sleep(MIGRATE_FIRST_PASS_DELAY).await;

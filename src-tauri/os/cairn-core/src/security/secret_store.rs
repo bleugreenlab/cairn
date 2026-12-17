@@ -45,6 +45,27 @@ pub fn backend() -> Option<Arc<dyn SecretBackend>> {
         .map(|store| store.clone() as Arc<dyn SecretBackend>)
 }
 
+/// Why this process's store cannot answer reads now, or `None` when it can.
+/// An opened store can still be starting, locked or without its key.
+pub(crate) fn unavailable() -> Option<String> {
+    match STORE.get() {
+        None => Some("The secret store has not been opened in this process yet.".to_string()),
+        Some(store) => unavailable_in(store),
+    }
+}
+
+fn unavailable_in(store: &SealedFileStore) -> Option<String> {
+    match store.state() {
+        StoreState::Ready => None,
+        StoreState::Starting => Some("The secret store is still reading its key.".to_string()),
+        StoreState::KeyLost => {
+            Some("The secret store's key is lost; restore it or reset the store.".to_string())
+        }
+        #[allow(unreachable_patterns)]
+        _ => Some("The secret store's key cannot be read now.".to_string()),
+    }
+}
+
 /// The opened store itself, for the operator's escrow and restore acts.
 pub(crate) fn sealed() -> Result<Arc<SealedFileStore>, String> {
     STORE
@@ -279,6 +300,35 @@ mod tests {
         let store = SealedFileStore::open(home, custody, DEFAULT_DEADLINE);
         assert_eq!(store.state(), StoreState::KeyLost);
         store
+    }
+
+    /// An opened store without its key answers the storage slot list as
+    /// unavailable even when no slot rows exist, and as ready once it has
+    /// its key again.
+    #[tokio::test]
+    async fn an_opened_store_without_its_key_is_unavailable_for_the_slot_list() {
+        use crate::object_storage::{eligible_backend_slots_in, EligibleSlots};
+        let home = tempfile::tempdir().unwrap();
+        let store = lost_key_store(home.path());
+        let db = Arc::new(
+            crate::storage::LocalDb::open_migrated_for_test(home.path().join("slots.db"))
+                .await
+                .unwrap(),
+        );
+        let listed = eligible_backend_slots_in(&db, None, unavailable_in(&store))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&listed, EligibleSlots::Unavailable(reason) if reason.contains("key is lost")),
+            "{listed:?}"
+        );
+        reset_after_key_loss(&store).unwrap();
+        assert_eq!(
+            eligible_backend_slots_in(&db, None, unavailable_in(&store))
+                .await
+                .unwrap(),
+            EligibleSlots::Ready(Vec::new())
+        );
     }
 
     #[test]

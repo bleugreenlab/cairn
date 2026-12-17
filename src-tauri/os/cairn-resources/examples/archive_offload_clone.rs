@@ -190,7 +190,8 @@ async fn open(path: &str, archive: Option<&str>) -> Res<(std::sync::Arc<LocalDb>
         // The boot install, so the clone sees the app's archive semantics:
         // created only where the database has never had one.
         let settings_home = archive_settings_home(archive)?;
-        cairn_core::internal::db::install_private_archive(&db, &settings_home).await;
+        let storage = cairn_config::storage::load_storage_settings(&settings_home);
+        cairn_core::internal::db::install_private_archive(&db, &settings_home, &storage).await;
     }
     Ok((db, started.elapsed().as_secs_f64()))
 }

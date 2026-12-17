@@ -79,7 +79,7 @@ pub struct BackupSummary {
 pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
     let db = orch.db.local.clone();
     let allowed = orch.backups.allowed();
-    let settings = cairn_config::storage::load_storage_settings(&orch.config_dir);
+    let settings = super::in_force(orch);
     let active = settings
         .as_ref()
         .is_ok_and(|settings| settings.backup_active());

@@ -635,6 +635,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "skill_prompt_sharing_state",
             "skyline_vibe_mutations",
             "storage_census",
+            "storage_settings_events",
             "subscription_periods",
             "task_parks",
             "task_stops",

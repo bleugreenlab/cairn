@@ -75,6 +75,7 @@ pub use cairn_config::files::*;
 pub use cairn_config::library;
 pub use cairn_config::project_source;
 pub use cairn_config::served_api;
+pub use cairn_config::storage;
 
 use cairn_config::library::LibraryRoots;
 use std::path::{Path, PathBuf};

@@ -386,6 +386,16 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
         IMMUTABLE,
     ),
     trigger(
+        "storage_settings_events_settle_once",
+        "storage_settings_events",
+        ROW_CHECK,
+    ),
+    trigger(
+        "storage_settings_events_no_delete",
+        "storage_settings_events",
+        IMMUTABLE,
+    ),
+    trigger(
         "account_credential_events_no_update",
         "account_credential_events",
         IMMUTABLE,

@@ -41,6 +41,49 @@ async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
     (builder.build(), root)
 }
 
+/// Backups run over the backend this process booted with: a backend saved
+/// since applies at the next start, while the saved backup section applies at
+/// once.
+#[tokio::test]
+async fn backups_use_the_booted_backend_and_the_saved_backup_section() {
+    use cairn_config::storage::{BackupSettings, StorageBackendSettings};
+    let root = tempfile::tempdir().unwrap().keep();
+    let local = LocalDb::open_migrated_for_test(root.join("cairn.db"))
+        .await
+        .unwrap();
+    let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
+    let db = Arc::new(
+        DbState::new(Arc::new(local), search).with_booted_storage(Ok(StorageSettings::default())),
+    );
+    let orch = Orchestrator::builder(
+        db,
+        Arc::new(TestServicesBuilder::new().build()),
+        root.clone(),
+        crate::surface_testing::surface_ports(),
+    )
+    .build();
+    let mut saved = settings();
+    saved.backup = Some(BackupSettings {
+        min_free_bytes: 0,
+        ..BackupSettings::default()
+    });
+    cairn_config::storage::set_storage_settings(&root, Some(&saved)).unwrap();
+    let settings = in_force(&orch).unwrap();
+    assert_eq!(settings.backend, StorageBackendSettings::Local);
+    assert_eq!(settings.backup, saved.backup);
+    let (_cancel, cancelled) = watch::channel(false);
+    let cause = StorageCause::orchestrator("device-1");
+    assert!(
+        JobContext::configured(&orch, cancelled, StorageUsePurpose::BackupPass, cause)
+            .await
+            .unwrap()
+            .is_none(),
+        "the booted local backend runs no backups"
+    );
+    let summary = summary(&orch).await.unwrap();
+    assert!(summary.reason.is_some());
+}
+
 fn settings() -> StorageSettings {
     serde_json::from_value(serde_json::json!({"backend": {
         "kind": "s3", "endpoint": "http://127.0.0.1:9", "region": "region",
