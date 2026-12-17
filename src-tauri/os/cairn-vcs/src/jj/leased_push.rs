@@ -2163,6 +2163,95 @@ pub fn push_release_tag(
     }
 }
 
+pub fn read_release_tag(
+    jj: &JjEnv,
+    store: &Path,
+    tag: &str,
+    commit: &str,
+) -> Result<Vec<u8>, String> {
+    let repo = backing_checkout(store)?;
+    let full = format!("refs/tags/{tag}");
+    let url = run_git(
+        jj,
+        &repo,
+        &["remote", "get-url", "--push", "origin"],
+        "git remote get-url --push origin",
+    )?;
+    let listing = origin_tag_listing(jj, &repo, &url, &full)?;
+    let origin = listing
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find_map(|(oid, name)| (name == full).then_some(oid))
+        .ok_or_else(|| format!("origin does not hold {full}"))?;
+    let probe = jj.command_output(
+        cairn_platform::env::git()
+            .args(["show-ref", "--exists", &full])
+            .current_dir(&repo),
+        JJ_DEFAULT_TIMEOUT,
+        "git show-ref (release tag)",
+    )?;
+    match probe.status.code() {
+        Some(0) => {}
+        Some(2) => {
+            let output = jj.command_output(
+                cairn_platform::env::git()
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .args(["fetch", "--no-tags", &url, &format!("+{full}:{full}")])
+                    .current_dir(&repo),
+                JJ_NETWORK_TIMEOUT,
+                "git fetch (release tag)",
+            )?;
+            if !output.status.success() {
+                return Err(format!(
+                    "fetching {full} from origin: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "could not probe {full}: {}",
+                String::from_utf8_lossy(&probe.stderr).trim()
+            ))
+        }
+    }
+    let oid = run_git(
+        jj,
+        &repo,
+        &["rev-parse", "--verify", &full],
+        "resolve release tag",
+    )?;
+    if run_git(jj, &repo, &["cat-file", "-t", &oid], "release tag type")? != "tag" {
+        return Err(format!("{full} is not an annotated tag"));
+    }
+    let peeled = run_git(
+        jj,
+        &repo,
+        &["rev-parse", "--verify", &format!("{oid}^{{}}")],
+        "peel release tag",
+    )?;
+    if peeled != commit {
+        return Err(format!("{full} names {peeled}, not {commit}"));
+    }
+    if oid != origin {
+        return Err(format!("local {full} is {oid}, but origin holds {origin}"));
+    }
+    let object = jj.command_output(
+        cairn_platform::env::git()
+            .args(["cat-file", "tag", &oid])
+            .current_dir(&repo),
+        JJ_DEFAULT_TIMEOUT,
+        "git cat-file (release tag)",
+    )?;
+    if !object.status.success() {
+        return Err(format!(
+            "could not read {full}: {}",
+            String::from_utf8_lossy(&object.stderr).trim()
+        ));
+    }
+    Ok(object.stdout)
+}
+
 /// The commit origin's `full` tag ref names, peeled through an annotated tag.
 fn origin_tag_commit(
     jj: &JjEnv,
@@ -2170,6 +2259,13 @@ fn origin_tag_commit(
     url: &str,
     full: &str,
 ) -> Result<Option<String>, String> {
+    Ok(peeled_tag_commit(
+        &origin_tag_listing(jj, repo, url, full)?,
+        full,
+    ))
+}
+
+fn origin_tag_listing(jj: &JjEnv, repo: &Path, url: &str, full: &str) -> Result<String, String> {
     let output = jj.command_output(
         cairn_platform::env::git()
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -2184,10 +2280,7 @@ fn origin_tag_commit(
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(peeled_tag_commit(
-        &String::from_utf8_lossy(&output.stdout),
-        full,
-    ))
+    String::from_utf8(output.stdout).map_err(|error| format!("invalid origin tag listing: {error}"))
 }
 
 /// From `ls-remote` lines for `full` and `full^{}`: the peeled commit of an
@@ -2871,6 +2964,84 @@ mod tests {
             landing,
             tree,
         })
+    }
+
+    #[test]
+    fn release_tag_handoff_preserves_origin_object_on_push_and_retry() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let Some(fx) = landing_fixture() else { return };
+        let repo = backing_checkout(&fx.store).unwrap();
+        let tag = "v1.2.3";
+        let full = "refs/tags/v1.2.3";
+        let commit = &fx.landing;
+        let push = || {
+            push_release_tag(
+                &fx.jj,
+                &fx.store,
+                tag,
+                commit,
+                "Cairn test\n\nRelease notes",
+            )
+        };
+        let read = || read_release_tag(&fx.jj, &fx.store, tag, commit);
+        assert_eq!(push().unwrap(), ReleaseTag::Pushed);
+        let origin_oid = git_stdout(fx.origin.path(), &["rev-parse", full]);
+        let bytes = read().unwrap();
+
+        git(&repo, &["update-ref", "-d", full]);
+        assert_eq!(push().unwrap(), ReleaseTag::AlreadyThere);
+        assert_eq!(read().unwrap(), bytes);
+        assert_eq!(git_stdout(&repo, &["rev-parse", full]), origin_oid);
+
+        let mut replay = cairn_platform::env::git()
+            .args(["mktag"])
+            .current_dir(&repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        replay.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let replay = replay.wait_with_output().unwrap();
+        assert!(replay.status.success());
+        let oid = String::from_utf8(replay.stdout).unwrap();
+        assert_eq!(oid.trim(), origin_oid);
+        assert_eq!(
+            git_stdout(&repo, &["rev-parse", &format!("{}^{{}}", oid.trim())]),
+            *commit
+        );
+
+        git(&repo, &["update-ref", full, commit]);
+        assert!(read().unwrap_err().contains("not an annotated tag"));
+        for target in [&fx.target_old, commit] {
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "tag",
+                    "-fa",
+                    tag,
+                    "-m",
+                    "Different annotation",
+                    target,
+                ],
+            );
+            let local_oid = git_stdout(&repo, &["rev-parse", full]);
+            let error = read().unwrap_err();
+            assert!(
+                error.contains(if target == commit {
+                    "but origin holds"
+                } else {
+                    "names"
+                }),
+                "{error}"
+            );
+            assert_eq!(git_stdout(&repo, &["rev-parse", full]), local_oid);
+        }
     }
 
     /// Create an empty child of `parent` in the store without moving anything,

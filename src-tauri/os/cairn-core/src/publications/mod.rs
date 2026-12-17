@@ -3385,11 +3385,14 @@ mod tests {
                     &self,
                     _tag: String,
                     _commit: String,
-                ) -> futures_util::future::BoxFuture<'_, Result<ReleaseTag, String>>
+                    _for_mirror: bool,
+                ) -> futures_util::future::BoxFuture<'_, Result<(ReleaseTag, Vec<u8>), String>>
                 {
                     self.tags.fetch_add(1, Ordering::SeqCst);
                     let tag = self.tag.clone();
-                    Box::pin(async move { tag })
+                    Box::pin(async move {
+                        tag.map(|outcome| (outcome, b"annotated tag fixture\n".to_vec()))
+                    })
                 }
 
                 fn notify(
@@ -3896,6 +3899,27 @@ mod tests {
                 assert!(at("publish all mirror") > at("publish x86_64-unknown-linux-gnu build"));
                 assert!(at("publish all combine") > at("publish all mirror"));
                 assert_eq!(names.last().unwrap(), "publish all verify");
+                let mirror = &placed[at("publish all mirror")];
+                let mirror_env = "CAIRN_RELEASE_TAG_B64";
+                assert_eq!(
+                    mirror
+                        .env
+                        .iter()
+                        .find(|(key, _)| key == mirror_env)
+                        .unwrap()
+                        .1,
+                    "YW5ub3RhdGVkIHRhZyBmaXh0dXJlCg==",
+                );
+                assert!(placed
+                    .iter()
+                    .filter(|leg| leg.name != mirror.name)
+                    .all(|leg| leg.env.iter().all(|(key, _)| key != mirror_env)));
+                let (prefix, script) = mirror
+                    .command
+                    .split_once("\nbun scripts/desktop-release-leg.ts mirror ")
+                    .unwrap();
+                assert!(prefix.contains("git update-ref 'refs/tags/v1.2.3'"));
+                assert!(script.contains(&format!("--commit {}", "c".repeat(40))));
                 let combine = placed
                     .iter()
                     .find(|placed| placed.name == "publish all combine")
@@ -4035,7 +4059,10 @@ mod tests {
                 ));
                 let (summary, legs) =
                     release(&h, &publication, &effects, Duration::from_secs(60)).await;
-                assert!(summary.contains("the tag was not pushed"), "{summary}");
+                assert!(
+                    summary.contains("the release tag was not ready for mirroring"),
+                    "{summary}"
+                );
                 assert_eq!(row(&legs, "all", "tag").state, "failed");
                 assert_eq!(names(&h), ["publish all plan"]);
                 assert!(legs
