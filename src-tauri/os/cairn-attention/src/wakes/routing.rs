@@ -117,13 +117,6 @@ pub fn route_condition_event(
     route_wake_sync(runtime, event)
 }
 
-/// Route one external wake.
-///
-/// A targeted delivery names its subscriber, and that subscriber's own best
-/// matching subscription governs it. A broadcast reaches everyone the one
-/// recipient resolver finds for the event's source, merged by stable
-/// recipient, so a node reached by several rows (or by a row and a derived
-/// edge) hears the event once at the loudest level any reason reaches it at.
 pub async fn route_wake(
     runtime: &AttentionRuntime,
     event: WakeEvent,
@@ -210,23 +203,15 @@ async fn route_targeted(
             Some(MUTE_PIERCED),
             WakeRouteAction::Delivered,
         ),
-        // An event whose producer declared it rides along is still told to a
-        // muted recipient, passively: it lands with the next run rather than
-        // waking this one.
         WakeSubscriptionState::Muted if event.muted == MutedDelivery::RideAlong => {
             (DeliveryUrgency::Passive, None, WakeRouteAction::Suppressed)
         }
-        // Mute is downgrade-at-creation for pushes (CAIRN-1900). A
-        // non-interrupt wake to a muted subscription on these live non-push
-        // callers has no ride-along channel, so it is dropped.
         WakeSubscriptionState::Muted | WakeSubscriptionState::Unsubscribed => {
             return Ok(WakeRouteAction::Dropped)
         }
     };
     let message = match &event.delivery {
         WakeDelivery::Targeted { message, .. } => format_message_with_prefix(prefix, message),
-        // Active message-like wakes are carried by the durable message or
-        // side-channel row that created the wake; nothing to resume here.
         WakeDelivery::MessageDigest { .. } | WakeDelivery::Broadcast { .. } => {
             consume_one_shots(runtime, one_shot.as_slice()).await?;
             return Ok(action);
@@ -255,16 +240,12 @@ async fn route_targeted(
             return Ok(WakeRouteAction::Dropped);
         }
     }
-    // A one-shot subscription (terminal exit) is consumed the first time a
-    // matching wake routes to it, so it can never fire twice.
     consume_one_shots(runtime, one_shot.as_slice()).await?;
     Ok(action)
 }
 
 const MUTE_PIERCED: &str = "[Interrupt wake pierced mute] ";
 
-/// Route an operator-request settlement only to watches assigned to this
-/// exact fact. An error leaves the outbox edge owed.
 pub async fn route_request_settlement(
     runtime: &AttentionRuntime,
     event: &WakeEvent,
@@ -346,10 +327,6 @@ async fn route_broadcast_to(
     request_settlement: bool,
 ) -> Result<WakeRouteAction, String> {
     let one_shots = one_shot_ids(runtime, candidate).await?;
-    // How loudly: a candidate reached only through muted rows hears an
-    // interrupt (marked), a ride-along event passively, and nothing else; any
-    // other reason delivers at the event's own urgency, or passively when the
-    // loudest reason is passive (a base camp line).
     let (urgency, prefix, action) = if candidate.only_muted() {
         if event.urgency == DeliveryUrgency::Interrupt {
             (
@@ -367,8 +344,8 @@ async fn route_broadcast_to(
     } else {
         (event.urgency, None, WakeRouteAction::Delivered)
     };
-    // Inspect the receipt before screening a settlement recipient. Once the
-    // wake was durable, a later refusal must not prevent spending the watch.
+    // WHY: inspect the receipt before screening: once the wake is durable, a
+    // refused recipient must not stop the watch being spent.
     let settlement_receipt = if request_settlement {
         let fact_key = event.fact_key.as_deref().expect("validated settlement key");
         let receipt = broadcast_receipt(runtime, fact_key, candidate).await?;
@@ -483,8 +460,6 @@ async fn route_broadcast_to(
     }
 }
 
-/// Inspect or mint the receipt owed to one stable recipient of a keyed
-/// broadcast. A retry of a bound receipt re-settles its same message.
 async fn broadcast_receipt(
     runtime: &AttentionRuntime,
     fact_key: &str,
@@ -520,8 +495,8 @@ async fn broadcast_receipt(
     })
 }
 
-/// Some hosts acknowledge the message commit before confirming a receipt in
-/// a separate database. Do not spend the watch if that second write failed.
+// WHY: a host may commit the message before the receipt, in another database;
+// the watch is not spent if that second write failed.
 async fn require_delivered_receipt(
     runtime: &AttentionRuntime,
     receipt: super::store::Receipt,
@@ -545,8 +520,6 @@ async fn require_delivered_receipt(
     }
 }
 
-/// Unlike a live broadcast, a durable outbox must distinguish "not yet"
-/// (including a failed read) from a permanently unavailable recipient.
 async fn request_settlement_job(
     runtime: &AttentionRuntime,
     recipient: &StableRecipient,
@@ -580,8 +553,6 @@ async fn request_settlement_job(
     job.map_err(str::to_owned)
 }
 
-/// The job a broadcast to `recipient` lands on: a thread's newest session, or
-/// the job itself. A thread with no session is not woken by a broadcast.
 async fn broadcast_job(
     runtime: &AttentionRuntime,
     recipient: &StableRecipient,
@@ -604,7 +575,6 @@ async fn broadcast_job(
     }
 }
 
-/// The one-shot subscription rows `candidate` was reached through.
 async fn one_shot_ids(
     runtime: &AttentionRuntime,
     candidate: &Candidate,
@@ -637,18 +607,8 @@ async fn one_shot_ids(
         .map_err(|error| error.to_string())
 }
 
-/// The screens every wake recipient passes, in order, as the action a failed
-/// screen takes; `None` when `job_id` is deliverable.
-///
-/// A closed thread's session is not a deliverable recipient, and closure
-/// consumes nothing: a one-shot subscription held by a thread closed mid-wait
-/// survives to fire on reopen. A superseded execution's node is not one
-/// either (CAIRN-4665), and that spends `one_shots`: it never becomes
-/// canonical again except by explicit operator transfer. A merged, closed or
-/// done issue's jobs take no more work and the issue is never reopened
-/// (tenet 1465), so that spends them too. These two are the facts the schema's
-/// `wake_subscriptions_one_shots_end_with_*` triggers end one-shots on; this
-/// is the same rule applied to a row the triggers have not reached.
+// WHY: the fence and resolved-issue spends mirror the schema's
+// `wake_subscriptions_one_shots_end_with_*` triggers; change them together.
 async fn recipient_screen(
     runtime: &AttentionRuntime,
     job_id: &str,
@@ -661,9 +621,9 @@ async fn recipient_screen(
         consume_one_shots(runtime, one_shots).await?;
         return Ok(Some(WakeRouteAction::Dropped));
     }
-    match recipient_issue_is_resolved(runtime, job_id).await {
-        Some(false) => Ok(None),
-        Some(true) => {
+    match recipient_issue_resolution(runtime, job_id).await {
+        IssueResolution::Open => Ok(None),
+        IssueResolution::Resolved => {
             log::info!(
                 "dropping wake: recipient {} is on a resolved issue",
                 &job_id[..job_id.len().min(8)]
@@ -671,16 +631,16 @@ async fn recipient_screen(
             consume_one_shots(runtime, one_shots).await?;
             Ok(Some(WakeRouteAction::Dropped))
         }
-        // Unread: dropped, but only a resolution that was actually read
-        // spends a one-shot, so a transient fault never ends a watch.
-        None => Ok(Some(WakeRouteAction::Dropped)),
+        IssueResolution::Unread => Ok(Some(WakeRouteAction::Dropped)),
     }
 }
 
-/// Whether the job belongs to a superseded execution.
-///
-/// Fails CLOSED on a read error, like every other canonical-fence site: not
-/// delivering a wake is recoverable, waking a fenced agent is the incident.
+enum IssueResolution {
+    Open,
+    Resolved,
+    Unread,
+}
+
 async fn recipient_is_fenced(runtime: &AttentionRuntime, job_id: &str) -> bool {
     let Ok(db) = runtime.host.database_for_job(job_id).await else {
         return false;
@@ -707,14 +667,7 @@ async fn recipient_is_fenced(runtime: &AttentionRuntime, job_id: &str) -> bool {
     }
 }
 
-/// Whether the job belongs to a merged, closed or done issue; `None` when that
-/// could not be read.
-///
-/// The caller fails CLOSED on `None`, like the fence: not delivering a wake is
-/// recoverable, while waking work on a resolved issue is what relaunched merged
-/// builders. It is kept apart from a read `true` because only a resolution
-/// actually observed may spend a one-shot subscription.
-async fn recipient_issue_is_resolved(runtime: &AttentionRuntime, job_id: &str) -> Option<bool> {
+async fn recipient_issue_resolution(runtime: &AttentionRuntime, job_id: &str) -> IssueResolution {
     let db = match runtime.host.database_for_job(job_id).await {
         Ok(db) => db,
         Err(error) => {
@@ -722,7 +675,7 @@ async fn recipient_issue_is_resolved(runtime: &AttentionRuntime, job_id: &str) -
                 "resolved-issue screen: could not route wake recipient {}; dropping the wake: {error}",
                 &job_id[..job_id.len().min(8)]
             );
-            return None;
+            return IssueResolution::Unread;
         }
     };
     let host = runtime.host.clone();
@@ -735,14 +688,15 @@ async fn recipient_issue_is_resolved(runtime: &AttentionRuntime, job_id: &str) -
         })
         .await;
     match resolved {
-        Ok(resolved) => Some(resolved),
+        Ok(true) => IssueResolution::Resolved,
+        Ok(false) => IssueResolution::Open,
         Err(error) => {
             log::warn!(
                 "resolved-issue screen: could not read the issue of wake recipient {}; dropping \
                  the wake rather than waking work on a resolved issue: {error}",
                 &job_id[..job_id.len().min(8)]
             );
-            None
+            IssueResolution::Unread
         }
     }
 }
@@ -775,8 +729,6 @@ async fn consume_one_shots(runtime: &AttentionRuntime, ids: &[String]) -> Result
     Ok(())
 }
 
-/// The operator message a user-sourced wake carries, which its delivery
-/// reactivates the recipient's goal for.
 fn wake_cause(source: &WakeSource) -> cairn_domain::WakeCause {
     use cairn_domain::WakeCause;
     match source {

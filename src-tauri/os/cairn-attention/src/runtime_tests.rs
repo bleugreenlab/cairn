@@ -1,4 +1,3 @@
-//! Host-boundary witnesses against the real migrated schemas.
 use crate::{push, runtime::*, storage::*, wakes::*};
 use cairn_db::turso::params;
 use cairn_domain::{DeliveryUrgency, Message};
@@ -17,8 +16,6 @@ impl RecipientHost for Host {
         thread_id: &'a str,
     ) -> BoxFuture<'a, DbResult<String>> {
         Box::pin(async move {
-            // A real write through the supplied connection witnesses that host work
-            // rolls back with attention's transaction, not an independent commit.
             conn.execute(
                 "INSERT INTO session_attempts(thread_id) VALUES(?1)",
                 params![thread_id],
@@ -266,8 +263,6 @@ async fn request_settlement_replay_spends_only_durably_delivered_assigned_watche
         muted: MutedDelivery::Drop,
         fact_key: Some(KEY.into()),
     };
-    // The mock accepts the message but has not committed the receipt. This
-    // simulates a failure between delivery and acknowledgement.
     assert!(route_request_settlement(&runtime, &event).await.is_err());
     assert_eq!(*host.delivered.lock().unwrap(), ["active"]);
     assert_eq!(
@@ -317,7 +312,6 @@ async fn request_settlement_replay_spends_only_durably_delivered_assigned_watche
     })
     .await
     .unwrap();
-    // The durable delivery won, but the watch was not yet consumed.
     assert_eq!(
         route_request_settlement(&runtime, &event).await.unwrap(),
         WakeRouteAction::Delivered
@@ -407,8 +401,6 @@ async fn failed_push_insert_rolls_back_host_session_work_message_and_schedule_cu
     let schedule = create_wake_schedule(&host.db, "thread", 300_000, "check later", "agent")
         .await
         .unwrap();
-    // Remove the destination table to force failure after the host write and
-    // message insert, without mocking the DB or relying on trigger support.
     host.db
         .exclusive(|conn| {
             Box::pin(async move {

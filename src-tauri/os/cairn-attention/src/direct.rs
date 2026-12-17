@@ -5,19 +5,13 @@ use cairn_db::lineage::home_uri_for_job_conn as node_uri_for_job_conn;
 use cairn_db::turso::{params, Value};
 use cairn_domain::{DeliveryUrgency, MessageRecipient, Wake};
 
-/// One addressee of a direct message being written.
 #[derive(Debug, Clone)]
 pub struct NewRecipient {
-    /// The addressed session, node or task job: the durable addressee.
     pub job_id: String,
-    /// The job's latest run at send, kept as provenance only.
     pub run_id_at_send: Option<String>,
-    /// What this recipient's own mute made of the sender's urgency.
     pub wake: Option<Wake>,
 }
 
-/// A direct message being written: one `messages` row and one
-/// `message_recipients` row per addressee, in position order.
 #[derive(Debug, Clone)]
 pub struct NewDirect {
     pub cause: cairn_domain::WakeCause,
@@ -28,13 +22,9 @@ pub struct NewDirect {
     pub urgency: Option<DeliveryUrgency>,
     pub created_at: i64,
     pub recipients: Vec<NewRecipient>,
-    /// Set when an enrolled outside agent sends it.
     pub sender_client: Option<ClientStamp>,
 }
 
-/// What a message from an enrolled outside agent stores beside its sender
-/// name: the frozen appearance (JSON of an `AppearanceSnapshot`) and the
-/// client's name at send, for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientStamp {
     pub appearance_json: String,
@@ -42,8 +32,6 @@ pub struct ClientStamp {
 }
 
 impl NewDirect {
-    /// A system-sent direct to one recipient, at `now`. The recipient is its
-    /// job; `recipient_run_id` is provenance, absent for a job with no run yet.
     #[allow(clippy::too_many_arguments)]
     pub fn system_to_one(
         id: &str,
@@ -74,22 +62,13 @@ impl NewDirect {
     }
 }
 
-/// What [`insert_direct_message_conn`] does when a message already has the id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnExisting {
-    /// The insert fails, as a plain `INSERT` on a taken key does.
     Fail,
-    /// Nothing is written and the existing row stands.
     Ignore,
-    /// Nothing is written, and it is an error unless the existing message has
-    /// the same sender, content, urgency and recipients.
     Verify,
 }
 
-/// The one writer of direct messages: the `messages` row and its recipient
-/// rows, inside the caller's transaction. Returns whether the message was newly
-/// written; recipients are written only with a new message, so a re-driven
-/// write never doubles them.
 pub async fn insert_direct_message_conn(
     conn: &cairn_db::storage::TrackedConnection,
     direct: &NewDirect,
@@ -156,9 +135,6 @@ pub async fn insert_direct_message_conn(
     Ok(true)
 }
 
-/// Write a reply to served-API client `client_id`: the `messages` row and one
-/// recipient row naming the client instead of a job. It has no wake, because
-/// a client has no session; it reads or watches its inbox.
 pub async fn insert_client_reply_conn(
     conn: &cairn_db::storage::TrackedConnection,
     direct: &NewDirect,
@@ -232,10 +208,6 @@ async fn verify_existing_direct(
     }
 }
 
-/// The recipients of each message, in position order, with each recipient's
-/// address derived from its job through the canonical home-URI resolver. A
-/// message with no recipient rows (every channel message) is absent from the
-/// map.
 pub async fn load_recipients_conn(
     conn: &cairn_db::storage::TrackedConnection,
     message_ids: &[&str],
@@ -257,8 +229,6 @@ pub async fn load_recipients_conn(
             ));
         }
         drop(rows);
-        // A page's few recipient rows are ordered here: an `ORDER BY` across
-        // a bound id list costs the statement a sorter.
         chunk_rows.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         for (message_id, _, job_id, run_id, wake, client_id) in chunk_rows {
             let address = match (job_id.as_deref(), client_id.as_deref()) {
@@ -270,7 +240,6 @@ pub async fn load_recipients_conn(
                         address
                     }
                 },
-                // A reply to an enrolled outside agent names the client.
                 (None, Some(client)) => Some(crate::message_render::client_uri(client)),
                 (None, None) => None,
             };
@@ -288,7 +257,6 @@ pub async fn load_recipients_conn(
     Ok(by_message)
 }
 
-/// The recipient rows of `n` messages, each seeked by its primary key.
 fn recipients_sql(n: usize) -> String {
     format!(
         "SELECT message_id, position, recipient_job_id, recipient_run_id, wake,
@@ -310,10 +278,6 @@ pub fn direct_wake_for_urgency(urgency: DeliveryUrgency) -> crate::push::Wake {
     }
 }
 
-/// Insert a system direct message and its `direct:{message_id}` attention push in
-/// one caller-owned transaction. This is the canonical durable shape for direct
-/// delivery: the message row stores the frozen body, and the push row is what the
-/// idle/event drain sees and stamps.
 pub async fn insert_system_direct_push_conn(
     conn: &cairn_db::storage::TrackedConnection,
     recipient_job_id: &str,
@@ -353,13 +317,6 @@ pub async fn insert_system_direct_push_with_key_conn(
     .await
 }
 
-/// Queue a deterministic direct for a job, even before it has its first run.
-/// The run is provenance; the push and message are addressed to the job.
-///
-/// Writes idempotently inside the caller's transaction: the `messages` row
-/// under `message_id` and its `direct:` push, each only if absent. A
-/// settlement re-driven after a crash, or after a partial commit in another
-/// database, writes nothing twice. Returns the push id and its wake.
 #[allow(clippy::too_many_arguments)]
 pub async fn settle_direct_for_job_conn(
     conn: &cairn_db::storage::TrackedConnection,
@@ -426,9 +383,6 @@ pub async fn settle_direct_for_job_conn(
     Ok((push_id, wake))
 }
 
-/// [`insert_system_direct_push_with_key_conn`] sent under a named system
-/// reporter (`main cadence`) rather than `system`, so the recipient's
-/// transcript says who reported it.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_reporter_direct_push_conn(
     conn: &cairn_db::storage::TrackedConnection,
@@ -453,9 +407,6 @@ pub async fn insert_reporter_direct_push_conn(
     .await
 }
 
-/// [`insert_system_direct_push_with_key_conn`] with a caller-chosen message id,
-/// for a caller whose message row is its own durable delivery record: the push
-/// can be dismissed (deleted) while pending, the message row is not.
 pub async fn insert_system_direct_push_with_message_id_conn(
     conn: &cairn_db::storage::TrackedConnection,
     recipient_job_id: &str,
@@ -511,9 +462,6 @@ async fn insert_sent_direct_push_conn(
     )
     .await?;
 
-    // A stable key coalesces superseded pushes, content_ref remains the recipient
-    // home their card links to, and fingerprint names the newest frozen message.
-    // Post-comment pushes use the same changing-referent convention.
     let content_ref = node_uri_for_job_conn(conn, recipient_job_id)
         .await?
         .unwrap_or_else(|| recipient_job_id.to_string());
@@ -568,8 +516,6 @@ async fn insert_sent_direct_push_conn(
 mod tests {
     use super::*;
 
-    /// Loading a page's recipients is one bound id list seeking the
-    /// `message_recipients` primary key, with no sorter.
     #[tokio::test(flavor = "current_thread")]
     async fn recipients_load_through_the_primary_key() {
         let db = cairn_db::storage::migrated_test_db("message-recipients-plan.db").await;

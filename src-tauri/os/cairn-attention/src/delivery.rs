@@ -1,25 +1,3 @@
-//! Attention delivery engine (push-queue model, docs/attention-redesign.md).
-//!
-//! Creates and renders attention pushes. Two responsibilities:
-//!
-//! 1. **Create pushes.** [`create_resolved_push`] turns a terminal `Resolved`
-//!    fact into a `resolved:{issue}` push to the issue's watchers. Terminal child
-//!    resolution rouses its parent coordinator; mutes downgrade that push to a
-//!    passive digest entry.
-//!    [`create_catchup_push`] creates the passive `catchup:{child-job}` push at
-//!    the user→child message moment, resolved at delivery against the parent's
-//!    read cursor. Question and permission pushes are created at their own emit
-//!    sites (where the producing node is known) through
-//!    [`push_to_issue_watchers`].
-//! 2. **Render pushes at resume time.** [`render_pushes_resolved`] gives every
-//!    drained push a compact reference-first summary. Cheap, targeted database
-//!    details are retained for direct messages, catch-up digests and the
-//!    child's own chat line, review titles and summaries, terminal resolutions,
-//!    check verdicts, and posts — the referents whose point is lost when only
-//!    their address arrives. Each detail is a few indexed statements bounded by
-//!    what it shows, and any miss degrades to the bare pointer rather than an
-//!    error; full resources are read by the agent only when needed.
-
 use cairn_db::turso::params;
 
 use super::push::{Boundary, Wake};
@@ -27,21 +5,6 @@ use crate::events::{AttentionEvent, AttentionFact};
 use crate::runtime::{AttentionRuntime, ContentRequest};
 use crate::storage::{run_db_blocking, LocalDb, RowExt};
 
-/// Create the normalized `resolved:{issue}` push at a terminal-resolution emit.
-///
-/// The single creator of the resolved push, fed by every
-/// `AttentionFact::Resolved` emit (the recompute terminal sweep, the work-turn
-/// idle edge, the PR webhook, and `wake_for_issue`) through the
-/// `emit_attention_event` funnel. Non-`Resolved` facts are ignored — question
-/// and permission pushes are created at their own emit sites where the producing
-/// node is known. Failed resolution wakes subscribed idle watchers; every terminal
-/// resolution wakes the resolved child's parent coordinator. Other successful
-/// resolution subscriptions remain passive. Supersede-by-key
-/// collapses repeat undelivered emits, while a status/generation fingerprint
-/// prevents the same terminal resolution from re-firing after delivery. The
-/// resolved child issue's own jobs are excluded so a child never receives its own
-/// notification. Returns how many fresh pushes it created, or why it created
-/// none, which a caller that owes the announcement keeps owed.
 pub fn create_resolved_push(
     runtime: &AttentionRuntime,
     event: &AttentionEvent,
@@ -71,8 +34,6 @@ pub(crate) async fn create_resolved_push_async(
     };
     let fingerprint = format!("status:{final_status}:{identity}");
     let key = format!("resolved:{}", event.issue_uri);
-    // A failed resolution wakes every watcher; any other wakes only the
-    // coordinator and rides along for the rest.
     let watcher_level = if final_status == crate::models::IssueStatus::Failed {
         Wake::Wake
     } else {
@@ -82,8 +43,6 @@ pub(crate) async fn create_resolved_push_async(
     audience.source = Some(crate::wakes::SourceRef::issue(&event.issue_uri));
     audience.exclude.subject_issue_jobs = true;
     let push = AudiencePush {
-        // The resolution's own identity (instant and generation): reopening
-        // and resolving again is a new fact, a replay of this one is not.
         fact_key: format!("{key}#{fingerprint}"),
         content: PushContent::Fixed(event.issue_uri.clone()),
         boundary: Boundary::Event,
@@ -99,8 +58,6 @@ pub(crate) async fn create_resolved_push_async(
     let deliveries = push_to_audience(runtime.host.clone(), &db, &audience, &push).await?;
     let mut created = 0;
     for delivery in &deliveries {
-        // Chapter bookkeeping is idempotent and also runs on replay: a crash
-        // after push commit but before this mark is repaired by the next boot.
         runtime
             .host
             .mark_thread_chapter(
@@ -130,13 +87,9 @@ pub(crate) async fn create_resolved_push_async(
     Ok(created)
 }
 
-/// What one push carries to each recipient it reaches.
 #[derive(Clone, Debug)]
 pub enum PushContent {
-    /// The same referent for everyone.
     Fixed(String),
-    /// A catch-up window over `child_uri`'s chat, from each recipient's own
-    /// read cursor for `child_job_id`, or one turn of lead-in before `tail`.
     Catchup {
         child_uri: String,
         child_job_id: String,
@@ -144,14 +97,10 @@ pub enum PushContent {
     },
 }
 
-/// A condition the push re-checks inside its own transaction, so a stale
-/// caller can never authorize it.
 #[derive(Clone, Debug)]
 pub enum PushGuard {
     None,
-    /// A review: only while its issue is unresolved.
     UnresolvedIssue(String),
-    /// A resolution notice: only while the issue still holds this resolution.
     Resolution {
         issue_id: String,
         status: String,
@@ -160,38 +109,24 @@ pub enum PushGuard {
     },
 }
 
-/// One issue-sourced push owed to everyone the resolver finds.
 #[derive(Clone, Debug)]
 pub struct AudiencePush {
-    /// The receipt key. It must tell a genuine recurrence from a retry: an
-    /// ask id, a fingerprint naming the reviewed head or the episode, a
-    /// resolution identity, a catch-up occurrence.
     pub fact_key: String,
     pub content: PushContent,
     pub boundary: Boundary,
-    /// The push key, which supersedes an undelivered push of the same key.
     pub key: String,
     pub fingerprint: Option<String>,
     pub guard: PushGuard,
 }
 
-/// One recipient a push reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushDelivery {
     pub recipient: crate::wakes::StableRecipient,
-    /// The session job (or job) that holds the push.
     pub job_id: String,
     pub wake: Wake,
-    /// `false` when the receipt was already delivered (a retry or a replay):
-    /// nothing new was pushed and nobody should be woken for it.
     pub fresh: bool,
 }
 
-/// Push `push` to every recipient `audience` resolves to, writing each
-/// recipient's receipt in the same transaction as its push: for a push,
-/// receipt creation is the delivery. A receipt already consumed is never
-/// pushed again; a closed or fenced recipient's receipt is `dropped`.
-/// Callers nudge the fresh deliveries that wake.
 pub async fn push_to_audience(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     db: &LocalDb,
@@ -297,8 +232,8 @@ async fn push_to_audience_conn(
             recipient: candidate.recipient,
             job_id,
             wake: receipt.level,
-            // An identical fingerprint already pushed (before receipts existed)
-            // is the same fact: settled, but not pushed or woken again.
+            // WHY: a push without a receipt row still settles its fact by
+            // fingerprint, so an identical one is not pushed again.
             fresh: pushed.is_some(),
         });
     }
@@ -320,8 +255,6 @@ async fn push_guard_holds_conn(
             fingerprint,
             fallback_instant,
         } => {
-            // Reopening and replay serialize with insertion, including
-            // delivered history. A stale event cannot push or mark a chapter.
             let mut rows = conn
                 .query(
                     "SELECT status,
@@ -378,9 +311,6 @@ async fn push_content_ref_conn(
     }
 }
 
-/// Recover failed resolutions committed before their attention emit. Existing
-/// pending delivery owns resuming recipients; this only reconstructs missing
-/// pushes through the normal creator and its current watcher/mute policy.
 pub async fn rearm_failed_resolutions(
     runtime: &AttentionRuntime,
     db: &LocalDb,
@@ -434,40 +364,6 @@ pub async fn rearm_failed_resolutions(
     Ok(created)
 }
 
-/// Which resolution a resolved push announces — the identity its fingerprint is
-/// keyed to, as `{instant}:{generation}`.
-///
-/// This has to be a property of the RESOLUTION, not of the issue row. The
-/// fingerprint used `issues.updated_at`, which is a mutation clock: any write
-/// touching the issue minted a fresh fingerprint for an unchanged fact, so the
-/// at-most-once guard never matched and a settled resolution could be pushed
-/// again (CAIRN-4756).
-///
-/// Both halves are load-bearing, for opposite failure modes.
-///
-/// The **instant** (`merged_at` / `closed_at` / `completed_at`) is written once
-/// by the resolving transition and cleared on explicit or implicit reopen, so it
-/// is unmoved by any number of recomputes. That is what stops the replay.
-///
-/// The **generation** is what makes a genuine re-resolution distinguishable. The
-/// instants are whole seconds, so an issue merged, reopened, and merged again
-/// inside one second would otherwise present two real resolutions under one key,
-/// and the second would be deduplicated into silence — the mirror of the replay
-/// bug, and equally a lie about what happened. Explicit `unresolve` increments
-/// the counter; the canonical issue projection also increments it when retry
-/// facts reopen failed work, without double-counting explicit reopen.
-///
-/// A missing instant falls back to the event's own timestamp: weaker
-/// deduplication, but it never suppresses a resolution that has not been
-/// announced.
-///
-/// The two columns are read as ONE row, because together they are a single
-/// identity. Read in separate statements, an `unresolve`/re-resolve landing
-/// between them yields a torn pair — the old instant beside the new generation —
-/// naming a resolution that never existed. A later emit for the genuine
-/// resolution then reads a different key and announces it a second time, which
-/// is the replay this whole change exists to remove, reintroduced through the
-/// back door.
 async fn resolution_key(
     db: &LocalDb,
     issue_id: &str,
@@ -481,6 +377,8 @@ async fn resolution_key(
         IssueStatus::Done => "done_at",
         _ => "completed_at",
     };
+    // WHY: one statement, because split reads can pair an old instant with a
+    // new generation, a torn identity.
     db.query_opt(
         format!("SELECT {column}, resolution_generation FROM issues WHERE id = ?1"),
         params![issue_id.to_string()],
@@ -495,14 +393,6 @@ async fn resolution_key(
     .map_err(|error| error.to_string())
 }
 
-/// Push an ask (a question or a permission) to everyone the resolver finds
-/// for `issue_uri`, excluding the producing node, which is self-suspended on
-/// its own ask. The ask's own URI is its fact key: one ask is one fact.
-///
-/// Returns the jobs a fresh push should rouse, so a `wake`/`interrupt` caller
-/// can wake each through `delivery::nudge_job_for_urgency` (CAIRN-1889). A
-/// recipient that muted this source holds a `Passive` ride-along row and is
-/// not handed back (CAIRN-1900).
 #[expect(
     clippy::too_many_arguments,
     reason = "watcher routing and push delivery fields are independent parts of this boundary"
@@ -537,31 +427,12 @@ pub async fn push_to_issue_watchers(
         .collect())
 }
 
-/// Create the passive `catchup:{child-job}` push for the watching parent at the
-/// user→child message moment (CAIRN-1894). Single trigger, definite recipient
-/// (the watching parent), definite source (the addressed child node or sub-task's
-/// chat).
-///
-/// The cursor is keyed by the child JOB id whose `{node|task}/chat` this renders,
-/// so it counts exactly the transcript the parent is shown (one job's runs)
-/// rather than the whole issue's sibling jobs and sub-task runs. The window's
-/// `content_ref` is `{child_uri}/chat?offset={start}` with no end bound:
-/// [`render_push_resolved`] reads it AT DELIVERY, so the rendered window spans
-/// from `start` through whatever that job has accrued by the time the parent next
-/// runs — turns in that gap are included for free, with no turn-end bump. `start`
-/// is the parent's read cursor when it has looked before, else one turn of
-/// lead-in. Because the cursor only advances on delivery, a second message before
-/// delivery reuses the same start. Passive: it never wakes the idle parent; it
-/// rides along on the parent's next run.
 pub async fn create_catchup_push(
     db: &LocalDb,
     parent_job_id: &str,
     child_uri: &str,
 ) -> Result<(), String> {
     let Some(child_job_id) = job_id_for_child_uri(db, child_uri).await else {
-        // The URI did not resolve to an agent job (a stale or not-yet-persisted
-        // node/task, or a non-node/task URI); skip rather than mis-scope the
-        // cursor.
         log::warn!("catch-up push: no job for {child_uri}");
         return Ok(());
     };
@@ -588,23 +459,6 @@ pub async fn create_catchup_push(
     Ok(())
 }
 
-/// Create the passive catch-up push for everyone the resolver finds for the
-/// issue the addressed node belongs to (CAIRN-3342), for a message the
-/// **operator** sent that node: the composer's queued text, an answer to a
-/// question, or a direct message with no sending run. Agent-to-agent traffic
-/// inside a child never comes through here; [`create_catchup_push`] is the
-/// per-recipient primitive underneath it.
-///
-/// The recipient set is derived, never materialized: the resolver finds the
-/// issue's current coordinator on every call, plus explicit subscriptions and
-/// the issue's camp. A new coordinator execution therefore inherits its
-/// children's operator traffic with no hand-off step, and a superseded one
-/// stops receiving it.
-///
-/// `occurrence` names the operator message, so each message is its own fact
-/// while a retry of one is not. Jobs on the addressed node's own issue are
-/// excluded, so a node never receives catch-up for its own chat. Catch-up is
-/// always passive: a muted watcher's ride-along is what a mute would leave it.
 pub async fn create_catchup_pushes_for_watchers(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     db: &LocalDb,
@@ -621,9 +475,6 @@ pub async fn create_catchup_pushes_for_watchers(
         return Ok(0);
     };
     let Some(child_job_id) = job_id_for_child_uri(db, child_uri).await else {
-        // The URI did not resolve to an agent job (a stale or not-yet-persisted
-        // node/task, or a non-node/task URI); skip rather than mis-scope the
-        // cursor.
         log::warn!("catch-up push: no job for {child_uri}");
         return Ok(0);
     };
@@ -656,9 +507,6 @@ pub async fn create_catchup_pushes_for_watchers(
         .count())
 }
 
-/// The node/task URI of `job_id`, then [`create_catchup_pushes_for_watchers`] on
-/// it. The entry point for callers holding a job rather than a URI — the desktop
-/// composer, whose text reaches a job id and never an addressed URI.
 pub async fn create_catchup_pushes_for_job(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     db: &LocalDb,
@@ -674,12 +522,6 @@ pub async fn create_catchup_pushes_for_job(
     create_catchup_pushes_for_watchers(host, db, &child_uri, occurrence).await
 }
 
-/// Resolve the agent job whose `{node|task}/chat` a catch-up push renders, from
-/// the addressed child URI — the same job the chat resource resolves. A node URI
-/// maps to its top-level job (issue + execution seq + node `uri_segment`); a task
-/// URI maps to the addressed sub-task job (the task `uri_segment` under that node
-/// job), so a user message directed at a sub-task still scopes catch-up to the
-/// task's own chat. `None` for any other URI or an unresolved node/task.
 async fn job_id_for_child_uri(db: &LocalDb, child_uri: &str) -> Option<String> {
     let (project, number, exec_seq, node_id, task_name) = match cairn_uri::parse_uri(child_uri)? {
         cairn_uri::CairnResource::Node {
@@ -718,10 +560,6 @@ async fn job_id_for_child_uri(db: &LocalDb, child_uri: &str) -> Option<String> {
     .flatten()
 }
 
-/// The agent job a node or task address names: the top-level node job (issue +
-/// execution seq + node `uri_segment`), or, given a `task_name`, the sub-task job
-/// with that `uri_segment` under it. `None` when either does not resolve. The one
-/// resolver behind every node/task URI attention reads through.
 async fn job_id_for_node_coordinates(
     conn: &cairn_db::storage::TrackedConnection,
     project: &str,
@@ -762,9 +600,6 @@ async fn job_id_for_node_coordinates(
     }
 }
 
-/// Distinct turns recorded across one job's runs — the job-scoped chat tail that
-/// `{node}/chat` renders. Catch-up's window start when the parent has no prior
-/// read cursor.
 async fn count_job_chat_turns(db: &LocalDb, job_id: &str) -> i64 {
     let job_id = job_id.to_string();
     let archive = db.has_evicted_history();
@@ -776,55 +611,9 @@ async fn count_job_chat_turns(db: &LocalDb, job_id: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// How many operator messages a catch-up digest names, and how much of each.
 pub const CATCHUP_DIGEST_MESSAGES: usize = 5;
 pub const CATCHUP_DIGEST_CHARS: usize = 240;
 
-/// The operator messages a watcher has not caught up on for `child_job_id`, as a
-/// bounded digest line per message (CAIRN-3342).
-///
-/// This exists because the reference alone cannot carry the fact reliably. A
-/// busy child's unread chat window can run to dozens of turns, while the newest
-/// operator message is the load-bearing reason for the notification. The digest
-/// carries that bounded fact inline and the URI supplies context on demand.
-///
-/// The one source is `queued_messages`, because it is the one durable record
-/// whose `operator` rows record text a human typed at this job: the composer's
-/// queued follow-up, and the idle-child send that goes straight into a resume
-/// (recorded delivered on arrival). Question answers share the queue's delivery
-/// timing, not its authorship, and are excluded regardless of their answerer.
-/// The child's own transcript cannot serve here. A `user` event is a *role*, not an author — the job's launch prompt, a delegated
-/// artifact payload delivered to a review node, and every machinery resume land
-/// in the same slot as the operator's typed `^`, distinguishable only by reading
-/// their content. Scanning that role told coordinators "the operator sent" over
-/// issue bodies they had written themselves (CAIRN-3390), which is both noise a
-/// long-lived thread pays for forever and a false claim about who spoke. What
-/// cannot be established as operator-authored is therefore left out rather than
-/// guessed at; the canonical chat-window URI still supplies that context on
-/// demand.
-///
-/// A row is named while it is still **pending** — the node has not read it, so it
-/// stays live information for as long as that holds — or when it was sent at or
-/// after the recipient's read cursor `updated_at`, which is stamped in the same
-/// transaction that delivered its last catch-up. Reading the queue rather than
-/// waiting for the transcript also tells the coordinator sooner: text typed at a
-/// busy child sits in the queue until the child reaches a tool boundary or turn
-/// end, which can be a whole builder turn later, and a coordinator running inside
-/// that gap would otherwise render an empty digest, retire the push, and advance
-/// its cursor past the child's tail with nothing left to re-fire.
-///
-/// With no cursor yet (a first catch-up), the newest [`CATCHUP_DIGEST_MESSAGES`]
-/// stand in. Rows are read at delivery, so an edited or deleted queued message
-/// reports its current state rather than a stale copy.
-///
-/// A delivered message the operator later replaced is reported as its current
-/// revision: the queued row an installed replacement superseded is left out and
-/// the replacement's own ledger source stands in its place. The digest is
-/// automatic context, so it follows active history, never the audit record.
-///
-/// What the digest may *claim* about those rows is decided by
-/// [`DigestAudience`]: a watcher is told what the operator said to a child it
-/// watches, and only a job reading its own queue is told it was addressed.
 pub async fn catchup_operator_digest(
     db: &LocalDb,
     recipient: &str,
@@ -848,10 +637,6 @@ pub async fn catchup_operator_digest(
     )
 }
 
-/// Job `?1`'s current operator messages sent at or after `?2` (or still
-/// pending), newest `?3`. A queued row is the source of a delivery id, so an
-/// installed replacement targeting that id supersedes it; a replacement's own
-/// delivery is current until a later installed replacement targets it.
 const OPERATOR_MESSAGES_SINCE_SQL: &str = "SELECT created_at, content, delivered_at FROM (
          SELECT q.created_at, q.content, q.delivered_at FROM queued_messages q
           WHERE q.job_id = ?1 AND q.kind = 'operator'
@@ -873,8 +658,6 @@ const OPERATOR_MESSAGES_SINCE_SQL: &str = "SELECT created_at, content, delivered
       ORDER BY created_at DESC
       LIMIT ?3";
 
-/// The operator messages recorded against `job_id` that the reader has not
-/// caught up on: still pending, or sent at or after `anchor`.
 async fn operator_messages_since(
     db: &LocalDb,
     job_id: &str,
@@ -908,8 +691,6 @@ async fn operator_messages_since(
     .ok()
 }
 
-/// Resolve who the operator addressed from the durable recipient job and the job
-/// the message rows name — never from the text they will be rendered into.
 async fn digest_audience(db: &LocalDb, recipient: &str, message_job_id: &str) -> DigestAudience {
     if recipient == message_job_id {
         return DigestAudience::ThisNode;
@@ -922,39 +703,11 @@ async fn digest_audience(db: &LocalDb, recipient: &str, message_job_id: &str) ->
     }
 }
 
-/// Whose messages a digest reports (CAIRN-4608).
-///
-/// The distinction is the digest's whole point. A watcher's catch-up is a
-/// *passive observation* that the operator spoke to a child it watches; a
-/// resumed node's own queue is text addressed to that node. Rendered under one
-/// wording the two collapse — and after a compaction the prompt they land in is
-/// the authoritative context a rebuilt session reads, so the collapse invites a
-/// parent to answer messages it never received while hiding that the operator
-/// was steering the child by hand. Attribution therefore comes from the durable
-/// recipient job and the message rows' own job, resolved in
-/// [`digest_audience`].
 enum DigestAudience {
-    /// The message rows belong to the job being resumed: the operator typed at
-    /// this node.
-    ///
-    /// No creator addresses a node's own chat today —
-    /// [`create_catchup_pushes_for_watchers`] excludes jobs on the addressed
-    /// node's own issue, and the operator's text to a resumed job reaches it as
-    /// its own prompt section through the queue claim rather than through a
-    /// digest. This arm is therefore a guard, not a second shipped path: it
-    /// keeps the wording a function of resolved provenance instead of a function
-    /// of that exclusion holding forever.
     ThisNode,
-    /// The message rows belong to a job this recipient merely watches. `uri` is
-    /// that child's home address when it resolves; the push header carries the
-    /// address either way.
     WatchedChild { uri: Option<String> },
 }
 
-/// Operator messages together with the provenance that decides how they may be
-/// worded. Rendering goes through this one representation, so an ordinary wake
-/// and the seed a rebuilt session composes from that wake's transcript cannot
-/// disagree about who was addressed.
 struct OperatorDigest {
     audience: DigestAudience,
     messages: Vec<OperatorMessage>,
@@ -998,42 +751,30 @@ impl OperatorDigest {
     }
 }
 
-/// One operator message bound for a node.
 struct OperatorMessage {
     timestamp: i64,
     content: String,
-    /// `false` while the text is still a pending `queued_messages` row the
-    /// addressed node has not claimed — sent by the operator, not yet seen by
-    /// that node.
     read_by_node: bool,
 }
 
-/// Collapse a message to one line of at most [`CATCHUP_DIGEST_CHARS`], plus an
-/// ellipsis when it was cut.
-///
-/// A cut lands where the reader can stop: after the last sentence end inside the
-/// bound, else at the last word break, provided either keeps at least half the
-/// bound; only a single unbroken run is cut mid-token.
 pub fn one_line_excerpt(content: &str) -> String {
     let flattened = content.split_whitespace().collect::<Vec<_>>().join(" ");
     if flattened.chars().count() <= CATCHUP_DIGEST_CHARS {
         return flattened;
     }
-    // One character past the bound, so a sentence or word that ends exactly at
-    // the bound is still seen to end there.
-    let probe: String = flattened.chars().take(CATCHUP_DIGEST_CHARS + 1).collect();
+    let one_past_bound: String = flattened.chars().take(CATCHUP_DIGEST_CHARS + 1).collect();
     let byte_at = |chars: usize| {
-        probe
+        one_past_bound
             .char_indices()
             .nth(chars)
-            .map_or(probe.len(), |(index, _)| index)
+            .map_or(one_past_bound.len(), |(index, _)| index)
     };
     let bound = byte_at(CATCHUP_DIGEST_CHARS);
     let floor = byte_at(CATCHUP_DIGEST_CHARS / 2);
     let sentence = [". ", "! ", "? "]
         .iter()
         .filter_map(|end| {
-            probe
+            one_past_bound
                 .rmatch_indices(end)
                 .map(|(index, _)| index + 1)
                 .find(|cut| *cut <= bound)
@@ -1041,32 +782,20 @@ pub fn one_line_excerpt(content: &str) -> String {
         .max()
         .filter(|cut| *cut >= floor);
     let word = || {
-        probe
+        one_past_bound
             .rmatch_indices(' ')
             .map(|(index, _)| index)
             .find(|cut| *cut <= bound)
             .filter(|cut| *cut >= floor)
     };
     let cut = sentence.or_else(word).unwrap_or(bound);
-    format!("{}…", probe[..cut].trim_end())
+    format!("{}…", one_past_bound[..cut].trim_end())
 }
 
-/// How many of a catch-up window's newest turns the chat line searches for
-/// assistant text before settling for the turn count alone.
 const CATCHUP_SCAN_TURNS: i64 = 8;
 
-/// Prose candidates one turn offers the chat line, newest first. A candidate is
-/// passed over only when it is a sub-agent's reply or an archived row that
-/// decodes empty, so a handful is plenty.
 const CATCHUP_TURN_CANDIDATES: i64 = 4;
 
-/// A job's newest `?2` turns the chat renders, newest first, each with whether
-/// it is archived: the same turns [`count_job_chat_turns`] counts, so the window
-/// walked is the window counted. `idx_turns_job_id` holds a job's turns in
-/// insertion order, so this walks the index backwards with no sort over the
-/// job's history.
-///
-/// [`count_job_chat_turns`]: super::push::count_job_chat_turns
 pub(crate) fn window_turns_sql(archive: bool) -> String {
     format!(
         "SELECT id, run_id, created_at, {archived} FROM turns WHERE {window}
@@ -1076,9 +805,6 @@ pub(crate) fn window_turns_sql(archive: bool) -> String {
     )
 }
 
-/// One turn's newest top-level-assistant prose candidates as keys: run `?1`,
-/// from the turn's start `?2`, turn `?3`, at most `?4`. Through the prose index
-/// this is a range of index entries that never opens a row.
 pub(crate) fn prose_candidates_sql(index: &str) -> String {
     use cairn_db::storage::events::columns::PROSE_SHAPE;
     format!(
@@ -1089,16 +815,6 @@ pub(crate) fn prose_candidates_sql(index: &str) -> String {
     )
 }
 
-/// One line naming what a child's own chat has accrued since the reader's
-/// catch-up cursor: the node, the number of new turns, and the opening of the
-/// newest assistant text among them, then the window's address.
-///
-/// The window starts at the `offset` the push's `content_ref` carries, which is
-/// the reader's cursor (or one lead-in turn on a first catch-up), so the count
-/// and the address always describe the same turns. Only assistant prose is
-/// quoted: a `user` event is a role, not an author, and quoting it would echo a
-/// launch prompt back as news (CAIRN-3408). `None` when the window is empty or
-/// anything fails to read, so the caller keeps the pointer.
 async fn catchup_chat_line(db: &LocalDb, content_ref: &str, child_job_id: &str) -> Option<String> {
     use cairn_uri::CairnResource;
     let (address, query) = content_ref.split_once('?')?;
@@ -1147,13 +863,8 @@ async fn catchup_chat_line(db: &LocalDb, content_ref: &str, child_job_id: &str) 
     })
 }
 
-/// One place a catch-up window's prose may be, newest first.
 enum ProseCandidate {
-    /// A stored hot row, for [`reconstruct_events`] to decode.
-    ///
-    /// [`reconstruct_events`]: cairn_db::storage::events::reconstruct_events
     Stored(Box<crate::models::Event>),
-    /// A turn whose events are in its history pack.
     Archived {
         turn_id: String,
         run_id: Option<String>,
@@ -1161,24 +872,12 @@ enum ProseCandidate {
     },
 }
 
-/// The newest top-level assistant prose in a job's newest `scan` turns, newest
-/// first: stored rows, and archived turns to read through the history seam.
-///
-/// Every step is bounded by the window, never by the job's history. The turns
-/// come off `idx_turns_job_id` newest first, which needs no sort because that
-/// index holds a job's turns in insertion order. Each hot turn's candidates are
-/// a range of the prose index from the turn's own start, read as keys alone. A
-/// row's body is read only for a candidate. The walk stops at the first plain
-/// (`full`) row, which the index predicate guarantees holds text; archived rows
-/// and archived turns met before it are kept for [`window_prose`] to settle.
 async fn newest_assistant_prose(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
     scan: i64,
     archive: bool,
 ) -> crate::storage::DbResult<Vec<ProseCandidate>> {
-    // Prose an operator's replacement abandoned is audit history, never news:
-    // only turns of runs launched since the newest replacement are quoted.
     let current_run_sql = format!(
         "SELECT 1 FROM runs r WHERE r.id = ?1 AND {}",
         cairn_db::storage::message_replacements::run_after_installed_replacements_sql(
@@ -1216,7 +915,6 @@ async fn newest_assistant_prose(
                     continue;
                 }
             }
-            // A run-less turn has no launch to order against a replacement.
             None if replaced => continue,
             None => {}
         }
@@ -1233,19 +931,13 @@ async fn newest_assistant_prose(
     Ok(found)
 }
 
-/// One turn as a prose walk reads it.
 struct WindowTurn {
     turn_id: String,
     run_id: Option<String>,
-    /// When the turn started: its first event is no earlier.
     started: i64,
     archived: bool,
 }
 
-/// Push `turn`'s top-level assistant prose candidates onto `found`, newest
-/// first, through `candidates_sql` ([`prose_candidates_sql`]). True once a
-/// plain (`full`) row is pushed: the index predicate guarantees it holds text,
-/// so nothing older needs reading.
 async fn turn_prose_candidates(
     conn: &cairn_db::storage::TrackedConnection,
     turn: WindowTurn,
@@ -1267,8 +959,6 @@ async fn turn_prose_candidates(
         });
         return Ok(false);
     }
-    // A run-less turn holds only a session boundary: one of the window's
-    // turns, but never assistant prose.
     let Some(run_id) = run_id else {
         return Ok(false);
     };
@@ -1288,8 +978,8 @@ async fn turn_prose_candidates(
         keys.push((row.i64(1)?, row.i64(2)?, row.text(0)?));
     }
     drop(rows);
-    // The index breaks a same-second tie by id, a UUID; the chat breaks it by
-    // insertion order.
+    // WHY: the prose SQL ties same-second rows by UUID event id while the chat
+    // orders them by rowid, so the walk re-sorts.
     keys.sort_by_key(|(created_at, rowid, _)| std::cmp::Reverse((*created_at, *rowid)));
     let row_sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
     for (_, _, id) in keys {
@@ -1310,10 +1000,6 @@ async fn turn_prose_candidates(
     Ok(false)
 }
 
-/// What turn `turn_id`'s agent last said: its newest top-level assistant
-/// prose as one line ([`one_line_excerpt`]), decoded through the same path the
-/// catch-up line reads, archived turns included. `None` when the turn said
-/// nothing or could not be read.
 pub async fn turn_closing_line(db: &LocalDb, turn_id: &str) -> Option<String> {
     let archive = db.has_evicted_history();
     let owned = turn_id.to_string();
@@ -1350,10 +1036,6 @@ pub async fn turn_closing_line(db: &LocalDb, turn_id: &str) -> Option<String> {
         .map(|text| one_line_excerpt(&text))
 }
 
-/// The first assistant text among `candidates`, in their newest-first order.
-/// Stored rows are decoded in batches; an archived turn is read from its pack.
-/// A pack that cannot be read (an offline archive) costs only that turn's
-/// excerpt, and says so in the log: the line still names its turns.
 async fn window_prose(db: &LocalDb, candidates: Vec<ProseCandidate>) -> Option<String> {
     use cairn_db::storage::events::history::{HistoryReader, HistoryRow};
     async fn stored(db: &LocalDb, events: Vec<crate::models::Event>) -> Option<String> {
@@ -1393,10 +1075,6 @@ async fn window_prose(db: &LocalDb, candidates: Vec<ProseCandidate>) -> Option<S
     stored(db, pending).await
 }
 
-/// An archived turn's newest top-level assistant text, chosen as the hot walk
-/// chooses: from the turn's start, newest by `(created_at, rowid)`. A run's
-/// assistant events are read from its pack once per window and shared by its
-/// turns; a run-less turn is read on its own.
 async fn archived_turn_prose(
     reader: &mut cairn_db::storage::events::history::HistoryReader<'_>,
     runs: &mut std::collections::HashMap<
@@ -1436,10 +1114,8 @@ async fn archived_turn_prose(
     Ok(rows.iter().find_map(|row| assistant_text(&row.event.data)))
 }
 
-/// The index a turn's prose candidates are read through. `idx_events_home_prose`
-/// belongs to the private lineage, and `INDEXED BY` a missing index is an error
-/// rather than a hint, so a team database reads the turn's own events instead:
-/// still bounded by the turn, at the cost of opening its rows.
+// WHY: `idx_events_home_prose` exists only in the private lineage, and
+// `INDEXED BY` a missing index is an error rather than a hint.
 async fn prose_walk_index(
     conn: &cairn_db::storage::TrackedConnection,
 ) -> crate::storage::DbResult<&'static str> {
@@ -1456,23 +1132,12 @@ async fn prose_walk_index(
     })
 }
 
-/// The model's text in a stored assistant event: the canonical
-/// `{"eventType":"assistant","content":"…"}` shape. Tool calls and thinking
-/// blocks carry no `content` string and yield nothing.
 fn assistant_text(data: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(data).ok()?;
     let content = value.get("content")?.as_str()?;
     (!content.trim().is_empty()).then(|| content.to_string())
 }
 
-/// What a review push asks the reader to look at: the artifact's preview from
-/// the references resolver, which reads its own `title` and its `summary` (or,
-/// lacking one, the body's first prose line) as bounded lines and never more of
-/// the body, then the address. The resolver reads a
-/// node's generic `.../artifact` alias as its PR, not as "the newest artifact of
-/// any name", which could be a later working document such as a `plan`
-/// (CAIRN-1953). `None` for an address that is not a node or task artifact, or
-/// whose artifact does not resolve, parse, or carry a title.
 async fn review_artifact_line(runtime: &AttentionRuntime, content_ref: &str) -> Option<String> {
     use cairn_common::references::ReferenceEntry;
     use cairn_uri::CairnResource;
@@ -1491,9 +1156,6 @@ async fn review_artifact_line(runtime: &AttentionRuntime, content_ref: &str) -> 
     else {
         return None;
     };
-    // A gated artifact's status is its review line, resolved now rather than
-    // when the push was created, so a wake that arrives after the version was
-    // deferred or confirmed says it was already handled.
     let status = status
         .map(|status| format!("{status}\n"))
         .unwrap_or_default();
@@ -1503,8 +1165,6 @@ async fn review_artifact_line(runtime: &AttentionRuntime, content_ref: &str) -> 
     ))
 }
 
-/// The exact head a review push announces, when its fingerprint names a PR
-/// submission (`submission:{id}`): `Submitted <sha> (generation N).`
 async fn submitted_head_line(
     runtime: &AttentionRuntime,
     push: &crate::push::Push,
@@ -1535,9 +1195,6 @@ async fn submitted_head_line(
     ))
 }
 
-/// A direct message as its recipient reads it: the header, the content and the
-/// reply hint, then the references block for the URIs the content cites, so
-/// the sender never has to paste what a cited URI holds.
 async fn direct_message_body(
     runtime: &AttentionRuntime,
     msg: &cairn_domain::Message,
@@ -1553,7 +1210,6 @@ async fn direct_message_body(
     (body, range)
 }
 
-/// A persisted own failure, rather than a descendant's inherited failed projection.
 #[derive(Debug, Clone)]
 pub struct FailureEvidence {
     pub job_id: Option<String>,
@@ -1561,8 +1217,6 @@ pub struct FailureEvidence {
     pub reason: String,
 }
 
-/// Read the latest work attempt only. An older failed attempt must not stand in for a successful retry. Synthetic rejection turns
-/// have no run id, so their detail lives on the job's latest run.
 pub async fn job_failure_reason_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1585,8 +1239,8 @@ pub async fn job_failure_reason_conn(
         return Ok(None);
     };
     let state = row.opt_text(0)?;
-    // The workflow projection has already evaluated the output contract. Do not
-    // rederive it here: Blocked missing-output work remains nonterminal and silent.
+    // WHY: the workflow projection already applies the output contract; a
+    // rederivation here would surface Blocked missing-output work it keeps silent.
     if state.as_deref() == Some("complete") && row.text(4)? == "failed" && row.opt_i64(5)?.is_some()
     {
         return Ok(Some(
@@ -1606,8 +1260,6 @@ pub async fn job_failure_reason_conn(
     Ok(Some(one_line_excerpt(&reason)))
 }
 
-/// Find the actual failed producer in the latest canonical execution. Descendants
-/// settled by impossibility have no failed work turn or crashed run of their own.
 pub async fn issue_failure_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -1636,8 +1288,8 @@ pub async fn issue_failure_conn(
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        // Inherited branches point parent_job_id at an upstream recipe job too.
-        // Snapshot membership, not that pointer, identifies DAG producers.
+        // WHY: inherited branches also set parent_job_id, so producers are
+        // identified by snapshot membership.
         let node_id = row.opt_text(5)?;
         let snapshot = row.opt_text(6)?;
         let in_recipe = node_id.is_some()
@@ -1788,18 +1440,6 @@ async fn resolved_issue_confirmation(
     .flatten()
 }
 
-/// The frozen message a push carries, for every reader that needs it: the
-/// agent's prompt and the composer's pending list must name the same message.
-///
-/// An unkeyed direct push names its message in the key (`direct:{message_id}`).
-/// A system direct push records its message id as the push fingerprint
-/// ([`crate::direct::insert_system_direct_push_with_message_id_conn`]), and one
-/// under a stable key (`schedule:`, `tenet-verdict:`, `gate:`, ...) supersedes
-/// in place, so there the fingerprint, not the key, names the message the push
-/// currently carries. The fingerprint only counts when it names a direct-channel
-/// message: review and resolution pushes use the same column for a source-state
-/// fingerprint. `message` reads a message row by id from `db`, the database the
-/// push lives in.
 pub async fn direct_push_message<F, Fut>(
     db: &LocalDb,
     push: &crate::push::Push,
@@ -1824,9 +1464,6 @@ where
         .filter(|msg| msg.channel_type == crate::models::ChannelType::Direct)
 }
 
-/// The message a push carries, read from the database that owns the push's
-/// recipient: a direct to a team project's agent is written to that team's
-/// replica, beside the push, not to the private database.
 async fn pushed_direct_message(
     runtime: &AttentionRuntime,
     push: &crate::push::Push,
@@ -1875,15 +1512,12 @@ async fn exact_operator_message_id(
         return None;
     }
     let original = runtime.host.message(db, id).await?;
-    // The operator marker names the original, not the synthetic direct row.
-    // Delivery variants that add text to that row must not guess a subrange.
     (original.id == id
         && original.channel_type == ChannelType::Thread
         && original.content == carrier.content)
         .then(|| id.to_owned())
 }
 
-/// One unjoined, reference-first push block and any exact source it embeds.
 #[derive(Clone, Debug)]
 pub struct RenderedPush {
     content: String,
@@ -1928,17 +1562,6 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
         .into_content()
 }
 
-/// Render a drained attention push as a compact, reference-first update.
-///
-/// Direct messages, catch-up digests and the child's own chat line, review
-/// titles and summaries, terminal resolutions, check verdicts, and posts have
-/// bounded, targeted database lookups because their essential detail is not
-/// represented by the resource URI alone. Each is at most a few indexed
-/// statements, and any miss degrades to the bare pointer, never an error. Other
-/// push kinds deliberately do not render their full resource here: resume
-/// prompt assembly holds the launch lock, and making a resource read per pending
-/// push made user messages wait tens of seconds. The URI remains the canonical
-/// route to the live content through the read tool.
 pub async fn render_push_resolved_item(
     runtime: &AttentionRuntime,
     push: &crate::push::Push,
@@ -1962,9 +1585,6 @@ pub async fn render_push_resolved_item(
             None => pointer.into(),
         };
     }
-    // A schedule wake's content is the reason its recipient wrote for itself.
-    // Name that reason in the headline: naming only the referent tells the reader
-    // nothing they did not already know.
     if push.key.starts_with("schedule:") {
         if let Some(msg) = pushed_direct_message(runtime, push).await {
             let reason = msg.content.lines().find_map(|line| {
@@ -1998,14 +1618,6 @@ pub async fn render_push_resolved_item(
         .into();
     }
 
-    // A `turn-checks:` push exists to say that a check went red, and a verdict is
-    // short. Waking an agent only to send it somewhere else to find out why costs
-    // a whole turn to learn one sentence, so the verdicts are rendered here from
-    // the job's own recorded rows (CAIRN-3848). A `turn-checks-held:` push is
-    // the same node's wave with lanes held by main's compile break, and the
-    // body is what names each hold. Deliberately not the sibling
-    // `turn-checks-infrastructure:` push: that goes to the PARENT, whose own
-    // rows are not the ones it reports on.
     if push.key.starts_with("turn-checks:") || push.key.starts_with("turn-checks-held:") {
         if let Some(body) = runtime
             .host
@@ -2016,10 +1628,6 @@ pub async fn render_push_resolved_item(
         }
     }
 
-    // A `child-stalled:` push exists to say that a child stopped being able to
-    // work, and the whole of what the parent needs is which node, why, and how
-    // many times. A bare node URI carries none of that, and worse, it looks like
-    // an ordinary invitation to go and read a running node (CAIRN-4609).
     if push
         .key
         .starts_with(&format!("{}:", crate::push::CHILD_STALL_PUSH_PREFIX))
@@ -2036,10 +1644,6 @@ pub async fn render_push_resolved_item(
         }
     }
 
-    // A `child-unresumed:` push is the same kind of statement: which turn the
-    // restart took, what became of the resume, and that the work is the parent's
-    // to pick up. Re-derived at delivery, so a child that has since moved on says
-    // so rather than sending the parent to read a healthy node.
     if push
         .key
         .starts_with(&format!("{}:", crate::push::CHILD_UNRESUMED_PUSH_PREFIX))
@@ -2056,9 +1660,6 @@ pub async fn render_push_resolved_item(
         }
     }
 
-    // A `child-unowned:` push says a child is marked running with nothing moving
-    // it and Cairn could not continue it, and why. Re-derived at delivery for the
-    // same reason as `child-unresumed:`.
     if push
         .key
         .starts_with(&format!("{}:", crate::push::CHILD_UNOWNED_PUSH_PREFIX))
@@ -2075,9 +1676,6 @@ pub async fn render_push_resolved_item(
         }
     }
 
-    // A `child-unhanded:` push says a child node ended its work twice without
-    // its terminal artifact, the second time after being asked. Re-derived at
-    // delivery, so a child that has since handed off says so.
     if push
         .key
         .starts_with(&format!("{}:", crate::push::CHILD_UNHANDED_PUSH_PREFIX))
@@ -2094,9 +1692,6 @@ pub async fn render_push_resolved_item(
         }
     }
 
-    // A `child-unplaced:` push says a child's run batch has gone unplaced
-    // past the parent's bound. Re-derived at delivery, so a batch placed or
-    // ended since says so.
     if push
         .key
         .starts_with(&format!("{}:", crate::push::CHILD_UNPLACED_PUSH_PREFIX))
@@ -2113,11 +1708,6 @@ pub async fn render_push_resolved_item(
         }
     }
 
-    // A `direct:` push carries frozen message content, not an idempotent
-    // resolvable referent. Resolve it from the durable `messages` row rather
-    // than from `content_ref` (which is the conversation surface the wake card
-    // links to). Falls back to the header line if the row is missing
-    // (CAIRN-1900).
     if push.key.starts_with("direct:") {
         let (message, operator_id) = pushed_direct_message_with_source(runtime, push).await;
         return match message {
@@ -2135,10 +1725,6 @@ pub async fn render_push_resolved_item(
             None => header.into(),
         };
     }
-    // A `catchup:` push says what the child has been doing without rendering the
-    // potentially enormous chat window: the operator messages the reader has not
-    // caught up on, then one line from the child's own chat since the cursor.
-    // With neither, the pointer stands. The URI remains available for follow-up.
     if let Some(child_job_id) = push.key.strip_prefix("catchup:") {
         let db = runtime
             .host
@@ -2156,8 +1742,6 @@ pub async fn render_push_resolved_item(
             return format!("{header}\n\n{body}").into();
         }
     }
-    // A `review:` push's fingerprint is a source-state marker (`artifact:`,
-    // `sha:`), never a message, so it skips the direct-message lookup below.
     if push.key.starts_with("review:") {
         let submitted = submitted_head_line(runtime, push).await;
         return match (
@@ -2171,12 +1755,6 @@ pub async fn render_push_resolved_item(
         }
         .into();
     }
-    // A system direct push under its own coalescing key (`automation:`,
-    // `condition:`, `gate:`, `tenet-verdict:`, `tenet-contradiction:`, ...) has
-    // the recipient's own home as its referent, which tells the recipient
-    // nothing; the whole fact is the frozen message. It is recognized by what it
-    // carries, not by a list of prefixes: a list missed every producer added
-    // after it, and each of those reached its recipient as a pointer home.
     if let Some(msg) = pushed_direct_message(runtime, push).await {
         let (body, _) = direct_message_body(runtime, &msg, &push.recipient).await;
         return format!("{header}\n\n{body}").into();
@@ -2184,8 +1762,6 @@ pub async fn render_push_resolved_item(
     pointer_update(&header, push).into()
 }
 
-/// The bare reference-first update: the push kind's headline and the address to
-/// read. What every detail lookup degrades to.
 fn pointer_update(header: &str, push: &crate::push::Push) -> String {
     let headline = super::push::push_kind_headline(super::push::push_prefix(&push.key))
         .map_or("Attention update", |(_, headline)| headline);
@@ -2195,8 +1771,6 @@ fn pointer_update(header: &str, push: &crate::push::Push) -> String {
     )
 }
 
-/// Render several pushes concurrently into one compact block, or `None` when the
-/// slice is empty so callers can fold it into an optional prompt section.
 pub async fn render_pushes_resolved(
     runtime: &AttentionRuntime,
     pushes: &[crate::push::Push],
@@ -2205,7 +1779,6 @@ pub async fn render_pushes_resolved(
     (!blocks.is_empty()).then(|| join_rendered_pushes(&blocks))
 }
 
-/// Resolve once, preserving individual items in transport order for exact cuts.
 pub async fn render_pushes_resolved_items(
     runtime: &AttentionRuntime,
     pushes: &[crate::push::Push],

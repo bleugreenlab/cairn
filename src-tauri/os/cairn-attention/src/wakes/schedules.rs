@@ -1,5 +1,3 @@
-//! Durable, anchored wake schedules for first-class threads.
-
 use crate::runtime::AttentionRuntime;
 use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -16,8 +14,6 @@ pub struct WakeSchedule {
     pub home_kind: String,
     pub home_id: String,
     pub every_ms: i64,
-    /// The first occurrence, one interval after creation. Occurrences are
-    /// `anchor_at + k * every_ms` for `k >= 0`.
     pub anchor_at: i64,
     pub reason: String,
     pub state: String,
@@ -28,8 +24,6 @@ pub struct WakeSchedule {
     pub updated_at: i64,
 }
 
-/// Resolve a wakes resource's current session job to its durable thread home.
-/// Recurring schedules deliberately refuse ordinary execution and task jobs.
 pub async fn thread_home_for_job(db: &LocalDb, job_id: &str) -> Result<String, String> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
@@ -60,10 +54,6 @@ impl WakeSchedule {
     }
 }
 
-/// Largest anchored occurrence at or before now.
-///
-/// `anchor_at` is the first occurrence, not the creation instant. A schedule
-/// therefore never fires at the moment it is created.
 pub fn due_occurrence(anchor_at: i64, every_ms: i64, now: i64) -> Option<i64> {
     if every_ms <= 0 || now < anchor_at {
         return None;
@@ -74,7 +64,6 @@ pub fn due_occurrence(anchor_at: i64, every_ms: i64, now: i64) -> Option<i64> {
     i64::try_from(occurrence_ms / 1_000).ok()
 }
 
-/// Smallest anchored occurrence strictly after now.
 pub fn next_occurrence(anchor_at: i64, every_ms: i64, now: i64) -> Option<i64> {
     if every_ms <= 0 {
         return None;
@@ -276,7 +265,6 @@ pub async fn load_active_wake_schedules(db: &LocalDb) -> Result<Vec<WakeSchedule
     .map_err(|error| error.to_string())
 }
 
-/// Atomically enqueue one due occurrence and advance its cursor.
 pub async fn fire_wake_schedule(
     runtime: &AttentionRuntime,
     schedule: &WakeSchedule,

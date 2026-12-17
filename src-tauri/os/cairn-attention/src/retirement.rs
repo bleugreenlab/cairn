@@ -1,42 +1,15 @@
-//! One-time retirement of the attention queue's historical backlog (CAIRN-4182).
-//!
-//! Migration 0196 gives a push somewhere to record that its referent resolved,
-//! and ordinary drains fill it in from then on. Neither does anything about the
-//! rows already in the table: in production, 4,213 undelivered pushes across
-//! 1,124 recipients, the oldest `review:` row 55 days old and naming an issue
-//! merged long ago. Those belong to recipients that may never drain again.
-//!
-//! Why this is code and not migration SQL: classifying a push means running the
-//! liveness resolver across issues, merge_requests, artifacts, runs, prompts and
-//! permission_requests. Expressing that a second time as SQL would put two
-//! copies of a delivery predicate in the system, and they would drift. This
-//! worker calls the same [`attention_push::resolve_verdicts`] every drain calls,
-//! so a row is retired here for exactly the reasons it would be retired there.
-//!
-//! Shape: a keyset walk over a fixed upper bound, in bounded batches, with the
-//! cursor committed after each one. It is detached from startup, so it never
-//! blocks boot; it is restartable, so an interrupted pass repeats at most one
-//! batch; and it is finite, because rows created after the bound are the
-//! ordinary drain's business rather than this pass's.
-
 use cairn_db::turso::params;
 
 use super::push::{self as attention_push, Push};
 use crate::storage::{DbResult, LocalDb, RowExt};
 
-/// Rows classified per batch. Small enough that one batch's resolver call and
-/// write transaction stay short, large enough that a production backlog is a
-/// handful of passes rather than thousands.
 const BATCH: i64 = 500;
 
-/// Where the pass has got to, or `None` once it has finished for good.
 struct Progress {
     upper_bound_rowid: i64,
     last_rowid: i64,
 }
 
-/// Run the backfill to completion, or return immediately if a previous run
-/// already finished it. Safe to call on every startup.
 pub async fn run_retirement_backfill(db: &LocalDb) -> DbResult<()> {
     let Some(progress) = begin_or_resume(db).await? else {
         return Ok(());
@@ -58,10 +31,6 @@ pub async fn run_retirement_backfill(db: &LocalDb) -> DbResult<()> {
         let verdicts = attention_push::resolve_verdicts(db, &pushes).await?;
         let retired = attention_push::retire_terminal(db, &pushes, &verdicts).await?;
 
-        // The cursor advances only after the retirements it accounts for are
-        // durable. Crashing in between repeats this batch, and repeating is
-        // harmless: retirement is guarded on the row still being pending, so a
-        // second pass over already-retired rows writes nothing.
         advance_cursor(db, last_rowid).await?;
 
         classified += pushes.len();
@@ -78,8 +47,6 @@ pub async fn run_retirement_backfill(db: &LocalDb) -> DbResult<()> {
     Ok(())
 }
 
-/// Claim the pass, capturing the upper bound the first time. `None` means a
-/// previous run already completed and there is nothing left to do.
 async fn begin_or_resume(db: &LocalDb) -> DbResult<Option<Progress>> {
     let existing = db
         .read(|conn| {
@@ -106,10 +73,6 @@ async fn begin_or_resume(db: &LocalDb) -> DbResult<Option<Progress>> {
             last_rowid,
         })),
         None => {
-            // Capture MAX(rowid) exactly once. Fixing the finish line here is
-            // what keeps the pass from chasing a table that is still growing:
-            // anything inserted after this point is, by construction, recent
-            // enough that ordinary drains will reach it.
             let now = crate::push::now_ts();
             let upper = db
                 .write(move |conn| {
@@ -139,12 +102,6 @@ async fn begin_or_resume(db: &LocalDb) -> DbResult<Option<Progress>> {
     }
 }
 
-/// The next window of candidate rows, oldest rowid first.
-///
-/// Only rows that could possibly retire are read: still pending, within the
-/// bound, and carrying one of the three resolvable prefixes. Every other prefix
-/// is informational and unconditionally live, so loading it would be work that
-/// could never produce a retirement.
 async fn next_batch(db: &LocalDb, cursor: i64, upper: i64) -> DbResult<Vec<(i64, Push)>> {
     db.read(move |conn| {
         Box::pin(async move {
@@ -189,14 +146,6 @@ async fn advance_cursor(db: &LocalDb, last_rowid: i64) -> DbResult<()> {
     .await
 }
 
-/// Mark the pass finished.
-///
-/// The keyset walk reaching the upper bound IS the proof: every row at or below
-/// it was read and classified exactly once. Rows still pending down there are
-/// the ones the resolver judged `Suspended` or `Live` -- not terminal, and so
-/// correctly left alone. Deliberately not re-derived by a second query, because
-/// "no terminal row remains" is only answerable by resolving them all again,
-/// which is the pass itself.
 async fn complete(db: &LocalDb) -> DbResult<()> {
     let now = crate::push::now_ts();
     db.write(move |conn| {
@@ -222,8 +171,6 @@ mod tests {
         crate::storage::migrated_test_db("attention-retirement.db").await
     }
 
-    /// Two issues: `issue-1` (number 2) whose review resolved and whose question
-    /// was answered, and `issue-2` (number 3) which produced nothing reviewable.
     async fn seed(db: &LocalDb) {
         db.execute_script(
             "
@@ -265,17 +212,11 @@ mod tests {
         .unwrap()
     }
 
-    /// Queue one row of every kind the historical table actually holds, then
-    /// prove the pass touches exactly the terminal ones. The negatives matter
-    /// more than the positives here: this worker runs unattended against a
-    /// production backlog, and every row it wrongly retires is a wake nobody
-    /// will ever receive.
     #[tokio::test]
     async fn a_mixed_backlog_retires_only_the_terminal_rows() {
         let db = migrated_db().await;
         seed(&db).await;
 
-        // Terminal: the merge request merged, and the question was answered.
         push(
             &db,
             "watcher",
@@ -296,7 +237,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Suspended: an issue with no merge request and no plan proves nothing.
         push(
             &db,
             "watcher",
@@ -307,7 +247,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Informational: names no referent, so it is never eligible.
         push(
             &db,
             "watcher",
@@ -318,7 +257,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Missing issue: fails open, exactly as at drain time.
         push(
             &db,
             "watcher",
@@ -329,7 +267,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Already delivered, and already retired: both out of scope.
         db.execute_script(
             "INSERT INTO attention_pushes
                (id, recipient, content_ref, wake, boundary, key, created_at, delivered_event_id)
@@ -379,8 +316,6 @@ mod tests {
         assert_eq!(count_where(&db, "1=1").await, 7, "nothing is ever deleted");
     }
 
-    /// The cursor is the whole restart story, so it has to be load-bearing
-    /// rather than decorative: rows at or below it are not revisited.
     #[tokio::test]
     async fn the_pass_resumes_from_its_durable_cursor_and_settles() {
         let db = migrated_db().await;
@@ -406,8 +341,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Claim the pass, then pretend a previous run already walked past the
-        // first row before dying.
         let first_rowid = db
             .read(|conn| {
                 Box::pin(async move {
@@ -431,7 +364,6 @@ mod tests {
              to ordinary drains rather than being walked twice"
         );
 
-        // Completed, so a later boot is free.
         let retired_before = count_where(&db, "retired_at IS NOT NULL").await;
         run_retirement_backfill(&db).await.unwrap();
         assert_eq!(
@@ -442,8 +374,6 @@ mod tests {
         assert!(begin_or_resume(&db).await.unwrap().is_none());
     }
 
-    /// Rows created after the captured bound belong to ordinary drains. Without
-    /// a fixed finish line the pass could chase a growing table forever.
     #[tokio::test]
     async fn rows_created_after_the_bound_are_left_to_ordinary_drains() {
         let db = migrated_db().await;
