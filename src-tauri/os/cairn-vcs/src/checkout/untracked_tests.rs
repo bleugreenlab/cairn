@@ -1,5 +1,3 @@
-//! The untracked-file guard of [`repair_checkout`], against real repositories.
-
 use super::*;
 use cairn_platform::services::RealGitClient;
 
@@ -13,9 +11,6 @@ fn git_in(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "{args:?}: {out:?}");
 }
 
-/// A real repository whose `main` is one commit ahead of a detached HEAD:
-/// the base commit holds `seed`, and `change` makes the next one from the
-/// working tree (everything not ignored is committed).
 fn detached_behind(seed: &[(&str, &str)], change: impl FnOnce(&Path)) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -44,10 +39,6 @@ fn rev_parse(dir: &Path, rev: &str) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// The residue of an interrupted repair: an export moved `main` from the
-/// commit holding `seed` to the one `change` makes (the reflog records it),
-/// and HEAD is attached at that tip while the index and files are still the
-/// earlier commit's.
 fn stale_behind(seed: &[(&str, &str)], change: impl FnOnce(&Path)) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -90,9 +81,6 @@ fn repair(dir: &tempfile::TempDir, branch: &str) -> Result<RepairOutcome, String
     repair_checkout_patiently(&RealGitClient, dir.path(), branch, Default::default(), &[])
 }
 
-/// What any landing onto the default branch meets when the operator holds
-/// an untracked file at a path the landed commit adds: the repair declines
-/// rather than `reset --hard` over his file, and names it.
 #[test]
 fn an_untracked_file_the_branch_adds_blocks_the_repair() {
     let dir = detached_behind(&[("seed.txt", "seed\n")], adds_landed_txt);
@@ -107,8 +95,6 @@ fn an_untracked_file_the_branch_adds_blocks_the_repair() {
     );
 }
 
-/// The same untracked file with the landed bytes loses nothing, so the
-/// repair goes ahead.
 #[test]
 fn an_untracked_file_matching_what_the_branch_adds_does_not_block() {
     let dir = detached_behind(&[("seed.txt", "seed\n")], adds_landed_txt);
@@ -116,7 +102,6 @@ fn an_untracked_file_matching_what_the_branch_adds_does_not_block() {
     assert_eq!(repair(&dir, "main"), Ok(RepairOutcome::Repaired));
 }
 
-/// An ignored file at a path the branch force-adds is the operator's too.
 #[test]
 fn an_ignored_file_the_branch_adds_blocks_the_repair() {
     let dir = detached_behind(&[(".gitignore", "cfg.local\n")], |root| {
@@ -130,9 +115,6 @@ fn an_ignored_file_the_branch_adds_blocks_the_repair() {
     );
 }
 
-/// An untracked file standing where an added path needs a folder, and an
-/// untracked file inside a folder the branch turns into a file, would both
-/// be destroyed.
 #[test]
 fn untracked_files_in_the_way_of_a_type_change_block_the_repair() {
     let dir = detached_behind(&[("seed.txt", "seed\n")], |root| {
@@ -158,10 +140,6 @@ fn untracked_files_in_the_way_of_a_type_change_block_the_repair() {
     );
 }
 
-/// Ordinary refactors on a clean checkout are repaired: git holds every
-/// tracked file the reset replaces, whatever the type change or case
-/// alias (`lstat` finds `readme.md` for `README.md` on a case-insensitive
-/// filesystem).
 #[test]
 fn tracked_type_changes_and_case_renames_are_repaired() {
     let file_to_folder = detached_behind(&[("tool", "x\n")], |root| {
@@ -173,6 +151,8 @@ fn tracked_type_changes_and_case_renames_are_repaired() {
         std::fs::remove_dir_all(root.join("lib")).unwrap();
         std::fs::write(root.join("lib"), "file\n").unwrap();
     });
+    // WHY: on a case-insensitive filesystem lstat finds readme.md for README.md, so a tracked case
+    // rename must not read as an untracked file in the way.
     let case_rename = detached_behind(&[("readme.md", "old\n")], |root| {
         std::fs::remove_file(root.join("readme.md")).unwrap();
         std::fs::write(root.join("README.md"), "new\n").unwrap();
@@ -182,8 +162,6 @@ fn tracked_type_changes_and_case_renames_are_repaired() {
     }
 }
 
-/// Long path lists are split under the command-line bound, keeping order
-/// and dropping nothing.
 #[test]
 fn batches_stay_under_the_argument_bound() {
     let paths: Vec<String> = (0..2_000).map(|n| format!("{:060}", n)).collect();
@@ -195,9 +173,6 @@ fn batches_stay_under_the_argument_bound() {
     assert_eq!(runs.concat(), paths);
 }
 
-/// In the stale state HEAD is already at the tip, so what the reset adds is
-/// judged from the commit the files hold. An ignored file at a path the
-/// landing force-adds, which status does not list, still declines.
 #[test]
 fn a_stale_checkout_keeps_an_ignored_file_the_landing_adds() {
     let dir = stale_behind(&[(".gitignore", "cfg.local\n")], |root| {
@@ -215,7 +190,6 @@ fn a_stale_checkout_keeps_an_ignored_file_the_landing_adds() {
     );
 }
 
-/// The same for an untracked file standing where an added path needs a folder.
 #[test]
 fn a_stale_checkout_keeps_an_untracked_file_where_the_landing_needs_a_folder() {
     let dir = stale_behind(&[("seed.txt", "seed\n")], |root| {
@@ -229,7 +203,6 @@ fn a_stale_checkout_keeps_an_untracked_file_where_the_landing_needs_a_folder() {
     );
 }
 
-/// With nothing in the way, the stale checkout is repaired onto the tip.
 #[test]
 fn a_stale_checkout_with_nothing_in_the_way_is_repaired() {
     let dir = stale_behind(&[("seed.txt", "seed\n")], adds_landed_txt);
@@ -240,7 +213,6 @@ fn a_stale_checkout_with_nothing_in_the_way_is_repaired() {
     );
 }
 
-/// A branch git cannot compare against declines, saying why.
 #[test]
 fn an_unlistable_branch_declines_without_naming_files() {
     let dir = detached_behind(&[("seed.txt", "seed\n")], adds_landed_txt);

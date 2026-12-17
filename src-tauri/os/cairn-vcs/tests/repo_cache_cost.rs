@@ -1,11 +1,3 @@
-//! What a read costs with the per-store repository cache warm, against the
-//! same read opening the store from nothing (the cache forgotten before each
-//! call). Allocated bytes are counted by this binary's own allocator and are
-//! deterministic enough to gate on; wall time is reported only.
-//!
-//! `cargo test -p cairn-vcs --test repo_cache_cost -- --nocapture` prints the
-//! table.
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,8 +57,6 @@ fn settings() -> UserSettings {
     UserSettings::from_config(config).unwrap()
 }
 
-/// A store whose index is a chain of segments, one transaction at a time, as a
-/// long-lived store's is. Returns the first commit written.
 fn build_store(path: &Path) -> String {
     futures::executor::block_on(async {
         let (_, mut repo) = Workspace::init_internal_git(&settings(), path)
@@ -100,8 +90,6 @@ fn build_store(path: &Path) -> String {
     })
 }
 
-/// Segments in the commit-index chain the store's head operation links to,
-/// as jj loads it: the head segment and each parent it names.
 fn head_index_segments(store: &Path) -> usize {
     futures::executor::block_on(async {
         let workspace = Workspace::load(
@@ -196,6 +184,8 @@ fn a_warm_read_allocates_a_fiftieth_of_a_cold_one() {
             cold.bytes_per_call, warm.bytes_per_call, cold.time_per_call, warm.time_per_call
         );
     }
+    // WHY: allocated bytes are deterministic enough to gate on; wall time varies by host, so it is
+    // only printed.
     for (name, cold, warm) in &rows {
         assert!(
             warm.bytes_per_call * 50 <= cold.bytes_per_call,
