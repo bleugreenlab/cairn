@@ -80,8 +80,11 @@ fn darwin_write_evidence_distinguishes_quiet_and_flushed_children() {
             .unwrap();
         file.write_all(&vec![0xa5; PAYLOAD]).unwrap();
         file.sync_all().unwrap();
-        // Remain observable after the flush, until the parent releases stdin.
-        assert_eq!(input.read(&mut command).unwrap(), 0);
+        assert_eq!(
+            input.read(&mut command).unwrap(),
+            0,
+            "the writer stays observable until the parent releases stdin"
+        );
         return;
     }
 

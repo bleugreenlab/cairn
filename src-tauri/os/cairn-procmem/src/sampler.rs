@@ -9,7 +9,6 @@ use crate::{Census, CensusFn, CensusRow, ProcessIdentity};
 
 pub type WatchId = u64;
 
-/// Clocks captured together after one successful machine census.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TickClocks {
     pub monotonic_ms: u64,
@@ -36,13 +35,9 @@ fn clocks() -> TickClocks {
     }
 }
 
-/// Readable RSS is a floor whenever incomplete is true.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TreeReading {
     pub resident_bytes: u64,
-    /// Physical footprint summed over exactly the members `resident_bytes`
-    /// sums, so the two are floors together. `None` when any of those members
-    /// has no footprint reading; a reader then shows RSS, named as RSS.
     pub physical_footprint_bytes: Option<u64>,
     pub members_read: usize,
     pub members_total: usize,
@@ -63,17 +58,12 @@ pub enum SamplingStatus {
 #[derive(Clone, Default)]
 pub struct WatchOptions {
     pub storage: bool,
-    /// Ask for members' physical footprint where reading it is not free
-    /// (Linux's `smaps_rollup`); macOS reports it for every watch.
     pub footprint: bool,
-    /// Optional monotonic deadline; expiry is serviced by the existing sampler.
     pub expires_at_ms: Option<u64>,
     #[cfg(windows)]
     pub tree_job: Option<Arc<crate::platform::TreeJob>>,
 }
 
-/// A watch's identity-fenced changes from this census. Metric data is borrowed
-/// from the single batch census, not copied machine-wide for each watch.
 pub struct WatchTick {
     pub id: WatchId,
     pub leader: ProcessIdentity,
@@ -83,7 +73,6 @@ pub struct WatchTick {
     pub departed: Vec<ProcessIdentity>,
     pub status: SamplingStatus,
     pub storage_requested: bool,
-    /// Identity/enumeration uncertainty, independent of RSS-only instrument gaps.
     pub membership_incomplete: bool,
     pub unverified_candidates: Vec<u32>,
 }
@@ -103,12 +92,8 @@ impl TickBatch<'_> {
     }
 }
 
-/// Observer delivery and queued retirement are serialized on the sampler worker.
-/// An observer may read caches, but MUST NOT register watches or wait for sampling
-/// from its callback: that would wait for the delivery it is currently performing.
 pub trait BatchObserver: Send + Sync {
     fn tick(&self, batch: &TickBatch<'_>);
-    /// A failed census updates initial failure status only, never successful freshness.
     fn failed(&self, _clocks: TickClocks, _watches: &[(WatchId, SamplingStatus)]) {}
     fn retired(&self, _id: WatchId) {}
     fn idle(&self, _clocks: TickClocks) {}
@@ -155,7 +140,6 @@ struct Retirement {
 #[derive(Default)]
 struct State {
     registrations: BTreeMap<WatchId, Registration>,
-    // Removed from active caches immediately, retained for an in-flight census.
     retiring: BTreeMap<WatchId, Registration>,
     next_id: WatchId,
     running: bool,
@@ -172,13 +156,8 @@ impl State {
     }
 }
 
-/// One implementation and one lazily running dedicated thread per host cadence.
-///
-/// Lock order is delivery -> state. The worker holds delivery across census and
-/// observer processing, but never state across syscalls. Registrations take only
-/// state and do not wake an active cadence. Drop takes only state and queues
-/// retirement. The worker delivers any already-started census before retirement;
-/// callers never wait for kernel reads or observer callbacks when dropping.
+// WHY: lock order is delivery then state; state is never held across a census or callback.
+// flush_retirements, sample_active and expire run only with delivery held.
 pub struct ProcessTreeSampler {
     state: Mutex<State>,
     delivery: Mutex<()>,
@@ -230,7 +209,6 @@ impl ProcessTreeSampler {
         })
     }
 
-    /// Deterministic source and clock injection, without consumer policy internals.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn with_source(
         interval: Duration,
@@ -344,7 +322,6 @@ impl ProcessTreeSampler {
         }
     }
 
-    // Delivery is held. Lifecycle-only wakes do not move the post-walk deadline.
     fn flush_retirements(&self) {
         let events = {
             let mut state = self.state.lock().unwrap();
@@ -384,16 +361,12 @@ impl ProcessTreeSampler {
         self.flush_retirements();
     }
 
-    // Delivery is held. Registrations captured before a syscall remain available
-    // in retiring until their final policy delivery has completed.
     fn sample_active(&self, census: &mut Census) {
         self.expire((self.clock)());
         census.clear();
         let ids = {
             let state = self.state.lock().unwrap();
             for registration in state.registrations.values().filter(|r| r.options.storage) {
-                // Include a new leader so its first read preserves executor's
-                // existing storage baseline; newly discovered children get grace.
                 census.storage_wanted.push(registration.leader.pid);
                 census
                     .storage_wanted
@@ -470,8 +443,6 @@ impl ProcessTreeSampler {
             }
             buffers
         };
-        // A scoped job can observe a newer lifetime than the machine snapshot.
-        // Keep the newest verified lifetime, never a stale PID-only attachment.
         census
             .rows
             .sort_by_key(|row| (row.process.pid, std::cmp::Reverse(row.process.start)));
@@ -599,7 +570,6 @@ impl ProcessTreeSampler {
                 census,
             });
         }
-        // Settle means policy completed, not merely that kernel calls returned.
         let mut state = self.state.lock().unwrap();
         state.sequence = sequence;
         for tick in &ticks {
@@ -611,8 +581,6 @@ impl ProcessTreeSampler {
         self.completed.notify_all();
     }
 
-    // Called with delivery held, including on failed-census ticks. Handles may
-    // outlive their expiry, but cannot resurrect registrations or notify twice.
     fn expire(&self, clocks: TickClocks) {
         let events = {
             let mut state = self.state.lock().unwrap();
@@ -653,7 +621,6 @@ impl ProcessTreeSampler {
         self.sample(census);
     }
 
-    /// Drive queued lifecycle callbacks without taking a new census.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn flush_retirements_once(&self) {
         assert_not_observer();
@@ -661,7 +628,6 @@ impl ProcessTreeSampler {
         self.flush_retirements();
     }
 
-    /// Cached union across watches of this exact anchor. No census on reads.
     pub fn tree_members(&self, leader: ProcessIdentity) -> Vec<ProcessIdentity> {
         let state = self.state.lock().unwrap();
         let mut members = BTreeMap::new();
@@ -934,8 +900,11 @@ mod tests {
                 census.footprint_wanted,
             )
         };
-        // The leader is wanted before its tree is known; members after.
-        assert_eq!(tick(), (500, Some(100), vec![10]));
+        assert_eq!(
+            tick(),
+            (500, Some(100), vec![10]),
+            "the leader is wanted before its tree is known"
+        );
         assert_eq!(tick(), (500, Some(100), vec![10, 11]));
         script.lock().unwrap().as_mut().unwrap().0[1].physical_footprint_bytes = None;
         assert_eq!(
@@ -1186,8 +1155,6 @@ mod tests {
         });
         let returned = retired_rx.recv_timeout(Duration::from_secs(1)).is_ok();
         let active = sampler.watched();
-        // Release and join before asserting so a failing implementation cannot
-        // strand either the census or the thread standing in for a runtime worker.
         release_tx.send(()).unwrap();
         worker.join().unwrap();
         retire.join().unwrap();
@@ -1357,8 +1324,10 @@ mod delivery_tests {
                     settled_tx.send(()).unwrap();
                 });
                 assert!(settled_rx.recv_timeout(Duration::from_millis(20)).is_err());
-                // Cache reads remain available while lifecycle policy is blocked.
-                assert!(sampler.tree_members(anchor()).is_empty());
+                assert!(
+                    sampler.tree_members(anchor()).is_empty(),
+                    "cache reads stay available while lifecycle policy is blocked"
+                );
                 release_tx.send(()).unwrap();
                 settled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 waiter.join().unwrap();

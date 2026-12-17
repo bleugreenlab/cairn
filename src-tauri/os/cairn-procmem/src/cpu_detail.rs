@@ -1,6 +1,3 @@
-//! Native metadata for the handful of processes selected by a CPU window.
-//! Enumeration and CPU counters belong to the shared census, not this detail read.
-
 #[derive(Default)]
 pub struct CpuDetail {
     pub command: Option<String>,
@@ -67,8 +64,6 @@ pub fn cpu_detail(pid: u32) -> CpuDetail {
     out
 }
 
-/// Task category is the process-level scheduling role; individual threads can
-/// override their QoS. A task-name port grants observation, never task control.
 #[cfg(target_os = "macos")]
 fn task_category(pid: u32) -> Result<String, String> {
     unsafe extern "C" {
@@ -83,6 +78,9 @@ fn task_category(pid: u32) -> Result<String, String> {
             default: *mut i32,
         ) -> i32;
     }
+    const TASK_CATEGORY_POLICY: u32 = 1;
+    const TASK_CATEGORY_POLICY_COUNT: u32 = 1;
+    // WHY: a task-name port grants observation only; never take a control port here.
     let mut port = 0;
     // SAFETY: the Mach call writes a single port name into the provided pointer.
     let status = unsafe { task_name_for_pid(mach_task_self_, pid as i32, &mut port) };
@@ -91,9 +89,16 @@ fn task_category(pid: u32) -> Result<String, String> {
             "QoS task category: task_name_for_pid refused ({status}); thread QoS unavailable"
         ));
     }
-    let (mut role, mut count, mut default) = (0, 1, 0);
-    // TASK_CATEGORY_POLICY=1, count=sizeof(task_category_policy_data_t)/sizeof(integer_t).
-    let status = unsafe { task_policy_get(port, 1, &mut role, &mut count, &mut default) };
+    let (mut role, mut count, mut default) = (0, TASK_CATEGORY_POLICY_COUNT, 0);
+    let status = unsafe {
+        task_policy_get(
+            port,
+            TASK_CATEGORY_POLICY,
+            &mut role,
+            &mut count,
+            &mut default,
+        )
+    };
     // SAFETY: release the send right acquired above on every result.
     unsafe {
         mach_port_deallocate(mach_task_self_, port);

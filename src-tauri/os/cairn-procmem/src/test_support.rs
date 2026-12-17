@@ -1,4 +1,3 @@
-//! Deterministic census data shared by consumer parity tests, not a second walker.
 use crate::{Census, CensusRow, KernelProcess, StartKey, TickClocks};
 
 #[derive(Clone)]
@@ -9,9 +8,7 @@ pub struct ParityStep {
     pub unreadable: Vec<u32>,
     pub enumeration_incomplete: bool,
     pub clocks: TickClocks,
-    /// Expected sticky root members, pinned independently of either adapter.
     pub root_members: Vec<u32>,
-    /// RSS floor, readable count, known count, incomplete. None means no reading.
     pub root_memory: Option<(u64, usize, usize, bool)>,
 }
 
@@ -54,9 +51,6 @@ fn row(
     }
 }
 
-/// Same ordered machine observations for executor and runner adapters. The root
-/// is PID 10/start 1, the overlapping child watch is PID 11/start 2. Root reuse
-/// must not capture its replacement, and gaps cannot erase exited CPU/storage.
 pub fn parity_census_steps() -> Vec<ParityStep> {
     let root = row(10, 1, 10, 1, 100, 10, 100);
     let child = row(11, 10, 11, 2, 200, 20, 200);

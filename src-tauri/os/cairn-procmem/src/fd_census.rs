@@ -1,44 +1,22 @@
-//! Which of this user's processes hold how many pipe descriptors, read
-//! in-process from the kernel.
-//!
-//! In-process because the census is taken when fresh pipes are exhausted:
-//! spawning `lsof` and reading its output through a pipe would depend on the
-//! very resource being measured. Same-uid only, so it needs no privilege and
-//! never reads another user's descriptors. Bounded by a caller's deadline; a
-//! census cut short says so rather than passing for a complete one.
-
 use std::time::Instant;
 
 use crate::identity::{ProcessIdentity, StartKey};
 
-/// One process's descriptors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FdCensusRow {
     pub pid: u32,
     pub start: StartKey,
     pub parent_pid: u32,
-    /// The kernel's short process name, which for some programs is not their
-    /// file name (a Claude CLI reports its version string).
     pub comm: String,
-    /// The executable's file name, when its path could be read.
     pub path_basename: Option<String>,
-    /// Pipe descriptors, both ends counted.
     pub pipe_fds: u32,
     pub total_fds: u32,
-    /// Each pipe descriptor's pipe and buffer, where the platform reports
-    /// them ([`FdCensus::pipe_buffers_measured`]); empty elsewhere.
     pub pipes: Vec<PipeEnd>,
 }
 
-/// One pipe descriptor: which pipe it is an end of, and that pipe's buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipeEnd {
-    /// The same for both ends of one pipe, across processes: the lower of the
-    /// two ends' kernel handles.
     pub pair: u64,
-    /// The buffer as the kernel reports it. macOS reports the larger of
-    /// 16 KiB and the buffer's size, so a pipe grown to 64 KiB reads 65536 and
-    /// one never grown reads 16384, an upper bound on its real 512 B to 16 KiB.
     pub buffer_bytes: u32,
 }
 
@@ -53,22 +31,12 @@ impl FdCensusRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct FdCensus {
-    /// Sorted by pid.
     pub processes: Vec<FdCensusRow>,
-    /// Whether this platform can take the census at all.
     pub supported: bool,
-    /// The census stopped at its deadline, the process listing overflowed, or
-    /// some process's descriptors could not be listed.
     pub partial: bool,
-    /// Same-user processes present but unreadable.
     pub unreadable: u32,
     pub took_ms: u64,
-    /// Whether rows carry [`FdCensusRow::pipes`]: true on macOS, where the
-    /// kernel's fixed pipe-buffer budget is what runs out.
     pub pipe_buffers_measured: bool,
-    /// Pipe descriptors whose buffer read failed for a reason other than the
-    /// descriptor closing. Any marks the census partial: its buffer total is
-    /// short by an unknown amount.
     pub pipe_reads_failed: u32,
 }
 
@@ -88,7 +56,6 @@ impl FdCensus {
     }
 }
 
-/// Count every same-user process's pipe descriptors, stopping at `deadline`.
 pub fn fd_census(deadline: Instant) -> FdCensus {
     let started = Instant::now();
     let mut out = FdCensus::default();
@@ -98,7 +65,6 @@ pub fn fd_census(deadline: Instant) -> FdCensus {
     out
 }
 
-/// A fixed-size, NUL-padded kernel name as text.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn c_name(bytes: &[libc::c_char]) -> String {
     let bytes: Vec<u8> = bytes

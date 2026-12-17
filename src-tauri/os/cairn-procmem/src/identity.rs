@@ -1,14 +1,7 @@
-/// A process's kernel start time, kept numeric so a census of the whole machine
-/// allocates nothing per process. [`StartKey::token`] is the one place the
-/// start token every ownership record and every identity check compares is
-/// rendered, so an identity the sampler records and one the reaper reads are
-/// the same string by construction.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StartKey(pub u64, pub u64);
 
 impl StartKey {
-    /// Linux reports `starttime` in clock ticks since boot (field 22 of
-    /// `stat`); macOS reports seconds and microseconds of the wall clock.
     pub fn token(self) -> String {
         if cfg!(target_os = "macos") {
             format!("{}:{}", self.0, self.1)
@@ -17,7 +10,6 @@ impl StartKey {
         }
     }
 
-    /// The inverse of [`StartKey::token`], for an identity captured as a token.
     pub fn parse(token: &str) -> Option<Self> {
         match token.split_once(':') {
             Some((seconds, micros)) => Some(Self(seconds.parse().ok()?, micros.parse().ok()?)),
@@ -26,8 +18,6 @@ impl StartKey {
     }
 }
 
-/// One process's identity facts as the kernel reports them, without an
-/// allocation. Live readers exclude zombies; child capture includes them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KernelProcess {
     pub pid: u32,
@@ -50,13 +40,9 @@ pub struct ProcessIdentity {
     pub pid: u32,
     pub start_time: StartKey,
 }
-/// What reading one pid from the kernel found. `Unreadable` is not `Gone`: a
-/// process that exists but could not be read is still there, and a measurement
-/// that treats it as departed loses it for good.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KernelRead {
     Live(KernelProcess),
-    /// No such process, or a zombie awaiting its parent's wait.
     Gone,
     Unreadable,
 }
