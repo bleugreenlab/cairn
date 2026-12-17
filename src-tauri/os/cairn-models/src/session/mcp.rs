@@ -1,100 +1,32 @@
-//! The MCP servers a spawned agent's CLI is given, rendered into each CLI's own
-//! configuration syntax.
-//!
-//! A session is given exactly the servers in its [`McpServers`] and nothing
-//! else: Claude through `--strict-mcp-config`, Codex through a clean
-//! `CODEX_HOME` the host prepares. Antigravity reads its servers from a file
-//! in its working directory and has no strict mode; it is isolated from the
-//! operator's own agy servers by running under Cairn's private agy home (see
-//! [`McpServers::agy_mcp_config`]). Each [`McpServer`] is named, and reached
-//! over one of two transports:
-//!
-//! - [`McpTransport::Stdio`]: the CLI launches a command and speaks MCP over
-//!   its stdin and stdout.
-//! - [`McpTransport::Http`]: the CLI speaks streamable HTTP to a URL,
-//!   optionally presenting a bearer it reads from the environment.
-//!
-//! Cairn's own server, `cairn`, is built by [`McpServer::cairn_stdio`]: the
-//! CLI launches `cairn-cmd mcp`, which forwards each call to the runner. On
-//! macOS and Linux it calls the runner's lineage socket, named in its `env` by
-//! `CAIRN_CALLBACK_SOCKET`, with no credential: the runner identifies it as a
-//! descendant of the agent process it spawned (`cairn_common::lineage`). On
-//! Windows it posts to the loopback `/api/mcp` with the run's bearer,
-//! inherited from the CLI's environment. Cairn attaches every agent it spawns
-//! this way; its streamable-HTTP `/mcp` endpoint serves remote clients, which
-//! are configured outside this facet.
-//!
-//! A host outside Cairn builds its own servers, over either transport, and
-//! need not include `cairn` at all.
-//!
-//! # Secrets never render inline
-//!
-//! A rendered config travels in process arguments (`--mcp-config <json>`,
-//! `-c <toml>`), which other local processes can read. So a stdio server's
-//! `env` holds non-secret values only. A secret is supplied to the CLI's own
-//! environment through the session's `SecretEnv`, and the server names it
-//! instead: in `inherit_env` for a stdio server, or as `bearer_env` for an
-//! HTTP server. Claude passes its environment to stdio servers and expands
-//! `${NAME}` in an HTTP header itself; Codex is told the names through
-//! `env_vars` and `bearer_token_env_var` (verified against Claude Code
-//! 2.1.281 and Codex 0.153.3).
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_common::callback_contract::AGENT_MCP_TOOL_TIMEOUT;
 
-/// The name Cairn's own server is attached under.
 pub const CAIRN_SERVER_NAME: &str = "cairn";
 
-/// The tools Cairn's server must advertise, sorted.
 pub const CAIRN_TOOLS: [&str; 3] = ["read", "run", "write"];
 
-/// What `cairn-cmd` inherits from the agent process rather than receiving in
-/// its server entry: the run identity. On macOS and Linux nothing more, since
-/// the shim reaches a lineage socket that identifies it by its parent process
-/// and needs no credential. On Windows also the run's bearer, which must never
-/// appear in process arguments or on disk; that it travels in the environment
-/// is a named residual (`docs/identity.md`).
 #[cfg(unix)]
 const CAIRN_STDIO_INHERITED_ENV: [&str; 1] = ["CAIRN_RUN_ID"];
 #[cfg(windows)]
 const CAIRN_STDIO_INHERITED_ENV: [&str; 2] = ["CAIRN_RUN_ID", "CAIRN_MCP_SECRET"];
 
-/// The set of MCP servers a session or a Codex app-server is given.
-///
-/// Names are validated at construction: non-empty, unique, and made only of
-/// ASCII letters, digits, `_`, and `-`, because a name becomes a TOML key in
-/// Codex's `-c mcp_servers.<name>=...` and the `mcp__<name>__<tool>` prefix of
-/// a Claude tool name. The set may be empty: a tool-using session with no MCP
-/// server at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServers(Vec<McpServer>);
 
-/// One named MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServer {
     pub name: String,
     pub transport: McpTransport,
-    /// The exact tool set a Codex thread must report for this server before
-    /// the session is considered attached. Empty checks only that the server
-    /// is present.
     pub required_tools: Vec<String>,
 }
 
-/// How the CLI reaches one server. See the module docs for the secret rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpTransport {
-    /// Streamable HTTP. `bearer_env` names the environment variable the CLI
-    /// reads its bearer from; `None` sends no `Authorization` header. A bearer
-    /// named here sits in the child's launch environment, readable by every
-    /// same-user process, so a host bound by tenet #1381 prefers [`Self::Stdio`].
     Http {
         url: String,
         bearer_env: Option<String>,
     },
-    /// A command the CLI launches. `env` is non-secret configuration that is
-    /// rendered into the config; `inherit_env` names variables the server
-    /// takes from the CLI's own environment, which is where secrets go.
     Stdio {
         command: String,
         args: Vec<String>,
@@ -104,8 +36,6 @@ pub enum McpTransport {
 }
 
 impl McpServer {
-    /// Cairn's server over stdio: `cairn-cmd mcp`. `env` is the child's
-    /// non-secret configuration (callback URL, home URI, log level, and so on).
     pub fn cairn_stdio(binary: impl Into<String>, env: BTreeMap<String, String>) -> Self {
         Self {
             name: CAIRN_SERVER_NAME.to_string(),
@@ -122,8 +52,6 @@ impl McpServer {
         }
     }
 
-    /// This server's `mcpServers` entry for Claude Code. An HTTP bearer is
-    /// named as `${NAME}`, which Claude expands from its own environment.
     fn claude_entry(&self) -> serde_json::Value {
         match &self.transport {
             McpTransport::Stdio {
@@ -145,7 +73,6 @@ impl McpServer {
         }
     }
 
-    /// The `-c` value that defines this server for one Codex process.
     fn codex_override(&self) -> String {
         let entry = match &self.transport {
             McpTransport::Stdio {
@@ -175,11 +102,6 @@ impl McpServer {
                 None => format!("url={}", toml_string(url)),
             },
         };
-        // Codex's per-server tool-call timeout, an active-time bound that
-        // progress never resets. Its default (300 s) would abandon a blocking
-        // `write` append that awaits a sub-agent or a user while the host
-        // keeps working. (Claude's equivalents are process environment
-        // variables; see `claude::claude_session_env`.)
         format!(
             "mcp_servers.{}={{{entry}, tool_timeout_sec={}}}",
             self.name,
@@ -193,10 +115,11 @@ fn cairn_tools() -> Vec<String> {
 }
 
 impl McpServers {
-    /// Validate and hold `servers`, in order.
     pub fn new(servers: Vec<McpServer>) -> Result<Self, String> {
         let mut seen = BTreeSet::new();
         for server in &servers {
+            // WHY: a name becomes a TOML key in Codex's -c override and the mcp__<name>__ prefix of
+            // a Claude tool name.
             let valid = !server.name.is_empty()
                 && server
                     .name
@@ -227,8 +150,6 @@ impl McpServers {
         self.0.iter().map(|server| server.name.clone()).collect()
     }
 
-    /// The inline `--mcp-config` JSON for Claude Code: one `mcpServers` key
-    /// per server.
     pub fn claude_mcp_config(&self) -> String {
         let servers: serde_json::Map<String, serde_json::Value> = self
             .0
@@ -239,32 +160,6 @@ impl McpServers {
             .expect("an MCP server entry always serializes")
     }
 
-    /// The `.agents/mcp_config.json` Antigravity reads from its working
-    /// directory: one `mcpServers` key per server, each with Cairn's long
-    /// tool timeout. Antigravity takes no MCP configuration on its command
-    /// line (`--settings` refuses `mcpServers` as an unknown setting), so this
-    /// is a file, and a file is on disk: nothing in it may be secret.
-    ///
-    /// A stdio server's `env` is rendered with each `inherit_env` variable
-    /// resolved from `launch_env`, the session's non-secret environment, as
-    /// measured (whether the CLI would pass its own environment through was
-    /// not). A variable the launch environment does not hold is refused
-    /// rather than left out, so a server whose credential travels in the
-    /// environment (the Windows bearer) cannot be attached this way. An HTTP
-    /// server is refused: only stdio attachment was measured. `restored_env`
-    /// is set last on every stdio server: agy runs under its own private
-    /// `HOME`, and a server it launches must see the runner's.
-    ///
-    /// `timeoutSeconds` replaces Antigravity's 180-second per-call and
-    /// 300-second connect defaults, which would abandon a `write` that blocks
-    /// on a sub-agent or a question while the host keeps working.
-    ///
-    /// Each of a server's `required_tools` is marked `eager`, so agy declares
-    /// it to the model directly (as `mcp_<server>_<tool>`) instead of naming
-    /// a schema file the model would need a native file read to open, and an
-    /// oversized result keeps a head-and-tail preview rather than a bare file
-    /// pointer. Eagerness is per tool, not a count or size threshold
-    /// (measured on agy 1.5.21).
     pub fn agy_mcp_config(
         &self,
         launch_env: &BTreeMap<String, String>,
@@ -295,6 +190,8 @@ impl McpServers {
                 })?;
                 rendered.insert(name.clone(), value.clone());
             }
+            // WHY: agy runs under a private HOME, so the runner's restored variables are applied
+            // last and win over every inherited value.
             rendered.extend(restored_env.clone());
             if let Some(file) = tools_listed.get(&server.name) {
                 rendered.insert(
@@ -324,11 +221,6 @@ impl McpServers {
         )
     }
 
-    /// One `-c` value per server, defining it for one Codex process.
-    ///
-    /// Passed as `codex app-server -c <value>` rather than written into
-    /// `CODEX_HOME/config.toml`, which every Codex process shares: each process
-    /// can then carry its own servers without racing its siblings for the file.
     pub fn codex_config_overrides(&self) -> Vec<String> {
         self.0.iter().map(McpServer::codex_override).collect()
     }
@@ -342,16 +234,10 @@ impl<'a> IntoIterator for &'a McpServers {
     }
 }
 
-/// The per-thread config key that switches one server a Codex app-server was
-/// started with off for one thread. A thread's `config` map is applied as
-/// dotted overrides after the process's own `-c` flags, so this wins over
-/// [`McpServers::codex_config_overrides`] on that thread only.
 pub fn codex_thread_disable_key(server: &str) -> String {
     format!("mcp_servers.{server}.enabled")
 }
 
-/// The `--mcp-config` a tool-free Claude session is given: no servers. With
-/// `--strict-mcp-config` this also keeps the user's own servers away.
 pub const CLAUDE_NO_MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
 
 fn toml_string(value: &str) -> String {
@@ -387,8 +273,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The bearer variable an HTTP fixture names. Not one Cairn sets: Cairn
-    /// attaches its own agents over stdio only.
     const FIXTURE_MCP_TOKEN_ENV: &str = "FIXTURE_MCP_TOKEN";
 
     fn http_server(url: &str) -> McpServer {
@@ -406,7 +290,6 @@ mod tests {
         McpServers::new(vec![http_server("https://orch.tail1234.ts.net/mcp")]).unwrap()
     }
 
-    /// Parse a `-c key=value` override the way Codex does: the value is TOML.
     fn codex_entry(servers: &McpServers, name: &str) -> toml::Table {
         let prefix = format!("mcp_servers.{name}=");
         let rendered = servers
@@ -458,7 +341,6 @@ mod tests {
         assert_eq!(entry["tool_timeout_sec"].as_integer(), Some(604_800));
     }
 
-    /// The exact strings Cairn's processes have always been launched with.
     #[test]
     fn cairn_servers_render_byte_for_byte_as_before() {
         let stdio = McpServers::new(vec![McpServer::cairn_stdio(
@@ -551,8 +433,6 @@ mod tests {
         let rendered = stdio().agy_mcp_config(&launch_env, &restored, &BTreeMap::new());
         #[cfg(windows)]
         {
-            // The Windows bearer is a secret and inherited by name; a file
-            // cannot carry it, so attachment is refused rather than rendered.
             assert!(rendered.is_err());
             return;
         }

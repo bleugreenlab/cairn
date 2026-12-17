@@ -1,87 +1,24 @@
-//! What one `agy acp` process is started with, and the files it reads.
-//!
-//! ```text
-//! HOME=<private agy home> agy acp --agent cairn-session --include-default-customizations=false
-//! ```
-//!
-//! agy still runs its own agent loop: it plans, calls the model, executes
-//! tools and iterates (tenet 1472). Cairn chooses which agent definition that
-//! loop runs and what is in it. Session lifecycle (`session/new`,
-//! `session/resume`, `session/fork`), model and `thought_level` selection
-//! (`session/set_config_option`), and turns (`session/prompt`,
-//! `session/cancel`) all travel over ACP JSON-RPC 2.0 on stdio.
-//!
-//! # Single-layer containment under ACP
-//!
-//! Measured on agy 1.5.23, `agy acp` has no `--settings` flag and ignores
-//! `permissions.deny` from settings files. Isolation therefore rests on:
-//!
-//! 1. The custom agent [`AGENT_NAME`] written into the residence
-//!    ([`agent_definition`]) with `tools: []` and a Markdown body of Cairn's
-//!    whole assembled instructions followed by [`RESTART_NOTICE_GUIDANCE`],
-//!    removing native file/shell/URL tools at the declaration layer.
-//! 2. `mode: default` with Cairn's ACP permission handler approving only
-//!    `mcp_cairn_*` (or attached servers in tests) and denying everything else.
-//! 3. The ACP isolation check in `bun run agy:contract`, run before every pin
-//!    bump.
-//!
-//! # Files and directories
-//!
-//! [`residence_files`] are written whole on every launch, new, resumed, or
-//! forked, so nothing is ever appended twice: the agent definition under
-//! `.agents/agents/`, and the MCP config `.agents/mcp_config.json`. They
-//! belong in the session's own residence directory, never in a checkout.
-//! [`prepare_dirs`] runs first on the host: it secures the private agy home,
-//! gives the residence its own Git root so agy stops its walk up the parent
-//! directories for rules there, removes the rules file earlier launches
-//! wrote, and empties [`TOOLS_LISTED_DIR`].
-//!
-//! # Tools-listed readiness
-//!
-//! Each attached server's entry names a file, fresh per launch, in
-//! `cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV`
-//! ([`tools_listed_files`]). `cairn-cmd mcp` writes it once it has answered
-//! `tools/list`, and the cold-start warm-up waits for every one of them
-//! before Turn 1. The launch id in each name keeps a file an earlier process
-//! in the same residence writes, even late, from counting for this one.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::interface::session::{AgyHome, PlacedFile, SessionError, SessionStart};
 use crate::session::mcp::McpServers;
 
-/// The custom agent every launch runs (`--agent`).
 pub const AGENT_NAME: &str = "cairn-session";
-/// The directory, under the working directory, holding [`MCP_CONFIG_FILE`]
-/// and [`AGENTS_DIR`].
 pub const MCP_CONFIG_DIR: &str = ".agents";
 pub const MCP_CONFIG_FILE: &str = "mcp_config.json";
-/// The directory, under [`MCP_CONFIG_DIR`], agy reads agent definitions from.
 pub const AGENTS_DIR: &str = "agents";
-/// The always-on rules file earlier launches wrote Cairn's instructions to.
-/// A residence is reused across launches, so [`prepare_dirs`] removes it:
-/// left in place, it would hand the model a truncated second copy.
 pub const RETIRED_RULES_FILE: &str = "AGENTS.md";
-/// The directory, under the residence, holding each launch's tools-listed
-/// readiness files.
 pub const TOOLS_LISTED_DIR: &str = ".tools-listed";
 
-/// How the ACP session opens its conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyStart {
-    /// `session/new`: agy mints a new session id.
     New,
-    /// `session/resume`: reconnect to an existing conversation id (including
-    /// conversations created under legacy headless stream-json) without
-    /// replaying history.
     Resume { conversation_id: String },
-    /// `session/fork`: cold-fork a new conversation from an existing source id.
     Fork { source_conversation_id: String },
 }
 
 impl AgyStart {
-    /// Map a [`SessionStart`] to its ACP start mode, refusing blank ids.
     pub fn from_session(start: &SessionStart) -> Result<Self, SessionError> {
         match start {
             SessionStart::New { .. } => Ok(Self::New),
@@ -103,8 +40,6 @@ impl AgyStart {
                 "An Antigravity session can fork only from a recorded conversation id, and none was recorded"
                     .to_string(),
             )),
-            // No supported ACP operation is known to cut a conversation back;
-            // a replaced message starts a new conversation seeded cold.
             SessionStart::Rewind { .. } => Err(SessionError::Setup(
                 "Antigravity has no verified native rewind; replace the message with a new seeded conversation"
                     .to_string(),
@@ -113,15 +48,6 @@ impl AgyStart {
     }
 }
 
-/// Resolve a session's `(model, effort)` into ACP's separate `(base_model,
-/// thought_level)` config values for `session/set_config_option`.
-///
-/// For declared Gemini 4 families (`gemini-4-neon`, `gemini-4-carbon`,
-/// `gemini-4-hydrogen`), `effort` is validated against that family's scale and
-/// defaults to `spec.default_effort` when omitted. Legacy suffixed slugs such
-/// as `gemini-4-neon-high` are split via `split_agy_slug`: an explicit `effort`
-/// overrides the embedded suffix, and `None` keeps it. Non-catalog custom model
-/// slugs pass through after whitespace and leading-dash validation.
 pub fn resolve_acp_model(
     model: Option<&str>,
     effort: Option<&str>,
@@ -168,7 +94,6 @@ pub fn resolve_acp_model(
     Ok((model.to_string(), None))
 }
 
-/// The CLI arguments for one `agy acp` process.
 pub fn build_acp_args() -> Vec<String> {
     vec![
         "acp".to_string(),
@@ -178,34 +103,12 @@ pub fn build_acp_args() -> Vec<String> {
     ]
 }
 
-/// The agent definition file [`AGENT_NAME`] is read from.
 pub fn agent_file_name() -> String {
     format!("{AGENT_NAME}.md")
 }
 
-/// The agy-only section that ends [`AGENT_NAME`]'s body, after Cairn's
-/// instructions.
-///
-/// When a cold process resumes a conversation (`session/resume` after the
-/// earlier process was killed; measured on agy 1.5.31, where `session/new`
-/// and cold `session/fork` do not), agy itself puts a `system` message into
-/// the model's context ahead of the next prompt. 1.5.31 sends `[Notice] All
-/// your subagents and background tasks have been stopped due to server
-/// restart. ... please check on status and restart as needed.` and also
-/// carries a second template, `[Notice] All your background tasks have been
-/// stopped due to server restart. Interrupted subagents are being resumed
-/// automatically ...`. ACP never sends the notice to the client, so it never
-/// reaches Cairn's transcript, and agy has no setting or flag that turns it
-/// off, so the model is told
-/// here what it means for a Cairn session: nothing, since `tools: []` leaves
-/// it no agy subagents or background tasks, and Cairn's own work belongs to
-/// Cairn. It lives in the agent file, not the shared prompt assembly, because
-/// only agy sends the notice and the agent file is rewritten on every new,
-/// resumed and forked launch. Which opens carry the notice is pinned by the
-/// contract case `cold_open_restart_notice_is_agys_own`.
-///
-/// It never says the notice's own words `have been stopped due to`: the
-/// contract cases detect a quoted notice by them.
+// WHY: the agy contract tests detect a quoted restart notice by "have been stopped due to",
+// so this text must never contain those words.
 pub const RESTART_NOTICE_GUIDANCE: &str = "\
 ## Antigravity restart notices
 
@@ -213,23 +116,12 @@ Cairn stops this session's agy process when the session is idle and starts a new
 
 That notice is about agy's own subagents and background tasks. This session has none, because you have no agy tools that start them. Everything you started through Cairn (tasks, child issues, run batches, terminals, REPLs, waits) belongs to Cairn, keeps running across this restart, and reports to you as usual. When you see the notice, do not check on, restart or resend any Cairn work because of it, and do not mention it unless asked. Continue with the message that follows.";
 
-/// The definition of [`AGENT_NAME`]: front matter declaring it agy's main
-/// agent with no native tools, then its body, which starts right after the
-/// closing `---` line and runs to the end of the file: `instructions` byte
-/// for byte, a blank line, and [`RESTART_NOTICE_GUIDANCE`].
 pub fn agent_definition(instructions: &str) -> String {
     format!(
         "---\nname: {AGENT_NAME}\ndescription: A Cairn agent session. Every action goes through Cairn's MCP tools.\ntools: []\nmainAgent: true\nsubagent: false\n---\n{instructions}\n\n{RESTART_NOTICE_GUIDANCE}"
     )
 }
 
-/// The files placed in `residence` before the process starts: the agent
-/// definition carrying the assembled instructions, and the MCP config, whose
-/// stdio servers get back the runner's `HOME` and Cairn home from `home`.
-/// Empty instructions are refused: a session without Cairn's instructions
-/// must not start.
-/// The readiness file each of `servers` writes once it has answered
-/// `tools/list` for the launch `launch_id`, by server name.
 pub fn tools_listed_files(
     residence: &str,
     launch_id: &str,
@@ -286,10 +178,6 @@ pub fn residence_files(
     ])
 }
 
-/// Make the private agy `home` exist, readable only by its owner. It holds
-/// agy's configuration and conversations, so it is created once and never
-/// moved, rebuilt or cleaned up by Cairn. On macOS it also gets
-/// [`link_login_keychains`].
 pub fn prepare_private_home(home: &Path) -> Result<(), String> {
     std::fs::create_dir_all(home)
         .map_err(|error| format!("Could not create Antigravity's home {home:?}: {error}"))?;
@@ -309,14 +197,9 @@ pub fn prepare_private_home(home: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Make `<home>/Library/Keychains` a link to the user's real `keychains`
-/// directory. macOS resolves the default keychain under
-/// `$HOME/Library/Keychains`; under a private `HOME` with none there, reads
-/// still find the login keychain through the search list, but agy's token
-/// refresh has nowhere to write and macOS raises its modal "A keychain cannot
-/// be found to store" dialog, whose Reset To Defaults would reset the login
-/// keychain. A correct link is left alone and a wrong one replaced; anything
-/// that is not a link is refused, never deleted.
+// WHY: a private HOME without Library/Keychains leaves agy's token refresh nowhere to write,
+// and macOS then shows a modal keychain dialog whose Reset To Defaults resets the login
+// keychain.
 #[cfg(target_os = "macos")]
 pub fn link_login_keychains(home: &Path, keychains: &Path) -> Result<(), String> {
     let library = home.join("Library");
@@ -346,18 +229,6 @@ pub fn link_login_keychains(home: &Path, keychains: &Path) -> Result<(), String>
     })
 }
 
-/// Prepare the directories a process needs before its files are placed:
-///
-/// - the private `home` ([`prepare_private_home`]);
-/// - a Git root of the `residence`'s own. agy reads every `AGENTS.md` from
-///   its working directory up to the enclosing repository's root, and a
-///   residence sits inside Cairn's home, itself a repository whose
-///   `AGENTS.md` would load a second time (measured). An existing `.git` is
-///   left as it is. This is the residence's own directory, never a checkout;
-///   nothing is ever committed to it;
-/// - the removal of [`RETIRED_RULES_FILE`], which only earlier launches put
-///   in this Cairn-owned directory;
-/// - an empty [`TOOLS_LISTED_DIR`] ([`prepare_tools_listed_dir`]).
 pub fn prepare_dirs(home: &Path, residence: &Path) -> Result<(), String> {
     prepare_private_home(home)?;
     prepare_tools_listed_dir(residence)?;
@@ -378,9 +249,6 @@ pub fn prepare_dirs(home: &Path, residence: &Path) -> Result<(), String> {
     }
 }
 
-/// Empty the residence's [`TOOLS_LISTED_DIR`], creating it owner-only, so
-/// the files earlier launches' servers wrote do not pile up. A launch never
-/// relies on this for freshness: its files carry its own launch id.
 pub fn prepare_tools_listed_dir(residence: &Path) -> Result<(), String> {
     let dir = residence.join(TOOLS_LISTED_DIR);
     match std::fs::remove_dir_all(&dir) {
@@ -488,29 +356,23 @@ mod tests {
         assert!(resolve_acp_model(Some("--agent"), None).is_err());
         assert!(resolve_acp_model(Some("gemini 4"), None).is_err());
 
-        // Base family with explicit effort.
         assert_eq!(
             resolve_acp_model(Some("gemini-4-neon"), Some("high")).unwrap(),
             ("gemini-4-neon".to_string(), Some("high".to_string()))
         );
-        // Base family with omitted effort defaults to spec.default_effort.
         assert_eq!(
             resolve_acp_model(Some("gemini-4-neon"), None).unwrap(),
             ("gemini-4-neon".to_string(), Some("high".to_string()))
         );
-        // Legacy suffixed slug keeps embedded effort when explicit effort is None.
         assert_eq!(
             resolve_acp_model(Some(" gemini-4-neon-xhigh "), None).unwrap(),
             ("gemini-4-neon".to_string(), Some("xhigh".to_string()))
         );
-        // Explicit effort overrides legacy suffix.
         assert_eq!(
             resolve_acp_model(Some("gemini-4-neon-xhigh"), Some("low")).unwrap(),
             ("gemini-4-neon".to_string(), Some("low".to_string()))
         );
-        // Invalid effort for carbon is refused.
         assert!(resolve_acp_model(Some("gemini-4-carbon"), Some("xhigh")).is_err());
-        // Non-catalog custom model passes through.
         assert_eq!(
             resolve_acp_model(Some("custom-gemini"), Some("high")).unwrap(),
             ("custom-gemini".to_string(), Some("high".to_string()))
@@ -520,9 +382,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn residence_holds_cairns_agent_and_the_cairn_server() {
-        // Unicode, a `---` line inside the text, and a final byte with no
-        // newline: the body is still the instructions exactly, then the
-        // restart-notice section.
         let instructions =
             "# Cairn\n\nYou are an agent. \u{3053}\u{3093}\n---\n## Project\n\nBuild carefully. END\u{2713}";
         let tools_listed = tools_listed_files("/scratch/run", "L", &cairn());
@@ -597,9 +456,6 @@ mod tests {
         .is_err());
     }
 
-    /// A residence reused across launches: the private home is owner-only,
-    /// the residence is its own Git root, the retired rules file is gone, and
-    /// a second preparation changes nothing.
     #[cfg(unix)]
     #[test]
     fn prepared_dirs_are_private_bounded_and_idempotent() {
@@ -638,9 +494,6 @@ mod tests {
         }
     }
 
-    /// The private home's `Library/Keychains` points at the real one: created,
-    /// left alone when right, replaced when wrong, and never deleted when it is
-    /// a real directory.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_private_home_links_the_login_keychains() {
@@ -684,8 +537,6 @@ mod tests {
         );
     }
 
-    /// Every preparation of the private home links it to the user's real
-    /// login keychains.
     #[cfg(target_os = "macos")]
     #[test]
     fn prepared_home_links_the_os_homes_keychains() {

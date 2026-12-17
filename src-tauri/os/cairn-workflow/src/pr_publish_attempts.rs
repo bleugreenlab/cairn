@@ -313,9 +313,6 @@ pub fn rearm_failed_pr_actions(
             if !nodes.iter().any(|n| n.id == node && n.node_type == "pr") {
                 continue;
             }
-            if validate_pr_publish_retry(&runtime, &id).await.is_err() {
-                continue;
-            }
             if let Some(action) = rearm(&runtime, &id, false).await? {
                 out.push(action);
             }

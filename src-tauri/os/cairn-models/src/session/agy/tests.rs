@@ -1,6 +1,3 @@
-//! Unit tests for the Antigravity ACP session driver using an in-memory mock
-//! ACP stdio child process.
-
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +16,6 @@ use crate::interface::session::{
 use crate::session::events::{EventReader, SessionEvent, TurnStatus};
 use crate::session::mcp::{McpServer, McpServers};
 use crate::wire::agy_acp::ProviderRefusal;
-
-// ---------------------------------------------------------------------------
-// In-memory pipe + mock ACP child process
-// ---------------------------------------------------------------------------
 
 struct ChannelWriter {
     tx: Sender<Vec<u8>>,
@@ -112,7 +105,6 @@ impl ChildProcess for MockChild {
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        // A killed process exits, as a real one does.
         Ok(self
             .killed
             .load(Ordering::SeqCst)
@@ -120,9 +112,6 @@ impl ChildProcess for MockChild {
     }
 }
 
-/// cairn/8733: a handshake request agy never answered is a typed timeout,
-/// carrying whether the process was reaped; an exit is not a timeout, and a
-/// refusal agy wrote to stderr outranks the timeout's shape.
 #[test]
 fn a_handshake_timeout_is_typed_and_a_refusal_still_wins() {
     let text = "Antigravity ACP `session/resume` timed out after 30s";
@@ -169,8 +158,6 @@ fn a_handshake_timeout_is_typed_and_a_refusal_still_wins() {
 type ServerHandlerFn =
     Box<dyn Fn(BufReader<ChannelReader>, ChannelWriter, ChannelWriter) + Send + Sync>;
 
-/// The readiness files the placed MCP config names, one per server: what
-/// `cairn-cmd mcp` writes once agy spawns it and it answers `tools/list`.
 #[derive(Clone, Default)]
 struct ToolsListed(Arc<Mutex<Vec<String>>>);
 
@@ -194,7 +181,6 @@ impl ToolsListed {
         self.0.lock().unwrap().clone()
     }
 
-    /// Every server answers `tools/list`.
     fn list(&self) {
         for file in self.files() {
             std::fs::write(file, b"").unwrap();
@@ -207,14 +193,10 @@ struct MockAcpHost {
     killed: Arc<AtomicBool>,
     handler: Arc<ServerHandlerFn>,
     tools: ToolsListed,
-    /// Whether the servers list their tools as the process spawns, rather
-    /// than when the handler says.
     lists_at_spawn: bool,
 }
 
 impl MockAcpHost {
-    /// A host whose servers have listed their tools by the time the warm-up
-    /// looks.
     fn new(
         handler: impl Fn(BufReader<ChannelReader>, ChannelWriter, ChannelWriter) + Send + Sync + 'static,
     ) -> Self {
@@ -227,8 +209,6 @@ impl MockAcpHost {
         }
     }
 
-    /// A host whose servers list their tools only when `handler` calls
-    /// `tools.list()`, if ever.
     fn listing_when(
         tools: ToolsListed,
         handler: impl Fn(BufReader<ChannelReader>, ChannelWriter, ChannelWriter) + Send + Sync + 'static,
@@ -314,7 +294,6 @@ fn cairn_servers() -> McpServers {
     .unwrap()
 }
 
-/// A residence of its own for one test, kept: tests run in parallel.
 fn fresh_residence() -> String {
     tempfile::tempdir()
         .unwrap()
@@ -401,7 +380,6 @@ fn plan_sets_acp_args_private_home_and_strips_foreign_identity_env() {
         );
     }
 
-    // Tool-free, output_schema, and secrets are all refused.
     let mut bad = base_spec(SessionStart::New {
         session_id: "s1".to_string(),
     });
@@ -487,7 +465,6 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
                         let text = msg["params"]["prompt"][0]["text"].as_str().unwrap_or("");
                         if text == "." {
                             warmup_prompt_id = id;
-                            // Emit a warm-up update that MUST be suppressed from SessionEvents!
                             send_json(
                                 &mut w,
                                 &json!({
@@ -499,10 +476,8 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
                                     }
                                 }),
                             );
-                            // Simulate cairn-cmd mcp finishing tools/list.
                             tools_clone.list();
                         } else {
-                            // Real Turn 1: thinking + text + tool permission + tool result + usage_update + prompt result.
                             send_json(
                                 &mut w,
                                 &json!({
@@ -531,7 +506,6 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
                                     }
                                 }),
                             );
-                            // Server-to-client permission requests (string id as measured!).
                             send_json(
                                 &mut w,
                                 &json!({
@@ -552,7 +526,6 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
                             assert_eq!(perm_reply["id"], json!("perm-1"));
                             assert_eq!(perm_reply["result"]["outcome"]["optionId"], json!("allow"));
 
-                            // Duplicate tool_call_update(in_progress) then completed.
                             send_json(
                                 &mut w,
                                 &json!({
@@ -761,7 +734,6 @@ fn prompt_formats_missing_complete_image_addresses_in_attachment_order() {
         let prompt =
             AgyControl::format_prompt(&content, InputAuthor::Operator, prompt_images).unwrap();
         assert_eq!(prompt.text, format!("{text}\n\n{COLD_IMAGE}\n\n{third}"));
-        // A repeated address is named once; each attachment keeps its block.
         assert_eq!(prompt.images.len(), if prompt_images { 4 } else { 0 });
     }
     for invalid in [None, Some("cairn://p/contract/1".to_string())] {
@@ -789,8 +761,6 @@ fn prompt_formats_missing_complete_image_addresses_in_attachment_order() {
     }
 }
 
-/// An agy peer whose `initialize` result is `initialize`, recording the
-/// `prompt` of every real (non-warm-up) `session/prompt` it completes.
 fn prompt_recording_peer(
     initialize: Value,
     prompts: Arc<Mutex<Vec<Value>>>,
@@ -851,9 +821,6 @@ fn image_bytes(uri: &str, bytes: &[u8]) -> crate::wire::MessageImage {
     }
 }
 
-/// Cold and warm prompts carry the text (addresses kept) and then one image
-/// block per attachment exactly when `initialize` advertised images; without
-/// the capability they are the text block alone.
 #[test]
 fn image_blocks_follow_the_text_only_when_initialize_advertises_them() {
     use base64::Engine;
@@ -994,7 +961,6 @@ fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
                 }
                 "session/cancel" => {
                     if let Some(pid) = active_id.take() {
-                        // Small delay to verify `send()` waits for cancel settle.
                         thread::sleep(Duration::from_millis(30));
                         send_json(
                             &mut w,
@@ -1040,7 +1006,6 @@ fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
         .unwrap();
     assert_eq!(disp, InterruptDisposition::SessionStays);
 
-    // Immediately call send() before cancel settles; it must serialize cleanly.
     let msg2 = MessageContent {
         text: String::new(),
         images: vec![stored_image(WARM_IMAGE)],
@@ -1076,7 +1041,6 @@ fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
         }
     )));
 
-    // Live set_model updates model and thought_level via session/set_config_option.
     launched.control.set_model("gemini-4-carbon-low").unwrap();
     assert!(launched.control.set_permission_mode("yolo").is_err());
 }
@@ -1284,9 +1248,6 @@ fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
                             overlapped_clone.store(true, Ordering::SeqCst);
                         }
                         if text == "turn-1" {
-                            // Hold turn-1 open on a background thread so the
-                            // server keeps reading stdin and immediately flags
-                            // any overlapping session/prompt on the wire.
                             let writer_bg = Arc::clone(&writer);
                             let active_bg = Arc::clone(&active_real_prompt);
                             reply_handles.push(thread::spawn(move || {
@@ -1367,8 +1328,6 @@ fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
         .open_turn(&MessageContent::text("turn-1"), InputAuthor::Operator)
         .unwrap();
 
-    // Immediately call send() while turn-1 is still in flight; it must wait for
-    // turn-1 to settle rather than writing an overlapping session/prompt.
     let msg2 = MessageContent::text("turn-2");
     launched
         .control
@@ -1439,7 +1398,6 @@ fn warmup_denies_even_cairn_mcp_permission_requests() {
                     let text = msg["params"]["prompt"][0]["text"].as_str().unwrap_or("");
                     if text == "." {
                         warmup_id = id;
-                        // Even an mcp_cairn_write permission request during warm-up MUST be denied!
                         send_json(
                             &mut w,
                             &json!({
@@ -1548,8 +1506,6 @@ fn scoped_acp_host() -> MockAcpHost {
                         warmup = Some(id);
                         continue;
                     }
-                    // Assumption: agy ACP 1.5.23 does not normally multiplex sessions.
-                    // Foreign and missing identities must nevertheless be rejected.
                     for (session, text) in [
                         (json!("foreign"), "FOREIGN"),
                         (Value::Null, "MISSING"),
@@ -1562,8 +1518,6 @@ fn scoped_acp_host() -> MockAcpHost {
                             "content":{"type":"text","text":text}}}}),
                         );
                     }
-                    // Assumption from the 1.5.23 measurement: usage is per prompt
-                    // result, not cumulative across one process's prompts.
                     let tokens = if text == "second" { 7 } else { 19 };
                     send_json(
                         &mut w,
@@ -1732,9 +1686,6 @@ fn scoped_acp_eof_with_prompt_in_flight_never_completes() {
     )));
 }
 
-/// An agy peer that answers the handshake, settles the warm-up when it is
-/// cancelled, and completes every real prompt. With `list`, its servers list
-/// their tools that long after the warm-up prompt arrives.
 fn warmup_peer(
     list: Option<(ToolsListed, Duration)>,
 ) -> impl Fn(BufReader<ChannelReader>, ChannelWriter, ChannelWriter) + Send + Sync + 'static {
@@ -1798,8 +1749,6 @@ fn open_warming(host: &MockAcpHost, residence: &str, ceiling: Duration) -> Launc
     launched
 }
 
-/// Servers that list their tools well after agy spawns them still make
-/// Turn 1: the warm-up keeps looking for the files until its ceiling.
 #[test]
 fn warmup_waits_for_tools_listed_late_and_turn_one_proceeds() {
     let tools = ToolsListed::default();
@@ -1827,9 +1776,6 @@ fn warmup_waits_for_tools_listed_late_and_turn_one_proceeds() {
     );
 }
 
-/// A readiness file from an earlier launch in the same residence never
-/// counts, even when that launch's server writes it again after the new
-/// launch has started.
 #[test]
 fn a_readiness_file_from_an_earlier_launch_never_counts() {
     let residence = fresh_residence();
@@ -1858,7 +1804,6 @@ fn a_readiness_file_from_an_earlier_launch_never_counts() {
             .all(|file| !std::path::Path::new(file).exists()),
         "the earlier launch's files are cleared"
     );
-    // The earlier process's server, still alive, answers tools/list late.
     first_tools.list();
 
     let err = second

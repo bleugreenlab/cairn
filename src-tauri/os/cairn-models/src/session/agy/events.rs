@@ -1,6 +1,3 @@
-//! Mapping `agy acp` notifications and `session/prompt` settlements onto
-//! Cairn's neutral [`SessionEvent`]s.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
@@ -12,14 +9,8 @@ use crate::wire::agy_acp::{
     PromptResult, SessionUpdate, StopReason,
 };
 
-/// Appended to agy's own error when a resumed conversation is not found.
-/// Sessions keep conversations in Cairn's private agy home, apart from the
-/// operator's personal agy; Cairn neither reads nor moves conversations from
-/// the personal home.
 pub const MISSING_CONVERSATION_NOTE: &str = "Antigravity sessions keep their conversations in Cairn's own agy home, apart from your personal agy. A conversation recorded before that change stays in your personal agy state, which Cairn does not read or move, so it cannot be resumed here; continue this work in a new conversation.";
 
-/// Stateful per-session ACP event mapper owned by [`super::client::AcpClient`]'s
-/// stdout reader thread.
 pub struct AgyEventMapper {
     servers: Vec<String>,
     called_tools: BTreeSet<String>,
@@ -131,8 +122,6 @@ impl AgyEventMapper {
                             if let Some(raw_name) = self.tool_names.get(&tool_call_id) {
                                 let tool = qualify_mcp_tool_name(raw_name, &self.servers);
                                 if tool.starts_with("mcp__cairn__") {
-                                    // Only provider transport/policy failures invalidate a turn.
-                                    // Other errors are answers the model can act on.
                                     let kind =
                                         if output.starts_with("permission check failed for mcp") {
                                             Some("was refused by Antigravity's permissions")
@@ -393,11 +382,6 @@ mod invariant_tests {
     fn failed_tool(mapper: &mut AgyEventMapper, name: &str, output: &str) {
         for update in [
             json!({"sessionUpdate":"tool_call","toolCallId":"call-1","name":name}),
-            // Assumption: ACP reports transport/policy failures as failed updates
-            // with the old measured stream-json error text in a text block.
-            // Completed updates with error-like text remain tool answers, not
-            // transport failures. The live contract probe records raw status
-            // and can refute this failed-status-only assumption.
             json!({"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed",
                 "content":[{"type":"content","content":{"type":"text","text":output}}]}),
         ] {
@@ -475,7 +459,6 @@ mod invariant_tests {
 
     #[test]
     fn cancelled_all_zero_usage_is_unknown() {
-        // Assumption: cancellation can include explicit zero counters rather than omit usage.
         let mut mapper = AgyEventMapper::new(vec![]);
         let (status, usage, _) = settle(
             &mut mapper,

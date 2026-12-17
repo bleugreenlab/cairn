@@ -1,5 +1,3 @@
-//! The one writer to a live Codex thread: its turns, interrupts, and native goal.
-
 use crate::codex::app_server::AppServerClient;
 use crate::interface::rewind::{CodexHistoryMode, DeliveryReceipt, NativeRewind, ProviderPin};
 use crate::interface::session::{
@@ -29,23 +27,15 @@ pub struct CodexControl {
     reasoning_effort: Option<String>,
     service_tier: Option<String>,
     current_turn_id: Arc<Mutex<Option<String>>>,
-    /// What only the thread's first turn carries.
-    opening: Opening,
-    /// The thread's history mode as its open reported it.
+    first_turn: FirstTurn,
     history_mode: CodexHistoryMode,
-    /// The turn the last `turn/start` this control sent answered with. Kept
-    /// apart from `current_turn_id`, which the reader clears when a turn
-    /// ends and other turns (a goal's) overwrite.
     last_delivered_turn: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
-struct Opening {
-    /// Constrain the final agent message to this schema, natively.
+struct FirstTurn {
     output_schema: Option<Value>,
-    /// Replaces the first turn's text when the thread was rebuilt from a
-    /// transcript because the one it resumed was gone.
-    text: Option<String>,
+    transcript_preload: Option<String>,
 }
 
 impl CodexControl {
@@ -66,24 +56,17 @@ impl CodexControl {
             reasoning_effort,
             service_tier,
             current_turn_id,
-            opening: Opening::default(),
+            first_turn: FirstTurn::default(),
             history_mode: CodexHistoryMode::Unreported,
             last_delivered_turn: Mutex::new(None),
         }
     }
 
-    /// The history mode the thread's open reported, which a rewind
-    /// checkpoint records. A control never told it reports none, so its
-    /// deliveries are never rewound.
     pub fn with_history_mode(mut self, history_mode: CodexHistoryMode) -> Self {
         self.history_mode = history_mode;
         self
     }
 
-    /// Record the turn a `turn/start` response names as the one this
-    /// control delivered, and as the turn in flight. Never fails: the turn
-    /// has already started, and a failed send would be retried as a second
-    /// delivery.
     fn record_started_turn(&self, response: &Value) -> Result<(), String> {
         let turn_id = response
             .get("turn")
@@ -99,12 +82,10 @@ impl CodexControl {
         Ok(())
     }
 
-    /// What the first turn carries beyond its message: an output schema, and
-    /// the transcript-preload prompt when the thread was rebuilt.
     pub fn with_opening(mut self, output_schema: Option<Value>, text: Option<String>) -> Self {
-        self.opening = Opening {
+        self.first_turn = FirstTurn {
             output_schema,
-            text,
+            transcript_preload: text,
         };
         self
     }
@@ -190,9 +171,6 @@ impl CodexControl {
         }
     }
 
-    /// Whether `turn_id` is still the provider turn this thread is serving. The
-    /// session's reader clears the slot the moment it observes the turn's
-    /// terminal notification, before any of Cairn's completion bookkeeping.
     pub fn serves_turn(&self, turn_id: &str) -> Result<bool, String> {
         Ok(self.cached_turn_id()?.as_deref() == Some(turn_id))
     }
@@ -246,8 +224,6 @@ impl CodexControl {
         if let Some(ref model) = self.model {
             params["model"] = serde_json::json!(model);
         }
-        // `TurnStartParams` spells it `effort`; it applies to this turn and
-        // every later one on the thread.
         if let Some(ref effort) = self.reasoning_effort {
             params["effort"] = serde_json::json!(effort);
         }
@@ -258,12 +234,6 @@ impl CodexControl {
         self.record_started_turn(&result)
     }
 
-    /// Interrupt the turn this control has cached. With none cached it sends
-    /// nothing and answers `Ok`. The cache holds the turns this session
-    /// started and those whose `turn/started` its reader admitted, so a goal
-    /// turn the reader has not seen begin (just spawned, or on a thread this
-    /// client no longer subscribes to) is not stopped here: letting a thread
-    /// go goes through `thread::release_thread`, which asks the server.
     pub fn interrupt(&self, cause: InterruptCause) -> Result<(), String> {
         let Some(turn_id) = self.cached_turn_id()? else {
             return Ok(());
@@ -305,16 +275,12 @@ impl CodexControl {
         Ok(())
     }
 
-    /// Every interrupt this control sends, with the cause the client keeps for
-    /// the session's reader to attribute the abort by.
     fn send_interrupt_for_turn(&self, turn_id: &str, cause: InterruptCause) -> Result<(), String> {
         self.client
             .interrupt_turn(&self.thread_id, turn_id, cause, None)?;
         Ok(())
     }
 
-    /// Why Cairn interrupted `turn_id`, if it did; see
-    /// [`AppServerClient::take_interrupt_cause`].
     pub fn take_interrupt_cause(&self, turn_id: &str) -> Option<InterruptCause> {
         self.client.take_interrupt_cause(turn_id)
     }
@@ -325,15 +291,13 @@ impl SessionControl for CodexControl {
         true
     }
 
-    /// The first `turn/start`. Unlike a later turn it carries the output
-    /// schema, and it leaves effort and service tier to the thread.
     fn open_turn(
         &mut self,
         content: &MessageContent,
         _author: crate::interface::session::InputAuthor,
     ) -> Result<(), String> {
-        let opening = std::mem::take(&mut self.opening);
-        let content = match opening.text {
+        let first_turn = std::mem::take(&mut self.first_turn);
+        let content = match first_turn.transcript_preload {
             Some(text) => content.with_text(text),
             None => content.clone(),
         };
@@ -345,10 +309,7 @@ impl SessionControl for CodexControl {
         if let Some(ref model) = self.model {
             params["model"] = serde_json::json!(model);
         }
-        // Schema-constrained call (CAIRN-2505): the app-server maps
-        // `outputSchema` to the provider's `final_output_json_schema`, so the
-        // constrained result arrives as the turn's final agent message.
-        if let Some(ref schema) = opening.output_schema {
+        if let Some(ref schema) = first_turn.output_schema {
             params["outputSchema"] = super::params::codex_strict_output_schema(schema);
         }
         let response = self.client.send_request("turn/start", params)?;
@@ -546,9 +507,6 @@ mod tests {
             .collect()
     }
 
-    /// The receipt names the turn `turn/start` answered for the latest
-    /// delivery, even after the reader cleared the in-flight slot, and a
-    /// control never told its thread's history mode reports it unreported.
     #[test]
     fn the_delivery_receipt_names_the_turn_start_answer() {
         let (control, _, current_turn_id) = scripted_stdin(
@@ -575,8 +533,6 @@ mod tests {
                 thread_id: "thread-1".to_string(),
                 turn_id: "turn-b".to_string(),
                 history_mode: CodexHistoryMode::Paginated,
-                // The scripted server was never initialized, so it named no
-                // release.
                 pin: None,
             })
         );

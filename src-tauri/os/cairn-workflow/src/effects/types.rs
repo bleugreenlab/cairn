@@ -13,10 +13,7 @@ pub struct EffectContext {
 
 #[derive(Debug, Clone)]
 pub enum EffectSource {
-    StepOutcome,
     DagAdvancement,
-    CheckpointResult,
-    ConditionResult,
 }
 
 #[derive(Clone)]

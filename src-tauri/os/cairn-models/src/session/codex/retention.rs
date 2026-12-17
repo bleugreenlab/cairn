@@ -1,28 +1,3 @@
-//! Retention for the Codex home a host runs its sessions in.
-//!
-//! Codex never removes a thread: every thread a session, call or image request
-//! ever opened keeps its rollout (`sessions/YYYY/MM/DD/rollout-*.jsonl`), its
-//! row in the state database and, for paginated history, its projection rows
-//! in `thread_history_1.sqlite`. This pass bounds the home by deleting threads
-//! nothing will plausibly resume, through Codex's own `thread/delete` on a
-//! short-lived app-server, so the files, both databases and the thread-name
-//! index stay coherent with each other. Raw file removal would leave the
-//! databases naming rollouts that no longer exist.
-//!
-//! A thread is deleted only when both clocks agree it is idle: the host's own
-//! record of the session bound to it (`last_activity`) and the newest write to
-//! any of its rollouts. Codex adds two guards of its own: it refuses a thread
-//! another process holds the writer lock of (a live session), and one whose
-//! rollout forked history still references. A thread resumed or forked after
-//! deletion is answered as missing, which the session start rebuilds from the
-//! host's transcript (see `server.rs`), so pruning degrades an old resume; it
-//! never breaks one.
-//!
-//! Deleting reclaims rollout bytes at once. Rows removed from the SQLite
-//! databases free pages inside the files, which later history reuses; the
-//! files themselves shrink only under `PRAGMA incremental_vacuum`, which Codex
-//! never runs.
-
 use crate::wire::codex_app_server::errors::{is_missing_thread_error, json_rpc_error_message};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -32,44 +7,24 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How long a thread must be idle, by both clocks, before it is deleted.
-/// Cairn's own runs bound it: of 1,824 native Codex resumes recorded through
-/// 2026-11, every one after an idle gap came within 21 days but one (82 days),
-/// and every fork within a day of its source but one (116 days). Past this
-/// window a resume rebuilds from the transcript instead.
 pub const IDLE_WINDOW: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Consecutive refused deletions after which a pass stops: one or two are
-/// threads Codex protects; a run of them is a Codex that refuses everything.
 const MAX_CONSECUTIVE_REFUSALS: usize = 10;
 
-/// Refusal texts a report keeps, so a log line shows what Codex said.
 const REFUSAL_SAMPLES: usize = 3;
 
-/// One request's ceiling. `thread/delete` rescans every rollout's header, a
-/// few seconds on a home of ten thousand rollouts.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Codex's archive directory, beside `sessions/`.
 const ARCHIVED_SESSIONS: &str = "archived_sessions";
 
-/// The rollouts of one Codex thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RolloutThread {
-    /// The thread id the rollouts' session header names. A rollout's file
-    /// name carries its own rollout id, which differs from the thread's once
-    /// Codex replaces a paginated thread's rollout.
     pub thread_id: String,
     pub files: Vec<PathBuf>,
     pub bytes: u64,
-    /// Unix seconds of the newest write to any of its rollouts.
     pub last_written: i64,
 }
 
-/// Every thread with a readable rollout under `codex_home`. A rollout whose
-/// session header cannot be read is left out, since nothing says which
-/// thread it belongs to. Compressed `.jsonl.zst` rollouts are not read:
-/// Cairn's home never enables Codex's compression.
 pub fn scan_threads(codex_home: &Path) -> std::io::Result<Vec<RolloutThread>> {
     let mut threads: HashMap<String, RolloutThread> = HashMap::new();
     let mut stack = vec![
@@ -124,7 +79,8 @@ fn is_rollout_file(path: &Path) -> bool {
         .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
 }
 
-/// The thread id in a rollout's first line, its `session_meta` record.
+// WHY: a paginated thread's replacement rollout keeps the thread id in its header but gets a
+// new rollout id in its file name.
 fn session_thread_id(path: &Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let mut first = String::new();
@@ -136,15 +92,10 @@ fn session_thread_id(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Which threads a pass deletes, oldest first, and how many it keeps.
 #[derive(Debug, Default)]
 pub struct RetentionPlan {
     pub candidates: Vec<RolloutThread>,
-    /// Kept because the host's session bound to the thread was active within
-    /// the window.
     pub kept_active: usize,
-    /// Kept because a rollout was written within the window, whatever the
-    /// host's record says.
     pub kept_recent: usize,
     pub scanned_bytes: u64,
 }
@@ -155,11 +106,6 @@ impl RetentionPlan {
     }
 }
 
-/// Choose the threads idle past `window` by both clocks. `last_activity` maps
-/// a Codex thread id to the unix seconds the host last saw activity on the
-/// session bound to it; a thread the host has no session for (a call's or an
-/// image request's thread, or one a rebuilt session left behind) is judged by
-/// its rollouts alone.
 pub fn plan_retention(
     threads: Vec<RolloutThread>,
     last_activity: &HashMap<String, i64>,
@@ -186,33 +132,23 @@ pub fn plan_retention(
     plan
 }
 
-/// Why a deletion did not happen.
 #[derive(Debug)]
 pub enum DeleteFailure {
-    /// Codex refused this thread: another process holds it, or forked
-    /// history still references it. The pass moves on.
     Refused(String),
-    /// The app-server cannot answer; the pass stops.
     Server(String),
 }
 
-/// Deletes one Codex thread with everything Codex keeps for it.
 pub trait ThreadDeleter {
     fn delete(&mut self, thread_id: &str) -> Result<(), DeleteFailure>;
 }
 
-/// Why a pass ended before its last candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetentionStop {
-    /// The time budget ran out; the rest waits for the next pass.
     Budget,
-    /// Codex refused this many deletions in a row.
     Refusals(usize),
-    /// The app-server could not be started or stopped answering.
     Server(String),
 }
 
-/// What one pass did, for its log line.
 #[derive(Debug, Default)]
 pub struct RetentionReport {
     pub scanned_threads: usize,
@@ -222,13 +158,10 @@ pub struct RetentionReport {
     pub candidates: usize,
     pub candidate_bytes: u64,
     pub deleted: usize,
-    /// Candidates Codex already had no thread for.
     pub already_gone: usize,
     pub refused: usize,
     pub refusal_samples: Vec<String>,
-    /// Rollout bytes no longer on disk after the pass.
     pub reclaimed_bytes: u64,
-    /// Candidates the pass did not reach.
     pub remaining: usize,
     pub stopped: Option<RetentionStop>,
     pub elapsed: Duration,
@@ -249,8 +182,6 @@ impl RetentionReport {
     }
 }
 
-/// Delete `plan`'s candidates in order until they run out, `deadline` passes,
-/// or Codex stops cooperating.
 pub fn execute_retention(
     plan: &RetentionPlan,
     deleter: &mut dyn ThreadDeleter,
@@ -304,8 +235,6 @@ pub fn execute_retention(
     report
 }
 
-/// One retention pass over `codex_home` with the Codex CLI at `codex_path`,
-/// deleting for at most `budget`.
 pub fn prune_codex_home(
     codex_path: &str,
     codex_home: &Path,
@@ -333,8 +262,7 @@ pub fn prune_codex_home(
         report.elapsed = started.elapsed();
         return report;
     }
-    // Codex 0.167's `thread/delete` resolves the archive directory before it
-    // deletes anything and fails every request while the directory is absent,
+    // WHY: Codex 0.167's thread/delete fails every request while archived_sessions/ is absent,
     // and Cairn's home never archives.
     if let Err(error) = std::fs::create_dir_all(codex_home.join(ARCHIVED_SESSIONS)) {
         let mut report = RetentionReport::planned(&plan);
@@ -355,9 +283,6 @@ pub fn prune_codex_home(
     report
 }
 
-/// A Codex app-server started only to delete threads. It signs in to nothing
-/// and opens no thread; it shares the home with every other Codex process the
-/// host runs, whose writer locks keep their live threads out of its reach.
 pub struct AppServerDeleter {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
@@ -481,7 +406,6 @@ impl Drop for AppServerDeleter {
     }
 }
 
-/// Unix seconds now, for callers that pass `now` through.
 pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -495,8 +419,6 @@ mod tests {
     const DAY: i64 = 24 * 60 * 60;
     const NOW: i64 = 1_800_000_000;
 
-    /// A rollout for `thread_id` under `home`, named by `rollout_id`, last
-    /// written `age_days` before [`NOW`].
     fn rollout(home: &Path, rollout_id: &str, thread_id: &str, age_days: i64) -> PathBuf {
         let directory = home.join("sessions/2026/03/25");
         std::fs::create_dir_all(&directory).unwrap();
@@ -520,8 +442,6 @@ mod tests {
             .collect()
     }
 
-    /// Deletes the way Codex does, by removing every rollout of the thread,
-    /// and answers as Codex does for a thread it no longer has.
     struct FileDeleter<'a> {
         home: &'a Path,
         refuse: Vec<&'static str>,
@@ -562,8 +482,6 @@ mod tests {
     fn a_scan_groups_rollouts_by_the_thread_their_header_names() {
         let home = tempfile::tempdir().unwrap();
         rollout(home.path(), "thread-a", "thread-a", 40);
-        // A paginated thread's replacement rollout carries its own rollout id
-        // in its name but the thread's id in its header.
         rollout(home.path(), "rollout-a2", "thread-a", 35);
         rollout(home.path(), "thread-b", "thread-b", 40);
         std::fs::write(
@@ -664,7 +582,6 @@ mod tests {
         assert!(!old.exists() && !replacement.exists());
         assert!(bound.exists());
 
-        // A second pass finds nothing left to do.
         let again = plan_retention(
             scan_threads(home.path()).unwrap(),
             &activity,
@@ -693,7 +610,6 @@ mod tests {
             asked: Vec::new(),
         };
         execute_retention(&plan, &mut deleter, far_future());
-        // Planned before another pass removed it.
         let report = execute_retention(&plan, &mut deleter, far_future());
         assert_eq!((report.already_gone, report.refused), (1, 0));
     }
@@ -785,9 +701,6 @@ mod tests {
         script.to_string_lossy().into_owned()
     }
 
-    /// Answers `thread/delete` the way Codex 0.167 does: removes the thread's
-    /// rollouts, refuses while `archived_sessions/` is missing, and reports a
-    /// thread it has no rollout for. Request ids are echoed from the request.
     #[cfg(unix)]
     const SCRIPTED_DELETING_APP_SERVER: &str = r#"while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -807,9 +720,6 @@ mod tests {
 done
 "#;
 
-    /// The whole pass against a process that speaks the app-server protocol:
-    /// the archive directory Codex needs is created, the old thread goes, the
-    /// bound one stays, and a second pass has nothing to do.
     #[cfg(unix)]
     #[test]
     fn a_pass_drives_the_app_server_and_keeps_what_is_bound() {

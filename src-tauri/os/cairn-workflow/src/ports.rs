@@ -39,8 +39,6 @@ pub async fn fire_pr_node_port(
     .map_err(|error| format!("Failed to fire PR node port: {error}"))
 }
 
-// WHY: `merge_requests.job_id` names a producing job or an `action_runs` row
-// (migration 0019), so the owner may be the action itself.
 pub async fn fire_pr_node_port_for_owner(
     db: &LocalDb,
     owner_id: &str,
@@ -55,16 +53,8 @@ pub async fn fire_pr_node_port_for_owner(
             let mut rows = conn
                 .query(
                     "SELECT execution_id, recipe_node_id
-                     FROM (
-                         SELECT execution_id, recipe_node_id, 0 AS priority
-                         FROM action_runs
-                         WHERE parent_job_id = ?1
-                         UNION ALL
-                         SELECT execution_id, recipe_node_id, 1 AS priority
-                         FROM action_runs
-                         WHERE id = ?1
-                     )
-                     ORDER BY priority
+                     FROM action_runs
+                     WHERE parent_job_id = ?1
                      LIMIT 1",
                     params![owner_id.as_str()],
                 )
