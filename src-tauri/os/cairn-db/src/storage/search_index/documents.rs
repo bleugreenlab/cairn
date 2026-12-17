@@ -1,18 +1,3 @@
-//! The search metadata file and the locations it records.
-//!
-//! Every indexed document has one `search_documents` row in a database file
-//! beside the index (`<index>.db`). The row says where the document lives —
-//! kind, project, issue number, thread, job, node, turn — and its URI, without
-//! any body text and without any renameable name: a URI is stored as a base
-//! (`project`, `thread` or `absolute`) plus the tail after the name-bearing
-//! prefix, and a reader joins the live project key or thread name on. The
-//! rows are written by the same apply step as the index documents, after the
-//! index commit and before the outbox is acknowledged, so a replay converges
-//! both halves.
-//!
-//! [`Locator`] resolves the coordinates a batch of documents needs in a few
-//! batched reads of the main database, once per apply batch or rebuild.
-
 use std::collections::{BTreeSet, HashMap};
 
 use cairn_uri::{
@@ -28,16 +13,11 @@ use super::{source_key, SearchDocument};
 use crate::models::SearchContentType;
 use crate::storage::{fold_if_due, DbResult, FoldTally, LocalDb, Migration, RowExt};
 
-/// The metadata shape the file's rows were written for. Bump it whenever the
-/// index schema or the metadata a document records changes: a file stamped
-/// with another version (or left `rebuilding`) makes the index rebuild both.
 pub const SEARCH_SCHEMA_VERSION: &str = "2";
 pub(super) const PREDECESSOR_SCHEMA_VERSION: &str = "1";
 
-/// The `search_meta` value a rebuild stamps while it rewrites the rows.
 pub(super) const REBUILDING: &str = "rebuilding";
 
-/// The metadata file's own migration lineage.
 pub const SEARCH_MIGRATIONS: &[Migration] = &[
     Migration::new(
         "0001",
@@ -69,27 +49,14 @@ pub(super) fn migrations(include_authored_index: bool) -> &'static [Migration] {
     }
 }
 
-/// Rows per write transaction when a rebuild rewrites the file. Turso keeps a
-/// transaction's row versions in memory, so a rebuild never writes millions
-/// of rows in one.
+// WHY: turso holds a transaction's row versions in memory, so a rebuild writes its rows
+// in bounded transactions.
 const REBUILD_CHUNK: usize = 10_000;
 
-/// Logical-log size at which the metadata file folds.
-///
-/// The engine replays every unfolded log record into memory when the file is
-/// opened and keeps those rows resident until a fold, so the log's size is
-/// paid in memory for the life of the process and in replay time at every
-/// boot. Measured on a copy of a production file (656k rows, nothing yet
-/// folded, a 314 MiB log): opening it took 8.7 to 9.1 s and held 1.69 GB, or
-/// about 5 bytes of memory per byte of log; the fold took 11.8 s; afterwards
-/// the same rows opened in 50 ms at 57 MB (cairn/8094). At 8 MiB the log
-/// holds about 45 MB and folds in about a third of a second. The main
-/// database's [`crate::storage::FOLD_AT_LOG_BYTES`] is sized for its writers'
-/// rate and would hold about 350 MB here; this file's writes are a trickle
-/// once its rebuild is done, so a small threshold folds rarely.
+// WHY: opening replays the unfolded log into memory (about 5 bytes resident per log
+// byte), so this file folds at 8 MiB; docs/search.md has the measurements.
 pub(super) const FOLD_AT_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Fold the metadata file's log if it is past [`FOLD_AT_LOG_BYTES`].
 pub(super) async fn fold_if_past_threshold(db: &LocalDb) {
     fold_if_due(
         db,
@@ -100,45 +67,27 @@ pub(super) async fn fold_if_past_threshold(db: &LocalDb) {
     .await;
 }
 
-/// Ids per `IN (...)` lookup against the main database.
 const LOOKUP_CHUNK: usize = 500;
 
-/// One `search_documents` row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchDocumentMeta {
-    /// The index source key, `{content_type}:{source_id}`.
     pub key: String,
-    /// The public kind (`SearchContentType::public_kind`).
     pub kind: String,
-    /// Empty for a workspace post.
     pub project_id: String,
-    /// Issue number.
     pub issue: Option<i64>,
     pub thread_id: Option<String>,
     pub job_id: Option<String>,
-    /// `{exec}/{node}[/task/{task}]` for a document of an issue node.
     pub node: Option<String>,
-    /// `turns.sequence`, only when the turn is addressable.
     pub turn: Option<i64>,
     pub role: String,
     pub title: String,
-    /// `project`, `thread` or `absolute`.
     pub uri_base: String,
-    /// The URI after its base's prefix; the whole URI for `absolute`.
     pub uri_tail: String,
-    /// Exact event path when an authored carrier has no addressable turn.
     pub authored_uri_tail: Option<String>,
     pub created_at: i64,
-    /// The threads and issues the document is filed under besides its own (a
-    /// message's parties). Written with the row; not read back with it.
     pub parties: Vec<MetaParty>,
 }
 
-/// Where a metadata row is stored: the address a reader renders, split as the
-/// row stores it. A stored URI is relative to its base, so two projects' issue
-/// 7 store the same tail, as do two threads' artifacts: the project, and for a
-/// thread-relative URI the thread, complete the identity. Every version of an
-/// artifact shares one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DocumentAddress {
     pub project_id: String,
@@ -160,7 +109,6 @@ impl DocumentAddress {
     }
 }
 
-/// One `search_document_parties` row: a thread, or an issue of a project.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetaParty {
     pub thread_id: Option<String>,
@@ -214,14 +162,11 @@ impl SearchDocumentMeta {
     }
 }
 
-/// One change an apply step makes to the metadata file.
 #[derive(Debug, Clone)]
 pub(super) enum MetaChange {
     Upsert(Box<SearchDocumentMeta>),
     Delete(String),
-    /// Every chat-turn row of a job.
     DeleteJobEvents(String),
-    /// A document whose thread was re-tagged.
     Retag {
         key: String,
         thread_id: Option<String>,
@@ -234,7 +179,6 @@ const DELETE_PARTIES_SQL: &str = "DELETE FROM search_document_parties WHERE key 
 
 const INSERT_PARTY_SQL: &str = "INSERT INTO search_document_parties (key, thread_id, issue, project_id) VALUES (?1, ?2, ?3, ?4)";
 
-/// Write one row and replace its party rows.
 async fn upsert_row(
     conn: &crate::storage::TrackedConnection,
     meta: &SearchDocumentMeta,
@@ -257,8 +201,6 @@ async fn upsert_row(
     Ok(())
 }
 
-/// Apply one batch's changes in one transaction. Idempotent: an upsert
-/// replaces by key and a delete of an absent key changes nothing.
 pub(super) async fn apply_changes(db: &LocalDb, changes: Vec<MetaChange>) -> DbResult<()> {
     if changes.is_empty() {
         return Ok(());
@@ -296,9 +238,6 @@ pub(super) async fn apply_changes(db: &LocalDb, changes: Vec<MetaChange>) -> DbR
     .await
 }
 
-/// The project a metadata row records for `key`. Deletes fall back on it when
-/// the index no longer holds the document: a drain that committed the index
-/// but died before the metadata write replays its deletes against this.
 pub(super) async fn recorded_project(db: &LocalDb, key: &str) -> DbResult<Option<String>> {
     db.query_opt(
         "SELECT project_id FROM search_documents WHERE key = ?1",
@@ -308,7 +247,6 @@ pub(super) async fn recorded_project(db: &LocalDb, key: &str) -> DbResult<Option
     .await
 }
 
-/// The project a job's chat-turn rows record, for the same replay.
 pub(super) async fn recorded_job_project(db: &LocalDb, job_id: &str) -> DbResult<Option<String>> {
     db.query_opt(
         "SELECT project_id FROM search_documents WHERE job_id = ?1 AND kind = 'chat_turn' LIMIT 1",
@@ -318,7 +256,6 @@ pub(super) async fn recorded_job_project(db: &LocalDb, job_id: &str) -> DbResult
     .await
 }
 
-/// The file's recorded `schema_version`, if any.
 pub(super) async fn schema_version(db: &LocalDb) -> DbResult<Option<String>> {
     db.query_opt(
         "SELECT value FROM search_meta WHERE key = 'schema_version'",
@@ -337,13 +274,6 @@ async fn set_schema_version(db: &LocalDb, version: &str) -> DbResult<()> {
     Ok(())
 }
 
-/// Replace every row with `rows`, in bounded transactions. The file reads
-/// `rebuilding` until the last row is in, so a crash part-way leaves a
-/// version [`super::SearchIndex::prepare`] rebuilds from.
-///
-/// The log folds between transactions at [`FOLD_AT_LOG_BYTES`], and once more
-/// at the end whatever its size, so a rebuild leaves its rows in the main file
-/// rather than in a log every later open replays.
 pub(super) async fn rewrite_all(
     db: &LocalDb,
     rows: Vec<SearchDocumentMeta>,
@@ -399,12 +329,10 @@ pub(super) async fn append_rebuild_rows(
 
 pub(super) async fn finish_rebuild(db: &LocalDb, version: &'static str) -> DbResult<()> {
     set_schema_version(db, version).await?;
-    // A threshold of zero: fold now, unless an earlier fold is still running.
     fold_if_due(db, 0, &mut FoldTally::default(), "search metadata").await;
     Ok(())
 }
 
-/// The rows for `keys`, at most [`LOOKUP_CHUNK`] * 2 per statement.
 pub(super) async fn rows_by_key(
     db: &LocalDb,
     keys: &[String],
@@ -426,8 +354,6 @@ pub(super) async fn rows_by_key(
     Ok(out)
 }
 
-/// The newest version's time of each artifact, one seek of
-/// `search_documents_uri` per artifact.
 pub(super) async fn newest_artifact_versions(
     db: &LocalDb,
     artifacts: &[DocumentAddress],
@@ -466,8 +392,6 @@ pub(super) async fn newest_artifact_versions(
     .await
 }
 
-/// The newest row stored at each ordinary or authored address: what a kept
-/// result's address names now. An address with no row is absent from the map.
 pub(super) async fn newest_at(
     db: &LocalDb,
     addresses: &[DocumentAddress],
@@ -509,7 +433,6 @@ pub(super) async fn newest_at(
     .await
 }
 
-/// The thread-row keys indexed for one thread, optionally one table of it.
 pub(super) async fn thread_row_keys(
     db: &LocalDb,
     thread_id: &str,
@@ -536,8 +459,6 @@ pub(super) async fn thread_row_keys(
     })
 }
 
-/// The keys indexed for one scope of an external source, across its content
-/// types. A key range over the primary key, so it seeks rather than scans.
 pub(super) async fn external_keys(
     db: &LocalDb,
     content_types: &[SearchContentType],
@@ -545,8 +466,7 @@ pub(super) async fn external_keys(
 ) -> DbResult<Vec<String>> {
     let mut keys = Vec::new();
     for content_type in content_types {
-        // Every key of the scope starts `{type}:{scope}:`; `;` is the
-        // character after `:`, so the range is exactly that prefix.
+        // WHY: `;` is the byte after `:`, so the range covers exactly the `{scope}:` prefix.
         let low = source_key(content_type, &format!("{scope}:"));
         let high = source_key(content_type, &format!("{scope};"));
         keys.extend(
@@ -561,18 +481,12 @@ pub(super) async fn external_keys(
     Ok(keys)
 }
 
-/// The address of an external source's document, from its type and its
-/// `{scope}:{key}` source id. `None` for a type no external source supplies.
 pub(super) fn external_uri(content_type: &SearchContentType, source_id: &str) -> Option<String> {
     let (_, key) = source_id.split_once(':')?;
     match content_type {
         SearchContentType::Help if key.is_empty() => Some("cairn://help".to_string()),
         SearchContentType::Help => Some(format!("cairn://help?kind={key}")),
-        // The default branch's current file: the index holds that branch's
-        // text, which a just-merged change may make differ for a moment.
         SearchContentType::File => Some(format!("file:{key}?branch=main")),
-        // The bare library address, which resolves to the definition in
-        // force for the reader's project.
         SearchContentType::Skill => Some(format!("cairn://skills/{key}")),
         SearchContentType::Agent => Some(format!("cairn://agents/{key}")),
         SearchContentType::Recipe => Some(format!("cairn://recipes/{key}")),
@@ -590,49 +504,36 @@ fn placeholders(count: usize) -> String {
         .join(", ")
 }
 
-/// A thread row's `source_id`, `{thread_id}:{table}:{pk}`, split. The key may
-/// itself hold colons; thread ids and table names do not.
 pub(super) fn split_thread_row_id(source_id: &str) -> Option<(&str, &str, &str)> {
     let mut parts = source_id.splitn(3, ':');
     Some((parts.next()?, parts.next()?, parts.next()?))
 }
 
-/// Navigation coordinates of one job. A sub-agent task is addressed through
-/// its parent node, so the node segment and execution come from the parent.
 #[derive(Debug, Clone, Default)]
 struct JobNav {
     node_segment: Option<String>,
     task_segment: Option<String>,
-    /// The thread whose name addresses the job: its own, else its parent's.
     thread_id: Option<String>,
     exec_seq: Option<i64>,
-    /// The job's first session: the only one `chat/turn/{n}` resolves.
     primary_session_id: Option<String>,
-    /// The issue the job (or its parent) works.
     issue_id: Option<String>,
 }
 
-/// The coordinates a batch of documents resolves against.
 #[derive(Debug, Default)]
 pub(super) struct Locator {
     project_keys: HashMap<String, String>,
-    /// Thread id to (name, project id).
-    /// Thread id to its home and its project's id.
     threads: HashMap<String, (cairn_uri::ThreadHome, String)>,
-    /// Issue id to (number, project id).
     issues: HashMap<String, (i64, String)>,
     jobs: HashMap<String, JobNav>,
     comment_seqs: HashMap<String, i64>,
     post_comment_parents: HashMap<String, i64>,
     tenet_numbers: HashMap<String, i64>,
     message_numbers: HashMap<String, i64>,
-    /// Turn id to (session, sequence).
     turns: HashMap<String, (Option<String>, i64)>,
     authored_runs: HashMap<String, i64>,
 }
 
 impl Locator {
-    /// Everything `documents` name, in a handful of batched reads.
     pub(super) async fn load<'a>(
         db: &LocalDb,
         documents: impl Iterator<Item = &'a SearchDocument>,
@@ -677,7 +578,6 @@ impl Locator {
         let pair_text = |row: &turso::Row| Ok((row.text(0)?, row.text(1)?));
         let pair_int = |row: &turso::Row| Ok((row.text(0)?, row.i64(1)?));
         let jobs = by_ids(db, jobs, job_nav_sql, job_nav_row).await?;
-        // A recipient job's issue addresses it, so it is looked up too.
         issues.extend(jobs.values().filter_map(|nav| nav.issue_id.clone()));
         Ok(Self {
             project_keys: db
@@ -710,7 +610,6 @@ impl Locator {
             )
             .await?,
             jobs,
-            // Match the transcript reader's created_at/rowid order for a job.
             authored_runs: by_ids(
                 db,
                 authored_runs,
@@ -767,12 +666,6 @@ impl Locator {
         })
     }
 
-    /// The metadata row for `document`, or `None` when its URI cannot be
-    /// resolved (its project, parent or thread is gone).
-    ///
-    /// A document addressed through a thread's name also takes that thread as
-    /// its own (`document.thread_id`), so the index's thread term and the row's
-    /// `thread_id` agree with the URI a reader renders from it.
     pub(super) fn locate(&self, document: &mut SearchDocument) -> Option<SearchDocumentMeta> {
         let key = source_key(&document.content_type, &document.source_id);
         let issue = document
@@ -795,10 +688,6 @@ impl Locator {
                 let comment = document.source_id.parse::<i64>().ok()?;
                 ("absolute", build_post_comment_uri(parent, comment))
             }
-            // A project-scope library definition is addressed through its
-            // project (`cairn://p/KEY/skills/ID`), which opens that
-            // project's definition whoever reads it; the bare address would
-            // resolve against the reader's own run.
             ref content_type if content_type.is_library() && !document.project_id.is_empty() => {
                 self.project_keys.get(&document.project_id)?;
                 let bare = external_uri(content_type, &document.source_id)?;
@@ -863,8 +752,6 @@ impl Locator {
                         ("project", strip(&uri, &build_project_uri(project))?)
                     }
                     (content_type, _, _) => {
-                        // Unaddressable through a node: the issue, else the
-                        // project. A turn without its node has no address.
                         turn = None;
                         let uri = match (&content_type, issue) {
                             (SearchContentType::Comment, Some(number)) => {
@@ -875,8 +762,6 @@ impl Locator {
                                     None => build_issue_uri(project, number as i32),
                                 }
                             }
-                            // A message's own address; a row the number
-                            // trigger has not stamped falls back to its board.
                             (SearchContentType::Message, _) => {
                                 match self.message_numbers.get(&document.source_id) {
                                     Some(number) => build_message_uri(project, *number as u64),
@@ -949,10 +834,6 @@ impl Locator {
         self.threads.get(thread_id).map(|(home, _)| home)
     }
 
-    /// A message's title: its sender, then whom it went to. A direct names
-    /// each recipient's address in position order; a channel message names
-    /// its channel. The title field is searchable, so `in=title` finds a
-    /// message by either side.
     fn message_title(&self, document: &SearchDocument, issue: Option<i64>) -> String {
         let sender = &document.title;
         let recipients: Vec<String> = if document.recipient_jobs.is_empty() {
@@ -980,8 +861,6 @@ impl Locator {
         }
     }
 
-    /// A job's home address: its thread's, or its issue node's, with a task's
-    /// segment after its parent's.
     fn job_address(&self, job_id: &str) -> Option<String> {
         let nav = self.jobs.get(job_id)?;
         let home = match &nav.thread_id {
@@ -1005,8 +884,6 @@ impl Locator {
         })
     }
 
-    /// The party rows of a document: each party thread under the document's
-    /// project, each party issue under its own.
     fn parties(&self, document: &SearchDocument) -> Vec<MetaParty> {
         let threads = document.party_threads.iter().map(|thread_id| MetaParty {
             thread_id: Some(thread_id.clone()),
@@ -1024,8 +901,6 @@ impl Locator {
         threads.chain(issues).collect()
     }
 
-    /// The event's `turns.sequence` when it is addressable: the turn exists
-    /// and sits in its job's primary session.
     fn addressable_turn(&self, document: &SearchDocument, nav: Option<&JobNav>) -> Option<i64> {
         if document.content_type != SearchContentType::Event {
             return None;
@@ -1036,8 +911,8 @@ impl Locator {
     }
 }
 
-/// A node's (or its task's) artifact or chat URI. A thread is addressed by
-/// name at the zero coordinate, which the builders recognize.
+// WHY: cairn-uri addresses a thread-named node with zero issue and execution
+// coordinates, which its builders recognize.
 fn node_uri(
     content_type: &SearchContentType,
     project: &str,
@@ -1063,9 +938,6 @@ fn node_uri(
     }
 }
 
-/// `uri` after `prefix`. A builder that stops rendering under its prefix is a
-/// bug, so the document is left without a row (and logged) rather than
-/// recorded with a tail that would render a wrong address.
 fn strip(uri: &str, prefix: &str) -> Option<String> {
     match uri.strip_prefix(prefix) {
         Some(tail) => Some(tail.to_string()),
@@ -1111,8 +983,6 @@ fn job_nav_row(row: &turso::Row) -> DbResult<(String, JobNav)> {
     ))
 }
 
-/// One lookup table for a set of ids, [`LOOKUP_CHUNK`] ids per statement. An
-/// id with no row is absent from the map.
 async fn by_ids<T, F>(
     db: &LocalDb,
     ids: BTreeSet<String>,

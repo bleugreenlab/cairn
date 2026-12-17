@@ -142,8 +142,6 @@ async fn acts(db: &LocalDb, id: &SecurityKeyId) -> Vec<SecurityKeyAct> {
     .collect()
 }
 
-/// One active key per scope; an unvouched enrollment is journaled as such and
-/// needs the device-owner check, a vouched one a security key's signature.
 #[tokio::test]
 async fn enrollment_is_single_and_records_whether_it_was_vouched() {
     let db = migrated_test_db("mac-key-enrollment").await;
@@ -162,13 +160,11 @@ async fn enrollment_is_single_and_records_whether_it_was_vouched() {
         MacEnrollment::AlreadyActive
     );
     assert_eq!(active(&db, &scope()).await.unwrap().unwrap().id, first.id);
-    // The FIDO2 allow-list never offers a Mac key.
     assert!(super::super::security_keys::active_keys(&db, &scope())
         .await
         .unwrap()
         .is_empty());
 
-    // A vouched enrollment's attribution must be a security key.
     let mut wrong = new_key(true);
     wrong.scope = SecurityKeyScope::new("install-2", "desktop_operator_credential").unwrap();
     assert!(
@@ -188,8 +184,6 @@ async fn enrollment_is_single_and_records_whether_it_was_vouched() {
     );
 }
 
-/// During the cooldown the key stays active; at its effective time on the
-/// runner's clock it is revoked; a signature cancels it first.
 #[tokio::test]
 async fn a_forced_removal_waits_72_hours_and_a_signature_cancels_it() {
     let db = migrated_test_db("mac-key-forced-removal").await;
@@ -205,7 +199,6 @@ async fn a_forced_removal_waits_72_hours_and_a_signature_cancels_it() {
         request(&db, &key.id, 11_000).await.unwrap(),
         ForcedRemovalRequest::AlreadyPending(_)
     ));
-    // Not yet due: still active, the removal pending.
     let before = signers(&db, &scope(), removal.effective_at_ms - 1)
         .await
         .unwrap();
@@ -214,7 +207,6 @@ async fn a_forced_removal_waits_72_hours_and_a_signature_cancels_it() {
         removal.id
     );
 
-    // A device-owner check cannot cancel one; a Mac key signature does.
     assert!(cancel(
         &db,
         &key.id,
@@ -233,7 +225,6 @@ async fn a_forced_removal_waits_72_hours_and_a_signature_cancels_it() {
     .unwrap()
     .is_some());
 
-    // Requested again, it completes exactly at its effective time.
     let ForcedRemovalRequest::Requested { removal, .. } =
         request(&db, &key.id, 30_000).await.unwrap()
     else {
@@ -243,7 +234,6 @@ async fn a_forced_removal_waits_72_hours_and_a_signature_cancels_it() {
         .await
         .unwrap();
     assert!(due.mac_key.is_none());
-    // Both endings stay reported, newest first, from the removals' own state.
     let settled = settled_removals(&db, &scope(), removal.effective_at_ms)
         .await
         .unwrap();
@@ -265,8 +255,6 @@ async fn a_forced_removal_waits_72_hours_and_a_signature_cancels_it() {
     .await
     .unwrap()
     .is_empty());
-    // Request, cancellation and completion are distinct acts; the completion
-    // and its revocation share the runner's timestamp.
     assert_eq!(
         acts_sorted(&acts(&db, &key.id).await),
         acts_sorted(&[
@@ -286,8 +274,6 @@ fn acts_sorted(acts: &[SecurityKeyAct]) -> Vec<SecurityKeyAct> {
     acts
 }
 
-/// The schema refuses a shortened cooldown and an early completion, whatever
-/// the caller writes.
 #[tokio::test]
 async fn the_schema_pins_the_cooldown() {
     let db = migrated_test_db("mac-key-cooldown-pin").await;

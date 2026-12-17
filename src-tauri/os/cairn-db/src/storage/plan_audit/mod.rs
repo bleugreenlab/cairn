@@ -1,48 +1,3 @@
-//! The plan audit: every statement's bytecode, read once, for the ways it walks
-//! a row carrying a large blob.
-//!
-//! Four statements found one profile at a time on 11-02 shared one shape: a
-//! predicate or projection on a column stored after a large blob, planned as a
-//! walk over a table whose rows overflow, so every row evaluation read that
-//! row's overflow chain (cairn/5866, 5894, 5864, 5876). This module names the
-//! shape from the plan instead of from a profile.
-//!
-//! [`classify`] reads a statement's plain `EXPLAIN` listing, trigger and
-//! foreign-key subprograms included, against [`WIDE_ROW_TABLES`], and returns
-//! one [`Finding`] per flagged shape under three rules: `wide-scan` and
-//! `trigger-scan`, which gate, and `range-past-blob`, which is report-only.
-//! [`AUDITED_TRIGGERS`] declares every trigger the migrations create, and
-//! `every_trigger_body_seeks` explains a statement that fires each one.
-//!
-//! # The hook
-//!
-//! [`PlanAudit`] lives on each database's connection gate, so every
-//! connection to one database shares it. `TrackedConnection`'s `query`,
-//! `execute` and `prepare`, and `LocalDb`'s own statement helpers, hand it each
-//! statement with its caller's `Location`. The first sighting of a
-//! `(call site, SQL)` pair runs `EXPLAIN` on the caller's own connection,
-//! inside its transaction, which is safe because `EXPLAIN` executes nothing.
-//! The pair is never explained again. A finding is logged once under
-//! [`LOG_TARGET`]: as a WARN for a gating rule, unless the checked-in
-//! [`allowlist`] names that statement, and as an INFO otherwise, an allowlisted
-//! line naming the issue behind it. When [`PLAN_AUDIT_LOG_ENV`] names a file, as
-//! the Rust test runner arranges for every test process, each sighting is also
-//! appended there as JSON lines for the runner's suite-wide ledger
-//! (`scripts/lib/plan-audit.ts`). Production and the suite run the same code;
-//! only the file differs.
-//!
-//! A database is audited only once its migration ledger has reached the head of
-//! `TURSO_MIGRATIONS`. A test that builds a toy `events` table without
-//! the real indexes would otherwise report shapes production never plans, and
-//! every production database is migrated, so the check costs it nothing.
-//!
-//! Exempt, explicitly: the migration runner, whose statements run against a
-//! half-built schema, and the agent SQL `cairn://db` executes, which marks its
-//! call with `TrackedConnection::exempt_from_plan_audit`. A statement issued
-//! through `TrackedConnection`'s `Deref` (a helper typed `&turso::Connection`)
-//! is not seen at all; the test sink records those call sites as `raw` so the
-//! runner can rank what the audit cannot yet see.
-
 mod allowlist;
 mod candidates;
 mod classify;
@@ -70,48 +25,34 @@ pub use registry::{
 use crate::storage::{Caller, DbResult, TURSO_MIGRATIONS};
 use crate::turso::{params, Connection};
 
-/// The file a test run's sightings are appended to, one JSON object per line.
 pub const PLAN_AUDIT_LOG_ENV: &str = "CAIRN_PLAN_AUDIT_LOG";
 
-/// The `log` target every finding is reported under.
 pub const LOG_TARGET: &str = "cairn_db::plan_audit";
 
-/// How many distinct statements one call site may have explained. A
-/// `format!`-built statement shares its call site across every variant it
-/// renders, and eight is enough to see each shape it takes.
 const MAX_VARIANTS_PER_SITE: u8 = 8;
 
-/// How many statements one database explains at most, so the seen-set stays
-/// bounded however much dynamic SQL a process issues.
 const MAX_STATEMENTS: usize = 10_000;
 
 const ELIGIBILITY_UNKNOWN: u8 = 0;
 const ELIGIBLE: u8 = 1;
 const INELIGIBLE: u8 = 2;
 
-/// The SQL head a sighting carries, matching the statement labels' width.
+// WHY: matches local_db's SQL label width so findings and query logs truncate alike.
 const SQL_HEAD_CHARS: usize = 80;
 
-/// One database's audit state: what it has already explained, whether its
-/// schema is one the audit covers, and the schema view the classifier reads.
 pub(crate) struct PlanAudit {
     seen: Mutex<Seen>,
     eligibility: AtomicU8,
     schema: Mutex<Option<Arc<SchemaView>>>,
-    /// Loaded only when the test log is set; see [`candidates`].
     index_catalog: Mutex<Option<Arc<IndexCatalog>>>,
 }
 
 #[derive(Default)]
 struct Seen {
-    /// `(call site address, SQL hash)` of every statement explained or being
-    /// explained.
     statements: FastSet<(usize, u64)>,
-    /// How many of those each call site has.
     per_site: FastMap<usize, u8>,
 }
 
-/// A statement seen for the first time, waiting to be explained.
 pub(crate) struct Sighting {
     at: Caller,
     key: (usize, u64),
@@ -140,10 +81,6 @@ impl PlanAudit {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether `sql` issued at `at` is new here, and so worth one `EXPLAIN`.
-    ///
-    /// The common path for every statement: an atomic load, a prefix test, a
-    /// word-at-a-time hash and one uncontended set lookup.
     #[inline]
     pub(crate) fn first_sighting(&self, at: Caller, sql: &str) -> Option<Sighting> {
         if self.eligibility.load(Ordering::Relaxed) == INELIGIBLE || !is_auditable(sql) {
@@ -163,7 +100,6 @@ impl PlanAudit {
             *variants += 1;
             seen.statements.insert(key);
         }
-        // Inserted before this test so the comparison runs once per statement.
         if at.file() == crate::storage::migration::RUNNER_FILE {
             return None;
         }
@@ -174,7 +110,6 @@ impl PlanAudit {
         })
     }
 
-    /// Drop a sighting the audit could not judge, so a later one is explained.
     fn forget(&self, sighting: &Sighting) {
         let mut seen = self.seen();
         if seen.statements.remove(&sighting.key) {
@@ -184,9 +119,6 @@ impl PlanAudit {
         }
     }
 
-    /// The schema may have moved: a migration ran, a DDL batch committed, or a
-    /// synced replica pulled. Eligibility is asked again, and the schema view
-    /// reloaded, at the next sighting.
     pub(crate) fn schema_changed(&self) {
         self.eligibility
             .store(ELIGIBILITY_UNKNOWN, Ordering::Relaxed);
@@ -200,9 +132,6 @@ impl PlanAudit {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    /// Explain `sighting` on `conn`, classify it, and report what it shows.
-    /// Never fails the caller's statement: anything that goes wrong here is
-    /// logged at debug and the statement runs as it would have.
     pub(crate) async fn run(&self, conn: &Connection, sighting: Sighting) {
         if !self.eligible(conn).await {
             self.forget(&sighting);
@@ -222,9 +151,6 @@ impl PlanAudit {
         }
     }
 
-    /// The `low-cardinality-seek` measurement: test runs only, and only for a
-    /// statement with a range seek to measure. A catalog that will not load
-    /// costs the count, never the statement.
     async fn candidates(
         &self,
         conn: &Connection,
@@ -279,7 +205,6 @@ impl PlanAudit {
         if !classified.unresolved {
             return Ok(classified);
         }
-        // An object created since the view was read: read it again, once.
         Ok(classify(&listing, &*self.schema_view(conn, true).await?))
     }
 
@@ -301,7 +226,6 @@ impl PlanAudit {
     }
 }
 
-/// Whether the ledger holds the head migration, by version and name.
 async fn at_a_lineage_head(conn: &Connection) -> DbResult<bool> {
     let Some(private) = TURSO_MIGRATIONS.last() else {
         return Ok(false);
@@ -316,8 +240,6 @@ async fn at_a_lineage_head(conn: &Connection) -> DbResult<bool> {
     Ok(rows.next().await?.is_some())
 }
 
-/// Statements the audit explains: data reads and writes. Transaction control,
-/// pragmas, `EXPLAIN` itself and DDL are not plans anyone pays for per row.
 fn is_auditable(sql: &str) -> bool {
     let head = sql.trim_start().as_bytes();
     [
@@ -334,7 +256,6 @@ fn is_auditable(sql: &str) -> bool {
     })
 }
 
-/// Whether a batch may change the schema, so the audit's view of it goes stale.
 pub(crate) fn is_schema_change(sql: &str) -> bool {
     let upper = sql.to_ascii_uppercase();
     ["CREATE ", "DROP ", "ALTER "]
@@ -342,14 +263,9 @@ pub(crate) fn is_schema_change(sql: &str) -> bool {
         .any(|keyword| upper.contains(keyword))
 }
 
-/// Every finding this process reported, as `file:line subject`, for the hook's
-/// tests to read without capturing the log.
 #[cfg(test)]
 pub(crate) static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// The level a finding logs at: WARN only for a gating finding nothing accepts,
-/// which is what a day of production logs is read for. An accepted one stays at
-/// INFO so that read can still count it.
 fn finding_level(rule: Rule, accepted: Option<&AllowEntry>) -> log::Level {
     if rule.gating() && accepted.is_none() {
         log::Level::Warn
@@ -391,12 +307,6 @@ fn report(sighting: &Sighting, classified: &Classified, candidates: &[Candidate]
     }
 }
 
-/// The JSON lines one sighting adds to the test log: a `seen` line naming
-/// every table the statement opens, which is what lets the runner call an
-/// allowlist entry stale only when its statement was explained and came back
-/// clean, and every index it reads through, which is what tells an index with
-/// a reader from dead schema; then one `finding` line per finding and one `candidate` line per
-/// [`Candidate`].
 fn sighting_lines(
     sighting: &Sighting,
     statement: &str,
@@ -455,8 +365,6 @@ fn sighting_lines(
     lines
 }
 
-/// Record that a statement ran through `TrackedConnection`'s `Deref` at `at`,
-/// unseen by the audit. Test runs only, once per site per process.
 pub(crate) fn record_raw_site(at: Caller) {
     let Some(log) = test_log() else {
         return;
@@ -488,14 +396,12 @@ fn append(log: &Path, lines: &str) {
         .append(true)
         .open(log)
     {
-        // One write_all per sighting keeps its lines together when parallel
-        // tests in one process append at once, as the skip ledger does.
+        // WHY: one write_all per sighting, so lines from parallel tests in one process
+        // cannot interleave.
         let _ = file.write_all(lines.as_bytes());
     }
 }
 
-/// A line-insensitive identity for a statement: its text with whitespace
-/// collapsed, hashed. What the runner keys findings on across commits.
 fn statement_hash(sql: &str) -> String {
     use sha2::{Digest, Sha256};
     let normalized = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -511,12 +417,8 @@ fn sql_head(sql: &str) -> String {
     collapsed.chars().take(SQL_HEAD_CHARS).collect()
 }
 
-// --- The seen-set's hash. ---
-//
-// Every statement pays for this hash, so it reads the SQL a word at a time
-// rather than through SipHash, and the set keys on it with the same mixer. A
-// collision costs one skipped EXPLAIN of a variant, never a wrong finding.
-
+// WHY: every statement pays for this hash, so it reads the SQL a word at a time rather
+// than through SipHash. A collision skips one EXPLAIN and never reports a wrong finding.
 const MIX: u64 = 0x517c_c1b7_2722_0a95;
 
 fn mix(hash: u64, word: u64) -> u64 {

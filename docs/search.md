@@ -554,7 +554,10 @@ every half second (see [Database Layer](./database.md)); a search never drains
 it, so a read never waits on the index's operation gate. Each indexed document
 also gets a `search_documents` row in `cairn.search.db`, which is what the
 search resource's SQL reads. Archived events are reconstructed before indexing
-so compressed history stays searchable.
+so compressed history stays searchable. The metadata row is written after the
+index commit and before the outbox entry is acknowledged, so a replay after a
+crash converges both halves. A delete whose document the index no longer holds
+takes its project from the recorded row.
 
 Every document's `created_at` is epoch seconds. Sources disagree (thread
 tables are written by agent SQL, which may stamp milliseconds), so the time is
@@ -580,6 +583,14 @@ The search index therefore folds the file's log by the shared
 `storage::fold_if_due` rule at a small threshold (`documents.rs`): when the
 file is opened, between a rebuild's write batches, unconditionally when a
 rebuild finishes, and after each drain batch.
+
+The threshold is 8 MiB. Measured on a copy of a production file of 656k rows,
+opening a 314 MiB unfolded log took 8.7 to 9.1 s and held 1.69 GB, about 5
+bytes of memory per byte of log; the fold took 11.8 s, and the folded file
+opened in 50 ms at 57 MB. At 8 MiB the log holds about 45 MB and folds in about
+a third of a second. The main database's fold threshold is sized for its
+writers' rate and would hold about 350 MB here; this file's writes are a trickle
+once its rebuild is done.
 
 That granularity is right for storage and wrong for answers. A conversation is
 not an event; it is a stretch of them.
@@ -618,6 +629,13 @@ that restart, an upgrade holds both generations on disk.
 
 The build-change notice links the request as a
 [deferred local upgrade](./cairn-orch.md#deferred-local-upgrades).
+
+The metadata file is stamped with `SEARCH_SCHEMA_VERSION`, the shape its rows
+were written for. A file stamped with another version, or left `rebuilding` by a
+rebuild that did not finish, makes the index rebuild both halves, so a change to
+the index schema or to what a document records bumps that version. A rebuild
+stamps `rebuilding` while it rewrites the rows and writes the version only after
+the last row is in.
 
 ## Query semantics: scored disjunction, ordered by coverage
 

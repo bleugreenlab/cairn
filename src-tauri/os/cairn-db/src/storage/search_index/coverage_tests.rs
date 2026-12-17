@@ -1,7 +1,3 @@
-//! What the index covers (cairn/8484): messages with their parties, artifact
-//! bodies and versions, labels, tenet verdicts, assistant turns, one time
-//! unit, and the resumable backfills that bring old rows up to date.
-
 use super::*;
 
 struct Fixture {
@@ -41,7 +37,6 @@ async fn fixture() -> Fixture {
     .await
     .unwrap();
     let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
-    // A fresh index rebuilds first, as at startup.
     index.rebuild(&db).await.unwrap();
     Fixture {
         _dirs: (db_dir, index_dir),
@@ -77,8 +72,6 @@ async fn meta(index: &SearchIndex, key: &str) -> SearchDocumentMeta {
         .unwrap_or_else(|| panic!("{key} has a metadata row"))
 }
 
-/// A direct from thread A to thread B with a cc to an issue node, an issue
-/// channel notice, a thread-channel note, and a main-cadence notice.
 async fn seed_messages(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO messages(id, channel_type, channel_id, sender_run_id, sender_name, content,
@@ -115,8 +108,6 @@ async fn messages_are_found_from_every_party_and_address_themselves() {
         thread_id: Some(thread.to_string()),
         ..Default::default()
     };
-    // The sender's thread, the recipient's, and the cc'd node's issue each
-    // find the direct; an unrelated thread does not.
     assert_eq!(
         ids(index, "quokkarine", within("th-a")),
         ["m-direct", "m-thread"]
@@ -132,7 +123,6 @@ async fn messages_are_found_from_every_party_and_address_themselves() {
     };
     assert_eq!(ids(index, "quokkarine", issue), ["m-direct", "m-issue"]);
 
-    // Machine notices are the system role; an agent's message is not.
     let role = |role: &str| SearchFilters {
         role: Some(role.to_string()),
         ..kind("message")
@@ -146,7 +136,6 @@ async fn messages_are_found_from_every_party_and_address_themselves() {
         ["m-direct", "m-thread"]
     );
 
-    // Each message addresses itself, and its title names both sides.
     let direct = meta(index, "message:m-direct").await;
     assert_eq!(
         (direct.uri_base.as_str(), direct.uri_tail.as_str()),
@@ -163,7 +152,6 @@ async fn messages_are_found_from_every_party_and_address_themselves() {
         (Some(7), "/messages/2")
     );
     assert_eq!(issue_notice.title, "from system to cairn://p/proj/7");
-    // Only the direct names the cc'd node.
     assert_eq!(
         ids(
             index,
@@ -176,7 +164,6 @@ async fn messages_are_found_from_every_party_and_address_themselves() {
         ["m-direct"]
     );
 
-    // The metadata file records the parties a scoped `sql=` read matches.
     let metadata = index.metadata_db().await.unwrap();
     let parties = metadata
         .query_all(
@@ -189,7 +176,6 @@ async fn messages_are_found_from_every_party_and_address_themselves() {
         .unwrap();
     assert_eq!(parties, [(String::new(), 7), ("th-a".to_string(), 0)]);
 
-    // A rebuild reads the same documents the drain wrote.
     index.rebuild(&fixture.db).await.unwrap();
     assert_eq!(
         ids(index, "quokkarine", within("th-a")),
@@ -228,9 +214,7 @@ async fn artifact_bodies_labels_verdicts_and_assistant_turns_are_indexed() {
     fixture.index.apply_pending(&fixture.db).await.unwrap();
     let index = &fixture.index;
 
-    // A `{title, body}` artifact is found by its body.
     assert_eq!(ids(index, "zanzibarite", kind("artifact")), ["pr-1"]);
-    // Every version is its own document at the artifact's one URI.
     assert_eq!(
         ids(index, "marmalite", kind("artifact")),
         ["plan-1", "plan-2"]
@@ -247,7 +231,6 @@ async fn artifact_bodies_labels_verdicts_and_assistant_turns_are_indexed() {
         .unwrap();
     assert_eq!(newest.values().copied().collect::<Vec<_>>(), [7]);
 
-    // An artifact is titled with its own string title, else its type.
     for (key, title) in [
         ("artifact:pr-1", "Widen search"),
         ("artifact:plan-1", "plan"),
@@ -257,7 +240,6 @@ async fn artifact_bodies_labels_verdicts_and_assistant_turns_are_indexed() {
         assert_eq!(meta(index, key).await.title, title, "{key}");
     }
 
-    // An issue carries its labels; a label change re-queues it.
     assert_eq!(ids(index, "urgentish", kind("issue")), ["issue-c"]);
     fixture
         .db
@@ -267,7 +249,6 @@ async fn artifact_bodies_labels_verdicts_and_assistant_turns_are_indexed() {
     index.apply_pending(&fixture.db).await.unwrap();
     assert!(ids(index, "urgentish", kind("issue")).is_empty());
 
-    // A tenet's verdict and comment join its body when answered.
     fixture
         .db
         .execute(
@@ -281,7 +262,6 @@ async fn artifact_bodies_labels_verdicts_and_assistant_turns_are_indexed() {
     index.apply_pending(&fixture.db).await.unwrap();
     assert_eq!(ids(index, "gloriosa", kind("tenet")), ["tenet-1"]);
 
-    // An assistant turn written after startup is found without a rebuild.
     assert_eq!(ids(index, "xylocarp", kind("event")), ["ev-live"]);
 }
 
@@ -312,8 +292,6 @@ async fn the_event_triggers_queue_exactly_the_indexed_event_types() {
     }
 }
 
-/// A thread whose `notes` table stamps one row in seconds and one in
-/// milliseconds, both well before the bounds below, and one in the year 2100.
 struct Notes;
 
 #[async_trait::async_trait]
@@ -366,7 +344,6 @@ async fn every_document_time_is_seconds_and_a_far_future_one_is_refused() {
             .into_iter()
             .collect()
     };
-    // The 2100 row was refused; seconds and milliseconds compare alike.
     assert_eq!(
         ids(index, "pelagine", bounded(None, None)),
         rows(&["1", "2"])
@@ -381,7 +358,6 @@ async fn every_document_time_is_seconds_and_a_far_future_one_is_refused() {
         1_700_000_100
     );
 
-    // Every kind writes a time in [2000, now + 30 years].
     seed_messages(&fixture.db).await;
     fixture
         .db
@@ -444,7 +420,6 @@ fn a_document_dated_past_thirty_years_ahead_is_refused() {
             created_at: 4_102_444_800
         })
     );
-    // Milliseconds normalize before the check; microseconds do not pass it.
     assert_eq!(epoch_seconds(1_796_000_000_123), 1_796_000_000);
     assert_eq!(epoch_seconds(1_796_000_000), 1_796_000_000);
     assert!(admit_time(&document(epoch_seconds(1_796_000_000_000_000)), now).is_err());
@@ -470,8 +445,6 @@ fn message_parties_parse_in_position_order() {
 #[tokio::test]
 async fn a_backfill_resumes_at_its_cursor_and_queues_each_row_once() {
     let fixture = fixture().await;
-    // Two messages written before this build, far apart in rowid, already
-    // past the outbox: the drain never indexed them.
     fixture
         .db
         .execute_script(
@@ -503,7 +476,6 @@ async fn a_backfill_resumes_at_its_cursor_and_queues_each_row_once() {
     fixture.index.apply_pending(&fixture.db).await.unwrap();
     assert_eq!(ids(&fixture.index, "tamarillo", kind("message")), ["old-1"]);
 
-    // The process goes away; only the persisted cursor carries over.
     let Fixture { _dirs, db, index } = fixture;
     drop(index);
     let index = SearchIndex::open_or_create(_dirs.1.path()).unwrap();
@@ -513,7 +485,6 @@ async fn a_backfill_resumes_at_its_cursor_and_queues_each_row_once() {
     index.apply_pending(&db).await.unwrap();
     assert_eq!(backfill::enqueue_step(&db).await.unwrap(), None);
 
-    // Queued again, a row replaces its document rather than adding one.
     db.execute(
         "UPDATE search_backfills SET completed_at = NULL, cursor_rowid = 0
           WHERE name = 'messages-v1'",
@@ -549,7 +520,6 @@ async fn a_backfill_resumes_at_its_cursor_and_queues_each_row_once() {
         .unwrap();
     assert_eq!(completed, 0);
 
-    // A rebuild covers every backfill, so it finishes the unfinished ones.
     db.execute("UPDATE search_backfills SET completed_at = NULL", ())
         .await
         .unwrap();
@@ -560,7 +530,6 @@ async fn a_backfill_resumes_at_its_cursor_and_queues_each_row_once() {
 #[tokio::test]
 async fn the_artifact_title_backfill_retitles_artifacts_indexed_before_it() {
     let fixture = fixture().await;
-    // The migration seeded the backfill under the name its source answers to.
     let seeded = fixture
         .db
         .query_one(
@@ -572,7 +541,6 @@ async fn the_artifact_title_backfill_retitles_artifacts_indexed_before_it() {
         .unwrap();
     assert_eq!(seeded, 1);
 
-    // An artifact written before this build, already past the outbox.
     fixture
         .db
         .execute_script(

@@ -1,13 +1,8 @@
-//! [`lookup`]: every [`ResourceKind`], written out with no catch-all arm, so a
-//! new kind does not compile until it declares how its address resolves.
-
 use cairn_uri::ResourceKind as K;
 
 use super::steps::*;
 use super::{KeyStep, Lookup};
 
-/// A step chain, held in a static: a static's address can be borrowed for
-/// `'static`, which a temporary in a match arm cannot.
 macro_rules! rec {
     ($($step:ident),+ $(; $($alternative:ident),+)? $(,)?) => {{
         static CHAIN: &[&KeyStep] = &[$(&$step),+];
@@ -16,8 +11,6 @@ macro_rules! rec {
     }};
 }
 
-/// A thread home, resolved by the lineage resolver's steps, followed by the
-/// `$step`s a read of the kind can issue after it.
 macro_rules! thread_then {
     ($($step:ident),* $(,)?) => {{
         static THEN: &[&KeyStep] = &[$(&$step),*];
@@ -25,15 +18,12 @@ macro_rules! thread_then {
     }};
 }
 
-/// A node step chain followed by `$last`.
 macro_rules! node_then {
     ($($last:ident),+) => {
         rec!(PROJECT_BY_KEY, ISSUE_BY_NUMBER, EXECUTION_BY_SEQ, NODE_JOB_BY_SEGMENT, $($last),+)
     };
 }
 
-/// A task step chain (the node, then one generation of task path) followed
-/// by `$last`.
 macro_rules! task_then {
     ($($last:ident),*) => {
         rec!(
@@ -55,10 +45,8 @@ const FACET: &str = "the model-access facet's in-memory state, keyed by id";
 const VIEW: &str = "a view composed from other records, each reached by its own address";
 const SEARCH: &str = "a search over the index, not one record";
 
-/// How `kind`'s address reaches its record.
 pub fn lookup(kind: K) -> Lookup {
     match kind {
-        // Records.
         K::Project => rec!(PROJECT_BY_KEY),
         K::Issue => rec!(PROJECT_BY_KEY, ISSUE_BY_NUMBER),
         K::IssueExecution => {
@@ -69,8 +57,6 @@ pub fn lookup(kind: K) -> Lookup {
         K::Task => task_then!(),
         K::NodeChatTurn => node_then!(RUN_BY_SEQ, TURN_BY_SEQUENCE),
         K::NodeChatEvent => node_then!(RUN_BY_SEQ, EVENT_BY_RUN_SEQUENCE),
-        // A task's runs share one session, which its distinct-session read
-        // confirms (refusing two) before the turn step.
         K::TaskChatTurn => task_then!(TURN_BY_SEQUENCE),
         K::TaskChatEvent => task_then!(RUN_BY_SEQ, EVENT_BY_RUN_SEQUENCE),
         K::NodeArtifact | K::NodePage => node_then!(ARTIFACT_HEAD),
@@ -94,7 +80,6 @@ pub fn lookup(kind: K) -> Lookup {
         K::ProjectBrowser => rec!(PROJECT_BY_KEY, PROJECT_BROWSER_BY_SLUG),
         K::Thread => thread_then!(),
         K::ThreadQuestion => thread_then!(THREAD_SESSION_JOB, QUESTION_BY_SEGMENT),
-        // The newest version, or the one `?version=N` names.
         K::ThreadService => thread_then!(THREAD_SERVICE_HEAD, THREAD_SERVICE_BY_VERSION),
         K::ProjectMessage => rec!(MESSAGE_BY_NUMBER),
         K::OperatorMessage => rec!(OPERATOR_MESSAGE_BY_NUMBER),
@@ -136,7 +121,6 @@ pub fn lookup(kind: K) -> Lookup {
         K::InferenceGeneration => rec!(INFERENCE_GENERATION_BY_ID),
         K::InferenceRun => rec!(INFERENCE_RUN_BY_ID),
 
-        // Collections.
         K::Projects
         | K::Searches
         | K::NodeSearches
@@ -235,7 +219,6 @@ pub fn lookup(kind: K) -> Lookup {
         | K::Actions
         | K::ProjectActions => Lookup::Collection,
 
-        // Computed.
         K::Skill
         | K::ProjectSkill
         | K::Pack

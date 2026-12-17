@@ -1,11 +1,5 @@
-//! Every [`KeyStep`] an address resolves through. Each statement names its
-//! key in its `WHERE` and, for a partial unique index, restates the index's
-//! predicate so the planner can use it.
-
 use super::super::plan_audit::KeyForm;
 use super::KeyStep;
-
-// --- Projects, issues, executions, nodes and tasks. ---
 
 pub static PROJECT_BY_KEY: KeyStep = KeyStep::point(
     "project by key",
@@ -28,8 +22,6 @@ pub static EXECUTION_BY_SEQ: KeyStep = KeyStep::point(
     "SELECT id FROM executions WHERE issue_id = ?1 AND seq = ?2",
 );
 
-/// A node: a top-level job of the execution, or a workflow (a child job for
-/// the delegation tree, yet addressable as a node by its segment).
 pub static NODE_JOB_BY_SEGMENT: KeyStep = KeyStep::point(
     "node job by segment",
     "jobs",
@@ -38,7 +30,6 @@ pub static NODE_JOB_BY_SEGMENT: KeyStep = KeyStep::point(
      AND (parent_job_id IS NULL OR agent_config_id = 'workflow')",
 );
 
-/// One generation of a task path beneath its parent job.
 pub static TASK_JOB_BY_SEGMENT: KeyStep = KeyStep::point(
     "task job by segment",
     "jobs",
@@ -54,9 +45,6 @@ pub static COMMENT_BY_SEQ: KeyStep = KeyStep::point(
     "SELECT id FROM comments WHERE issue_id = ?1 AND seq = ?2",
 );
 
-// --- Threads. A home's own steps are `crate::lineage`'s. ---
-
-/// A thread's session job, which the thread records when it creates one.
 pub static THREAD_SESSION_JOB: KeyStep = KeyStep::point(
     "thread session job",
     "threads",
@@ -64,7 +52,6 @@ pub static THREAD_SESSION_JOB: KeyStep = KeyStep::point(
     "SELECT session_job_id FROM threads WHERE id = ?1",
 );
 
-/// A thread service's newest version, as `thread_store` reads it.
 pub static THREAD_SERVICE_HEAD: KeyStep = KeyStep {
     name: "thread service by name",
     table: "thread_services",
@@ -74,7 +61,6 @@ pub static THREAD_SERVICE_HEAD: KeyStep = KeyStep {
           WHERE thread_id = ?1 AND name = ?2 ORDER BY version DESC LIMIT 1",
 };
 
-/// One version of a thread service (`?version=N`), as `thread_store` reads it.
 pub static THREAD_SERVICE_BY_VERSION: KeyStep = KeyStep::point(
     "thread service by version",
     "thread_services",
@@ -83,9 +69,6 @@ pub static THREAD_SERVICE_BY_VERSION: KeyStep = KeyStep::point(
      WHERE thread_id = ?1 AND name = ?2 AND version = ?3",
 );
 
-// --- A job's own records. ---
-
-/// A job's run by its per-job ordinal, which `runs.run_seq` stores.
 pub static RUN_BY_SEQ: KeyStep = KeyStep::point(
     "run by seq",
     "runs",
@@ -107,9 +90,6 @@ pub static TURN_BY_SEQUENCE: KeyStep = KeyStep::point(
     "SELECT id FROM turns WHERE session_id = ?1 AND sequence = ?2",
 );
 
-/// The generic artifact alias selects by physical publication order, not by
-/// version (which is local to a name). This is an edge selection, not the
-/// canonical named address's identity.
 pub static ARTIFACT_LATEST_FOR_JOB: KeyStep = KeyStep {
     name: "artifact alias by latest write",
     table: "artifacts",
@@ -120,7 +100,6 @@ pub static ARTIFACT_LATEST_FOR_JOB: KeyStep = KeyStep {
     sql: "SELECT id FROM artifacts WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
 };
 
-/// A named artifact's newest version.
 pub static ARTIFACT_HEAD: KeyStep = KeyStep {
     name: "artifact by name",
     table: "artifacts",
@@ -137,7 +116,6 @@ pub static ERA_BY_SEQ: KeyStep = KeyStep::point(
     "SELECT seq FROM thread_eras WHERE job_id = ?1 AND seq = ?2",
 );
 
-/// A `write` call's recorded outcome by the callback id its address carries.
 pub static WRITE_BY_CALLBACK: KeyStep = KeyStep::point(
     "write by callback id",
     "write_replay_ledger",
@@ -221,9 +199,8 @@ pub static JOB_REPL_BY_SLUG: KeyStep = KeyStep::point(
     "SELECT id FROM job_repls WHERE job_id = ?1 AND slug = ?2",
 );
 
-// --- Numbered kinds (address_numbers). `LIMIT 6` collects a team replica's
-// duplicates for the ambiguity refusal; the private store's index is unique.
-
+// WHY: a team replica's number index is not unique, so a number step fetches several
+// holders for the ambiguity refusal; the private store's index is unique.
 pub static MESSAGE_BY_NUMBER: KeyStep = KeyStep::point(
     "message by number",
     "messages",
@@ -279,8 +256,6 @@ pub static RUN_BATCH_BY_NUMBER: KeyStep = KeyStep::point(
     &["job_id", "number"],
     "SELECT request_id FROM run_batch_requests WHERE number = ?1 AND job_id = ?2 LIMIT 6",
 );
-
-// --- Project records. ---
 
 pub static TENET_BY_NUMBER: KeyStep = KeyStep::point(
     "tenet by number",
@@ -346,7 +321,6 @@ pub static FACT_BY_ID: KeyStep = KeyStep::point(
     "SELECT id FROM fact_log WHERE id = ?1",
 );
 
-/// A live endpoint by name; a revoked one is addressed by its id.
 pub static INGRESS_ENDPOINT_BY_NAME: KeyStep = KeyStep::point(
     "event endpoint by name",
     "ingress_endpoints",
@@ -354,15 +328,12 @@ pub static INGRESS_ENDPOINT_BY_NAME: KeyStep = KeyStep::point(
     "SELECT id FROM ingress_endpoints WHERE project_id = ?1 AND name = ?2 AND status = 'active'",
 );
 
-/// A delivery, and the fact its arrival minted.
 pub static INGRESS_EVENT_BY_ID: KeyStep = KeyStep::point(
     "event delivery by id",
     "ingress_events",
     &["id"],
     "SELECT fact_id FROM ingress_events WHERE id = ?1",
 );
-
-// --- Workspace records. ---
 
 pub static STORED_SEARCH_BY_ID: KeyStep = KeyStep::point(
     "kept search by id",
@@ -434,7 +405,6 @@ pub static INFERENCE_VERIFICATION_BY_ID: KeyStep = KeyStep::point(
     "SELECT id FROM inference_verifications WHERE id = ?1",
 );
 
-/// A model's id is its `{owner}/{name}`, the address's two segments joined.
 pub static INFERENCE_MODEL_BY_NAME: KeyStep = KeyStep::point(
     "inference model by name",
     "inference_models",

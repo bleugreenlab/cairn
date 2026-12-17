@@ -5,9 +5,6 @@ use tempfile::{tempdir, TempDir};
 
 use super::*;
 
-/// Tables shaped for the copy's edge cases, created in an order that makes
-/// foreign keys matter: the child is created, and therefore copied, before
-/// the parent it references.
 const SHAPES: &str = "
 CREATE TABLE reclaim_child (id INTEGER PRIMARY KEY, parent_id TEXT REFERENCES reclaim_parent(id), note TEXT);
 CREATE TABLE reclaim_parent (id TEXT PRIMARY KEY, big BLOB);
@@ -20,7 +17,6 @@ CREATE TABLE reclaim_gaps (body BLOB, n REAL);
 CREATE UNIQUE INDEX reclaim_gaps_n ON reclaim_gaps(n) WHERE n IS NOT NULL;
 ";
 
-/// A value larger than [`small_pages`]'s page byte bound.
 const BIG_ROW_BYTES: usize = 10_000;
 
 fn small_pages() -> ReclaimLimits {
@@ -37,8 +33,8 @@ fn unbounded() -> Option<u64> {
     Some(1)
 }
 
-/// A migrated database seeded across real and edge-case tables, closed again
-/// so the copy is the only thing that has it open.
+// WHY: an open connection on the source would hold the checkpoint drain the copy's
+// log fold waits on, so the source is closed again.
 async fn seeded_source() -> (TempDir, PathBuf) {
     let temp = tempdir().unwrap();
     let path = temp.path().join("source.db");
@@ -59,7 +55,6 @@ async fn seeded_source() -> (TempDir, PathBuf) {
     ))
     .await
     .unwrap();
-    // The counter stays at 10 with the largest rowid at 8.
     db.execute("DELETE FROM reclaim_auto WHERE id > 8", ())
         .await
         .unwrap();
@@ -100,7 +95,6 @@ async fn the_copy_folds_its_log_whenever_it_passes_the_bound() {
         .await
         .unwrap();
     assert_eq!(report.rows, 2_000);
-    // Every fold but the last was triggered by the bound.
     let triggered = &report.folds[..report.folds.len() - 1];
     assert!(triggered.len() >= 3, "{:?}", report.folds);
     for fold in triggered {
@@ -144,7 +138,6 @@ async fn an_unreadable_memory_reading_fails_closed() {
 async fn the_copy_refuses_an_occupied_or_misnamed_destination() {
     let (temp, source) = seeded_source().await;
 
-    // A sidecar alone is enough to refuse: it would be adopted as the copy's.
     let occupied = temp.path().join("occupied.db");
     std::fs::write(temp.path().join("occupied.db-log"), b"x").unwrap();
     let error = copy_with_reader(&source, &occupied, small_pages(), &unbounded, |_| {})
@@ -229,7 +222,6 @@ async fn verification_catches_a_changed_value_and_a_missing_row() {
     assert!(!verification.passed());
 }
 
-/// A SQLite varint, for values below 2^56 (eight bytes or fewer).
 fn varint(mut value: u64) -> Vec<u8> {
     assert!(value < 1 << 56);
     let mut groups = vec![(value & 0x7f) as u8];
@@ -242,7 +234,6 @@ fn varint(mut value: u64) -> Vec<u8> {
     groups
 }
 
-/// A `sqlite_master` record: type, name, tbl_name, rootpage, sql.
 fn master_record(kind: &str, name: &str, table: &str, rootpage: i64, sql: &str) -> Vec<u8> {
     let text_type = |text: &str| varint(13 + 2 * text.len() as u64);
     let mut types = Vec::new();
@@ -269,14 +260,8 @@ fn master_record(kind: &str, name: &str, table: &str, rootpage: i64, sql: &str) 
     record
 }
 
-/// Add a row to the `sqlite_master` of the database at `path`, folded and
-/// closed, by writing it into the file.
-///
-/// No statement can: the pinned engine refuses DML on the schema table, has
-/// no `writable_schema`, and every SQL sequence tried for cairn/7751 (a stale
-/// second connection, two concurrent transactions, a drop and re-create in one
-/// transaction) leaves one row per name. A small schema is page 1 alone, a
-/// table leaf, so the row is one more cell there, at a rowid above the rest.
+// WHY: the pinned engine refuses DML on sqlite_master and has no writable_schema, so
+// the row is written into page 1 directly.
 fn append_master_row(path: &Path, rowid: i64, row: (&str, &str, &str, i64, &str)) {
     let (kind, name, table, rootpage, sql) = row;
     let mut file = std::fs::read(path).unwrap();
@@ -333,11 +318,8 @@ CREATE TABLE dup_log (body TEXT);
 CREATE TRIGGER dup_target_log AFTER INSERT ON dup_target BEGIN INSERT INTO dup_log(body) VALUES (NEW.body); END;
 ";
 
-/// A small database (its schema on page 1) with rows in it, folded and
-/// closed, and its `sqlite_master` rows. Its migration ledger records every
-/// migration as applied, as a real database's does, so verification's
-/// migration check has nothing to apply; the migrated schema itself would not
-/// fit on page 1.
+// WHY: a migrated schema does not fit on page 1, so the fixture writes its own schema
+// and a ledger that marks every migration applied.
 async fn small_source(temp: &TempDir) -> (PathBuf, Vec<MasterRow>) {
     let path = temp.path().join("small.db");
     let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
@@ -484,7 +466,6 @@ async fn an_unruled_table_is_named_without_failing_the_copy() {
 async fn an_unreplayable_schema_fails_before_any_row_is_copied() {
     let temp = tempdir().unwrap();
     let (source, rows) = small_source(&temp).await;
-    // A trigger outliving its table opens, but `CREATE TRIGGER` refuses it.
     let rowid = rows.iter().map(|row| row.0).max().unwrap() + 1;
     append_master_row(
         &source,
@@ -546,7 +527,6 @@ async fn a_rehearsal_checks_everything_but_the_rows_and_leaves_nothing() {
         vec![MIGRATION_LEDGER]
     );
     assert!(rehearsal.copy.tables[0].rows > 0);
-    // The counter above the largest rowid is carried with no rows behind it.
     assert_eq!(
         rehearsal.copy.sequences_raised,
         vec![("reclaim_auto".to_string(), 10)]

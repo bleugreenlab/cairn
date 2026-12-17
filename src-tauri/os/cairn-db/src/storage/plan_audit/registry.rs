@@ -1,22 +1,6 @@
-//! The two lists the plan audit is held to: the tables whose rows carry a blob
-//! large enough that walking them is a defect, and every trigger the migrations
-//! create.
-//!
-//! Both are audited against `sqlite_master` the way `TABLE_RETENTION` is
-//! (`plan_audit::tests`): an entry naming nothing fails, and so does a trigger
-//! nobody declared. Adding a trigger is therefore a visible decision, made
-//! here, beside the reason its body stays keyed to the row that fired it.
-
-/// A table whose rows overflow, and the columns that make them do so.
-///
-/// Column positions are read from the schema, never declared: `ALTER TABLE ADD
-/// COLUMN` appends after the blob, which is how `executions.released_at` and
-/// `lifecycle` came to sit after `snapshot` (cairn/5894).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WideRowTable {
     pub table: &'static str,
-    /// The large columns. The first of them, by position, is where a row read
-    /// starts walking the overflow chain.
     pub blob_columns: &'static [&'static str],
     pub reason: &'static str,
 }
@@ -33,7 +17,6 @@ const fn wide(
     }
 }
 
-/// Every table a statement must not walk.
 pub const WIDE_ROW_TABLES: &[WideRowTable] = &[
     wide(
         "executions",
@@ -116,14 +99,10 @@ pub const WIDE_ROW_TABLES: &[WideRowTable] = &[
     ),
 ];
 
-/// The registry entry for `table`, if it is wide.
 pub fn wide_row_table(table: &str) -> Option<&'static WideRowTable> {
     WIDE_ROW_TABLES.iter().find(|entry| entry.table == table)
 }
 
-/// A trigger the migrations create, and why its body is keyed to the row that
-/// fired it. The trigger sweep (`every_trigger_body_seeks`) is what holds the
-/// reason true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditedTrigger {
     pub trigger: &'static str,
@@ -151,7 +130,6 @@ const DISJOINT: &str =
     "probes the sibling table by its (observation_id, test_id) key, which a unique index serves";
 const TOOL_ANALYTICS: &str = "upserts the invocation's hour bucket by its id and reads runs and jobs by primary key; the zero-count delete is scoped to that bucket (cairn/5907)";
 
-/// Every trigger the migrations create.
 pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("_cairn_intent_touch", "thread_intent",
         "stamps the changed row by its (thread_id,id) primary key"),

@@ -7,7 +7,6 @@ use super::*;
 const NOW: i64 = 1_800_000_000;
 const HOUR: i64 = 3_600;
 
-/// A budget that never ends a pass early and never folds.
 const UNBOUNDED: EvictorBudget = EvictorBudget {
     pass_time: Duration::from_secs(600),
     pass_rows: usize::MAX,
@@ -44,8 +43,6 @@ async fn all_tables() -> BTreeSet<String> {
     table_names(&private).await.unwrap().into_iter().collect()
 }
 
-/// The registry is the retention census's denominator: a migration that adds a
-/// table without a rule fails here.
 #[tokio::test]
 async fn every_table_has_a_retention_rule() {
     let tables = all_tables().await;
@@ -68,8 +65,6 @@ async fn a_table_without_a_rule_fails_the_audit() {
         vec!["injected_without_a_rule"]
     );
 }
-
-// --- Plan pins (cairn/5119): every statement the evictor runs seeks. ---
 
 async fn query_plan(db: &LocalDb, sql: &str, binds: usize) -> Vec<String> {
     let sql = format!("EXPLAIN QUERY PLAN {sql}");
@@ -192,9 +187,6 @@ async fn every_selection_and_delete_seeks() {
             "{walk} sorts: {plan:#?}"
         );
     }
-    // The pending-only unique index holds exactly the rows the walk starts
-    // from and covers the join key, so the planner reads it whole: a SCAN
-    // bounded by the pending set, not by the table. Every other step seeks.
     let plan = query_plan(&db, HELD_TRANSFERRED_WAITS, 1).await;
     assert!(
         plan.iter().any(|line| line
@@ -218,9 +210,6 @@ async fn every_selection_and_delete_seeks() {
     ] {
         assert_seeks(&db, walk, binds, "idx_execution_queue_live").await;
     }
-    // The proof that the terminal row is the entry's newest, and the entry's
-    // rows, both from an `(entry_id, sequence)` index: the engine picks the
-    // table's UNIQUE autoindex or `idx_execution_queue_entry`, both that key.
     assert_seeks(&db, QUEUE_SETTLED_ENTRIES, 4, "(entry_id=? AND sequence>?)").await;
     assert_seeks(&db, QUEUE_ENTRY_ROWS, 2, "(entry_id=?)").await;
     assert_seeks(&db, QUEUE_MARKER_WALK, 2, ROWID).await;
@@ -283,8 +272,6 @@ async fn every_selection_and_delete_seeks() {
     }
 }
 
-// --- Behaviour. ---
-
 async fn seed_owners(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1);
@@ -320,7 +307,6 @@ async fn insert_outbox(db: &LocalDb, id: &str, state: &str, created_at: i64, upd
     .unwrap();
 }
 
-/// The cases the outbox's old `gc` covered, now through the paged evictor.
 #[tokio::test]
 async fn done_outbox_entries_go_after_a_day_and_nothing_else_does() {
     let (_temp, db) = private_db().await;
@@ -369,9 +355,6 @@ async fn a_backlog_is_deleted_in_pages_of_at_most_500_rows() {
     assert_eq!(count(&db, "SELECT COUNT(*) FROM effect_outbox").await, 0);
 }
 
-/// A pass capped at one fold ends after its first page. The next pass starts
-/// at the rule after the one that spent the budget, so a cap on folds is never
-/// a cap on which rules run.
 #[tokio::test]
 async fn a_capped_pass_rotates_so_every_rule_gets_a_page() {
     let (_temp, db) = private_db().await;
@@ -416,9 +399,6 @@ async fn a_capped_pass_rotates_so_every_rule_gets_a_page() {
     assert_eq!(count(&db, "SELECT COUNT(*) FROM message_streams").await, 0);
 }
 
-/// The rotation's step on its own: a finished pass starts the next at the
-/// first rule, one cut short mid-rule resumes that rule, and one whose first
-/// rule spent the whole budget moves past it.
 #[test]
 fn the_next_pass_starts_where_this_one_was_cut_short() {
     let rule = |eviction| RuleReport {
@@ -459,10 +439,6 @@ fn the_next_pass_starts_where_this_one_was_cut_short() {
     assert_eq!(state.start, 0, "wraps past the end");
 }
 
-/// A pass's first fold covers other writers' log and pages carried over from
-/// the previous pass, so it clears them without teaching the estimate, even
-/// when the pass has deleted a page first. The next fold's window began at that
-/// fold, so it does teach it.
 #[tokio::test]
 async fn a_passs_first_fold_does_not_train_the_estimate() {
     let (_temp, db) = private_db().await;
@@ -682,10 +658,6 @@ async fn arc_versions_beyond_the_newest_five_go_unless_pinned() {
     );
 }
 
-/// The pinned engine checks a self-referencing foreign key through the child
-/// index rather than by scanning the table, so the arc rule no longer needs to
-/// delete versions with enforcement off and can go back to an ordinary write.
-/// If an engine bump brings the scan back, this fails.
 #[tokio::test]
 async fn the_engine_seeks_self_referencing_children() {
     let (_temp, db) = private_db().await;
@@ -756,7 +728,6 @@ async fn seed_wait_owners(db: &LocalDb) {
     .unwrap();
 }
 
-/// A wait on its own call (`tool_use_id` = `id`), in milliseconds.
 async fn insert_wait(
     db: &LocalDb,
     id: &str,
@@ -830,7 +801,6 @@ async fn settled_waits_go_a_week_after_they_settle_and_live_ones_never_do() {
     .await;
     insert_wait(&db, "pending-old", "pending", None, created, None).await;
     insert_wait(&db, "resolving-old", "resolving", None, created, None).await;
-    // A terminal row with no settle time is aged by creation.
     insert_wait(&db, "unstamped-old", "cancelled", None, created, None).await;
     insert_wait(
         &db,
@@ -857,7 +827,6 @@ async fn settled_waits_go_a_week_after_they_settle_and_live_ones_never_do() {
     );
 }
 
-/// Rows written before `kind` existed carry none, and are aged like any other.
 #[tokio::test]
 async fn a_settled_wait_without_a_kind_is_evicted_by_age() {
     let (_temp, db) = private_db().await;
@@ -880,9 +849,6 @@ async fn a_settled_wait_without_a_kind_is_evicted_by_age() {
     assert!(wait_ids(&db).await.is_empty());
 }
 
-/// A run-batch wait a permission took over is reclaimed when the permission is
-/// withdrawn, so it stays while the permission is pending, however old, and
-/// goes by age once the permission is answered.
 #[tokio::test]
 async fn a_transferred_wait_stays_while_its_permission_is_pending() {
     let (_temp, db) = private_db().await;
@@ -894,7 +860,6 @@ async fn a_transferred_wait_stays_while_its_permission_is_pending() {
     insert_wait(&db, "answered", "resolved", transferred, 1, settled).await;
     insert_permission(&db, "answered", "allowed").await;
     insert_wait(&db, "orphaned", "resolved", transferred, 1, settled).await;
-    // A pending permission holds only the transferred wait of its own call.
     insert_wait(&db, "other-call", "cancelled", None, 1, settled).await;
     insert_permission(&db, "other-call", "pending").await;
 
@@ -911,8 +876,6 @@ async fn a_transferred_wait_stays_while_its_permission_is_pending() {
     assert!(wait_ids(&db).await.is_empty());
 }
 
-/// Held rows filling whole pages are stepped over, not re-read forever, and the
-/// rows past them still go.
 #[tokio::test]
 async fn pages_full_of_held_waits_are_stepped_over() {
     let (_temp, db) = private_db().await;
@@ -957,8 +920,6 @@ async fn pages_full_of_held_waits_are_stepped_over() {
     );
 }
 
-/// An MCP question belongs to its wait (`prompts.mcp_wait_id` cascades), so it
-/// goes with an evicted wait; an ordinary prompt of the same run stays.
 #[tokio::test]
 async fn an_evicted_waits_mcp_prompts_go_with_it() {
     let (_temp, db) = private_db().await;
@@ -979,9 +940,6 @@ async fn an_evicted_waits_mcp_prompts_go_with_it() {
     assert_eq!(ids(&db, "SELECT id FROM prompts").await, vec!["ordinary"]);
 }
 
-/// A wait delete cascades into `prompts` (`mcp_wait_id`). The engine reaches
-/// those children through an ordinary index on the key and scans the table for
-/// a partial one, which every evicted wait would pay in full.
 #[tokio::test]
 async fn a_wait_delete_reaches_its_prompts_through_the_index() {
     let (_temp, db) = private_db().await;
@@ -1037,10 +995,6 @@ async fn insert_regeneration(
     .unwrap();
 }
 
-/// The newest row of each rule on a live branch is its stale marker, the
-/// rebase page's account and what a re-dispatch runs, and a holding row holds
-/// the branch: none of them ever goes. A row a newer one of its rule shadows
-/// goes after a day, and a branch no live job holds loses its rows after a week.
 #[tokio::test]
 async fn settled_regenerations_go_once_shadowed_or_retired_and_live_ones_never_do() {
     let (_temp, db) = private_db().await;
@@ -1055,12 +1009,10 @@ async fn settled_regenerations_go_once_shadowed_or_retired_and_live_ones_never_d
     .await
     .unwrap();
     let days = |n: i64| NOW - n * DAY_S;
-    // The live branch.
     insert_regeneration(&db, 1, "live", "wasm/*", "failed", days(12)).await;
     insert_regeneration(&db, 2, "live", "gen/*", "failed", days(30)).await;
     insert_regeneration(&db, 3, "live", "wasm/*", "superseded", NOW - 2 * HOUR).await;
     insert_regeneration(&db, 4, "live", "wasm/*", "running", days(10)).await;
-    // A branch whose only job is on a merged issue.
     insert_regeneration(&db, 5, "merged", "wasm/*", "failed", days(8)).await;
     insert_regeneration(&db, 6, "merged", "gen/*", "succeeded", days(2)).await;
     insert_regeneration(&db, 7, "merged", "other/*", "pending", days(30)).await;
@@ -1123,16 +1075,11 @@ async fn insert_wave(db: &LocalDb, id: &str, job: &str, delivered: bool, created
     .unwrap();
 }
 
-/// A settled write request goes a day after it settles, unless its job still
-/// has an undelivered wave that could replay it; any other settled request
-/// goes after a week; an open request never goes. A delivered wave goes a day
-/// after it was created, unless an older wave of its job is still pending.
 #[tokio::test]
 async fn settled_check_requests_and_delivered_waves_go_and_live_ones_never_do() {
     let (_temp, db) = private_db().await;
     seed_owners(&db).await;
     let days = |n: i64| NOW - n * DAY_S;
-    // Job `j` has a pending wave; job `consumer` has none.
     insert_wave(&db, "wave-pending", "j", false, days(3)).await;
     insert_wave(&db, "wave-after-pending", "j", true, days(2)).await;
     insert_wave(&db, "wave-delivered-old", "consumer", true, days(2)).await;
@@ -1227,8 +1174,6 @@ async fn settled_check_requests_and_delivered_waves_go_and_live_ones_never_do() 
     );
 }
 
-/// Rows written before settling compacted them are megabytes each: the rule
-/// deletes them a page of at most four megabytes at a time.
 #[tokio::test]
 async fn oversized_settled_check_requests_go_in_pages_of_a_few_megabytes() {
     let (_temp, db) = private_db().await;
@@ -1276,9 +1221,6 @@ async fn a_production_pass_over_an_empty_database_completes() {
     );
 }
 
-/// A rule's first page is folded alone; after that, a fold covers as many
-/// pages as fit the work target at the measured cost, and a fold window never
-/// spans two rules.
 #[test]
 fn folds_are_sized_by_the_measured_cost_of_each_rule() {
     let target = Duration::from_millis(500);
@@ -1301,13 +1243,10 @@ fn folds_are_sized_by_the_measured_cost_of_each_rule() {
         "another rule's pages are folded before it starts"
     );
 
-    // A page that folds slower than the target is still folded one at a time.
     state.folded(Duration::from_millis(30_000));
     assert_eq!(state.pages_per_fold(Eviction::DoneOutbox, target), 1);
 }
 
-/// A pass stops starting pages after a slow write, whichever rule it was in,
-/// and a page that deleted nothing wrote nothing and cannot be slow.
 #[tokio::test]
 async fn a_slow_write_ends_the_pass() {
     let (_temp, db) = private_db().await;
@@ -1336,9 +1275,6 @@ async fn a_slow_write_ends_the_pass() {
     assert_eq!(count(&db, "SELECT COUNT(*) FROM message_streams").await, 1);
 }
 
-/// The slow page is folded under the normal rules before the pass ends, and
-/// when the fold budget is spent it is carried like any other page. Either way
-/// the report says the write ended the pass.
 #[tokio::test]
 async fn a_slow_write_folds_what_is_due_then_ends_the_pass() {
     for (folds_per_pass, folds, carried) in [(8, 2, false), (1, 1, true)] {
@@ -1369,9 +1305,6 @@ async fn a_slow_write_folds_what_is_due_then_ends_the_pass() {
     }
 }
 
-/// Open a read transaction outside the pool and hold it, as the long pooled
-/// holders in production do, so a fold's drain expires on it. Returns the
-/// holder and the line the drain names it by.
 async fn hold_a_transaction(db: &LocalDb) -> (TrackedConnection, u32) {
     let line = line!() + 1;
     let holder = db.connect().await.unwrap();
@@ -1385,8 +1318,6 @@ async fn hold_a_transaction(db: &LocalDb) -> (TrackedConnection, u32) {
     (holder, line)
 }
 
-/// The same holder ends the pass before it deletes anything when the log is
-/// at the threshold, because deleting more would only grow it.
 #[tokio::test]
 async fn a_held_connection_ends_the_pass_when_the_log_needs_the_fold() {
     let (_temp, db) = private_db().await;
@@ -1416,8 +1347,6 @@ async fn a_held_connection_ends_the_pass_when_the_log_needs_the_fold() {
     );
 }
 
-/// A pass whose required fold failed says why in its journal row: the drain,
-/// the oldest holder's site, kind and whether it is ad hoc, and the streak.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pass_whose_fold_fails_records_why_in_its_row() {
     let (_temp, db) = private_db().await;
@@ -1436,8 +1365,8 @@ async fn a_pass_whose_fold_fails_records_why_in_its_row() {
         db.write(move |conn| {
             let release = release.clone();
             Box::pin(async move {
-                // A read inside the transaction pins a snapshot the fold
-                // cannot truncate past; an idle one pins nothing.
+                // WHY: a read inside a write transaction pins a snapshot the fold cannot truncate
+                // past; an idle transaction pins nothing.
                 let mut rows = conn.query("SELECT COUNT(*) FROM effect_outbox", ()).await?;
                 rows.next().await?;
                 drop(rows);
@@ -1485,9 +1414,6 @@ async fn a_pass_whose_fold_fails_records_why_in_its_row() {
     );
 }
 
-/// Under the threshold, an open integrity sweep skips the pass's folds rather
-/// than failing them: no fold is recorded or spent, the pass keeps deleting,
-/// and the line says why nothing folded.
 #[tokio::test]
 async fn a_maintenance_read_skips_folds_and_the_pass_keeps_deleting() {
     let (_temp, db) = private_db().await;
@@ -1503,9 +1429,6 @@ async fn a_maintenance_read_skips_folds_and_the_pass_keeps_deleting() {
         .connect_maintenance(MaintenanceRead::IntegritySweep)
         .await
         .unwrap();
-    // Moving to the second rule with the first rule's page unfolded makes the
-    // fold cost-due (fold windows hold one rule), with the log under the
-    // threshold.
     let report = run(
         &db,
         budget,
@@ -1524,8 +1447,6 @@ async fn a_maintenance_read_skips_folds_and_the_pass_keeps_deleting() {
     assert_eq!(count(&db, "SELECT COUNT(*) FROM effect_outbox").await, 0);
 }
 
-/// At the threshold the skip ends the pass, as a failed required fold does,
-/// and once the read is gone the next pass folds.
 #[tokio::test]
 async fn a_maintenance_read_ends_the_pass_when_the_log_needs_the_fold() {
     let (_temp, db) = private_db().await;
@@ -1555,7 +1476,6 @@ async fn a_maintenance_read_ends_the_pass_when_the_log_needs_the_fold() {
     assert_eq!(report.rows(), 1, "{report}");
 }
 
-/// Delete `pages` of `rule` and fold them for `work_ms`.
 fn fold_window(state: &mut EvictorState, rule: Eviction, pages: usize, work_ms: u64) {
     for _ in 0..pages {
         state.deleted_page(rule);
@@ -1563,8 +1483,6 @@ fn fold_window(state: &mut EvictorState, rule: Eviction, pages: usize, work_ms: 
     state.folded(Duration::from_millis(work_ms));
 }
 
-/// A fold's fixed cost is not a page's: the estimate is the work above the
-/// least recent fold, whichever rule that fold served.
 #[test]
 fn the_floor_comes_out_of_a_rules_cost() {
     let mut state = EvictorState::default();
@@ -1589,8 +1507,6 @@ fn the_floor_comes_out_of_a_rules_cost() {
     );
 }
 
-/// The floor is the least of the recent folds, so a host that has slowed stops
-/// being measured against its best moment.
 #[test]
 fn the_floor_follows_the_host() {
     let mut state = EvictorState::default();
@@ -1606,10 +1522,6 @@ fn the_floor_follows_the_host() {
     );
 }
 
-/// A one-page fold that sets the floor also contains a page, so the next
-/// one-page sample reads as zero, and a rule's first sample can read as zero
-/// against another rule's floor. Neither jumps to the page cap: the window grows
-/// fourfold at most and settles near what the true slope affords.
 #[test]
 fn a_floor_set_by_one_page_folds_still_settles_on_a_finite_window() {
     let target = Duration::from_millis(500);
@@ -1644,9 +1556,6 @@ fn a_floor_set_by_one_page_folds_still_settles_on_a_finite_window() {
     assert_eq!(state.pages_per_fold(other, target), MAX_WINDOW_GROWTH);
 }
 
-/// When a fold's fixed cost alone passes the target, the pages add little to
-/// it, so the window still grows to what the slope affords. Charging the fixed
-/// cost to the pages left this at one page forever.
 #[test]
 fn a_floor_above_the_target_does_not_pin_a_rule_to_one_page() {
     let target = Duration::from_millis(500);
@@ -1660,8 +1569,6 @@ fn a_floor_above_the_target_does_not_pin_a_rule_to_one_page() {
     assert!((32..=MAX_PAGES_PER_FOLD).contains(&pages), "{pages}");
 }
 
-/// However cheap a sample says a rule is, its window grows fourfold at most,
-/// so the first large window is not the one that discovers the sample was wrong.
 #[test]
 fn a_window_grows_at_most_fourfold_up_to_the_cap() {
     let target = Duration::from_millis(500);
@@ -1676,7 +1583,6 @@ fn a_window_grows_at_most_fourfold_up_to_the_cap() {
     windows.push(state.pages_per_fold(rule, target));
     assert_eq!(windows, vec![1, 4, 16, 64, 64]);
 
-    // A dear window brings it straight back down.
     fold_window(&mut state, rule, 64, 64_000);
     assert_eq!(state.pages_per_fold(rule, target), 1);
 }
@@ -1688,9 +1594,6 @@ fn quantiles_take_the_nearest_rank() {
     assert_eq!(quantile(&[5, 1, 3], 0.99), 5);
 }
 
-/// Ad-hoc command identities, minted from whatever an agent types, are
-/// forgotten thirty days after their last run, in both profile tables; a
-/// configured check's identity is never touched however old.
 #[tokio::test]
 async fn only_aged_ad_hoc_command_profiles_are_evicted() {
     let (_temp, db) = private_db().await;
@@ -1731,10 +1634,6 @@ async fn only_aged_ad_hoc_command_profiles_are_evicted() {
     }
 }
 
-/// A resolved notification entry goes once the center's seven-day view has
-/// passed it; an open entry, an owed debt and a recent resolution stay,
-/// however old the cause. A review closed by its writer is resolved like any
-/// other cause.
 #[tokio::test]
 async fn only_resolved_notifications_past_the_window_are_evicted() {
     let (_temp, db) = private_db().await;
@@ -1791,8 +1690,6 @@ async fn only_resolved_notifications_past_the_window_are_evicted() {
     );
 }
 
-/// `count` grant journal rows named `<prefix>-<n>`, all occurring at `at` (unix
-/// seconds; the column is milliseconds).
 async fn insert_grant_events(db: &LocalDb, prefix: &str, count: usize, at: i64) {
     db.execute_script(format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
@@ -1804,8 +1701,6 @@ async fn insert_grant_events(db: &LocalDb, prefix: &str, count: usize, at: i64) 
     .unwrap();
 }
 
-/// Grant journal rows go after 14 days, whatever their kind, in pages of at
-/// most [`PAGE_ROWS`]; a row a second inside the window stays.
 #[tokio::test]
 async fn object_grant_events_go_after_fourteen_days_in_pages() {
     let (_temp, db) = private_db().await;
@@ -1828,8 +1723,6 @@ async fn object_grant_events_go_after_fourteen_days_in_pages() {
     );
 }
 
-/// One state entry and guard for job `j` updated at `at` (unix seconds; the
-/// columns are milliseconds).
 async fn seed_js_cell_state(db: &LocalDb, at: i64) {
     seed_owners(db).await;
     db.execute_script(format!(
@@ -1842,8 +1735,6 @@ async fn seed_js_cell_state(db: &LocalDb, at: i64) {
     .unwrap();
 }
 
-/// JavaScript cell state goes 30 days after its last update, guards with
-/// entries; a row inside the window stays.
 #[tokio::test]
 async fn js_cell_state_goes_thirty_days_after_its_last_update() {
     let (_temp, db) = private_db().await;
@@ -1867,8 +1758,6 @@ async fn js_cell_state_goes_thirty_days_after_its_last_update() {
     );
 }
 
-/// A row refreshed between the page's read and its delete is kept: the
-/// delete re-applies the age.
 #[tokio::test]
 async fn js_cell_state_refreshed_after_selection_is_kept() {
     let (_temp, db) = private_db().await;
@@ -1900,8 +1789,6 @@ async fn js_cell_state_refreshed_after_selection_is_kept() {
     );
 }
 
-/// `count` search read rows with `hits` = 1..=count, all written at `at`
-/// (unix seconds; the column is milliseconds).
 async fn insert_search_reads(db: &LocalDb, count: usize, at: i64) {
     db.execute_script(format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
@@ -1914,8 +1801,6 @@ async fn insert_search_reads(db: &LocalDb, count: usize, at: i64) {
     .unwrap();
 }
 
-/// Search read rows go after 30 days, in pages of at most [`PAGE_ROWS`]; a
-/// row a second inside the window stays.
 #[tokio::test]
 async fn search_reads_go_after_thirty_days_in_pages() {
     let (_temp, db) = private_db().await;
@@ -1935,15 +1820,11 @@ async fn search_reads_go_after_thirty_days_in_pages() {
     assert_eq!(kept, 3);
 }
 
-/// An old search's kept results go in pages of at most [`PAGE_ROWS`], and the
-/// search row goes only in the page that deletes its last result; a young
-/// search keeps all of its results.
 #[tokio::test]
 async fn retention_evicts_searches_and_their_results_in_pages() {
     let (_temp, db) = private_db().await;
     insert_search_reads(&db, 3, NOW - SEARCH_READ_AGE_S - 1).await;
     insert_search_reads(&db, 1, NOW - SEARCH_READ_AGE_S + 1).await;
-    // 300 results under each search: 1,200 rows, 900 of them expired.
     db.execute_script(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
          INSERT INTO search_results (search_id, rank, uri, kind)
@@ -1966,7 +1847,6 @@ async fn retention_evicts_searches_and_their_results_in_pages() {
         .await
         .unwrap();
     assert_eq!(left, (1, 300));
-    // No result outlives its search.
     let orphans: i64 = db
         .query_one(
             "SELECT count(*) FROM search_results r \
@@ -1983,11 +1863,8 @@ async fn retention_evicts_searches_and_their_results_in_pages() {
 async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     let (_temp, db) = private_db().await;
     seed_owners(&db).await;
-    // These are the production lifecycle statements, not SELECT-id stand-ins.
     let terminal_plan = query_plan(&db, super::super::queue_evidence::TERMINAL_JOBS_SQL, 2).await;
     println!("QUEUE TERMINAL JOBS EXPLAIN: {terminal_plan:?}");
-    // notes_pending lives in payload, so the prune index bounds and orders the
-    // candidates but each candidate needs a table read before it can be pruned.
     assert!(
         terminal_plan
             .iter()
@@ -2122,8 +1999,6 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
             ))
             .is_ok());
     }
-    // A team execution needs no corresponding private execution row. Only its
-    // owning queue authority can establish that this incarnation ended.
     db.write(|conn| {
         Box::pin(async move {
             super::super::queue_evidence::retire_membership_conn(
@@ -2240,8 +2115,6 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
         Some(1)
     );
 
-    // Real gated executions never acquire a run_queue row. More than a page
-    // of live evidence comes first, so an unchanged page cannot end the walk.
     db.execute("INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('gated-resolved-issue','p',40,'Gated','active',1,1)", ()).await.unwrap();
     for (n, id) in [
         "gated-live",
@@ -2255,7 +2128,6 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     .into_iter()
     .enumerate()
     {
-        // Each held execution needs its own canonical issue owner.
         let issue = if id == "gated-resolved" {
             "gated-resolved-issue".to_string()
         } else {
@@ -2334,8 +2206,6 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     )
     .await;
     assert!(after.rules[0].finished, "{after:?}");
-    // Budget stops must carry the keyset, including its archive phase, into
-    // the next run_rules call rather than restarting at the live prefix.
     for n in 0..65 {
         db.execute("INSERT INTO queue_placements(id,execution_id,membership_id,payload) VALUES(?1,'gated-complete','','{}')", (format!("resume-{n}"),)).await.unwrap();
     }
@@ -2482,7 +2352,6 @@ async fn watchdog_lifecycle_uses_seven_days_for_noise_and_thirty_for_recovery() 
         "terminalization_succeeded",
         "terminalization_failed",
     ];
-    // Append in age order, as the production ledger does.
     for (days, suffix) in [(31, "old"), (30, "boundary"), (8, "kept")] {
         for kind in recovery {
             insert_watchdog(&db, &format!("{kind}-{suffix}"), kind, NOW - days * DAY_S).await;
@@ -2599,9 +2468,6 @@ async fn watchdog_lifecycle_finds_old_rows_behind_a_full_page_of_recent_insertio
     );
 }
 
-// --- Settled placement-journal entries. ---
-
-/// One journal row of `entry`, written by `incarnation`.
 async fn insert_queue(
     db: &LocalDb,
     entry: &str,
@@ -2613,7 +2479,6 @@ async fn insert_queue(
     insert_queue_scored(db, entry, sequence, state, created_at_ms, "{}", incarnation).await;
 }
 
-/// [`insert_queue`] with a given `scoring_json`.
 async fn insert_queue_scored(
     db: &LocalDb,
     entry: &str,
@@ -2641,7 +2506,6 @@ async fn insert_queue_scored(
     .unwrap();
 }
 
-/// An entry's rows, one per state, all at `created_at_ms`.
 async fn insert_entry(
     db: &LocalDb,
     entry: &str,
@@ -2694,8 +2558,6 @@ async fn settled_queue_entries_go_a_week_after_they_end_and_live_ones_never_do()
     let (_temp, db) = private_db().await;
     let old = NOW_MS - 8 * DAY_MS;
     let recent = NOW_MS - 2 * DAY_MS;
-    // runner-1 is an earlier incarnation; runner-2's start closed it and is
-    // the running one.
     close_incarnation(&db, "runner-1", "runner-2").await;
     let r1 = "runner-1";
     insert_entry(
@@ -2708,13 +2570,9 @@ async fn settled_queue_entries_go_a_week_after_they_end_and_live_ones_never_do()
     .await;
     insert_entry(&db, "r1-cancelled", r1, &["queued", "cancelled"], old).await;
     insert_entry(&db, "admission-refusal:r1", r1, &["completed"], old).await;
-    // Expired by runner-2's sweep: the expiry row is runner-2's.
     insert_entry(&db, "r1-expired", r1, &["queued", "offered"], old).await;
     insert_queue(&db, "r1-expired", 2, "runner-2", "expired", old).await;
-    // An earlier incarnation's open entry the sweep has not expired.
     insert_entry(&db, "r1-open", r1, &["queued", "offered"], old).await;
-    // The running incarnation: an entry that ended two days ago, and one that
-    // is still live with week-old rows.
     insert_entry(&db, "r2-recent", "runner-2", &["queued"], old).await;
     insert_queue(&db, "r2-recent", 1, "runner-2", "completed", recent).await;
     insert_entry(
@@ -2739,7 +2597,6 @@ async fn settled_queue_entries_go_a_week_after_they_end_and_live_ones_never_do()
         count(&db, "SELECT count(*) FROM execution_queue").await,
         2 + 3 + 2
     );
-    // runner-1 still has rows, so its marker stays.
     assert_eq!(markers(&db).await, vec!["runner-1"]);
 }
 
@@ -2768,8 +2625,6 @@ async fn a_large_settled_entry_is_deleted_over_pages_terminal_row_last() {
             "SELECT count(*) FROM execution_queue WHERE state = 'completed'",
         )
         .await;
-        // Until the last row goes, the terminal row is among those left, so
-        // the entry is still found by the next page.
         assert_eq!(terminal, i64::from(left > 0), "{left} rows left");
         if page.done {
             break;
@@ -2780,8 +2635,6 @@ async fn a_large_settled_entry_is_deleted_over_pages_terminal_row_last() {
     assert_eq!(count(&db, "SELECT count(*) FROM execution_queue").await, 0);
 }
 
-/// Backlog rows reach 780 KB, so a page is cut by its stored bytes as well as
-/// its rows, and a row larger than the budget is a page by itself.
 #[tokio::test]
 async fn a_page_of_large_journal_rows_stops_at_its_byte_budget() {
     let (_temp, db) = private_db().await;
@@ -2809,8 +2662,6 @@ async fn a_page_of_large_journal_rows_stops_at_its_byte_budget() {
         }
         assert!(pages.len() <= 20, "the walk does not end: {pages:?}");
     }
-    // Four 1 MB rows fill a 4 MiB page; the last three go with the terminal
-    // row; the 5 MB row goes alone.
     let rows: Vec<usize> = pages.iter().map(|(rows, _)| *rows).collect();
     assert_eq!(rows, vec![4, 4, 3, 1], "{pages:?}");
     for (rows, bytes) in &pages[..3] {
@@ -2829,8 +2680,6 @@ async fn a_closed_incarnation_marker_goes_only_once_its_rows_are_gone() {
     let (_temp, db) = private_db().await;
     let old = NOW_MS - 8 * DAY_MS;
     let recent = NOW_MS - 2 * DAY_MS;
-    // runner-0's rows are long gone; runner-1 has one old and one recent
-    // settled entry; runner-2 is running and has no marker.
     close_incarnation(&db, "runner-0", "runner-1").await;
     close_incarnation(&db, "runner-1", "runner-2").await;
     insert_entry(&db, "old", "runner-1", &["queued", "completed"], old).await;
@@ -2841,9 +2690,6 @@ async fn a_closed_incarnation_marker_goes_only_once_its_rows_are_gone() {
     assert_eq!(queue_entries(&db).await, vec!["recent", "running"]);
     assert_eq!(markers(&db).await, vec!["runner-1"]);
 
-    // A week later the recent entry has aged out. The pass that deletes its
-    // incarnation's last rows read the marker beside them, so the marker
-    // goes on the next pass, never before the rows.
     let later = NOW + 7 * 24 * HOUR;
     let mut state = EvictorState::default();
     let rules = [Eviction::SettledQueueEntries];
@@ -2867,16 +2713,12 @@ async fn insert_observation(db: &LocalDb, id: &str) {
     .unwrap();
 }
 
-/// The backlog walk crosses kept history wider than its window, folds every
-/// plain pass with its duration, leaves every other row exactly as it was, and
-/// once past the last row every page is a read that changes nothing.
 #[tokio::test]
 async fn the_plain_pass_backlog_walk_crosses_sparse_history_and_then_stays_done() {
     let (_temp, db) = private_db().await;
     seed_owners(&db).await;
     insert_observation(&db, "obs-old").await;
     insert_observation(&db, "obs-new").await;
-    // Folded history leaves a few kept rows per window, far apart.
     let gap = 3 * check_passes::BACKLOG_WINDOW_ROWIDS;
     let plain_new = check_passes::BACKLOG_PAGE_ROWS + 100;
     let mut script = format!(
@@ -2916,9 +2758,6 @@ async fn the_plain_pass_backlog_walk_crosses_sparse_history_and_then_stays_done(
         }
         assert!(pages.len() < 30, "the walk ends: {pages:?}");
     }
-    // The first window's one pass, then two windows of kept rows only, each a
-    // page however few rows it holds; then the new observation, in pages
-    // sized by their holds.
     assert_eq!(pages[..3], [1, 0, 0], "{pages:?}");
     assert_eq!(pages.iter().sum::<usize>(), plain_new + 1);
 
@@ -2975,7 +2814,6 @@ async fn the_plain_pass_backlog_walk_crosses_sparse_history_and_then_stays_done(
         "{state:?}"
     );
 
-    // Writers store no plain-pass rows, so a finished walk never looks again.
     db.execute(
         "INSERT INTO check_test_results (observation_id, test_id, status, attempt_count, flaky)
          VALUES ('obs-old', 'late', 'passed', 1, 0)",
@@ -2988,8 +2826,6 @@ async fn the_plain_pass_backlog_walk_crosses_sparse_history_and_then_stays_done(
     assert_eq!(check_passes::backlog_state(&db).await.unwrap(), state);
 }
 
-/// A stalled walk reads nothing until its pause runs out, then resumes where
-/// it stopped; the retention rule ends its pass on the stall.
 #[tokio::test]
 async fn a_stalled_backlog_walk_waits_out_its_pause_then_resumes() {
     let (_temp, db) = private_db().await;
@@ -3023,8 +2859,6 @@ async fn a_stalled_backlog_walk_waits_out_its_pause_then_resumes() {
     assert_eq!(state.resume_at, None, "a page that did not stall clears it");
 }
 
-/// Every test of `observation` with whether it has a row and whether it is in
-/// the observation's plain passes.
 async fn where_tests_are(
     db: &LocalDb,
     observation: &'static str,
@@ -3053,10 +2887,6 @@ async fn where_tests_are(
     placed
 }
 
-/// The historical plain-pass rows fold into their observations' pass sets a
-/// page at a time: a pass stops at its row budget, the next resumes, and at
-/// every step each test is in exactly one place. Rows that are not plain passes
-/// stay, and folded durations read back to within a bucket.
 #[tokio::test]
 async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
     let (_temp, db) = private_db().await;
@@ -3094,7 +2924,6 @@ async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
     .await
     .unwrap();
     let tests_before = where_tests_are(&db, "obs-a").await;
-    // Full pages from the start, so each pass's row budget is one page.
     db.execute(
         "UPDATE check_pass_backlog_state SET page_rows = ?1",
         (PAGE_ROWS as i64,),
@@ -3168,7 +2997,6 @@ async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
         .await,
         plain_b as i64
     );
-    // The two runs share one roster: obs-b's tests are numbered once.
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM check_test_roster").await,
         plain_a as i64
@@ -3188,7 +3016,6 @@ async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
         );
     }
 
-    // Nothing left to fold: the next pass reads past the kept rows and ends.
     let report = run_rules(&db, NOW, budget, &mut state, &rule).await;
     assert_eq!(
         (report.end, report.rows()),
@@ -3197,9 +3024,6 @@ async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
     );
 }
 
-/// Seeds one row (or set of rows) past `eviction`'s age that it must remove.
-/// The match is exhaustive, so a new rule cannot join [`Eviction::ALL`]
-/// without saying what it deletes.
 async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
     let old = NOW - 3 * 24 * HOUR;
     let days = |n: i64| NOW - n * DAY_S;
@@ -3285,8 +3109,6 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             )
             .await;
         }
-        // An edge whose request is gone, and the payload only it held. Age
-        // plays no part in this rule.
         Eviction::UnownedCheckTransports => db
             .execute_script(
                 "INSERT INTO check_transport_payloads (project_id, digest, byte_len, created_at_ms, payload_json)
@@ -3422,8 +3244,6 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             testing::seed_fixture_execution(db, "packed").await;
             testing::resolve_fixture_issue(db, 1).await;
             testing::publish_for_test(db, "exec-1").await;
-            // Archival takes two passes: this one proves and marks, and the
-            // caller's, past the drain grace, deletes.
             let marked_at = NOW - DRAIN_GRACE_SECS - 1;
             let rules = [Eviction::PackedHistory];
             run_rules(db, marked_at, UNBOUNDED, &mut EvictorState::default(), &rules).await;
@@ -3442,12 +3262,6 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
     }
 }
 
-/// The enforceable half of the census's `paper` verdict: every evicting rule,
-/// shown rows past its age, removes some. A rule whose selection can never
-/// match what it is meant to delete fails here rather than standing on paper
-/// in production. (Whether production rows ever reach a rule's predicate is a
-/// fact about the live database, which the daily census records as the rule's
-/// verdict.)
 #[tokio::test]
 async fn every_eviction_removes_rows_past_its_age() {
     let mut paper = Vec::new();
@@ -3474,8 +3288,8 @@ async fn every_eviction_removes_rows_past_its_age() {
     );
 }
 
-// Fixed before the wall-clock immutability guard's seven-day threshold, while
-// run_rules still receives an explicit clock for exact boundary assertions.
+// WHY: the immutability trigger (0714_check_semantics_id.sql) reads tail expiry from
+// wall-clock unixepoch(), so this fixture clock sits well before the present.
 const OBS_NOW: i64 = 1_770_000_000;
 
 async fn insert_retention_observation(
@@ -3581,8 +3395,6 @@ async fn cache_retention_pins_only_the_newest_per_live_job_and_check() {
         .await,
         vec!["boundary", "other-check", "other-job", "recent", "tie-z"]
     );
-    // A completed job with an unresolved PR is still live under the canonical
-    // predicate, until the PR or its issue resolves.
     db.execute_script("UPDATE jobs SET status = 'complete', branch = 'pr-branch' WHERE id = 'j';
         INSERT INTO merge_requests (id,job_id,project_id,source_branch,target_branch,title,status,opened_at,updated_at)
             VALUES ('pr','j','p','pr-branch','main','PR','open',1,1);").await.unwrap();
@@ -3671,9 +3483,6 @@ async fn observation_windows_cascade_but_do_not_delete_independent_receipts_or_p
     )
     .await
     .unwrap();
-    // An open request citing the observation is counted in its requester's
-    // stored `open_check_requests`; eviction must neither delete it by
-    // cascade nor leave that count wrong.
     insert_check_request(
         &db,
         "open",
@@ -3700,8 +3509,6 @@ async fn observation_windows_cascade_but_do_not_delete_independent_receipts_or_p
     .unwrap();
     let report = run_observation_retention(&db).await;
     assert!(report.rules[0].error.is_none(), "{report}");
-    // Six observations, write-old's six detail rows, and the three records
-    // that outlive it (the pinned cache verdict and two requests) detached.
     assert_eq!(report.rules[0].rows, 15, "{report}");
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
@@ -3758,7 +3565,6 @@ async fn observation_windows_cascade_but_do_not_delete_independent_receipts_or_p
         .await
         .unwrap()
         .is_empty());
-    // Reverse rule order cannot make the pin disappear either.
     let report = run_rules(
         &db,
         OBS_NOW,
@@ -3844,7 +3650,6 @@ async fn passed_tails_clear_after_seven_days_in_budgeted_pages_without_losing_te
          exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail)
         VALUES ('wall-clock-pass','p','c','t','suite','fresh','env',0,'passed',1,1,1,1,unixepoch()*1000,1,'write','fresh output');")
         .await.unwrap();
-    // Clearing a tail never grants permission to rewrite a verdict or identity.
     for sql in [
         "UPDATE check_result_observations SET output_tail = '' WHERE id = 'wall-clock-pass'",
         "UPDATE check_result_observations SET output_tail = '', complete = 0 WHERE id = 'pass-0'",
@@ -3918,8 +3723,6 @@ async fn pending_incident_evidence_survives_retention_until_acknowledged() {
         count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
         1
     );
-    // The database guard agrees with the evictor; no other deleter can remove
-    // the open incident's canonical evidence either.
     db.execute_script("DELETE FROM check_result_observations WHERE id = 'pending';")
         .await
         .unwrap();
@@ -3965,10 +3768,6 @@ async fn check_retention_age_and_tie_pages_seek_their_indexes() {
     .await;
 }
 
-// --- Bounded parent deletes (cairn/8859). ---
-
-/// Every foreign key in the schema: (child, column, parent, parent column,
-/// on delete).
 async fn foreign_keys(db: &LocalDb) -> Vec<(String, String, String, String, String)> {
     db.query_all(
         "SELECT m.name, p.\"from\", p.\"table\", COALESCE(p.\"to\", ''), p.on_delete
@@ -3989,8 +3788,6 @@ async fn foreign_keys(db: &LocalDb) -> Vec<(String, String, String, String, Stri
     .unwrap()
 }
 
-/// Whether `column` alone is a unique key of `table`, so at most one row
-/// references any one parent.
 async fn unique_alone(db: &LocalDb, table: &str, column: &str) -> bool {
     db.query_one(
         "SELECT count(*) FROM pragma_index_list(?1) il
@@ -4005,8 +3802,6 @@ async fn unique_alone(db: &LocalDb, table: &str, column: &str) -> bool {
         > 0
 }
 
-/// With enforcement off nothing but the rule clears a child, so each unchecked
-/// parent names exactly the foreign keys the schema gives it.
 #[tokio::test]
 async fn an_unchecked_parent_names_every_child_in_the_schema() {
     let (_temp, db) = private_db().await;
@@ -4034,7 +3829,6 @@ async fn an_unchecked_parent_names_every_child_in_the_schema() {
     }
 }
 
-/// Cascades whose bound is the product's use rather than a unique key.
 const ONE_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
     (
         "agent_waits",
@@ -4053,12 +3847,6 @@ const ONE_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The guard: no table a retention rule deletes from can cascade into an
-/// unbounded number of child rows. Every cascading child is cleared by the
-/// rule itself in pages ([`UncheckedParent`]), holds at most one row per
-/// parent by a unique key, or is listed with the reason its use bounds it. A
-/// migration that gives a retention target a new many-row child fails here
-/// until the rule pages it.
 #[tokio::test]
 async fn every_cascade_from_a_retention_delete_is_paged_or_one_per_parent() {
     let (_temp, db) = private_db().await;
@@ -4094,9 +3882,6 @@ async fn every_cascade_from_a_retention_delete_is_paged_or_one_per_parent() {
     );
 }
 
-/// Walks the engine makes on a retention delete that are bounded by what the
-/// walked table can hold, with that bound. Each is a `NO ACTION` key the
-/// engine must check, so the rule keeps enforcement on.
 const BOUNDED_WALKS: &[(&str, &str, &str)] = &[(
     "check_transport_payloads",
     "check_transport_owners",
@@ -4104,7 +3889,6 @@ const BOUNDED_WALKS: &[(&str, &str, &str)] = &[(
      (project_id, digest) does not match idx_check_transport_owners_digest's column order",
 )];
 
-/// The bytecode of `DELETE FROM table WHERE rowid IN (?1)` on `conn`.
 async fn delete_program(conn: &TrackedConnection, table: &str) -> Vec<(String, String)> {
     let mut rows = conn
         .query(
@@ -4120,12 +3904,6 @@ async fn delete_program(conn: &TrackedConnection, table: &str) -> Vec<(String, S
     ops
 }
 
-/// Every delete the evictor issues, compiled as it issues it (an unchecked
-/// parent with enforcement off), and every foreign-key subprogram it calls,
-/// reaches other rows by seek. The pinned engine walks a child whose key
-/// leads only a composite index (`Rewind check_test_results`) when
-/// enforcement is on; an engine bump that brings such a walk to any rule's
-/// delete fails here.
 #[tokio::test]
 async fn no_retention_delete_walks_a_table() {
     let (_temp, db) = private_db().await;
@@ -4162,11 +3940,6 @@ async fn an_unchecked_parents_children_are_reached_by_seek() {
     }
 }
 
-/// An observation owning 20,000 test rows goes over several passes, a
-/// bounded page at a time, and one owning nothing goes after it. No page
-/// writes more than [`OBSERVATION_PAGE_ROWS`] rows, so no statement in it
-/// does; nothing is left dangling, the records that outlive an observation
-/// are detached, and pooled connections keep enforcement on.
 #[tokio::test]
 async fn an_observation_with_20000_test_rows_is_removed_over_several_bounded_passes() {
     const TESTS: i64 = 20_000;
@@ -4234,8 +4007,6 @@ async fn an_observation_with_20000_test_rows_is_removed_over_several_bounded_pas
         assert_eq!(report.end, PassEnd::RowBudget, "{report}");
     }
     assert!(passes > 5, "{passes} passes");
-    // The test rows, two deferrals, a finding, a pass set, an alias, the
-    // detached cache verdict, and the two observations.
     assert_eq!(removed, TESTS as usize + 2 + 1 + 1 + 1 + 1 + 2);
     assert_eq!(
         ids(&db, "SELECT id FROM check_result_observations ORDER BY id").await,

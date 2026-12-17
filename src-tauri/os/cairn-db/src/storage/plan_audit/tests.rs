@@ -1,6 +1,3 @@
-//! The classifier against real bytecode from the pinned engine, the two
-//! registries against the migrated schema, and every trigger body.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use tempfile::{tempdir, TempDir};
@@ -16,7 +13,6 @@ async fn private_db() -> (TempDir, LocalDb) {
     (temp, db)
 }
 
-/// `EXPLAIN` `sql` on `db` and classify it against `registry`.
 async fn audit(
     db: &LocalDb,
     sql: &str,
@@ -45,7 +41,6 @@ async fn inline_pack_remaining_probe_does_not_walk_wide_history() {
         "{}",
         listing.render()
     );
-    // A missing index must make this witness red, not silently unevaluated.
     db.execute_batch("DROP INDEX idx_execution_history_inline_pack")
         .await
         .unwrap();
@@ -86,8 +81,6 @@ fn subjects(classified: &Classified) -> Vec<String> {
     classified.findings.iter().map(Finding::subject).collect()
 }
 
-/// Run each `(sql, expected subjects)` case and report every mismatch at once,
-/// each with its listing, so one run shows the whole picture.
 async fn assert_cases(db: &LocalDb, registry: &'static [WideRowTable], cases: &[(&str, &[&str])]) {
     let mut failures = Vec::new();
     for (sql, expected) in cases {
@@ -102,8 +95,6 @@ async fn assert_cases(db: &LocalDb, registry: &'static [WideRowTable], cases: &[
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
-
-// --- 1. The bytecode parser. ---
 
 fn instr(addr: i64, opcode: &str, p1: i64, comment: &str) -> Instr {
     Instr {
@@ -134,8 +125,6 @@ fn a_listing_splits_wherever_the_address_restarts() {
     assert_eq!(listing.instrs().count(), 7);
 }
 
-/// A registry naming only the toy table, so the real wide tables are
-/// ordinary here and every finding is about the toy.
 const TOY: &[WideRowTable] = &[WideRowTable {
     table: "toy_wide",
     blob_columns: &["body"],
@@ -157,9 +146,6 @@ async fn toy_db() -> (TempDir, LocalDb) {
     (temp, db)
 }
 
-/// Each way a statement reaches a wide row, and the near misses that must stay
-/// clean: the cursor map, the subprogram boundary, an `UPDATE`'s own ephemeral
-/// `Rewind`, a point seek on a unique index, and covering index walks.
 #[tokio::test]
 async fn the_classifier_names_each_way_a_wide_row_is_reached() {
     let (_temp, db) = toy_db().await;
@@ -167,41 +153,30 @@ async fn the_classifier_names_each_way_a_wide_row_is_reached() {
         &db,
         TOY,
         &[
-            // A full walk flags whatever it reads: every row's first page is paid.
             (
                 "SELECT id FROM toy_wide WHERE late = ?",
                 &["wide-scan on toy_wide"],
             ),
-            // A walk over the index that fetches each row is still a full walk.
             (
                 "SELECT late FROM toy_wide ORDER BY name",
                 &["wide-scan on toy_wide"],
             ),
-            // A covering walk over the index never opens a row.
             ("SELECT name FROM toy_wide ORDER BY name", &[]),
-            // `Last` with no step back reads one row.
             ("SELECT max(rowid) FROM toy_wide", &[]),
-            // An index range that fetches the row and reads past the blob.
             (
                 "SELECT late FROM toy_wide WHERE name = ?",
                 &["range-past-blob on toy_wide.late"],
             ),
-            // The same range reading only the index, or a column before the blob.
             ("SELECT id FROM toy_wide WHERE name = ?", &[]),
             ("SELECT name FROM toy_wide WHERE name > ?", &[]),
-            // A rowid range reading past the blob.
             (
                 "SELECT late FROM toy_wide WHERE id > ? AND id < ?",
                 &["range-past-blob on toy_wide.late"],
             ),
-            // Point reads: rowid, and equality on every column of a unique index.
             ("SELECT late FROM toy_wide WHERE id = ?", &[]),
             ("SELECT body, late FROM toy_wide WHERE tag = ?", &[]),
-            // An UPDATE walks its own ephemeral scratch table, never the target.
             ("UPDATE toy_wide SET late = ? WHERE id = ?", &[]),
-            // A keyed UPDATE rewrites one row, however its key is found.
             ("UPDATE toy_wide SET late = ? WHERE tag = ?", &[]),
-            // Firing the trigger inlines its body, which walks toy_log.
             (
                 "UPDATE toy_wide SET name = ? WHERE id = ?",
                 &["trigger-scan on toy_log"],
@@ -211,8 +186,6 @@ async fn the_classifier_names_each_way_a_wide_row_is_reached() {
     .await;
 }
 
-/// `indexes` names what a statement reads through and not what a write only
-/// maintains, so an index no sighting names has no reader.
 #[tokio::test]
 async fn the_classifier_names_the_indexes_a_statement_reads_through() {
     let (_temp, db) = toy_db().await;
@@ -224,7 +197,6 @@ async fn the_classifier_names_the_indexes_a_statement_reads_through() {
         ),
         ("SELECT late FROM toy_wide WHERE tag = ?", &["toy_wide_tag"]),
         ("SELECT late FROM toy_wide WHERE id = ?", &[]),
-        // Rewrites both indexes' entries and seeks neither.
         ("UPDATE toy_wide SET name = ?, tag = ? WHERE id = ?", &[]),
         ("INSERT INTO toy_wide (name, tag) VALUES (?, ?)", &[]),
     ];
@@ -235,36 +207,19 @@ async fn the_classifier_names_the_indexes_a_statement_reads_through() {
     }
 }
 
-// --- 2. The statements 5866, 5894, 5864 and 5876 fixed, before and after. ---
-
-/// `due_wait_ids` after #4666: schedule columns and a partial index. Gating
-/// clean, with one report-only read: the correlated `EXISTS` takes
-/// `pending_prompt_id` from the table row rather than from the covering
-/// index, so each pending MCP wait in the range pays its `condition_json`.
-/// The range is the pending set, nine rows on the 11-02 database.
 const DUE_WAIT_IDS_AFTER_4666: &str = "SELECT id FROM agent_waits WHERE state='pending' AND kind='mcp_continuation' AND created_at<=?1-?2 AND (due_at_ms<=?1 OR (pending_prompt_id IS NOT NULL AND EXISTS (SELECT 1 FROM prompts WHERE prompts.id=agent_waits.pending_prompt_id AND prompts.mcp_wait_id=agent_waits.id AND prompts.response IS NOT NULL))) ORDER BY COALESCE(next_poll_at_ms,deadline_ms,created_at),created_at LIMIT ?3";
 
-/// The one "held" predicate (cairn/5894), as the sweep's listing applies it.
-/// Clean since #4689's covering `idx_executions_hold_facts` (0336); a walk of
-/// every execution's snapshot without it.
 const HELD_EXECUTIONS: &str = concat!(
     "SELECT e.id FROM executions e WHERE ",
     crate::awaiting_release_sql!()
 );
 
-/// The one statement after: the run id is in the row's own `launch_key`, the
-/// covering `idx_runtime_admission_state` is sought per state, and each
-/// prepared record is only probed for existence by its primary key.
 const PENDING_LAUNCHES_AFTER: &str = "SELECT r.launch_key FROM runtime_admission_requests r WHERE r.state IN ('queued','leased','starting') AND (EXISTS (SELECT 1 FROM prepared_ordinary_launches p WHERE p.request_id=r.request_id) OR EXISTS (SELECT 1 FROM prepared_runtime_calls c WHERE c.request_id=r.request_id))";
 
-/// The job chat-turn count before #4664 (cairn/5876): every event the job's
-/// runs wrote, each opened for its `turn_id`.
 const CHAT_TURNS_BEFORE_4664: &str = "SELECT COUNT(DISTINCT e.turn_id) FROM events e JOIN runs r ON e.run_id = r.id WHERE r.job_id = ?1 AND e.turn_id IS NOT NULL";
 
-/// The count after #4664: the job's turns, probing `events` by `turn_id`.
 const CHAT_TURNS_AFTER_4664: &str = "SELECT COUNT(*) FROM turns WHERE job_id = ?1 AND EXISTS (SELECT 1 FROM events e WHERE e.turn_id = turns.id)";
 
-/// The statements the classifier is held to, with what it must say of each.
 const FIXTURES: &[(&str, &[&str])] = &[
     (
         DUE_WAIT_IDS_AFTER_4666,
@@ -273,9 +228,8 @@ const FIXTURES: &[(&str, &[&str])] = &[
     (HELD_EXECUTIONS, &[]),
     (PENDING_LAUNCHES_AFTER, &[]),
     (CHAT_TURNS_AFTER_4664, &[]),
-    // The resource-embedding sweep's artifact walk (cairn/6131), byte-for-byte
-    // `embeddings::resources::ARTIFACT_VERSIONS_SQL`: every version, read from
-    // its covering index rather than the wide rows.
+    // WHY: a copy of cairn-core embeddings/resources.rs ARTIFACT_VERSIONS_SQL; keep them
+    // identical.
     (
         "SELECT id, job_id, COALESCE(output_name, artifact_type), version, created_at, rowid
        FROM artifacts INDEXED BY idx_artifacts_embedding_scan
@@ -284,16 +238,11 @@ const FIXTURES: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Red for exactly the statements the 11-02 fixes changed, and clean for what
-/// they changed them to. A fix that is an index is also pinned by dropping
-/// it: its statement must turn red again, so a missing index cannot leave the
-/// witness silently clean.
 #[tokio::test]
 async fn the_eleven_two_statements_are_flagged_and_their_fixes_are_not() {
     let (_temp, db) = private_db().await;
     assert_cases(&db, WIDE_ROW_TABLES, FIXTURES).await;
 
-    // The held predicate as it planned before #4689 gave it a covering index.
     db.execute_batch("DROP INDEX idx_executions_hold_facts")
         .await
         .unwrap();
@@ -304,7 +253,6 @@ async fn the_eleven_two_statements_are_flagged_and_their_fixes_are_not() {
     )
     .await;
 
-    // The reaper's claim read, on the schema before its index.
     db.execute_batch("DROP INDEX idx_runtime_admission_state")
         .await
         .unwrap();
@@ -319,16 +267,10 @@ async fn the_eleven_two_statements_are_flagged_and_their_fixes_are_not() {
     .await;
 }
 
-// --- The measurements the performance thread reads. ---
-
-/// `review_push`'s readiness probe before #4714 (cairn/5643).
 const REVIEW_READINESS_BEFORE_4714: &str = "SELECT j.id FROM jobs j WHERE j.issue_id = ?1 AND (EXISTS (SELECT 1 FROM artifacts a WHERE a.job_id = j.id AND (a.artifact_type = 'create-pr' OR (a.artifact_type = 'plan' AND a.confirmed = 0)) AND NOT EXISTS (SELECT 1 FROM artifacts newer WHERE newer.job_id = a.job_id AND newer.output_name IS a.output_name AND newer.version > a.version)) OR EXISTS (SELECT 1 FROM merge_requests mr WHERE mr.issue_id = ?1 AND mr.source_branch = j.branch AND mr.status = 'open')) ORDER BY CASE WHEN EXISTS (SELECT 1 FROM artifacts a WHERE a.job_id = j.id AND a.artifact_type IN ('create-pr','plan')) THEN 0 ELSE 1 END, j.created_at DESC LIMIT 1";
 
-/// The probe's first arm after #4714, naming the index 0335 added for it.
 const REVIEW_READINESS_AFTER_4714: &str = "SELECT 1 FROM artifacts a INDEXED BY idx_artifacts_job_review WHERE a.job_id = ?1 AND (a.artifact_type = 'create-pr' OR (a.artifact_type = 'plan' AND a.confirmed = 0))";
 
-/// The semantic lane's turn-excerpt load before #4729 (cairn/5618), with the
-/// long turn list that tips the planner onto the type index.
 fn turn_events_before_4729(plus: &str) -> String {
     format!(
         "SELECT id, turn_id FROM events WHERE turn_id IN ({}) AND {plus}event_type IN (?, ?, ?)",
@@ -336,9 +278,6 @@ fn turn_events_before_4729(plus: &str) -> String {
     )
 }
 
-/// `low-cardinality-seek` names 5643's, 5930's and 5618's statements as they
-/// planned before their fixes, and stays quiet on what replaced them and on a
-/// statement for which the type-first index is the right one.
 #[tokio::test]
 async fn a_low_cardinality_seek_is_named_before_its_fix_and_not_after() {
     let (_temp, db) = private_db().await;
@@ -373,8 +312,6 @@ async fn a_low_cardinality_seek_is_named_before_its_fix_and_not_after() {
         REVIEW_READINESS_AFTER_4714.to_string(),
         turn_events_before_4729("+"),
         "SELECT id FROM artifacts WHERE artifact_type = ?1".to_string(),
-        // `home_id` leads another index, but the seek already binds it as the
-        // sought index's own second column.
         "SELECT id FROM wake_conditions WHERE home_kind = ?1 AND home_id = ?2".to_string(),
     ] {
         assert_eq!(
@@ -391,7 +328,6 @@ async fn a_low_cardinality_seek_is_named_before_its_fix_and_not_after() {
         "5618"
     );
 
-    // The indexes 0331 and 0335 added are what the two fixes stand on.
     db.execute_batch("DROP INDEX idx_artifacts_job_review; DROP INDEX idx_messages_channel_seq;")
         .await
         .unwrap();
@@ -403,7 +339,6 @@ async fn a_low_cardinality_seek_is_named_before_its_fix_and_not_after() {
         "5643: {artifacts:?}"
     );
 
-    // A bound column deep in the sought index narrows nothing across a gap.
     db.execute_batch(
         "CREATE TABLE toy_seek (id INTEGER PRIMARY KEY, kind TEXT, a TEXT, b TEXT);
          CREATE INDEX idx_toy_seek_kind_a_b ON toy_seek(kind, a, b);
@@ -422,8 +357,7 @@ async fn a_low_cardinality_seek_is_named_before_its_fix_and_not_after() {
     );
 }
 
-/// A finding names the index it goes through, which is what the runner's shape
-/// tags match on: `KNOWN_SHAPES` in `scripts/lib/plan-audit.ts` repeats these.
+// WHY: scripts/lib/plan-audit.ts matches a finding's table and index against KNOWN_SHAPES.
 #[tokio::test]
 async fn a_finding_names_the_index_it_goes_through() {
     let (_temp, db) = private_db().await;
@@ -471,19 +405,13 @@ async fn a_finding_names_the_index_it_goes_through() {
     );
 }
 
-// --- 3. Every trigger body. ---
-
-/// What fires a trigger.
 #[derive(Debug)]
 enum Firing {
     Insert,
     Delete,
-    /// `UPDATE OF` these columns; empty for a bare `UPDATE`.
     Update(Vec<String>),
 }
 
-/// Read the event from `CREATE TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER|
-/// INSTEAD OF] event ON table`.
 fn firing(sql: &str) -> Firing {
     let words: Vec<String> = sql
         .split_whitespace()
@@ -493,7 +421,6 @@ fn firing(sql: &str) -> Firing {
     if words[at] == "IF" {
         at += 3;
     }
-    // Past the trigger's own name, which may itself spell an event.
     at += 1;
     let event = words[at..]
         .iter()
@@ -523,11 +450,9 @@ async fn columns_of(db: &LocalDb, table: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// Statements that fire `firing` on `table`: an insert of every column, a
-/// keyed delete, or a keyed self-assignment of each `UPDATE OF` column.
 fn firing_statements(firing: &Firing, table: &str, columns: &[String]) -> Vec<String> {
     match firing {
-        // Quoted: a table may name a column after a keyword (`publications.commit`).
+        // WHY: publications has a column named `commit`, so identifiers are quoted.
         Firing::Insert => vec![format!(
             "INSERT INTO {table} ({}) VALUES ({})",
             columns
@@ -551,7 +476,6 @@ fn firing_statements(firing: &Firing, table: &str, columns: &[String]) -> Vec<St
     }
 }
 
-/// `(name, table, sql)` of every trigger `db` holds.
 async fn triggers(db: &LocalDb) -> Vec<(String, String, String)> {
     db.query_all(
         "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
@@ -562,7 +486,6 @@ async fn triggers(db: &LocalDb) -> Vec<(String, String, String)> {
     .unwrap()
 }
 
-/// One subprogram walk a firing statement produced.
 struct Scan {
     trigger: String,
     statement: String,
@@ -581,7 +504,6 @@ impl Scan {
     }
 }
 
-/// Every `trigger-scan` any trigger's firing statement produces.
 async fn trigger_scans(db: &LocalDb, on: Option<&str>) -> Vec<Scan> {
     let mut scans = Vec::new();
     for (name, table, sql) in triggers(db).await {
@@ -610,12 +532,6 @@ async fn trigger_scans(db: &LocalDb, on: Option<&str>) -> Vec<Scan> {
     scans
 }
 
-/// Every trigger in the migrated schema, explained through a statement that fires it
-/// with its body inlined, walks no table. This covers 5907's class whether or
-/// not any test runs the statement that fires the trigger. The foreign-key
-/// cascades those statements fire are held to the same rule here; every
-/// parent delete's reference counts and actions, trigger or not, are held to
-/// it by `storage::migrations::tests::every_parent_delete_seeks_its_children`.
 #[tokio::test]
 async fn every_trigger_body_seeks() {
     let (_private_temp, private) = private_db().await;
@@ -632,7 +548,6 @@ async fn every_trigger_body_seeks() {
     );
 }
 
-/// The zero-count delete 0177 shipped, reinstated, fails the sweep.
 #[tokio::test]
 async fn a_trigger_body_that_walks_a_table_fails_the_sweep() {
     let (_temp, db) = private_db().await;
@@ -674,9 +589,6 @@ fn a_trigger_event_is_read_past_a_name_that_spells_one() {
     }
 }
 
-// --- 4. The registries against the migrated schema. ---
-
-/// Every table the schema creates, with its columns.
 async fn both_lineages() -> BTreeMap<String, BTreeSet<String>> {
     let (_private_temp, private) = private_db().await;
     let mut tables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -698,8 +610,6 @@ async fn both_lineages() -> BTreeMap<String, BTreeSet<String>> {
     tables
 }
 
-/// Registry entries naming a table or column no lineage has, and tables
-/// listed twice.
 fn wide_registry_gaps(
     registry: &[WideRowTable],
     tables: &BTreeMap<String, BTreeSet<String>>,
@@ -755,9 +665,7 @@ async fn every_wide_row_entry_names_a_real_column() {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct TriggerAudit {
-    /// Triggers a lineage creates that no entry declares.
     undeclared: Vec<String>,
-    /// Entries naming a trigger no lineage creates, or the wrong table.
     stale: Vec<String>,
 }
 
@@ -828,11 +736,6 @@ async fn an_undeclared_trigger_and_a_stale_declaration_fail_the_audit() {
     );
 }
 
-// --- The allowlist production and the runner share. ---
-
-/// Why each entry is not one the list can hold: a rule that does not gate, an
-/// unknown issue form, a malformed hash, a file that is not there, or a second
-/// entry for the same identity.
 fn allowlist_defects(entries: &[AllowEntry], src_tauri: &std::path::Path) -> Vec<String> {
     let mut defects = Vec::new();
     let mut seen = BTreeSet::new();
@@ -876,8 +779,6 @@ fn src_tauri_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The checked-in file parses as the compiled-in list, and holds only entries
-/// that can match a finding.
 #[test]
 fn the_checked_in_allowlist_is_well_formed() {
     let text = include_str!("../../../plan-audit-allowlist.toml");
@@ -889,9 +790,6 @@ fn the_checked_in_allowlist_is_well_formed() {
     );
 }
 
-/// The runner's parser takes flat `key = "value"` lines and no more, because a
-/// missing TOML library would cost the lane its verdict. Anything else parses
-/// here and not there, so it is refused here too.
 #[test]
 fn the_checked_in_allowlist_stays_in_the_runners_shape() {
     let text = include_str!("../../../plan-audit-allowlist.toml");
@@ -905,8 +803,6 @@ fn the_checked_in_allowlist_stays_in_the_runners_shape() {
     }
 }
 
-/// Each defect the well-formedness check exists to catch, so its pass means
-/// something.
 #[test]
 fn a_malformed_allowlist_entry_is_named() {
     let entries = parse_allowlist(
@@ -952,17 +848,12 @@ reason = " "
     }
 }
 
-/// `Location::file()` is what an entry's `file` is compared to, and nothing else
-/// pins its form. A build that changed it would make every entry match nothing.
 #[test]
 fn a_call_site_reads_relative_to_the_workspace_root() {
     assert!(file!().starts_with("os/cairn-db/"), "{}", file!());
     assert_eq!(std::panic::Location::caller().file(), file!());
 }
 
-/// An accepted gating finding logs below WARN, an unaccepted one at WARN, and a
-/// report-only one at INFO either way. Identity is every field: a different
-/// hash, file, rule or table at the same site does not match.
 #[test]
 fn only_an_unaccepted_gating_finding_warns() {
     let hash = "0123456789abcdef";
@@ -1000,13 +891,8 @@ reason = "a bulk scan by design"
     }
 }
 
-// --- The hook: first sighting, once, and the opt-outs. ---
-
-/// A full walk of a wide table: flagged on any schema, so the hook tests below
-/// never depend on what some fixed statement plans as today.
 const A_WIDE_WALK: &str = "SELECT prompt FROM prepared_ordinary_launches";
 
-/// What this process has reported from `file:line`.
 fn reported_at(site: &std::panic::Location<'_>) -> Vec<String> {
     let prefix = format!("{}:{} ", site.file(), site.line());
     REPORTED
@@ -1018,8 +904,6 @@ fn reported_at(site: &std::panic::Location<'_>) -> Vec<String> {
         .collect()
 }
 
-/// A flagged statement is explained the first time its call site issues it and
-/// reported once, however often it runs after.
 #[tokio::test]
 async fn a_statement_is_explained_once_per_call_site() {
     let (_temp, db) = private_db().await;
@@ -1030,8 +914,8 @@ async fn a_statement_is_explained_once_per_call_site() {
             .await
             .unwrap();
     }
-    // `Location::caller()` outside a `#[track_caller]` fn names its own line,
-    // so the statement's site is the line after it.
+    // WHY: `Location::caller()` outside a `#[track_caller]` fn names its own line, so the
+    // statement's site is the line after it.
     let site = site.unwrap();
     let reported: Vec<String> = REPORTED
         .lock()
@@ -1048,8 +932,6 @@ async fn a_statement_is_explained_once_per_call_site() {
     assert!(reported[0].ends_with("wide-scan on prepared_ordinary_launches"));
 }
 
-/// The same statement through a tracked connection is seen at that call; an
-/// exempt call, or one through the raw connection, is not.
 #[tokio::test]
 async fn a_tracked_statement_is_seen_and_an_exempt_or_raw_one_is_not() {
     let (_temp, db) = private_db().await;
@@ -1106,9 +988,6 @@ async fn a_tracked_statement_is_seen_and_an_exempt_or_raw_one_is_not() {
     );
 }
 
-/// A single-value helper reached with a tracked connection is attributed to
-/// its caller's line, not its own: `#[track_caller]` carries the line through
-/// `QueryConn` to `TrackedConnection::query`.
 #[tokio::test]
 async fn a_helper_statement_is_attributed_to_the_helpers_caller() {
     let (_temp, db) = private_db().await;
@@ -1172,8 +1051,6 @@ async fn fixed_sql_helpers_name_their_statement_instead_of_a_raw_borrow() {
     assert_eq!(held.len(), 1);
 }
 
-/// A database that has not reached a lineage head plans its own toy schema,
-/// not production's, and is not audited.
 #[tokio::test]
 async fn a_database_short_of_a_lineage_head_is_not_audited() {
     let temp = tempdir().unwrap();
@@ -1205,8 +1082,6 @@ async fn a_database_short_of_a_lineage_head_is_not_audited() {
     );
 }
 
-/// The seen-set keys on the call site and the SQL, and stops explaining a
-/// call site past eight variants.
 #[test]
 fn a_call_site_is_explained_for_at_most_eight_variants() {
     let audit = PlanAudit::new();
@@ -1237,8 +1112,8 @@ fn a_call_site_is_explained_for_at_most_eight_variants() {
     }
 }
 
-/// Read the production literal rather than maintaining a second copy of fleet SQL.
-/// These queries have no escaped quotes; Rust's opening line continuation is removed.
+// WHY: reads cairn-core's production literal so the plan is judged on the statement
+// that runs; those literals carry no escaped quotes.
 fn fleet_sql(source: &str, anchor: &str) -> String {
     let literal = source.split_once(anchor).unwrap().1;
     let literal = literal.split_once('"').unwrap().1;
@@ -1296,7 +1171,6 @@ async fn fleet_observation_queries_seek_their_windows() {
         );
     }
 
-    // Prove the assertions cover the missing access paths, not just SQL parsing.
     db.execute_batch(
         "DROP INDEX idx_check_observations_executor_latest;
          DROP INDEX idx_check_observations_infrastructure_generation;",

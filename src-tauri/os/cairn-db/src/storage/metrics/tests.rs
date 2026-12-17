@@ -12,7 +12,6 @@ fn rule(op: AlertOp, threshold: f64, consecutive: i64) -> AlertRule {
     }
 }
 
-/// Feed `readings` of `(value, n)` one minute apart and collect what fired.
 fn run(rule: &AlertRule, readings: &[(f64, Option<i64>)]) -> (AlertState, Vec<Transition>) {
     let mut state = AlertState::default();
     let mut fired = Vec::new();
@@ -40,7 +39,6 @@ fn two_matches_fire_once_and_the_first_miss_recovers_once() {
     );
     assert_eq!(fired, [Transition::Onset, Transition::Recovery]);
     assert!(!state.alerting);
-    // A single match then a miss never fires a two-reading rule.
     let (_, fired) = run(&above, &[(700.0, None), (100.0, None), (700.0, None)]);
     assert!(fired.is_empty());
 }
@@ -48,14 +46,12 @@ fn two_matches_fire_once_and_the_first_miss_recovers_once() {
 #[test]
 fn an_empty_reading_is_no_evidence_in_either_direction() {
     let above = rule(AlertOp::Gt, 600.0, 2);
-    // n = 0 between two matches neither resets the streak nor counts.
     let (state, fired) = run(
         &above,
         &[(700.0, Some(3)), (0.0, Some(0)), (700.0, Some(3))],
     );
     assert_eq!(fired, [Transition::Onset]);
     assert!(state.alerting);
-    // n = 0 while alerting does not clear it; the next real miss does.
     let (state, fired) = run(
         &above,
         &[(700.0, None), (700.0, None), (0.0, Some(0)), (0.0, Some(0))],
@@ -69,10 +65,8 @@ fn a_backfilled_reading_is_kept_out_of_the_alert() {
     let above = rule(AlertOp::Gt, 600.0, 1);
     let (state, transition) = step(&above, AlertState::default(), 700.0, None, NOW);
     assert_eq!(transition, Some(Transition::Onset));
-    // Observed an hour earlier: history, not evidence.
     let (later, transition) = step(&above, state, 100.0, None, NOW - 3_600_000);
     assert_eq!((later, transition), (state, None));
-    // Observed at the same instant counts (ties go by acceptance order).
     let (_, transition) = step(&above, state, 100.0, None, NOW);
     assert_eq!(transition, Some(Transition::Recovery));
 }
@@ -209,7 +203,6 @@ async fn an_attempt_finishes_once_and_late_or_fenced_results_commit_nothing() {
         .await
         .is_none());
 
-    // A failure is recorded, does not count, and leaves the streak alone.
     let failed = begin(&db, id, NOW + 400_000).await;
     let recorded = finish(&db, failed, Err("no such table: x".into()), NOW + 401_000)
         .await
@@ -222,12 +215,10 @@ async fn an_attempt_finishes_once_and_late_or_fenced_results_commit_nothing() {
         .unwrap();
     assert_eq!(recorded.transition, Some(Transition::Onset));
 
-    // Lease expiry fails the attempt as interrupted; its late result is refused.
     let stranded = begin(&db, id, NOW + 1_200_000).await;
     let expired = db
         .write(|conn| {
             Box::pin(async move {
-                // An unexpired claim is left alone.
                 assert_eq!(
                     expire_stale_attempts_conn(conn, NOW + 1_200_000 + 1).await?,
                     0
@@ -248,7 +239,6 @@ async fn an_attempt_finishes_once_and_late_or_fenced_results_commit_nothing() {
         "an interruption never moves the alert"
     );
 
-    // A patch fences the running attempt and the worker's result is refused.
     let fenced = begin(&db, id, NOW + 2_000_000).await;
     let held = metric(&db, id).await;
     let changed = db
@@ -376,8 +366,6 @@ async fn alert_ledger_rolls_back_and_pages_tied_transitions() {
         None
     );
 
-    // Replacing the rule must not rewrite its snapshots; retirement must
-    // leave history readable.
     db.write(move |conn| {
         Box::pin(async move {
             let metric = metric_by_id_conn(conn, id).await?.unwrap();
@@ -500,7 +488,6 @@ async fn names_are_unique_and_definitions_are_capped_per_source() {
         .await
         .unwrap_err();
     assert!(full.contains("the most it may hold"), "{full}");
-    // The SQL allowance is separate.
     insert(&db, new_metric("s", SourceKind::Sql)).await.unwrap();
 }
 
@@ -539,7 +526,6 @@ async fn pushes_are_held_to_their_budgets_and_refused_with_a_retry_time() {
         "the window moved"
     );
 
-    // The project ceiling counts every push metric, retired ones included.
     let mut ids = Vec::new();
     for index in 0..6 {
         ids.push(
@@ -658,8 +644,6 @@ async fn assert_plan(db: &LocalDb, sql: &str, binds: usize, indexes: &[&str]) {
     }
 }
 
-/// The metric tables are narrow, so the production wide-row audit cannot see
-/// a scan of them: every statement pins its index here, and none sorts.
 #[tokio::test]
 async fn every_metric_statement_seeks_its_index() {
     let db = seeded("metrics-plans.db").await;
@@ -735,8 +719,6 @@ async fn every_metric_statement_seeks_its_index() {
     assert!(!crate::storage::plan_has_sort(&history), "{history}");
 }
 
-/// A witness that the assertions above can fail: without the due index the
-/// scheduler's due query scans and sorts.
 #[tokio::test]
 async fn the_due_query_scans_without_its_index() {
     let db = seeded("metrics-plans-dropped.db").await;
@@ -752,9 +734,6 @@ async fn the_due_query_scans_without_its_index() {
     assert!(!plan.contains("idx_metrics_due"), "{plan}");
 }
 
-/// The execution thread's acceptance metric (docs/metrics.md): nearest-rank
-/// p95 placement queue wait, in seconds, over this project's batches started
-/// in the last hour, with the count beside it.
 pub(crate) const QUEUE_WAIT_P95_SQL: &str = "SELECT COALESCE((
     SELECT MAX(0, started_ms - received_ms) / 1000.0 AS wait_s
     FROM run_batch_requests
@@ -825,9 +804,6 @@ async fn the_queue_wait_p95_counts_started_placements_in_its_project_and_window(
             label = label.map_or("NULL".to_string(), |label| format!("'{label}'")),
         )
     };
-    // Noise that must never count: no start, started before the window or
-    // after now, another project, and calls that are not placements (MCP,
-    // models, responses) however long they waited.
     let noise = [
         batch("pc", None, 0, None),
         batch("pc", Some(now_ms - 3_700_000), 2_400_000, None),
@@ -864,9 +840,6 @@ async fn the_queue_wait_p95_counts_started_placements_in_its_project_and_window(
         .unwrap();
     assert_eq!(p95(&db).await, (Value::Real(2.5), Value::Integer(1)));
 
-    // Twenty samples: a clock-negative wait clamps to zero, a skill script is
-    // a placement, and a long wait received before the window still counts
-    // because the window is on the start.
     let mut rows = vec![
         batch(
             "pc",
@@ -886,7 +859,6 @@ async fn the_queue_wait_p95_counts_started_placements_in_its_project_and_window(
     }
     rows.push(batch("pc", Some(now_ms - 30_000), 7_200_000, None));
     db.execute_script(rows.concat()).await.unwrap();
-    // Sorted waits: 0, 0, 2.5, 3..18, 7200; nearest rank ceil(0.95 * 20) = 19.
     assert_eq!(p95(&db).await, (Value::Real(18.0), Value::Integer(20)));
 
     let plan = query_plan(&db, QUEUE_WAIT_P95_SQL, Vec::new()).await;
@@ -899,9 +871,6 @@ async fn the_queue_wait_p95_counts_started_placements_in_its_project_and_window(
     assert!(!plan.contains("SCAN run_batch_requests"), "{plan}");
 }
 
-/// The rows of the past day's received placements, shared by the three
-/// stated-key counts (docs/metrics.md, "Caller-stated admission"): each
-/// counts its own column over every placement received.
 fn stated_batches_sql(column: &str) -> String {
     format!(
         "SELECT COUNT({column}) AS value, COUNT(*) AS n
@@ -915,7 +884,6 @@ WHERE project_id = (SELECT id FROM projects WHERE key = 'cairn')
     )
 }
 
-/// Seconds of caller-stated exclusive hold released in the past day.
 pub(crate) const STATED_EXCLUSIVE_HOLD_SECONDS_SQL: &str = "SELECT
   COALESCE(SUM(MAX(0, hold_released_ms - hold_claimed_ms)), 0) / 1000.0 AS value,
   COUNT(*) AS n
@@ -925,8 +893,6 @@ WHERE project_id = (SELECT id FROM projects WHERE key = 'cairn')
   AND hold_released_ms >= (unixepoch('now') - 86400) * 1000
   AND hold_released_ms < unixepoch('now') * 1000";
 
-/// The floor-stating batches the memory ratios read: received the day
-/// before the past day, so their peaks are final, and measured.
 const STATED_FLOOR_ROWS: &str = "FROM run_batch_requests
   WHERE project_id = (SELECT id FROM projects WHERE key = 'cairn')
     AND received_ms >= (unixepoch('now') - 172800) * 1000
@@ -935,7 +901,6 @@ const STATED_FLOOR_ROWS: &str = "FROM run_batch_requests
     AND reserved_memory_bytes IS NOT NULL
     AND peak_resident_bytes > 0";
 
-/// The nearest-rank (lower) median of `ratio` over [`STATED_FLOOR_ROWS`].
 fn stated_floor_median_sql(ratio: &str) -> String {
     format!(
         "SELECT COALESCE((
@@ -996,7 +961,6 @@ async fn the_stated_admission_metrics_read_their_own_columns_and_windows() {
     };
     let v = |value: i64| value.to_string();
     let rows = [
-        // The past day: one states every key, one only a floor, one nothing.
         row(
             "all",
             "pc",
@@ -1016,7 +980,6 @@ async fn the_stated_admission_metrics_read_their_own_columns_and_windows() {
             &[("stated_floor_bytes", v(GIB))],
         ),
         row("none", "pc", now - 60_000, &[]),
-        // Not placements, another project, and a receipt before the day.
         row(
             "mcp",
             "pc",
@@ -1024,8 +987,6 @@ async fn the_stated_admission_metrics_read_their_own_columns_and_windows() {
             &[("label", "'cairn://mcp/axon/click'".into())],
         ),
         row("other", "po", now - 60_000, &[("stated_exclusive", v(1))]),
-        // A hold counts on the day it is released, whenever it was received;
-        // one released before the day, or never, does not.
         row(
             "long",
             "pc",
@@ -1082,11 +1043,9 @@ async fn the_stated_admission_metrics_read_their_own_columns_and_windows() {
         row(id, "pc", received, &columns)
     };
     let floors = [
-        // Over four times its peak, under a quarter of it, and on it.
         floor("over", now - day - day / 2, 16, 16, Some(2)),
         floor("under", now - day - day / 2, 1, 10, Some(8)),
         floor("even", now - day - day / 2, 4, 6, Some(4)),
-        // Unmeasured, and too recent for its peak to be final.
         floor("unmeasured", now - day - day / 2, 4, 4, None),
         floor("recent", now - 60_000, 100, 100, Some(1)),
     ];
