@@ -1,24 +1,3 @@
-//! Restore: a copy of the store file, plus the means to unwrap its data key,
-//! becomes this machine's working store.
-//!
-//! [`open_backup`] checks a copy completely before anything local is touched:
-//! that it is a store this build reads, that it carries a record for the
-//! chosen unlock, that the code is the one it was sealed with, that the
-//! record unwraps, and that the unwrapped key opens the manifest and every
-//! value. [`crate::SealedFileStore::restore`] then applies it.
-//!
-//! # A restore moves values, never authority
-//!
-//! A grant binds a slot's generation, and a slot's next supply takes the
-//! stored generation plus one. If a restore kept generations, a grant made on
-//! this install before the restore could match a restored value it never
-//! approved. So every restored slot is given a generation above everything
-//! this install has seen for it: its local high-water mark, the highest
-//! generation any local grant binds ([`RestoreOptions::grant_generations`]),
-//! and the backup's own. Witness groups move the same way. Refs and
-//! provenance are kept. Installing a lost key for the same local file moves
-//! no value, so it changes no generation.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -28,13 +7,11 @@ use crate::format::{self, ParseError, StoreFile};
 use crate::recovery::{self, CodeError, RecoveryKey};
 use crate::seal::Keys;
 
-/// What unwraps a backup's data key.
 pub enum Unlock {
     RecoveryCode(RecoveryKey),
 }
 
 impl Unlock {
-    /// A recovery code as the operator typed it.
     pub fn recovery_code(text: &str) -> Result<Self, RestoreRefusal> {
         recovery::parse(text)
             .map(Self::RecoveryCode)
@@ -48,7 +25,6 @@ impl Unlock {
     }
 }
 
-/// A copy of the store whose key is unwrapped and whose every byte checked.
 pub struct VerifiedBackup {
     pub(crate) file: StoreFile,
     pub(crate) keys: Keys,
@@ -56,7 +32,6 @@ pub struct VerifiedBackup {
     unlocked_by: EscrowKind,
 }
 
-/// Names the backup, never its key.
 impl fmt::Debug for VerifiedBackup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VerifiedBackup")
@@ -76,7 +51,6 @@ impl VerifiedBackup {
         self.file.epoch
     }
 
-    /// Unix seconds; absent for a copy last written by a v1 build.
     pub fn written_at(&self) -> Option<i64> {
         self.file.written_at
     }
@@ -89,37 +63,21 @@ impl VerifiedBackup {
         self.unlocked_by
     }
 
-    /// Who the backup says set up the escrow record it was opened with: an
-    /// assertion carried by whoever held the data key, not a fact this machine
-    /// witnessed.
     pub fn recorded_in_backup(&self) -> &IssuedBy {
         &self.recorded
     }
 }
 
-/// How a verified backup is applied.
 #[derive(Debug, Clone, Default)]
 pub struct RestoreOptions {
-    /// Restore even though this machine holds a newer copy under the same key.
     pub allow_older: bool,
-    /// Replace a local store that holds secrets. It is moved aside, never
-    /// deleted.
     pub replace_existing: bool,
-    /// The highest generation any grant on this install binds, by slot ref.
-    /// The caller reads it from the grants; the store cannot.
     pub grant_generations: BTreeMap<String, u64>,
 }
 
-/// What a restore did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreKind {
-    /// The lost data key was installed for the local file, which was kept
-    /// byte for byte.
     KeyInstalled,
-    /// The backup's values were sealed into a new local file. `under_backup_key`
-    /// is true when the backup's key was installed (the holder was empty), so
-    /// its escrow records still apply; false when they were sealed under this
-    /// machine's own key and the escrow records were dropped.
     Resealed { under_backup_key: bool },
 }
 
@@ -127,16 +85,13 @@ pub enum RestoreKind {
 pub struct RestoreOutcome {
     pub kind: RestoreKind,
     pub slots: usize,
-    /// Whether the restored store still has a recovery code record.
     pub recovery_code_kept: bool,
-    /// Where the replaced local store was moved, if one was.
     pub replaced: Option<PathBuf>,
     pub backup_epoch: u64,
     pub epoch: u64,
     pub recorded_in_backup: IssuedBy,
 }
 
-/// Why a restore did not happen. Nothing local was changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreRefusal {
     NotAStore,
@@ -159,18 +114,14 @@ pub enum RestoreRefusal {
         newer: String,
     },
     WouldReplace {
-        /// `None` when the local file cannot even be read for a count.
         count: Option<usize>,
     },
-    /// A generation or write counter cannot be advanced: a value at its
-    /// maximum, which only altered metadata reaches. Nothing was changed.
     CountersExhausted,
     Unavailable(String),
     Write(String),
 }
 
 impl RestoreRefusal {
-    /// A stable, non-secret name for the journal.
     pub fn reason_code(&self) -> &'static str {
         match self {
             Self::NotAStore => "not_a_store",
@@ -249,7 +200,6 @@ impl fmt::Display for RestoreRefusal {
 
 impl std::error::Error for RestoreRefusal {}
 
-/// Check a copy of the store completely, in order, and unwrap its key.
 pub fn open_backup(bytes: &[u8], unlock: &Unlock) -> Result<VerifiedBackup, RestoreRefusal> {
     let text = std::str::from_utf8(bytes).map_err(|_| RestoreRefusal::NotAStore)?;
     let mut file = format::parse_typed(text).map_err(|error| match error {
@@ -294,8 +244,6 @@ pub fn open_backup(bytes: &[u8], unlock: &Unlock) -> Result<VerifiedBackup, Rest
     })
 }
 
-/// Whether `file` is whole under `keys`: its key id, its manifest, and every
-/// value. The detail is non-secret and written for the operator.
 pub(crate) fn verify(keys: &Keys, file: &StoreFile) -> Result<(), String> {
     if file.key_id != keys.key_id {
         return Err("it was altered or truncated: its key id does not match its key".into());
@@ -320,18 +268,12 @@ pub(crate) fn verify(keys: &Keys, file: &StoreFile) -> Result<(), String> {
     Ok(())
 }
 
-/// One past `value`. The local metadata it is read from is unauthenticated
-/// when the local key is lost, so a maximum is refused, never wrapped.
 fn next(value: u64) -> Result<u64, RestoreRefusal> {
     value
         .checked_add(1)
         .ok_or(RestoreRefusal::CountersExhausted)
 }
 
-/// The file a restore writes: the backup's slots re-sealed under `target`
-/// at generations above everything this install has seen (see the module
-/// docs), the union of both sides' high-water marks and groups, and escrow
-/// kept only when `target` is the backup's own key.
 pub(crate) fn rebuild(
     backup: &VerifiedBackup,
     target: &Keys,
@@ -395,8 +337,6 @@ pub(crate) fn rebuild(
     }
     if target.key_id == backup.file.key_id {
         file.escrow = backup.file.escrow.clone();
-        // A record issued here after the backup wraps the same key; keep the
-        // newer of each kind, so the code the operator holds now still opens.
         if let Some(local) = local.filter(|_| local_verified) {
             for record in &local.escrow {
                 match file

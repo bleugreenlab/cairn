@@ -1,30 +1,3 @@
-//! The sealed file store, and the startup state of its data key.
-//!
-//! # Startup
-//!
-//! [`SealedFileStore::open`] reads the data key on a dedicated OS thread and
-//! waits at most its deadline. A keychain that does not answer in time leaves
-//! the store [`StoreState::Locked`] with a health record open, and startup
-//! continues; the thread keeps waiting, and when the operator approves the
-//! prompt the store becomes ready and the record is released. While locked,
-//! every read is [`Unavailable`]. Nothing in this crate, and nothing a caller
-//! is allowed to do with that answer, falls through to the environment or an
-//! empty value.
-//!
-//! An absent key is a first run only when there is no store file. A store file
-//! without its key is [`StoreState::KeyLost`]: a new key is never minted over
-//! an existing store, because that would make every sealed value unreadable
-//! while looking healthy. The operator chooses, on the desktop, between
-//! restoring from a backup with its recovery code ([`crate::restore`]) and
-//! resetting the store.
-//!
-//! # Freshness across processes
-//!
-//! A process caches the parsed file keyed by its identity on disk (inode,
-//! length, modification time) and re-checks that on every access. Every write
-//! replaces the file by rename, so another process's write is seen on the next
-//! read. The check is local file I/O and cannot hang.
-
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -48,27 +21,20 @@ use crate::restore::{
 use crate::seal::{Dek, Keys};
 use cairn_common::auth::SECRET_STORE_FILE;
 
-/// How long a caller waits for the data key before the store reads as locked.
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(3);
 
 const LEASE_SCOPE: &str = "secret-store";
 const TIMEOUT_REASON: &str =
     "it did not answer; it may be locked or waiting for approval on the desktop";
 
-/// Where the store's data key stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreState {
-    /// The first read of the key has not finished.
     Starting,
     Ready,
-    /// The key could not be read. Reads are unavailable; Cairn retries.
     Locked(String),
-    /// The store file exists but its key does not. Reads are unavailable until
-    /// the operator restores the key or resets the store.
     KeyLost,
 }
 
-/// What a health record is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthKind {
     Locked,
@@ -76,13 +42,11 @@ pub enum HealthKind {
     Corrupt,
 }
 
-/// The store's degraded-health record, for the notification center. Non-secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthRecord {
     pub id: String,
     pub kind: HealthKind,
     pub reason: String,
-    /// Unix seconds.
     pub opened_at: i64,
     pub released_at: Option<i64>,
 }
@@ -96,7 +60,6 @@ enum Phase {
 
 struct Inner {
     phase: Phase,
-    /// A key read is in flight on its own thread.
     loading: bool,
     health: Option<HealthRecord>,
 }
@@ -125,7 +88,6 @@ struct Shared {
     listener: Mutex<Option<Listener>>,
 }
 
-/// The one secret store of a Cairn home.
 pub struct SealedFileStore {
     shared: Arc<Shared>,
 }
@@ -147,9 +109,6 @@ fn now() -> i64 {
 }
 
 impl SealedFileStore {
-    /// Open the store of `home`, reading its key through `custody` and
-    /// waiting at most `deadline` for it. Never fails and never hangs: an
-    /// unreadable key is a state, not an error.
     pub fn open(
         home: impl Into<PathBuf>,
         custody: Arc<dyn KeyCustody>,
@@ -178,7 +137,6 @@ impl SealedFileStore {
         self.shared.path()
     }
 
-    /// Called after every change to [`Self::health`], outside any lock.
     pub fn set_health_listener(&self, listener: impl Fn() + Send + Sync + 'static) {
         *lock(&self.shared.listener) = Some(Arc::new(listener));
     }
@@ -187,18 +145,15 @@ impl SealedFileStore {
         lock(&self.shared.inner).health.clone()
     }
 
-    /// Names where the data key lives, for the operator.
     pub fn custody_description(&self) -> String {
         self.shared.custody.describe()
     }
 
-    /// A migration family's recorded progress.
     pub fn migration(&self, family: &str) -> Result<Option<MigrationState>, Unavailable> {
         let file = self.shared.snapshot()?;
         Ok(file.migrations.get(family).copied())
     }
 
-    /// Several changes in one atomic write, under the store lease.
     pub fn write<T>(
         &self,
         apply: impl FnOnce(&mut Transaction<'_>) -> Result<T, StoreError>,
@@ -206,15 +161,6 @@ impl SealedFileStore {
         self.shared.write(apply)
     }
 
-    /// Issue a new recovery code: a fresh random key wraps the data key into
-    /// the file, replacing any earlier code's record, in one write. The code
-    /// is returned once and kept nowhere. An operator act, never an agent's.
-    ///
-    /// `replacing` is the code id the operator saw as current (`None` when they
-    /// saw none), and the write is refused unless that is still the current
-    /// record. Issuance is ordered by it: a request that arrives after a newer
-    /// code was issued (a timed-out invoke the runner still ran) is refused
-    /// rather than replacing a code that is on someone's screen.
     pub fn issue_recovery_code(
         &self,
         issued_by: &IssuedBy,
@@ -232,14 +178,10 @@ impl SealedFileStore {
         })
     }
 
-    /// The store file's bytes, for a backup: read under the store lease and
-    /// verified whole with the current key first, so a damaged file is never
-    /// copied anywhere as if it were good.
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>, Unavailable> {
         self.shared.snapshot_bytes()
     }
 
-    /// Where the store's escrow stands. Non-secret.
     pub fn escrow_status(&self) -> Result<EscrowStatus, Unavailable> {
         let file = self.shared.snapshot()?;
         Ok(EscrowStatus {
@@ -257,11 +199,6 @@ impl SealedFileStore {
         })
     }
 
-    /// Apply a backup [`restore::open_backup`] verified. See [`crate::restore`]
-    /// for what each case does. Refuses, changing nothing, when this machine
-    /// holds a newer copy under the same key (unless `allow_older`) or a store
-    /// with secrets in it (unless `replace_existing`). An operator act, never
-    /// an agent's.
     pub fn restore(
         &self,
         backup: VerifiedBackup,
@@ -270,9 +207,6 @@ impl SealedFileStore {
         self.shared.restore(backup, options)
     }
 
-    /// After a lost key: move the orphaned store aside (it is kept, as
-    /// `secrets.sealed.orphaned-<unix seconds>`), mint a fresh key, and start
-    /// empty. Refuses in any other state. An operator act, never an agent's.
     pub fn reset_after_key_loss(&self) -> Result<PathBuf, String> {
         self.shared.reset_after_key_loss()
     }
@@ -307,8 +241,6 @@ impl Shared {
         ))
     }
 
-    /// The derived keys, starting a read of the data key if none is ready and
-    /// none is in flight, and waiting at most the deadline for it.
     fn keys(self: &Arc<Self>) -> Result<Arc<Keys>, Unavailable> {
         let mut inner = lock(&self.inner);
         match &inner.phase {
@@ -340,7 +272,6 @@ impl Shared {
             Phase::Ready(keys) => (Ok(keys.clone()), false),
             Phase::KeyLost => (Err(self.key_lost()), false),
             Phase::Locked(reason) if !inner.loading => (Err(self.locked(reason)), false),
-            // Still waiting on the holder past the deadline.
             Phase::Starting | Phase::Locked(_) => {
                 inner.phase = Phase::Locked(TIMEOUT_REASON.into());
                 let changed =
@@ -353,7 +284,6 @@ impl Shared {
         result
     }
 
-    /// Runs on the key reader thread.
     fn finish_load(self: Arc<Self>) {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.load_key()))
             .unwrap_or_else(|_| Outcome::Locked("the key read panicked".into()));
@@ -380,7 +310,6 @@ impl Shared {
         drop(inner);
         self.notify(changed);
         if ready {
-            // Surface a corrupt file now rather than at the first read.
             let _ = self.snapshot();
         }
     }
@@ -393,12 +322,7 @@ impl Shared {
         }
     }
 
-    /// An absent key, decided under the store lease so two processes starting
-    /// together land on one key: re-read it (another process may have just
-    /// minted it), refuse to mint over an existing store, else mint.
     fn first_run(&self) -> Outcome {
-        // The key's lock first, then the home's: the only order either is
-        // taken in together.
         let _mint = match self.mint_lease() {
             Ok(lease) => lease,
             Err(error) => return Outcome::Locked(error),
@@ -422,9 +346,6 @@ impl Shared {
         self.mint_under_lease()
     }
 
-    /// Mint and store a key, adopt whatever the holder then reports, and write
-    /// an empty store under it. The caller holds the store lease and has
-    /// established that no store file exists.
     fn mint_under_lease(&self) -> Outcome {
         if let Err(error) = self.custody.create(&Dek::generate()) {
             return Outcome::Locked(format!("a new data key could not be stored: {error}"));
@@ -444,8 +365,8 @@ impl Shared {
         Outcome::Ready(keys)
     }
 
-    /// The lease that serializes minting the data key, across every home that
-    /// shares it. See `KeyCustody::mint_lock`.
+    // WHY: callers take this before the home's store lease, the only order in which
+    // both are held (first_run, reset_after_key_loss, restore).
     fn mint_lease(&self) -> Result<crate::lease::CredentialLease, String> {
         let (dir, scope) = self.custody.mint_lock()?;
         acquire_credential_lease(&dir, &scope, DEFAULT_LEASE_WAIT)
@@ -491,7 +412,6 @@ impl Shared {
         Ok(orphan)
     }
 
-    /// Open or release the health record. Answers whether it changed.
     fn set_health(&self, inner: &mut Inner, failure: Option<(HealthKind, &str)>) -> bool {
         let before = inner.health.clone();
         match failure {
@@ -545,7 +465,6 @@ impl Shared {
         Unavailable::new(reason)
     }
 
-    /// A good read releases a corruption record; nothing else does.
     fn readable(&self) {
         let mut inner = lock(&self.inner);
         let corrupt = inner.health.as_ref().is_some_and(|record| {
@@ -562,9 +481,8 @@ impl Shared {
     }
 
     fn read_file(&self, keys: &Keys) -> Result<Arc<StoreFile>, Unavailable> {
-        // Only a path with nothing at it is an empty store. A link (dangling or
-        // not) is refused, never followed or replaced: a write would swap it
-        // for a regular file, and its target may sit outside the floor's rule.
+        // WHY: a link is refused, never followed: a write would replace it, and its
+        // target may sit outside the credential floor's rule.
         match std::fs::symlink_metadata(self.path()) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(self.corrupt(
@@ -642,8 +560,6 @@ impl Shared {
         let keys = self.keys()?;
         let _lease = acquire_credential_lease(&self.home, LEASE_SCOPE, DEFAULT_LEASE_WAIT)
             .map_err(|error| Unavailable::new(error.to_string()))?;
-        // The link and regular-file checks, and the health record, are
-        // `read_file`'s; the bytes copied are then checked on their own.
         self.read_file(&keys)?;
         let bytes = match std::fs::read(self.path()) {
             Ok(bytes) => bytes,
@@ -672,8 +588,6 @@ impl Shared {
                 _ => return Err(RestoreRefusal::Unavailable(error.reason().to_string())),
             },
         };
-        // The key's lock, then the home's, as minting takes them: nothing
-        // mints, writes or resets underneath a restore.
         let _mint = self.mint_lease().map_err(RestoreRefusal::Unavailable)?;
         let _lease = acquire_credential_lease(&self.home, LEASE_SCOPE, DEFAULT_LEASE_WAIT)
             .map_err(|error| RestoreRefusal::Unavailable(error.to_string()))?;
@@ -695,8 +609,6 @@ impl Shared {
                     newer: "the secret store on this machine".into(),
                 });
             }
-            // The lost key, for the very file on disk: install it and keep
-            // the file as it is. No value moves, so no generation does.
             if local_keys.is_none()
                 && meta.epoch == backup.file.epoch
                 && restore::verify(&backup.keys, meta).is_ok()
@@ -738,7 +650,6 @@ impl Shared {
             &options.grant_generations,
             now(),
         )?;
-        // A file this key cannot read is always kept, even an empty one.
         let replaced = if holds_secrets || (local.exists && under_backup_key) {
             let aside = self
                 .home
@@ -750,9 +661,9 @@ impl Shared {
         } else {
             None
         };
+        // WHY: written before the key is installed, so a crash in between leaves a lost
+        // key beside a file the same code still opens.
         self.publish(&file).map_err(RestoreRefusal::Write)?;
-        // Written before the key is installed: a crash between the two
-        // leaves a lost key beside a file the same code still opens.
         let keys = if under_backup_key {
             self.install_key(&backup)?
         } else {
@@ -773,9 +684,6 @@ impl Shared {
         })
     }
 
-    /// What is at the store path, read without trusting it: its cleartext
-    /// metadata (unauthenticated unless `verified`), for counting, staleness
-    /// and high-water marks.
     fn local_file(&self, keys: Option<&Keys>) -> Result<LocalFile, RestoreRefusal> {
         match std::fs::symlink_metadata(self.path()) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -812,8 +720,6 @@ impl Shared {
         })
     }
 
-    /// Put the backup's key into the empty holder (the caller holds the mint
-    /// lease and saw it empty) and read it back.
     fn install_key(&self, backup: &VerifiedBackup) -> Result<Arc<Keys>, RestoreRefusal> {
         self.custody.create(backup.keys.dek()).map_err(|error| {
             RestoreRefusal::Unavailable(format!(
@@ -838,8 +744,6 @@ impl Shared {
         self.notify(changed);
     }
 
-    /// Replace the store file whole: a private temp file beside it, synced,
-    /// then renamed over it. A crash leaves the old file or the new one.
     fn publish(&self, file: &StoreFile) -> Result<(), String> {
         let text = format::render(file)?;
         std::fs::create_dir_all(&self.home)
@@ -919,7 +823,6 @@ fn guidance() -> &'static str {
     "Check that the key file exists, is owned by you, and has mode 600 in a directory of mode 700; Cairn retries automatically."
 }
 
-/// Changes staged for one atomic write. See [`SealedFileStore::write`].
 pub struct Transaction<'a> {
     keys: &'a Keys,
     file: StoreFile,
@@ -936,8 +839,6 @@ impl Transaction<'_> {
             .map(|index| self.file.slots[index].meta())
     }
 
-    /// Create a slot (a fresh ref, generation 1) or rotate the one at its
-    /// locator (same ref, next generation).
     pub fn put(&mut self, write: SlotWrite) -> Result<SlotMeta, StoreError> {
         if write.value.is_empty() {
             return Err(StoreError::Invalid(
@@ -954,9 +855,6 @@ impl Transaction<'_> {
         Ok(self.place(record))
     }
 
-    /// Record a slot whose value is known to exist but cannot be read (a
-    /// migrated entry that would not decrypt). Reads report it as needing
-    /// re-entry, never as absent.
     pub fn put_unrecoverable(
         &mut self,
         locator: &Locator,
@@ -1020,7 +918,6 @@ impl Transaction<'_> {
         meta
     }
 
-    /// Remove the slot at `locator`. Its ref is never reused.
     pub fn delete(&mut self, locator: &Locator) -> bool {
         let Some(index) = self.position(locator) else {
             return false;
@@ -1030,7 +927,6 @@ impl Transaction<'_> {
         true
     }
 
-    /// Advance a witness group's generation and answer the new value.
     pub fn bump_group(&mut self, group: &str) -> u64 {
         self.changed = true;
         match self
@@ -1053,10 +949,6 @@ impl Transaction<'_> {
         }
     }
 
-    /// Wrap the data key under a fresh recovery code, replacing the earlier
-    /// code's record. Crate-private: only [`SealedFileStore::issue_recovery_code`]
-    /// reaches it.
-    /// The current recovery code's id, if the store has one.
     pub fn recovery_code_id(&self) -> Option<String> {
         self.file.escrow.iter().find_map(|record| match record {
             EscrowRecord::RecoveryCode(record) => Some(record.code_id.clone()),
@@ -1204,9 +1096,6 @@ impl SealedFileStore {
         }
     }
 
-    /// Rewrite the file through `edit` and re-tag it with the store's own key,
-    /// so only the per-value associated data stands between an edit and a
-    /// read.
     pub(crate) fn tamper_and_retag(&self, edit: impl FnOnce(&mut StoreFile)) {
         let keys = self.shared.keys().unwrap();
         let mut file = (*self.shared.read_file(&keys).unwrap()).clone();

@@ -1,7 +1,3 @@
-//! A custody held in memory, scriptable for tests: present, absent,
-//! unavailable, stalled until released, or (like a real keychain) overwriting
-//! on create, optionally slowly.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -14,7 +10,6 @@ pub struct MemoryCustody {
     released: Condvar,
     loads: AtomicUsize,
     creates: AtomicUsize,
-    /// Shared by every store using this custody, whatever its home.
     lock_dir: tempfile::TempDir,
 }
 
@@ -50,12 +45,10 @@ impl MemoryCustody {
         custody
     }
 
-    /// Every load answers `Unavailable(reason)` until cleared with `None`.
     pub fn set_unavailable(&self, reason: Option<&str>) {
         self.state.lock().unwrap().unavailable = reason.map(str::to_string);
     }
 
-    /// Every load blocks until [`Self::release`].
     pub fn stall(&self) {
         self.state.lock().unwrap().stalled = true;
     }
@@ -65,15 +58,12 @@ impl MemoryCustody {
         self.released.notify_all();
     }
 
-    /// Create replaces an existing key instead of refusing, and takes
-    /// `delay` first: the worst case a store must survive.
     pub fn overwrite_slowly(&self, delay: Duration) {
         let mut state = self.state.lock().unwrap();
         state.overwriting = true;
         state.create_delay = delay;
     }
 
-    /// Drop the key, as a keychain reset would.
     pub fn forget(&self) {
         self.state.lock().unwrap().key = None;
     }

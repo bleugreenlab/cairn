@@ -55,11 +55,8 @@ fn plaintext(store: &SealedFileStore, slot: &SecretRef) -> Result<Option<String>
         .map(|unsealed| unsealed.value.field("value").unwrap().to_string()))
 }
 
-/// Overwrite the store file in place, as an outside editor would, and move
-/// its mtime strictly past the previous one. On a coarse-timestamp
-/// filesystem a same-length in-place write within one clock tick keeps the
-/// store's cache stamp (inode, length, mtime), so the store would rightly
-/// serve its cached copy and the edit would go unseen.
+// WHY: on a coarse-timestamp filesystem a same-length in-place write inside one
+// tick keeps the cache stamp, so the mtime is moved forward.
 fn edit_store_file(path: &std::path::Path, contents: &str) {
     let before = std::fs::metadata(path).unwrap().modified().unwrap();
     std::fs::write(path, contents).unwrap();
@@ -244,7 +241,6 @@ fn a_staged_write_that_never_landed_leaves_the_previous_store() {
     let meta = store
         .put(write(locator("linear", "KEY"), VALUE), &[])
         .unwrap();
-    // A crash between staging and rename leaves only a stray temp file.
     std::fs::write(home.path().join(".secrets.sealed.crash.tmp"), "garbage").unwrap();
 
     let reopened = ready(home.path(), custody);
@@ -331,7 +327,6 @@ fn an_unrecoverable_slot_is_unavailable_never_absent() {
     assert!(presence.reason().contains("entered again"), "{presence}");
     assert!(plaintext(&store, &meta.slot_ref).is_err());
 
-    // Re-entry replaces it in place.
     let entered = store.put(write(at.clone(), VALUE), &[]).unwrap();
     assert_eq!(entered.slot_ref, meta.slot_ref);
     assert_eq!(store.presence(&at).unwrap(), Presence::Present);
@@ -469,9 +464,6 @@ fn processes_racing_a_first_run_land_on_one_key() {
     assert_eq!(custody.creates(), 1);
 }
 
-/// One key serves every home of a mode. Two homes starting together must still
-/// mint it once, even against a holder that overwrites on create (as the
-/// keychain does) and takes a while to do it.
 #[test]
 fn homes_sharing_a_key_holder_mint_one_key() {
     let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
